@@ -1,0 +1,816 @@
+# Drogen Structured Diagnostic Specification
+
+**Version:** 0.1 (Draft)
+**Status:** Specification (v0.1 draft). Normative text only. The compiler emitter that
+produces these records is **not implemented yet**; nothing in this document describes
+shipped behaviour.
+**License:** `AGPL-3.0-or-later` (SPDX identifier). This document is an original
+cleanroom work product written for the Drogen project and is distributed under the same
+license as the rest of the repository. See `LICENSE`.
+**Issue:** #4 (Define structured diagnostic and error schema for AI agents).
+
+## Abstract
+
+This document defines the canonical, machine-readable diagnostic format that every
+Drogen compiler stage must emit. The format is designed so that an automated consumer
+(AI agent, editor plugin, or CI job) can decide what to do without parsing English
+prose. Two encodings are defined for the same logical record: canonical JSON and
+canonical S-expressions. The mapping between them is exact and lossless.
+
+## 1. Goals and Invariants
+
+### 1.1 Machine-readable first
+
+An automated consumer must never need to scrape or interpret prose to act on a
+diagnostic. Everything an agent needs in order to repair a program is carried in typed
+fields:
+
+- `code` identifies the failure class unambiguously.
+- `span` locates the source region that must change.
+- `expected` and `found` describe the disagreement structurally.
+- `repair_hint` carries an actionable, structured suggestion.
+- `message` is a short factual summary for humans. It is never the only source of
+  information, and no consumer may depend on its wording.
+
+### 1.2 Determinism
+
+The diagnostic list is sorted before it is serialized. The sort key is the tuple:
+
+```
+(file, byte_start, byte_end, code)
+```
+
+Comparison is byte-wise ascending on `file` and on `code`, and numeric ascending on
+`byte_start` and `byte_end`. The sort is stable. Two runs of the compiler over
+identical inputs, with identical flags, must produce byte-identical diagnostic output.
+No timestamps, host names, process ids, absolute paths, or random identifiers appear
+anywhere in the record.
+
+`file` is always a repository-relative POSIX path using `/` separators. Absolute paths
+are never emitted.
+
+### 1.3 Versioned envelope
+
+Every serialized diagnostic document is an envelope carrying `schema_version`. For this
+document the value is the string `"0.1"`. A consumer that does not recognize the major
+version (`0`) must refuse to interpret the document rather than guess.
+
+### 1.4 Exact source spans
+
+Every span carries both byte and line information so that no consumer needs to re-encode
+the source:
+
+- `byte_start` and `byte_end` are 0-based UTF-8 byte offsets into the file. `byte_start`
+  is inclusive, `byte_end` is exclusive. An insertion point has
+  `byte_start == byte_end`.
+- `line_start`, `line_end` are 1-based line numbers.
+- `col_start`, `col_end` are 1-based columns counted in Unicode scalar values from the
+  first scalar value of the line.
+
+### 1.5 Scope
+
+This document specifies the diagnostic envelope, the per-diagnostic record, the two
+canonical encodings, and the initial error code registry. It does not specify the
+compiler pipeline, the language grammar, or the repair engine that consumes
+`repair_hint`.
+
+## 2. Canonical JSON Schema
+
+### 2.1 Envelope shape
+
+```json
+{
+  "schema_version": "0.1",
+  "status": "failed",
+  "diagnostics": []
+}
+```
+
+`status` is `"ok"` when `diagnostics` contains no record with `severity` equal to
+`"error"`, and `"failed"` otherwise. `status` is redundant with the record list by
+design: it lets a consumer short-circuit without scanning.
+
+### 2.2 Diagnostic record fields
+
+Each element of `diagnostics` is an object with exactly the following members.
+
+| Field | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| `severity` | `"error" \| "warning" \| "info"` | yes | Severity class. |
+| `code` | string | yes | Stable identifier, see section 4. |
+| `stage` | `"reader" \| "expander" \| "ir" \| "checker" \| "backend-wasm" \| "backend-native"` | yes | Emitting stage. |
+| `span` | object | yes | Source location, see 2.3. |
+| `expected` | string \| array of string \| `null` | yes | What the compiler required, or `null` when not applicable. |
+| `found` | string \| array of string \| `null` | yes | What the compiler observed, or `null` when not applicable. |
+| `message` | string | yes | Concise factual summary. No conversational prose, no ellipsis, no apology, no suggested reading. |
+| `context` | object | yes | Structured key/value map. Keys are snake_case ASCII symbols. Values are strings, numbers, booleans, or arrays of those. An empty object is legal. |
+| `repair_hint` | object \| `null` | yes | Structured actionable hint, see 2.4. `null` when no repair is known. |
+
+`expected` and `found` are arrays of strings when the disagreement involves an ordered
+list of tokens or types (for example a declared effect set). They are strings when a
+single description suffices, and `null` when the field is meaningless for the code.
+
+### 2.3 `span`
+
+`span` is an object with exactly these members: `file` (non-empty string),
+`byte_start`, `byte_end`, `line_start`, `col_start`, `line_end`, `col_end` (integers,
+with `byte_start >= 0`, `byte_end >= byte_start`, and line and column values `>= 1`).
+
+### 2.4 `repair_hint`
+
+`repair_hint` is an object with exactly these members:
+
+| Field | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| `kind` | `"insert" \| "replace" \| "rewrite" \| "add-declaration" \| "none"` | yes | Category of the suggested change. |
+| `summary` | string | yes | One factual sentence describing the change. |
+| `edits` | array of object | no | Concrete source edits. Omit or use an empty array when the hint is not mechanical. |
+
+Each element of `edits` has exactly two members:
+
+- `span`: a `span` object as defined in 2.3, using the same coordinate space.
+- `replacement`: a string. Byte content to insert at `span` (which covers the text to be
+  removed, so a pure insertion is expressed with `byte_start == byte_end`).
+
+Edits within one `repair_hint` are non-overlapping and are applied simultaneously
+against the original source, not sequentially.
+
+### 2.5 Formal JSON Schema (draft 2020-12)
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:drogen:schema:diagnostics:0.1",
+  "title": "Drogen Structured Diagnostic Envelope",
+  "type": "object",
+  "required": ["schema_version", "status", "diagnostics"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": "0.1"
+    },
+    "status": {
+      "enum": ["ok", "failed"]
+    },
+    "diagnostics": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/diagnostic"
+      }
+    }
+  },
+  "$defs": {
+    "span": {
+      "type": "object",
+      "required": [
+        "file",
+        "byte_start",
+        "byte_end",
+        "line_start",
+        "col_start",
+        "line_end",
+        "col_end"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "file": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Repository-relative POSIX path."
+        },
+        "byte_start": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "0-based inclusive UTF-8 byte offset."
+        },
+        "byte_end": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "0-based exclusive UTF-8 byte offset."
+        },
+        "line_start": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "col_start": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "line_end": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "col_end": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "detail": {
+      "oneOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "context_value": {
+      "oneOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "number"
+        },
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": ["string", "number", "boolean"]
+          }
+        }
+      ]
+    },
+    "edit": {
+      "type": "object",
+      "required": ["span", "replacement"],
+      "additionalProperties": false,
+      "properties": {
+        "span": {
+          "$ref": "#/$defs/span"
+        },
+        "replacement": {
+          "type": "string"
+        }
+      }
+    },
+    "repair_hint": {
+      "type": "object",
+      "required": ["kind", "summary"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "enum": ["insert", "replace", "rewrite", "add-declaration", "none"]
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1
+        },
+        "edits": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/edit"
+          }
+        }
+      }
+    },
+    "diagnostic": {
+      "type": "object",
+      "required": [
+        "severity",
+        "code",
+        "stage",
+        "span",
+        "expected",
+        "found",
+        "message",
+        "context",
+        "repair_hint"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "severity": {
+          "enum": ["error", "warning", "info"]
+        },
+        "code": {
+          "type": "string",
+          "pattern": "^DRG-(E|W)[0-9]{4}$"
+        },
+        "stage": {
+          "enum": [
+            "reader",
+            "expander",
+            "ir",
+            "checker",
+            "backend-wasm",
+            "backend-native"
+          ]
+        },
+        "span": {
+          "$ref": "#/$defs/span"
+        },
+        "expected": {
+          "$ref": "#/$defs/detail"
+        },
+        "found": {
+          "$ref": "#/$defs/detail"
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1
+        },
+        "context": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/context_value"
+          }
+        },
+        "repair_hint": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/repair_hint"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    }
+  }
+}
+```
+
+### 2.6 Canonical serialization rules for JSON
+
+- Member order is exactly the order given above (`schema_version`, `status`,
+  `diagnostics`; and within a diagnostic: `severity`, `code`, `stage`, `span`,
+  `expected`, `found`, `message`, `context`, `repair_hint`).
+- `context` members are serialized in byte-wise ascending key order.
+- Indentation is two spaces, line endings are `\n`, and the document ends with a single
+  `\n`. No trailing whitespace.
+- Non-ASCII characters are emitted as UTF-8, not as `\u` escapes, except where escaping
+  is required by JSON.
+
+## 3. Canonical S-Expression Schema
+
+Drogen is a Lisp. Diagnostic-bearing tooling written in Drogen (and Lisp-based agents)
+must be able to consume diagnostics directly, without embedding a JSON parser. Every
+JSON document described in section 2 therefore has exactly one canonical S-expression
+image, and the mapping is bijective.
+
+### 3.1 Lexical conventions
+
+- A JSON object becomes a parenthesized list of `(key value)` pairs. The key is a bare
+  symbol derived from the JSON member name by replacing `_` with `-`.
+- A JSON array becomes a parenthesized list of its elements, without keys.
+- A JSON string becomes a double-quoted string using the escapes `\"`, `\`, `\n`,
+  `\t`, `\r`, and `\uXXXX` for other control characters. Non-ASCII characters appear
+  literally as UTF-8.
+- A JSON number becomes a bare base-10 integer, or a decimal number when fractional.
+- A JSON boolean becomes the bare symbol `true` or `false`.
+- JSON `null` becomes the bare symbol `nil`.
+- A JSON enum value that is a string is written as a string, with one exception: the
+  `severity`, `stage`, and `repair_hint.kind` values are written as bare symbols,
+  because they are drawn from a closed set of ASCII identifiers.
+
+### 3.2 Envelope form
+
+```
+(diagnostics
+  (schema-version "0.1")
+  (status failed)
+  (diagnostic
+    (severity error)
+    (code "DRG-E1005")
+    (stage reader)
+    (span (file "src/main.drg")
+          (byte-start 27)
+          (byte-end 31)
+          (line-start 2)
+          (col-start 6)
+          (line-end 2)
+          (col-end 10))
+    (expected ("integer" "width-suffix"))
+    (found "integer-literal-without-suffix")
+    (message "Integer literal requires an explicit width suffix.")
+    (context (literal "1234"))
+    (repair-hint
+      (kind insert)
+      (summary "Append an explicit width suffix such as i32 or u64.")
+      (edits
+        ((span (file "src/main.drg")
+               (byte-start 31)
+               (byte-end 31)
+               (line-start 2)
+               (col-start 10)
+               (line-end 2)
+               (col-end 10))
+         (replacement "i32"))))))
+```
+
+### 3.3 Additional S-expression rules
+
+- The member order inside every list is identical to the JSON member order of 2.6. The
+  S-expression is a nameless mirror of the JSON, not a reordering.
+- `status` and `severity` are symbols whose names match the JSON strings. `value` of an
+  edit and every symbol in `context` are written the same way the JSON is written.
+- `nil` is used wherever the JSON value is `null`, including `expected`, `found`, and
+  `repair_hint`.
+- An empty JSON array is written `()`. An empty JSON object is written `()`.
+- The reader must accept the document with the standard Drogen reader; no reader
+  extension, no `#.` evaluation, and no implementation-specific package prefixes appear.
+- Whitespace between forms is not significant to the reader, but the canonical
+  serializer indents two spaces per nesting level, exactly as shown.
+
+## 4. Initial Stable Error Code Registry (v0.1)
+
+Codes are ASCII strings matching `^DRG-(E|W)[0-9]{4}$`. The thousand digit identifies the
+subsystem: `1` reader, `2` expander, `3` IR and checker, `4` backend. `E` codes are
+errors; `W` codes are reserved for warnings and none are registered in v0.1.
+
+### 4.1 Reader (`stage`: `reader`)
+
+| Code | Name | Condition |
+| --- | --- | --- |
+| `DRG-E1001` | `invalid-utf8` | Source bytes are not well-formed UTF-8. |
+| `DRG-E1002` | `unexpected-eof` | Input ends inside a form or literal. |
+| `DRG-E1003` | `mismatched-delimiter` | A closing delimiter does not match the open one. |
+| `DRG-E1004` | `disallowed-reader-macro` | A reader macro is not part of the accepted surface. |
+| `DRG-E1005` | `invalid-numeric-literal` | Numeric literal is malformed or lacks a required width suffix. |
+| `DRG-E1006` | `unknown-escape-sequence` | String literal contains an unsupported escape. |
+
+### 4.2 Expander (`stage`: `expander`)
+
+| Code | Name | Condition |
+| --- | --- | --- |
+| `DRG-E2001` | `unknown-macro` | Head symbol names no macro or function in scope. |
+| `DRG-E2002` | `expansion-depth-limit` | Macro expansion exceeded the fixed depth limit. |
+| `DRG-E2003` | `hygiene-scope-violation` | Expansion referenced or introduced a binding that violates hygiene. |
+
+### 4.3 IR and checker (`stage`: `ir` or `checker`)
+
+| Code | Name | Condition |
+| --- | --- | --- |
+| `DRG-E3001` | `unbound-symbol` | Reference to a symbol with no binding in scope. |
+| `DRG-E3002` | `arity-mismatch` | Call supplies the wrong number of arguments. |
+| `DRG-E3003` | `type-mismatch` | Value of one type is used where another is required. |
+| `DRG-E3004` | `undeclared-effect` | Call requires an effect that the enclosing declaration does not declare. |
+| `DRG-E3005` | `non-exhaustive-match` | `match` does not cover every value of the scrutinee type. |
+| `DRG-E3006` | `invalid-recur-target` | `recur` does not target an enclosing recurrable loop or function. |
+
+### 4.4 Backend (`stage`: `backend-wasm` or `backend-native`)
+
+| Code | Name | Condition |
+| --- | --- | --- |
+| `DRG-E4001` | `unsupported-ir-node` | Backend has no lowering for an IR node it received. |
+| `DRG-E4002` | `linear-memory-error` | Linear memory overflow or alignment violation. |
+| `DRG-E4003` | `determinism-verification-failure` | Post-lowering verification could not prove determinism. |
+
+### 4.5 Stability rules
+
+A registered code keeps its meaning forever. Reuse of a retired code for a different
+meaning is forbidden.
+
+## 5. Worked Examples
+
+Each example shows a source file, the canonical JSON output, and the equivalent
+canonical S-expression. In every case the S-expression is the exact mirror of the JSON.
+
+### 5.1 `DRG-E1005` invalid numeric literal (missing width suffix)
+
+Source, `src/main.drg`:
+
+```
+(define (main) -> i32
+  (+ 1234 1))
+```
+
+JSON:
+
+```json
+{
+  "schema_version": "0.1",
+  "status": "failed",
+  "diagnostics": [
+    {
+      "severity": "error",
+      "code": "DRG-E1005",
+      "stage": "reader",
+      "span": {
+        "file": "src/main.drg",
+        "byte_start": 27,
+        "byte_end": 31,
+        "line_start": 2,
+        "col_start": 6,
+        "line_end": 2,
+        "col_end": 10
+      },
+      "expected": ["integer", "width-suffix"],
+      "found": "integer-literal-without-suffix",
+      "message": "Integer literal requires an explicit width suffix.",
+      "context": {
+        "literal": "1234"
+      },
+      "repair_hint": {
+        "kind": "insert",
+        "summary": "Append an explicit width suffix such as i32 or u64.",
+        "edits": [
+          {
+            "span": {
+              "file": "src/main.drg",
+              "byte_start": 31,
+              "byte_end": 31,
+              "line_start": 2,
+              "col_start": 10,
+              "line_end": 2,
+              "col_end": 10
+            },
+            "replacement": "i32"
+          }
+        ]
+      }
+    }
+  ]
+}
+```
+
+S-expression:
+
+```
+(diagnostics
+  (schema-version "0.1")
+  (status failed)
+  (diagnostic
+    (severity error)
+    (code "DRG-E1005")
+    (stage reader)
+    (span (file "src/main.drg")
+          (byte-start 27)
+          (byte-end 31)
+          (line-start 2)
+          (col-start 6)
+          (line-end 2)
+          (col-end 10))
+    (expected ("integer" "width-suffix"))
+    (found "integer-literal-without-suffix")
+    (message "Integer literal requires an explicit width suffix.")
+    (context (literal "1234"))
+    (repair-hint
+      (kind insert)
+      (summary "Append an explicit width suffix such as i32 or u64.")
+      (edits
+        ((span (file "src/main.drg")
+               (byte-start 31)
+               (byte-end 31)
+               (line-start 2)
+               (col-start 10)
+               (line-end 2)
+               (col-end 10))
+         (replacement "i32"))))))
+```
+
+### 5.2 `DRG-E3003` type mismatch
+
+Source, `src/math.drg`:
+
+```
+(define (double (x i32)) -> i32
+  (* x 2.5))
+```
+
+JSON:
+
+```json
+{
+  "schema_version": "0.1",
+  "status": "failed",
+  "diagnostics": [
+    {
+      "severity": "error",
+      "code": "DRG-E3003",
+      "stage": "checker",
+      "span": {
+        "file": "src/math.drg",
+        "byte_start": 39,
+        "byte_end": 42,
+        "line_start": 2,
+        "col_start": 8,
+        "line_end": 2,
+        "col_end": 11
+      },
+      "expected": "i32",
+      "found": "f64",
+      "message": "Argument has type f64 where i32 is required.",
+      "context": {
+        "enclosing_fn": "double",
+        "operator": "*",
+        "expected_type": "i32",
+        "found_type": "f64"
+      },
+      "repair_hint": {
+        "kind": "replace",
+        "summary": "Replace the f64 literal with an i32 literal.",
+        "edits": [
+          {
+            "span": {
+              "file": "src/math.drg",
+              "byte_start": 39,
+              "byte_end": 42,
+              "line_start": 2,
+              "col_start": 8,
+              "line_end": 2,
+              "col_end": 11
+            },
+            "replacement": "2i32"
+          }
+        ]
+      }
+    }
+  ]
+}
+```
+
+S-expression:
+
+```
+(diagnostics
+  (schema-version "0.1")
+  (status failed)
+  (diagnostic
+    (severity error)
+    (code "DRG-E3003")
+    (stage checker)
+    (span (file "src/math.drg")
+          (byte-start 39)
+          (byte-end 42)
+          (line-start 2)
+          (col-start 8)
+          (line-end 2)
+          (col-end 11))
+    (expected "i32")
+    (found "f64")
+    (message "Argument has type f64 where i32 is required.")
+    (context (enclosing-fn "double")
+             (operator "*")
+             (expected-type "i32")
+             (found-type "f64"))
+    (repair-hint
+      (kind replace)
+      (summary "Replace the f64 literal with an i32 literal.")
+      (edits
+        ((span (file "src/math.drg")
+               (byte-start 39)
+               (byte-end 42)
+               (line-start 2)
+               (col-start 8)
+               (line-end 2)
+               (col-end 11))
+         (replacement "2i32"))))))
+```
+
+### 5.3 `DRG-E3004` undeclared effect (pure function calling an `io` function)
+
+Source, `src/io.drg`:
+
+```
+(define (pure-fn (x i32)) -> i32
+  (read-port x))
+```
+
+JSON:
+
+```json
+{
+  "schema_version": "0.1",
+  "status": "failed",
+  "diagnostics": [
+    {
+      "severity": "error",
+      "code": "DRG-E3004",
+      "stage": "checker",
+      "span": {
+        "file": "src/io.drg",
+        "byte_start": 35,
+        "byte_end": 48,
+        "line_start": 2,
+        "col_start": 3,
+        "line_end": 2,
+        "col_end": 16
+      },
+      "expected": ["io"],
+      "found": [],
+      "message": "Call to read-port requires effect io, which pure-fn does not declare.",
+      "context": {
+        "callee": "read-port",
+        "declared_effects": [],
+        "enclosing_fn": "pure-fn",
+        "required_effects": ["io"]
+      },
+      "repair_hint": {
+        "kind": "add-declaration",
+        "summary": "Declare the io effect on pure-fn.",
+        "edits": [
+          {
+            "span": {
+              "file": "src/io.drg",
+              "byte_start": 32,
+              "byte_end": 32,
+              "line_start": 1,
+              "col_start": 33,
+              "line_end": 1,
+              "col_end": 33
+            },
+            "replacement": " (effects io)"
+          }
+        ]
+      }
+    }
+  ]
+}
+```
+
+S-expression:
+
+```
+(diagnostics
+  (schema-version "0.1")
+  (status failed)
+  (diagnostic
+    (severity error)
+    (code "DRG-E3004")
+    (stage checker)
+    (span (file "src/io.drg")
+          (byte-start 35)
+          (byte-end 48)
+          (line-start 2)
+          (col-start 3)
+          (line-end 2)
+          (col-end 16))
+    (expected ("io"))
+    (found ())
+    (message "Call to read-port requires effect io, which pure-fn does not declare.")
+    (context (callee "read-port")
+             (declared-effects ())
+             (enclosing-fn "pure-fn")
+             (required-effects ("io")))
+    (repair-hint
+      (kind add-declaration)
+      (summary "Declare the io effect on pure-fn.")
+      (edits
+        ((span (file "src/io.drg")
+               (byte-start 32)
+               (byte-end 32)
+               (line-start 1)
+               (col-start 33)
+               (line-end 1)
+               (col-end 33))
+         (replacement " (effects io)"))))))
+```
+
+Note on 5.3: the surface form `(effects io)` in the replacement text is illustrative.
+The normative surface syntax for effect annotations is owned by the language
+specification; the diagnostic record itself is unaffected by that choice. What the
+record guarantees is the `kind`, the exact insertion point, and the effect name in
+`context.required_effects`.
+
+## 6. Compatibility and Versioning Rules
+
+### 6.1 Error codes
+
+- A registered code is never reused for a different meaning. Once published, a code
+  means exactly one failure class in every future version.
+- When a code becomes obsolete it is retained in this registry and marked deprecated.
+  Deprecation is explicit: the registry entry gains a `Deprecated: <version>` marker and
+  a pointer to the replacing code. A deprecated code is never silently removed, and
+  never repurposed.
+- New failure classes take the next unused number in their subsystem block. Numbers are
+  not packed, and gaps are legal.
+- The subsystem map (1 reader, 2 expander, 3 IR and checker, 4 backend) is fixed. A new
+  subsystem takes the next unused thousand digit.
+- `message` wording may change at any time and is not part of the compatibility
+  contract. `code` is.
+
+### 6.2 Envelope and record schema
+
+- `schema_version` follows `MAJOR.MINOR`. This document specifies `0.1`.
+- A minor bump adds optional fields or new enum members. Consumers must ignore unknown
+  members rather than fail, except when they encounter an unrecognized `schema_version`
+  major number, in which case they must refuse the document.
+- A major bump may remove or rename fields, change the sort key, or change the
+  S-expression encoding. A major bump requires a new document in this series.
+- Required members listed in 2.2 are never dropped within a major version.
+
+### 6.3 Determinism guarantee
+
+The ordering rule of 1.2 and the canonical serialization rules of 2.6 and 3.3 are part
+of the compatibility contract. A change that makes diagnostic output depend on
+environment, locale, parallel scheduling, or file system iteration order is a breaking
+change and requires a major version bump.
+
+### 6.4 Licensing note
+
+This document, and any implementation of the schema it defines, is part of Drogen and
+is licensed `AGPL-3.0-or-later`. Files carrying this specification or the schemas
+derived from it must carry the SPDX identifier `AGPL-3.0-or-later` in their header.
+
