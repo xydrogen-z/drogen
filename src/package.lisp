@@ -2,7 +2,39 @@
 
 (defpackage #:drogen
   (:use #:cl)
-  (:export #:version))
+  (:export #:version
+           ;; Source spans
+           #:source-span
+           #:source-span-file
+           #:source-span-byte-start
+           #:source-span-byte-end
+           #:source-span-line-start
+           #:source-span-col-start
+           #:source-span-line-end
+           #:source-span-col-end
+           ;; Structured diagnostics
+           #:diagnostic
+           #:diagnostic-severity
+           #:diagnostic-code
+           #:diagnostic-stage
+           #:diagnostic-span
+           #:diagnostic-expected
+           #:diagnostic-found
+           #:diagnostic-message
+           #:diagnostic-repair-hint
+           #:drogen-error
+           #:drogen-error-diag
+           ;; Canonical AST
+           #:ast-node
+           #:ast-node-kind
+           #:ast-node-value
+           #:ast-node-span
+           ;; Reader
+           #:read-source
+           #:read-source-bytes
+           ;; Printer
+           #:print-node
+           #:print-program))
 
 (in-package #:drogen)
 
