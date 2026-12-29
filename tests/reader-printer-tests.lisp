@@ -106,7 +106,7 @@
       (expect-equal "string kind" :string (drogen:ast-node-kind (first nodes)))
       (expect-equal "string value" expected (drogen:ast-node-value (first nodes))))
     (expect-equal "print string canonically"
-                  "\"a\\nb\\\"c\\\\dA\""
+                  (format nil "\"a\\nb\\\"c\\\\dA\"~%")
                   (print-of source))))
 
 (defun test-byte-forms ()
