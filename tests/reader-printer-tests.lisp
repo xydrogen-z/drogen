@@ -46,13 +46,13 @@
     (expect-equal "keyword kind" :keyword (drogen:ast-node-kind (second nodes)))
     (expect-equal "keyword value" "bar" (drogen:ast-node-value (second nodes))))
   (expect-equal "print symbol and keyword"
-                (format nil "foo :bar~%")
+                (format nil "foo~%:bar~%")
                 (print-of "foo :bar"))
   (expect-equal "qualified symbol"
                 "mod/fn"
                 (drogen:ast-node-value (read-one "mod/fn")))
   (expect-equal "reserved punctuation symbols"
-                (format nil "-> !~%")
+                (format nil "->~%!~%")
                 (print-of "-> !")))
 
 (defun test-literal-forms ()
