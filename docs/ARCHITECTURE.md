@@ -30,8 +30,9 @@ every machine.
 | --- | --- | --- | --- |
 | Language specification v0.1 | none (documents) | Planned | #3 |
 | Structured diagnostic schema | none (documents) | Planned | #4 |
-| Canonical reader | `src/reader/` | Planned | #5 |
-| Canonical printer | `src/printer/` | Planned | #5 |
+| Structured diagnostics runtime | `src/diagnostics.lisp` | Implemented (v0.1) | #5 |
+| Canonical reader | `src/reader/` | Implemented (v0.1) | #5 |
+| Canonical printer | `src/printer/` | Implemented (v0.1) | #5 |
 | Hygienic macro expander | `src/expander/` | Planned | #6 |
 | Typed Core IR | `src/ir/` | Planned | #7 |
 | IR validator and type/effect checker | `src/checker/` | Planned | #8 |
@@ -39,8 +40,11 @@ every machine.
 | Native backend strategy | `src/backend/native/` | Planned | #10 |
 | End-to-end conformance test harness | `tests/` | Planned | #11 |
 
-Implemented today: `src/package.lisp`, `tests/package.lisp`, and `tests/suite.lisp` only. These files
-form the ASDF scaffold and the test suite skeleton. No compiler stage is implemented.
+Implemented today: the ASDF scaffold (`src/package.lisp`, `tests/package.lisp`, `tests/suite.lisp`),
+the structured diagnostics runtime (`src/diagnostics.lisp`), the canonical reader
+(`src/reader/ast.lisp`, `src/reader/reader.lisp`), and the canonical printer
+(`src/printer/printer.lisp`) with their tests in `tests/reader-printer-tests.lisp`. The expander, the
+Typed Core IR, the checker, and both backends are still planned.
 
 ## Design constraints
 

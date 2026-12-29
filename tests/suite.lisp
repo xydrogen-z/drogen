@@ -6,5 +6,6 @@
   (let ((v (drogen:version)))
     (unless (and (stringp v) (> (length v) 0))
       (error "drogen version check failed: ~S" v)))
-  (format t "drogen tests passed: version ~A~%" (drogen:version))
-  t)
+  (let ((count (run-reader-printer-tests)))
+    (format t "drogen tests passed: ~D checks, version ~A~%" count (drogen:version))
+    t))
