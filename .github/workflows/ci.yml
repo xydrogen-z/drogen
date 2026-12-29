@@ -10,9 +10,10 @@ jobs:
   hygiene:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.head_ref || github.ref_name }}
+      - name: Checkout repository
+        env:
+          REF: ${{ github.head_ref || github.ref_name }}
+        run: git clone --depth=1 --branch "$REF" "https://github.com/${GITHUB_REPOSITORY}.git" .
       - name: Check repository hygiene
         run: |
           python3 - <<'PY'
@@ -55,9 +56,10 @@ jobs:
   sbcl-test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.head_ref || github.ref_name }}
+      - name: Checkout repository
+        env:
+          REF: ${{ github.head_ref || github.ref_name }}
+        run: git clone --depth=1 --branch "$REF" "https://github.com/${GITHUB_REPOSITORY}.git" .
       - name: Install SBCL
         run: |
           sudo apt-get update
