@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  hygiene:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        env:
+          REF: ${{ github.head_ref || github.ref_name }}
+        run: git clone --depth=1 --branch "$REF" "https://github.com/${GITHUB_REPOSITORY}.git" .
+      - name: Check repository hygiene
+        run: |
+          python3 - <<'PY'
+          import subprocess
+          import sys
+          import pathlib
+
+          tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          patterns = ["C:\\Users\\", "C:/Users/", "/Users/", "/home/"]
+          errors = []
+
+          for path in tracked:
+              p = pathlib.Path(path)
+              if path != ".github/workflows/ci.yml":
+                  try:
+                      text = p.read_text(encoding="utf-8", errors="replace")
+                  except Exception as exc:
+                      errors.append(f"{path}: could not read: {exc}")
+                      text = ""
+                  for line_no, line in enumerate(text.splitlines(), 1):
+                      for pattern in patterns:
+                          if pattern in line:
+                              errors.append(f"{path}:{line_no}: personal path pattern {pattern!r}")
+              if p.suffix in (".lisp", ".asd"):
+                  try:
+                      with p.open(encoding="utf-8", errors="replace") as f:
+                          first = f.readline()
+                  except Exception as exc:
+                      errors.append(f"{path}: could not read first line: {exc}")
+                      first = ""
+                  if "SPDX-License-Identifier: AGPL-3.0-or-later" not in first:
+                      errors.append(f"{path}: missing SPDX header on line 1")
+
+          if errors:
+              print("\n".join(errors))
+              sys.exit(1)
+          print("Hygiene checks passed.")
+          PY
+
+  sbcl-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        env:
+          REF: ${{ github.head_ref || github.ref_name }}
+        run: git clone --depth=1 --branch "$REF" "https://github.com/${GITHUB_REPOSITORY}.git" .
+      - name: Install SBCL
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y sbcl
+      - name: Run tests
+        run: |
+          sbcl --non-interactive --eval '(require :asdf)' --eval '(push (truename ".") asdf:*central-registry*)' --eval '(asdf:load-system "drogen")' --eval '(asdf:test-system "drogen")'
