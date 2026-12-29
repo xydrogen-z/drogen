@@ -1,0 +1,522 @@
+SPDX-License-Identifier: AGPL-3.0-or-later
+
+# Drogen Language Specification v0.1
+
+| Field | Value |
+| --- | --- |
+| Status | Draft (pre-implementation) |
+| Version | 0.1 |
+| License | `AGPL-3.0-or-later` |
+| Provenance | Cleanroom, original work. No third-party source, grammar tables, or emitter tables. |
+| Implementation state | Not implemented. Only the ASDF scaffold and CI exist today. The reader, type checker, and code generators are planned. |
+
+This document is the normative surface-language specification for Drogen v0.1. It defines what a
+conforming source file must look like and what a conforming compiler must accept or reject. It does
+not define any implementation.
+
+The key words MUST, MUST NOT, SHOULD, and MAY are normative.
+
+## 1. AI-Native Design Invariants
+
+Every construct in Drogen v0.1 exists to serve one goal: a machine reader (in particular a
+self-repairing AI agent) must never have to guess. The seven invariants below are normative and
+apply to the whole language, the specification, and any future IR.
+
+### 1.1 Zero syntactic ambiguity
+
+- There MUST be exactly one canonical S-expression grammar.
+- Operator precedence MUST NOT exist. All compound constructs are fully parenthesized.
+- Implicit statement terminators (semicolons, newline sensitivity) MUST NOT exist.
+- Optional or elidable delimiters MUST NOT exist. Every delimiter is mandatory.
+- A reader MUST be able to decide, from the leading symbol of a form and a fixed reserved-symbol
+  table (Section 4.1), which production applies without lookahead beyond that symbol.
+
+### 1.2 Single canonical representation per construct
+
+- Each construct has exactly one syntactic form.
+- Alias keywords MUST NOT exist in core syntax. `define` and `defun` are not synonyms of `def-fn`;
+  they are unknown symbols.
+- Redundant sugar forms (dotted pairs, quote shortcuts, shorthand lambdas, infix blocks) MUST NOT
+  exist.
+- If two spellings would mean the same thing, exactly one of them is legal and the other is a
+  lexical or parse error.
+
+### 1.3 Deterministic formatting
+
+- Every legal module has exactly one canonical formatted layout (Section 2.7).
+- Formatting MUST be derivable from the parsed tree alone, so that a formatter and a parser can
+  never disagree.
+
+### 1.4 Strict left-to-right evaluation order
+
+- Subexpressions MUST be evaluated left to right, innermost first, in the order they appear in the
+  source.
+- Argument evaluation order for a call MUST be left to right. Unspecified or
+  implementation-defined evaluation order MUST NOT exist.
+- A side effect visible in one subexpression MUST be visible to every later subexpression in the
+  same form.
+
+### 1.5 Explicit types and zero implicit coercions
+
+- Every value in the language has exactly one type.
+- Every binding, parameter, return type, and struct field MUST be written in the source.
+- Arithmetic and comparison MUST NOT implicitly widen, narrow, or mix integer widths, signedness,
+  or float widths. `i32` and `i64` do not mix without an explicit conversion function.
+- There MUST NOT be truthiness. A condition MUST have type `bool`.
+
+### 1.6 Explicit effects and capabilities
+
+- Every function signature MUST declare its effect set.
+- A function MUST NOT perform an effect that is absent from its declared effect set. Effect
+  checking is static.
+- An effect tag that is not listed in Section 3.3 is an error.
+
+### 1.7 Stable, versioned diagnostics and canonical spans
+
+- Every rejection MUST produce a diagnostic with a stable machine-readable code and structured
+  fields, never prose only.
+- Every diagnostic MUST carry the canonical AST span (byte offset, line, column, and the canonical
+  text of the node) of the offending node.
+- Diagnostic codes MUST be stable across releases; a code MUST NOT be reused with a new meaning.
+- The full diagnostic catalog is a planned specification in `docs/DIAGNOSTICS.md` (issue #4). This
+  document only references the code prefix families `DRG-LEX-*`, `DRG-PARSE-*`, `DRG-NAME-*`,
+  `DRG-TYPE-*`, `DRG-EFF-*` and reserves them for that catalog.
+
+## 2. Source Encoding and Lexical Rules
+
+### 2.1 Encoding
+
+- Source files MUST be valid UTF-8.
+- A UTF-8 byte order mark MUST NOT be present. Its presence is an error (`DRG-LEX-001`).
+- Line endings MUST be LF (`U+000A`). A carriage return is an error (`DRG-LEX-002`).
+- A source file is a sequence of tokens separated by optional whitespace and comments.
+
+### 2.2 Token categories
+
+| Category | Syntax | Notes |
+| --- | --- | --- |
+| Delimiter | `(` `)` `[` `]` | Round brackets delimit forms and types. Square brackets delimit binding lists, match arm lists, and byte payloads. |
+| Symbol | Section 2.3 | Identifiers and form heads. No case folding. |
+| Keyword | `:` followed by a symbol name | Section 2.4. |
+| Boolean | `#t` `#f` | Type `bool`. |
+| Unit | `#unit` | Type `unit`. The only value of `unit`. |
+| Integer | Section 2.5 | Explicit width and signedness, mandatory suffix. |
+| Float | Section 2.6 | Explicit width, mandatory suffix. |
+| String | `"..."` | UTF-8, minimal escapes. |
+| Byte vector | `#b[...]` | Lowercase hex byte pairs separated by whitespace. |
+| Punctuation | `->` `!` | Reserved, used only in type and signature syntax. |
+| Comment | `;; ...` to end of line | Stripped before canonical AST hashing. |
+
+### 2.3 Symbols
+
+    symbol         = name | qualified-name ;
+    qualified-name = name "/" name ;
+    name           = name-start { name-char } ;
+    name-start     = lower | "_" ;
+    name-char      = lower | digit | "-" | "_" ;
+
+- `lower` is `a` to `z`, `digit` is `0` to `9`.
+- Uppercase ASCII letters and non-ASCII characters MUST NOT appear in symbols.
+- `-` MUST NOT start or end a `name`, and two `-` MUST NOT be adjacent.
+- `/` appears at most once per symbol and only as the module qualifier separator.
+- No case folding is applied anywhere. `Foo` is a lexical error, not the symbol `foo`.
+- Reserved symbols are listed in Section 4.1 and MUST NOT be used as user-defined function,
+  function parameter, or module names.
+
+### 2.4 Keywords
+
+    keyword = ":" name ;
+
+Keywords are never evaluated and never bound. In v0.1 their only legal use is as field labels in
+`struct` type declarations and as variant labels in `enum` type declarations. Any other position is
+an error (`DRG-PARSE-004`).
+
+### 2.5 Integers
+
+    int-literal   = digit-run, int-suffix ;
+    digit-run     = "0" | non-zero-digit, { digit } ;
+    int-suffix    = "i32" | "i64" | "u32" | "u64" ;
+
+- The suffix is mandatory. A bare numeral such as `42` is an error (`DRG-LEX-003`).
+- Leading zeros are errors (`DRG-LEX-004`). Octal literals MUST NOT exist.
+- A literal whose value does not fit its declared width is an error (`DRG-LEX-005`). For example
+  `-1u32` does not exist as a literal; negation is a function, not a sign on the literal.
+- Hex and binary integer literals MUST NOT exist in v0.1.
+
+### 2.6 Floats
+
+    float-literal = digit-run, ".", digit-run, [ exponent ], float-suffix ;
+    exponent      = ("e" | "E"), [ "+" | "-" ], digit-run ;
+    float-suffix  = "f32" | "f64" ;
+
+- The suffix is mandatory. `3.14` is an error (`DRG-LEX-003`).
+- Both sides of the decimal point MUST be present. `.5f64` and `5.f64` are errors.
+
+### 2.7 Canonical formatting
+
+Formatting is normative so that any two tools agree on the canonical text of a module.
+
+1. Indentation is two spaces per nesting level. Tabs MUST NOT appear.
+2. Between sibling elements inside a form there is exactly one space.
+3. There is no space after `(`, `[`, before `)`, or before `]`.
+4. A form that fits within 100 columns MUST be written on one line.
+5. A form that does not fit MUST break after its head symbol and after each element of its body,
+   with each element on its own line at one additional indent level, and closing delimiters attached
+   to the last element.
+6. Trailing whitespace MUST NOT appear on any line.
+7. Exactly one blank line separates top-level forms. Blank lines inside a form MUST NOT appear.
+8. The file ends with exactly one LF.
+
+The canonical AST hash is computed over the canonically formatted text of the module with all
+`;;` comments removed.
+
+### 2.8 Disallowed lexical constructs
+
+The following MUST NOT exist and MUST each produce a lexical or parse error:
+
+| Construct | Example | Reason |
+| --- | --- | --- |
+| Quote, quasiquote, unquote | `'x`, `` `x ``, `,x` | Multiple surface forms, reader-time code construction. |
+| `#` dispatch other than `#t`, `#f`, `#unit`, `#b` | `#(1)`, `#\a`, `#;` | Reader macros are forbidden. |
+| Implicit numeric conversion | mixing `i32` with `i64` in one form | Invariant 1.5. |
+| Octal literals | `0o17` | Ambiguous between readers. |
+| Case folding | `Foo` meaning `foo` | Invariant 1.2. |
+| Semicolon terminators | `(let ...) ;` | Invariant 1.1. |
+| Bare literals without a type | `42`, `3.14` | Invariant 1.5. |
+| Block comments | `#| ... |#` | Invariant 1.2. |
+
+## 3. Primitive and Compound Type System (v0.1)
+
+### 3.1 Primitives
+
+| Type | Values | Notes |
+| --- | --- | --- |
+| `unit` | `#unit` | Single value, zero size. |
+| `bool` | `#t`, `#f` | No truthiness. |
+| `i32` | signed 32-bit integer | Suffix `i32`. |
+| `i64` | signed 64-bit integer | Suffix `i64`. |
+| `u32` | unsigned 32-bit integer | Suffix `u32`. |
+| `u64` | unsigned 64-bit integer | Suffix `u64`. |
+| `f32` | IEEE 754 binary32 | Suffix `f32`. |
+| `f64` | IEEE 754 binary64 | Suffix `f64`. |
+| `str` | immutable UTF-8 string | Literal form `"..."`. |
+| `bytes` | immutable byte sequence | Literal form `#b[...]`. |
+
+### 3.2 Compound types
+
+    type      = primitive | "(" compound ")" ;
+    compound  = "fn" "[" { type } "]" "->" type effects
+              | "tuple" { type }
+              | "struct" { field }
+              | "enum" { variant }
+              | "slice" type
+              | "array" type int-literal
+              | "opt" type
+              | "res" type type ;
+    field     = "(" keyword type ")" ;
+    variant   = "(" name [ type ] ")" ;
+
+- `(fn [T1 T2 ...] -> R ! (eff ...))` is the function type. `R` is the return type, `eff` is the
+  effect set. An empty parameter list is written `[]`.
+- `(tuple T1 T2 ...)` has at least two elements. A one-element tuple is an error
+  (`DRG-PARSE-010`).
+- `(struct (field1 T1) ...)` declares a product type. Field labels are keywords. Field labels MUST
+  be distinct within a struct.
+- `(enum (variant1) (variant2 T1) ...)` declares a sum type. A variant carries zero or one payload
+  type. Variant names MUST be distinct within an enum.
+- `(slice T)` is a length-carrying view of `T`. `(array T N)` has a statically known length, and `N`
+  MUST be a `u32`-range integer literal.
+- `(opt T)` has exactly two constructors, `opt/none` and `opt/some`.
+- `(res T E)` has exactly two constructors, `res/ok` and `res/err`.
+- Types are structural. Two types are equal if and only if their canonical forms are identical after
+  replacing field and variant labels with their declaration order. No nominative subtyping exists.
+- Recursive types MUST NOT exist in v0.1. A type referring to itself directly or indirectly is an
+  error (`DRG-TYPE-012`).
+
+### 3.3 Effect tags
+
+    effects = "!" "(" { effect } ")" ;
+    effect  = "pure" | "alloc" | "io" | "ffi" | "panic" ;
+
+| Tag | Meaning |
+| --- | --- |
+| `pure` | No observable effect: no allocation, no I/O, no foreign call, no panic. |
+| `alloc` | May allocate. |
+| `io` | May read or write outside the closure. |
+| `ffi` | May call across a foreign boundary. |
+| `panic` | May abort execution through a checked failure. |
+
+- `pure` is exclusive. If `pure` is present it MUST be the only tag in the set.
+- The empty effect set `! ()` is an error (`DRG-EFF-001`). Write `! (pure)` instead.
+- Effect tags MUST be distinct within one set.
+- The effect set of a call is a subset of the declared effect set of the enclosing function. A
+  function that calls an `io` function MUST declare `io`.
+
+## 4. Module Structure and Core Special Forms
+
+### 4.1 Reserved symbols
+
+The following symbols are reserved and MUST NOT be defined by a module, used as a parameter name, or
+used as a module name:
+
+- Top-level heads: `module`, `version`, `exports`, `imports`, `def-type`, `def-const`, `def-fn`.
+- Expression heads: `let`, `if`, `match`, `loop`, `recur`, `do`, `try`.
+- Type heads: `fn`, `tuple`, `struct`, `enum`, `slice`, `array`, `opt`, `res`.
+- Primitive type names: `unit`, `bool`, `i32`, `i64`, `u32`, `u64`, `f32`, `f64`, `str`, `bytes`.
+- Macro head namespace: `macro` and `mac`. The `macro` form itself is not part of v0.1 and is
+  reserved for issue #6.
+
+Because these symbols are reserved, every form is unambiguously classified by its head symbol.
+
+### 4.2 Module form
+
+    (module name
+      (version "0.1")
+      (exports name ...)
+      (imports (name "0.1") ...)
+      decl ...)
+
+- The file contains exactly one `module` form and nothing else. Any other top-level form is an error
+  (`DRG-PARSE-001`).
+- `name` is a `symbol`. It does not need to match the file name in v0.1.
+- `(version "0.1")` is mandatory and MUST be the first element after the module name. The string
+  MUST be `"0.1"` for this version of the specification.
+- `(exports ...)` and `(imports ...)` are mandatory, in that order, and appear exactly once. An
+  empty list is written `(exports)` or `(imports)`.
+- Every exported name MUST be declared by a `def-type`, `def-const`, or `def-fn` in this module.
+- Every imported module name MUST be distinct and MUST NOT equal this module's own name.
+- Declarations follow in any order. Duplicate declaration names in one module are an error
+  (`DRG-NAME-002`).
+
+### 4.3 Declarations
+
+    (def-type Name type)
+    (def-const name type expr)
+    (def-fn name ((p1 T1) (p2 T2)) -> R ! (eff ...) body)
+
+- `def-type` binds a name in the type namespace. A `def-type` body is either a `primitive` or a
+  single parenthesized compound type.
+- `def-const` binds a value of the declared type. The initializer MUST be type-correct and its
+  effects MUST be empty, except `pure`. A `def-const` whose initializer has `io`, `ffi`, `alloc`,
+  or `panic` is an error (`DRG-EFF-003`).
+- `def-fn` binds a function. Parameter names MUST be distinct. The parameter list MUST be a single
+  parenthesized list of `(name type)` pairs. The return type and the effect set are mandatory.
+- The body of a `def-fn` is a single expression. There is no implicit `do`, no implicit `let`, and
+  no implicit return. The type of the body MUST equal the declared return type
+  (`DRG-TYPE-020`).
+
+### 4.4 Expressions
+
+Every expression has exactly one type. The table below is normative.
+
+| Form | Type rule |
+| --- | --- |
+| literal | `#unit` is `unit`, `#t`/`#f` are `bool`, `42i32` is `i32`, `3.0f64` is `f64`, `"s"` is `str`, `#b[7f]` is `bytes`. |
+| `symbol` | A reference. It MUST resolve to a `let` binding, a parameter, or a module-level constant. Unbound names are an error (`DRG-NAME-001`). There is no implicit global scope. |
+| `(let [(x T e) ...] body)` | Bindings are sequential: binding `i` may refer to bindings `1 .. i-1`. `e` MUST have type `T`. `x` MUST be distinct within the same `let`. The type is the type of `body`. |
+| `(if c t e)` | Exactly three arms. `c` MUST have type `bool`. `t` and `e` MUST have the same type, which is the type of the form. There is no one-armed `if`. |
+| `(match s [(p b) ...])` | The scrutinee MUST be an `enum`, `opt`, `res`, `bool`, or integer type. Arms are checked in source order, the first match wins, and the set of arms MUST be exhaustive (`DRG-TYPE-030`). Every arm body MUST have the same type. |
+| `(loop [(x T init) ...] body)` | Loop bindings MUST be distinct. `init` MUST have type `T`. The type of the form is the type of `body`, and `recur` is legal only in tail position of `body`. |
+| `(recur e1 ...)` | Legal only in tail position inside `loop`. Arity MUST equal the number of loop bindings and each argument MUST have the binding's type. The type of `recur` is the type of its enclosing `loop`. |
+| `(do e1 ... en)` | At least one subexpression. `e1 .. e(n-1)` MUST have type `unit`, so that sequencing is always explicit. The type is the type of `en`. The effect set is the union of the effect sets of every subexpression. |
+| `(try e (x T) (er E) body)` | `e` MUST have type `(res T E)`. `x` is bound to `T` and `er` to `E` inside `body`. On `res/err`, the error is propagated to the enclosing function, which MUST have return type `(res R E)` with the identical `E`. Otherwise the enclosing function MUST NOT use `try` (`DRG-TYPE-031`). The type of the form is the type of `body`. |
+| `(f a1 ... an)` | A call. `f` MUST be a symbol naming a `def-fn`, an imported function, or a `let`/parameter binding of function type. Arguments MUST be evaluated left to right. Effects of the call are the declared effects of `f`. |
+
+Additional rules:
+
+- No implicit globals of any kind exist.
+- No implicit return exists. A `def-fn` body MUST be an expression of the declared return type; a
+  body consisting only of side-effecting statements is an error (`DRG-TYPE-021`).
+- A `let` binding MUST NOT be self-referential.
+- Shadowing an outer binding with a new `let` MUST use a distinct name; shadowing is an error
+  (`DRG-NAME-003`) in v0.1.
+- Pattern syntax:
+
+    pattern   = "_"
+              | name
+              | literal
+              | "(" "tuple" { pattern } ")"
+              | "(" "struct" { "(" keyword pattern ")" } ")"
+              | "(" symbol { pattern } ")"
+              | "[" { pattern } "]"
+              | "(" "opt/some" pattern ")"
+              | "(" "opt/none" ")"
+              | "(" "res/ok" pattern ")"
+              | "(" "res/err" pattern ")"
+
+- `_` matches anything and binds nothing. A `name` pattern binds a new variable and MUST NOT repeat
+  a name already bound earlier in the same pattern.
+
+## 5. Formal EBNF Grammar (v0.1)
+
+Tokens are the categories of Section 2. `Digit`, `Lower` are ASCII classes. `{ x }` is repetition
+zero or more times. `[ x ]` is optional. Literal keywords are double-quoted terminals and are
+matched against whole tokens, not character prefixes.
+
+    (* Top level *)
+
+    module          = "(" "module" symbol version exports imports { decl } ")" ;
+    version         = "(" "version" string ")" ;
+    exports         = "(" "exports" { symbol } ")" ;
+    imports         = "(" "imports" { import } ")" ;
+    import          = "(" symbol string ")" ;
+
+    decl            = def-type | def-const | def-fn ;
+
+    def-type        = "(" "def-type" symbol type ")" ;
+    def-const       = "(" "def-const" symbol type expr ")" ;
+    def-fn          = "(" "def-fn" symbol params "->" type effects expr ")" ;
+    params          = "(" { param } ")" ;
+    param           = "(" symbol type ")" ;
+
+    (* Types *)
+
+    type            = primitive
+                    | "(" "fn" "[" { type } "]" "->" type effects ")"
+                    | "(" "tuple" type type { type } ")"
+                    | "(" "struct" { field } ")"
+                    | "(" "enum" { variant } ")"
+                    | "(" "slice" type ")"
+                    | "(" "array" type int-literal ")"
+                    | "(" "opt" type ")"
+                    | "(" "res" type type ")" ;
+
+    primitive       = "unit" | "bool" | "i32" | "i64" | "u32" | "u64"
+                    | "f32" | "f64" | "str" | "bytes" ;
+
+    field           = "(" keyword type ")" ;
+    variant         = "(" name [ type ] ")" ;
+
+    effects         = "!" "(" { effect } ")" ;
+    effect          = "pure" | "alloc" | "io" | "ffi" | "panic" ;
+
+    (* Expressions *)
+
+    expr            = literal
+                    | symbol
+                    | "(" "let" binding-list expr ")"
+                    | "(" "if" expr expr expr ")"
+                    | "(" "match" expr arm-list ")"
+                    | "(" "loop" binding-list expr ")"
+                    | "(" "recur" { expr } ")"
+                    | "(" "do" expr { expr } ")"
+                    | "(" "try" expr param param expr ")"
+                    | "(" symbol { expr } ")" ;
+
+    binding-list    = "[" { binding } "]" ;
+    binding         = "(" symbol type expr ")" ;
+    arm-list        = "[" { arm } "]" ;
+    arm             = "(" pattern expr ")" ;
+
+    (* Patterns *)
+
+    pattern         = "_"
+                    | name
+                    | literal
+                    | "(" "tuple" { pattern } ")"
+                    | "(" "struct" { "(" keyword pattern ")" } ")"
+                    | "(" symbol { pattern } ")"
+                    | "[" { pattern } "]"
+                    | "(" "opt/some" pattern ")"
+                    | "(" "opt/none" ")"
+                    | "(" "res/ok" pattern ")"
+                    | "(" "res/err" pattern ")" ;
+
+    (* Literals and atoms *)
+
+    literal         = int-literal | float-literal | string
+                    | "#t" | "#f" | "#unit" | bytes-literal ;
+
+    bytes-literal   = "#b[" { hex-pair } "]" ;
+    hex-pair        = hex-digit, hex-digit ;
+    hex-digit       = digit | "a" | "b" | "c" | "d" | "e" | "f" ;
+
+    int-literal     = digit-run, int-suffix ;
+    digit-run       = "0" | non-zero-digit, { digit } ;
+    int-suffix      = "i32" | "i64" | "u32" | "u64" ;
+
+    float-literal   = digit-run, ".", digit-run, [ exponent ], float-suffix ;
+    exponent        = ( "e" | "E" ), [ "+" | "-" ], digit-run ;
+    float-suffix    = "f32" | "f64" ;
+
+    string          = '"', { string-char | escape }, '"' ;
+    escape          = "\\" | '\"' | "\n" | "\t" | "\r" | unicode-escape ;
+    unicode-escape  = "\u{", { hex-digit }, "}" ;
+
+    symbol          = name | qualified-name ;
+    qualified-name  = name "/" name ;
+    name            = ( lower | "_" ), { lower | digit | "-" | "_" } ;
+    keyword         = ":", name ;
+
+    (* Whitespace and comments *)
+
+    comment         = ";;", { any-char-except-LF }, [ LF ] ;
+
+Unambiguity notes:
+
+- The head symbol of every parenthesized form is drawn from the reserved table of Section 4.1, so
+  the productions for `let`, `if`, `match`, `loop`, `recur`, `do`, `try`, and `symbol` never
+  overlap.
+- Inside a `type`, the first token after `(` is one of the reserved type heads, so type and
+  expression productions never overlap.
+- `->` and `!` are not `name` tokens, so they cannot be confused with symbols.
+- `#` starts only `#t`, `#f`, `#unit`, or `#b`. No other dispatch is legal.
+
+## 6. Canonical Example Program
+
+The following is a small, complete, valid Drogen v0.1 module. It demonstrates the `module` form,
+`def-const`, `def-fn`, the `pure` effect, `let`, `if`, and explicitly typed integer literals. It
+uses only constructs defined in this document, contains no comments, and has one canonical layout.
+
+    (module drogen-example/choice
+      (version "0.1")
+      (exports choose)
+      (imports)
+      (def-const Limit i32 42i32)
+      (def-fn choose ((pick-big bool) (n i32)) -> i32 ! (pure)
+        (let [(base i32 Limit) (small i32 1i32)]
+          (if pick-big base small))))
+
+Walkthrough:
+
+- `(version "0.1")`, `(exports choose)`, and `(imports)` are the mandatory header elements.
+- `Limit` is a module-level constant of type `i32` with a `pure` initializer.
+- `choose` declares both parameter types, the return type `i32`, and the effect set `! (pure)`.
+- The `let` is sequential and every binding writes its type. The `let` body is a single `if`.
+- The `if` condition is the `bool` parameter, and both branches have type `i32`.
+
+This example has not been executed by any tool, because no reader or type checker exists yet.
+
+## 7. Non-Goals in v0.1 and Related Specifications
+
+Deferred to other issues:
+
+- `#4`: the stable diagnostic catalog, code list, and structured diagnostic encoding
+  (`docs/DIAGNOSTICS.md`).
+- `#6`: hygienic macros (`macro`, `mac` namespaces) and expansion rules.
+- `#7`: Typed Core IR, its invariants, and the lowering from surface syntax.
+- `#9`: the WebAssembly MVP backend.
+- `#10`: the native backend.
+
+Not in v0.1 at all:
+
+- Recursive and mutually recursive types.
+- Generics and type parameters.
+- Trait or interface dispatch, dynamic dispatch, and subtyping.
+- Modules as first-class values, and module-private visibility beyond `exports`.
+- Arithmetic, comparison, and conversion core functions. These are required by any real program and
+  are specified separately; v0.1 defines only the surface grammar, the type and effect system, and
+  the elimination forms above.
+- Concurrency, closures, and reference types.
+- Any incremental or streaming evaluation model.
+
+## 8. Conformance
+
+A conforming Drogen v0.1 tool:
+
+1. MUST accept every module that satisfies this specification.
+2. MUST reject every module that violates it, with a structured diagnostic carrying a stable code
+   and a canonical AST span.
+3. MUST format every accepted module into the canonical layout of Section 2.7.
+4. MUST compute the canonical AST hash of Section 2.7 deterministically, so that identical inputs
+   produce byte-identical output.
