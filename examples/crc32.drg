@@ -1,0 +1,62 @@
+;; crc32.drg: CRC-32 (IEEE 802.3) over a byte range of linear memory (issue #83).
+;;
+;; This example is one half of the benchmark pair of issue #83. It computes the standard
+;; CRC-32 checksum, the reflected polynomial 0xEDB88320 of IEEE 802.3, bit by bit over the
+;; bytes of one contiguous range of linear memory. Every step is written with the v0.1
+;; surface subset only: the loop and recur contract of issue #46, the bitwise operators
+;; u32.and, u32.xor, and u32.shr-u of issue #85, and the single byte primitives
+;; mem-store-u8 and mem-load-u8 of issue #65.
+;;
+;; The three exports are:
+;;
+;;   write-byte   (addr i32) (b u32) -> unit ! (alloc)
+;;                writes the low eight bits of b to the byte at addr, so a harness can
+;;                lay a message into linear memory through the module itself.
+;;   crc32-step   (crc u32) (byte u32) -> u32 ! (pure)
+;;                one bit by bit CRC step of a single byte: fold the byte into the
+;;                running value, then shift eight times, xor-ing the polynomial 0xEDB88320
+;;                into the value whenever the low bit is set.
+;;   crc32-range  (base i32) (len i32) -> u32 ! (alloc)
+;;                the CRC-32 of the len bytes that start at base: start at 0xFFFFFFFF,
+;;                fold every byte with crc32-step, and xor the final value with 0xFFFFFFFF.
+;;
+;; Two results are pinned by the conformance harnesses:
+;;   - the nine ASCII bytes "123456789" checksum to the standard test vector 0xCBF43926;
+;;   - an empty range of len 0 checksums to 0x00000000, because 0xFFFFFFFF is xored with
+;;     itself.
+;;
+;; The single byte primitives carry u32 as their v0.1 value type, and the operators keep
+;; their canonical hyphenated spellings, so shr-u and lt-u are the unsigned forms of
+;; WebAssembly i32.shr_u and i32.lt_u.
+;;
+;; A surface let binding cannot bind a unit value today (issue #121), so write-byte keeps
+;; its mem-store-u8 call as the whole body instead of binding its result.
+;;
+;; Compile it straight from the command line:
+;;   drogen check examples/crc32.drg
+;;   drogen build examples/crc32.drg --target wasm -o crc32.wasm
+;;   drogen build examples/crc32.drg --target c -o crc32.c
+;;
+;; tests/conformance/run_benchmarks_wasm.mjs and tests/conformance/run_benchmarks_c99.c
+;; execute both emitted artifacts and assert the exact same two checksums.
+
+(module crc32
+  (version "0.1")
+  (exports write-byte crc32-step crc32-range)
+  (imports)
+  (def-fn write-byte ((addr i32) (b u32)) -> unit ! (alloc)
+    (mem-store-u8 addr b))
+  (def-fn crc32-step ((crc u32) (byte u32)) -> u32 ! (pure)
+    (loop [(c u32 (u32.xor crc byte)) (i u32 0u32)]
+      (if (u32.lt-u i 8u32)
+          (recur (if (u32.eq (u32.and c 1u32) 1u32)
+                     (u32.xor (u32.shr-u c 1u32) 3988292384u32)
+                     (u32.shr-u c 1u32))
+                 (u32.add i 1u32))
+          c)))
+  (def-fn crc32-range ((base i32) (len i32)) -> u32 ! (alloc)
+    (loop [(c u32 4294967295u32) (i i32 0i32)]
+      (if (i32.lt i len)
+          (recur (crc32-step c (mem-load-u8 (i32.add base i)))
+                 (i32.add i 1i32))
+          (u32.xor c 4294967295u32)))))
