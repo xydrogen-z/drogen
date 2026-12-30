@@ -39,6 +39,17 @@
            ;; Printer
            #:print-node
            #:print-program
+           ;; Macro expander
+           #:expansion-step
+           #:expansion-step-step-id
+           #:expansion-step-macro
+           #:expansion-step-invocation-id
+           #:expansion-step-span
+           #:expansion-step-before
+           #:expansion-step-after
+           #:expansion-step-marks-added
+           #:expand-module
+           #:expand-source
            ;; Core IR checker
            #:check-ir-module
            #:check-ir-source

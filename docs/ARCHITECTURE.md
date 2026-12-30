@@ -34,7 +34,7 @@ every machine.
 | Structured diagnostic serialization | `src/diagnostics-format.lisp` | Implemented (v0.1) | #23 |
 | Canonical reader | `src/reader/` | Implemented (v0.1) | #5 |
 | Canonical printer | `src/printer/` | Implemented (v0.1) | #5 |
-| Hygienic macro expander | `src/expander/` | Planned | #6 |
+| Hygienic macro expander | `src/expander/` | Implemented (v0.1) | #24 |
 | Typed Core IR | `src/ir/` | Planned | #7 |
 | IR validator and type/effect checker | `src/checker/` | Implemented (v0.1) | #8 |
 | WebAssembly MVP backend emitter | `src/backend/wasm/` | Implemented (v0.1 MVP) | #9 |
@@ -46,15 +46,19 @@ the structured diagnostics runtime (`src/diagnostics.lisp`), the canonical diagn
 serializers for the v0.1 JSON envelope and its S-expression mirror
 (`src/diagnostics-format.lisp`, specified in [DIAGNOSTICS.md](DIAGNOSTICS.md)), the
 canonical reader (`src/reader/ast.lisp`, `src/reader/reader.lisp`), the canonical printer
-(`src/printer/printer.lisp`), the Core IR validator and type/effect checker
+(`src/printer/printer.lisp`), the deterministic hygienic macro expander
+(`src/expander/expander.lisp`, specified in [MACROS.md](MACROS.md)), the Core IR validator
+and type/effect checker
 (`src/checker/ir-checker.lisp`), and the WebAssembly MVP backend emitter
 (`src/backend/wasm/wasm-emitter.lisp`, described in [BACKEND_WASM.md](BACKEND_WASM.md)) with
 their tests in `tests/reader-printer-tests.lisp`, `tests/checker-tests.lisp`, and
 `tests/wasm-backend-tests.lisp`; the diagnostic serializers are covered by
-`tests/diagnostics-format-tests.lisp`. The end-to-end conformance harness of #11 lives in
+`tests/diagnostics-format-tests.lisp` and the macro expander by
+`tests/expander-tests.lisp`. The end-to-end conformance harness of #11 lives in
 `tests/conformance-tests.lisp` and drives the fixtures under `tests/conformance/fixtures/`
-through the public pipeline. The expander, the IR builder, and the native backend are
-still planned. The WebAssembly backend implements the MVP subset of
+through the public pipeline. The expander implements the subset of
+[MACROS.md](MACROS.md) listed in its status section; the IR builder and the native backend
+are still planned. The WebAssembly backend implements the MVP subset of
 [BACKEND_WASM.md](BACKEND_WASM.md) only.
 
 ## Design constraints
