@@ -96,5 +96,24 @@ jobs:
               --eval '(asdf:load-system "drogen")' \
               --eval "(drogen:main (list \"build\" \"$f\" \"--target\" \"c\" \"-o\" \"/tmp/$name.c\"))"
             gcc -std=c99 -Wall -Wextra -Werror -Iinclude -c "/tmp/$name.c" -o "/tmp/$name.o"
-            rm -f "/tmp/$name.wasm" "/tmp/$name.c" "/tmp/$name.o"
+            rm -f "/tmp/$name.o"
           done
+      - name: Execute emitted Wasm modules
+        run: |
+          set -euo pipefail
+          node tests/conformance/run_wasm_exec.mjs /tmp
+      - name: Execute emitted C99 units
+        run: |
+          set -euo pipefail
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_TEST_POS_ADD -DDRG_UNIT='"/tmp/pos-add.c"' tests/conformance/run_c99_exec.c -o /tmp/run_pos_add
+          /tmp/run_pos_add
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_TEST_POS_BRANCH -DDRG_UNIT='"/tmp/pos-branch.c"' tests/conformance/run_c99_exec.c -o /tmp/run_pos_branch
+          /tmp/run_pos_branch
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_TEST_POS_CALL -DDRG_UNIT='"/tmp/pos-call.c"' tests/conformance/run_c99_exec.c -o /tmp/run_pos_call
+          /tmp/run_pos_call
+      - name: Clean up emitted artifacts
+        if: always()
+        run: |
+          rm -f /tmp/pos-add.wasm /tmp/pos-branch.wasm /tmp/pos-call.wasm
+          rm -f /tmp/pos-add.c /tmp/pos-branch.c /tmp/pos-call.c
+          rm -f /tmp/run_pos_add /tmp/run_pos_branch /tmp/run_pos_call
