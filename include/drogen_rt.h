@@ -153,6 +153,74 @@ DRG_MAYBE_UNUSED static inline int64_t drg_i64_div_u(int64_t a, int64_t b) {
 }
 
 /* ---------------------------------------------------------------------------------------
+ * Remainder and portable shift helpers (issue #85)
+ *
+ * Remainder traps on a zero divisor. The signed remainder of the most negative value
+ * divided by minus one is zero, which is the WebAssembly rule, so the helper never lets
+ * C99 evaluate that undefined expression. Right shift of a negative value through the
+ * `>>` operator is implementation defined in C99, so the signed right shift helpers build
+ * the arithmetic bit pattern from an unsigned shift and an explicit sign fill.
+ * ------------------------------------------------------------------------------------- */
+
+DRG_MAYBE_UNUSED static inline int32_t drg_i32_rem_s(int32_t a, int32_t b) {
+  if (b == 0) {
+    drg_trap("i32.rem: division by zero");
+  }
+  if (a == INT32_MIN && b == -1) {
+    return 0;
+  }
+  return a % b;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_i32_rem_u(int32_t a, int32_t b) {
+  if (b == 0) {
+    drg_trap("i32.rem_u: division by zero");
+  }
+  return (int32_t)((uint32_t)a % (uint32_t)b);
+}
+
+DRG_MAYBE_UNUSED static inline int64_t drg_i64_rem_s(int64_t a, int64_t b) {
+  if (b == 0) {
+    drg_trap("i64.rem: division by zero");
+  }
+  if (a == INT64_MIN && b == -1) {
+    return 0;
+  }
+  return a % b;
+}
+
+DRG_MAYBE_UNUSED static inline int64_t drg_i64_rem_u(int64_t a, int64_t b) {
+  if (b == 0) {
+    drg_trap("i64.rem_u: division by zero");
+  }
+  return (int64_t)((uint64_t)a % (uint64_t)b);
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_i32_shr_s(int32_t a, int32_t b) {
+  uint32_t u = (uint32_t)a;
+  uint32_t s = (uint32_t)b & 31u;
+  if (s == 0u) {
+    return a;
+  }
+  if ((u & 0x80000000u) != 0u) {
+    return (int32_t)((u >> s) | (~0u << (32u - s)));
+  }
+  return (int32_t)(u >> s);
+}
+
+DRG_MAYBE_UNUSED static inline int64_t drg_i64_shr_s(int64_t a, int64_t b) {
+  uint64_t u = (uint64_t)a;
+  uint64_t s = (uint64_t)b & UINT64_C(63);
+  if (s == UINT64_C(0)) {
+    return a;
+  }
+  if ((u & UINT64_C(0x8000000000000000)) != UINT64_C(0)) {
+    return (int64_t)((u >> s) | (~UINT64_C(0) << (64u - s)));
+  }
+  return (int64_t)(u >> s);
+}
+
+/* ---------------------------------------------------------------------------------------
  * Bump pointer arena
  *
  * The arena is an explicit, caller owned buffer. Allocation never touches the host heap,

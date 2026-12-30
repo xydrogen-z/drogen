@@ -47,7 +47,22 @@ Wrapping arithmetic never uses a bare C operator. `i32.add`, `i32.sub`, `i32.mul
 `drg_i64_*` helpers of `include/drogen_rt.h`, which operate on the matching unsigned type and
 convert the bit pattern back, so signed overflow is never undefined behaviour. Division
 helpers trap through `drg_trap` on a zero divisor and on the most-negative divided by minus
-one. Names are mapped to C identifiers by a fixed escape table: a letter or digit is kept in
+one.
+
+The remainder and shift operators of issue #85 keep that rule. `i32.rem`, `i32.rem-s`,
+`i32.rem-u`, `i64.rem`, `i64.rem-s`, and `i64.rem-u` lower to `drg_i32_rem_s`,
+`drg_i32_rem_u`, `drg_i64_rem_s`, and `drg_i64_rem_u`, which trap through `drg_trap` on a
+zero divisor, return zero for the most-negative remainder by minus one so the WebAssembly
+rule holds, and reinterpret the operands as unsigned for the `-u` forms. `i32.shr-s`
+(and the unsuffixed signed `shr`) lowers to `drg_i32_shr_s` and `i64.shr-s` to
+`drg_i64_shr_s`, which build the arithmetic shift out of an unsigned shift and an explicit
+sign fill, so the emitted unit never relies on the implementation-defined `>>` of a
+negative signed value. `shl` and `shr-u` stay plain unsigned shifts whose count is masked
+with `width - 1` (`& 31u` for `i32`, `& 63u` for `i64`). The boolean operators lower to
+`&&`, `||`, a zero test, and a not-equal comparison on `int32_t`. The canonical operator
+spellings are hyphenated: `rem-s`, `rem-u`, `shr-s`, and `shr-u`.
+
+Names are mapped to C identifiers by a fixed escape table: a letter or digit is kept in
 lower case and every other character becomes `_xNNNN`, so hyphens, dots, slashes, percent
 signs, question marks, and exclamation marks are safe and no name can spell a C keyword.
 

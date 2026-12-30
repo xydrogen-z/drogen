@@ -351,6 +351,48 @@ Additional rules:
 - `_` matches anything and binds nothing. A `name` pattern binds a new variable and MUST NOT repeat
   a name already bound earlier in the same pattern.
 
+### 4.5 Typed operators (v0.1)
+
+A typed operator is a symbol of the form `T.op`, where `T` is a primitive numeric or boolean
+type and `op` is one of the operation names below. The operator is written in prefix position
+and its operands follow it, as in `(i32.rem-s a b)`. Every operator is binary except `T.eqz`
+and `bool.not`, which are unary.
+
+The canonical spelling of the signedness suffixed operations is hyphenated. `rem-s`, `rem-u`,
+`shr-s`, and `shr-u` are the only accepted spellings; `rem_s` and `shr_u` are not operators.
+
+| Operation | Types | Result |
+| --- | --- | --- |
+| `add`, `sub`, `mul` | `i32`, `i64`, `u32`, `u64`, `f32`, `f64` | Operand type, wrapping for the integer types. |
+| `div`, `div-s`, `div-u` | `i32`, `i64`, `u32`, `u64`, `f32`, `f64` | Operand type. An unsuffixed `div` is signed on an integer type. A zero divisor traps. |
+| `rem`, `rem-s`, `rem-u` | `i32`, `i64`, `u32`, `u64` | Operand type. An unsuffixed `rem` is signed on an integer type. A zero divisor traps. |
+| `and`, `or`, `xor` | `i32`, `i64`, `u32`, `u64` | Operand type. Bitwise, never short circuiting. |
+| `shl`, `shr`, `shr-s`, `shr-u` | `i32`, `i64`, `u32`, `u64` | Operand type. An unsuffixed `shr` is arithmetic on a signed integer type and logical on an unsigned one. |
+| `lt`, `le`, `gt`, `ge`, `eq`, `ne` | `i32`, `i64`, `u32`, `u64`, `f32`, `f64` | `bool`. The `-s` and `-u` suffixed forms select the signed or unsigned comparison. |
+| `eqz` | `i32`, `i64`, `u32`, `u64` | `bool`, true when the operand is zero. |
+| `neg`, `abs` | `f32`, `f64` | Operand type. |
+| `bool.and`, `bool.or`, `bool.xor` | `bool`, `bool` | `bool`. |
+| `bool.not` | `bool` | `bool`. |
+
+Operator semantics that every backend MUST match:
+
+- A shift count is masked with `width - 1`, so the count of an `i32` shift is `count & 31` and the
+  count of an `i64` shift is `count & 63`. A shift by a count that is not smaller than the width is
+  therefore defined and never a trap.
+- `shr-s`, and the unsuffixed `shr` on a signed type, replicate the sign bit, so the shift of a
+  negative value stays negative. `shr-u`, and the unsuffixed `shr` on an unsigned type, fill with
+  zeros.
+- The signed remainder truncates toward zero and keeps the sign of the dividend, so
+  `rem-s(-7, 3)` is `-1` and `rem-s(7, -3)` is `1`. The signed remainder of the most negative
+  value by minus one is `0`, which is the WebAssembly rule and never a trap. Remainder by zero
+  traps on every backend.
+- The unsigned remainder and the unsigned division and comparison forms reinterpret the bit
+  pattern of their operands as unsigned, so `rem-u(-1, 10)` is `5` on a 32 bit operand.
+
+The operator table is normative for both the Core IR of `docs/CORE_IR.md` and the surface
+language, so a surface program and a hand written Core IR module that use the same operator
+name lower to the same behaviour.
+
 ## 5. Formal EBNF Grammar (v0.1)
 
 Tokens are the categories of Section 2. `Digit`, `Lower` are ASCII classes. `{ x }` is repetition
