@@ -7,7 +7,7 @@
 | License | `AGPL-3.0-or-later` |
 | Provenance | Cleanroom, original work. No third-party source, compiler tables, or emitter tables. |
 | Issue | #68 (Specify deterministic memory layout and ABI) |
-| Implementation state | Partially implemented. The scalar carriers, the `print-i32` hook, the 64 KiB linear memory primitives, the deterministic arena, the C99 identifier escaping, the `drg_trap` path, and the struct layout of section 4.1 with its `field-get`, `field-set`, and `struct-size` instructions exist today. Aggregate values, views, fat pointers, and multi-module imports named below are planned. |
+| Implementation state | Partially implemented. The scalar carriers, the `print-i32` hook, the 64 KiB linear memory primitives, the deterministic arena, the C99 identifier escaping, the `drg_trap` path, the struct layout of section 4.1 with its `field-get`, `field-set`, and `struct-size` instructions, and the fixed-size array layout of section 4.2 with its `array-get`, `array-set`, `array-size`, and `array-len` instructions exist today. Aggregate values, views, fat pointers, and multi-module imports named below are planned. |
 | Depends on | `docs/CORE_IR.md` (v0.1 draft), `docs/BACKEND_WASM.md` (v0.1), `docs/BACKEND_NATIVE.md` (v0.1 draft) |
 
 This document is the normative application binary interface of Drogen. It fixes how every
@@ -36,12 +36,13 @@ of both backends and covered by the test suite, or it is planned and refused.
 | Trap reporting of section 6.6 | Implemented (v0.1) | Implemented (v0.1) | `docs/BACKEND_WASM.md` section 2.2, `include/drogen_rt.h` |
 | `unit` return convention | Implemented (v0.1) | Implemented (v0.1) | section 6.4 |
 | Struct layout of section 4.1 with `field-get`, `field-set`, and `struct-size` (issue #61) | Implemented (v0.1) | Implemented (v0.1) | section 4.1, `docs/CORE_IR.md` section 4.5.1 |
+| Fixed-size array layout of section 4.2 with `array-get`, `array-set`, `array-size`, and `array-len` (issue #62) | Implemented (v0.1) | Implemented (v0.1) | section 4.2, `docs/CORE_IR.md` section 4.5.2 |
 
 ### 0.2 Planned target ABI
 
 | Feature | State | Refusal today |
 | --- | --- | --- |
-| Aggregate values as operands, and `tuple`, `array`, `enum`, `opt`, `res` | Planned (sections 4 and 5) | `DRG-E4001` |
+| Aggregate values as operands, and `tuple`, `enum`, `opt`, `res` (a fixed-size array of scalar elements is addressed only through the four instructions of section 0.1) | Planned (sections 4 and 5) | `DRG-E4001` |
 | Views: `str`, `bytes`, `slice<T>` | Planned (section 5) | `DRG-E4001` |
 | Fat pointer passing and aggregate passing rules | Planned (section 6.5) | `DRG-E4001` |
 | Multi-module imports and export naming convention | Planned (section 6.3) | `DRG-E4001` |
@@ -258,6 +259,14 @@ Element `i` is at byte offset `i * stride` from the array base. Every access che
 memory. Examples: `(array i32 4)` has stride 4, size 16, alignment 4; `(array bool 3)` has
 stride 4, size 12, alignment 4.
 
+This layout is implemented for scalar element types by issue #62 (section 0.1). The two
+backends agree on the bound check: WebAssembly compares the unsigned index against `N`
+with `i32.ge_u`, so one instruction catches both a negative index and an index past the
+end, and traps through `unreachable`; C99 reaches `drg_array_addr` in
+`include/drogen_rt.h`, which traps through `drg_trap` when `idx < 0` or
+`(uint32_t)idx >= len`. The transfer itself then reaches the matching `mem-load-<T>` or
+`mem-store-<T>` opcode or helper, so the element bytes of section 2 are unchanged.
+
 ### 4.3 `enum` (tagged union)
 
 An enum with variants carrying at most one payload is:
@@ -374,6 +383,7 @@ never fails on an unused helper.
 | `drg_i32_div_s`, `drg_i32_div_u` | `int32_t(int32_t, int32_t)` | guarded division through the unsigned carrier |
 | `drg_i64_add`, `drg_i64_sub`, `drg_i64_mul`, `drg_i64_div_s`, `drg_i64_div_u` | `int64_t(int64_t, int64_t)` | the `i64` equivalents |
 | `drg_arena_alloc` | `void *drg_arena_alloc(drg_arena *arena, size_t size)` | bump allocation at `DRG_ARENA_ALIGNMENT` 8 |
+| `drg_array_addr` | `int32_t drg_array_addr(int32_t ptr, int32_t idx, uint32_t len, uint32_t stride)` | bounds checked element address `ptr + idx * stride`, trapping through `drg_trap` when `idx < 0` or `(uint32_t)idx >= len` |
 
 The header also defines `DRG_MEM_SIZE` (`65536u`), the buffer `drg_mem`, the type
 `drg_arena` with the fields `buf`, `cap`, and `off`, and `DRG_ARENA_ALIGNMENT` (`8u`).

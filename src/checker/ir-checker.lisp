@@ -44,7 +44,8 @@
   (fns '())
   (globals '())
   (types '())
-  (fields '()))
+  (fields '())
+  (arrays '()))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; AST helpers
@@ -904,8 +905,12 @@
        (ir-type-fail type-node (format nil "The definition of type ~A" name)))
       (t
        (when layout-node (ir-check-declared-layout name type-node layout-node))
+       (when layout-node (ir-check-declared-array-layout name type-node layout-node))
        (push (cons name type) (ir-module-env-types *ir-module-env*))
-       (push (cons name (ir-type-fields type-node)) (ir-module-env-fields *ir-module-env*))))))
+       (push (cons name (ir-type-fields type-node)) (ir-module-env-fields *ir-module-env*))
+       (let ((spec (ir-array-spec-of type-node)))
+         (when spec
+           (push (cons name spec) (ir-module-env-arrays *ir-module-env*))))))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Deterministic aggregate layout (issue #61)
@@ -1026,6 +1031,116 @@
   (let ((carrier (ir-field-carrier-type field-type)))
     (and carrier
          (ir-memory-op-spec (format nil "mem-~(~A~)-~(~A~)" kind carrier)))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Fixed-size array layout (issue #62)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; An array of docs/ABI.md section 4.2 is N contiguous elements of type T with stride
+;;; align-up(size-of(T), align-of(T)) and total size N * stride. The stride is computed by
+;;; the same ir-scalar-size-align and ir-align-up helpers that fix the struct layout of
+;;; issue #61, so the checker, the surface lowerer, and both backends read one number.
+;;; The array alignment is align-of(T).
+;;;
+;;; A declaration names the array type and states its element type and length:
+;;;
+;;;   (ir-type Vec4 (array i32 4) (layout (size 16) (align 4) (stride 4)))
+;;;
+;;; so the four instructions of issue #62 take the declared type name:
+;;;
+;;;   (array-size Name)              -> i32  ! (pure)
+;;;   (array-len Name)               -> i32  ! (pure)
+;;;   (array-get ptr Name idx)       -> T    ! (alloc), traps when idx is out of range
+;;;   (array-set ptr Name idx val)   -> unit ! (alloc), traps when idx is out of range
+
+(defun ir-array-spec-of (type-node)
+  "The (element-type . length) of a literal (array T N) type node, or nil."
+  (let* ((kids (ir-children type-node))
+         (head (ir-head type-node)))
+    (when (and head (string= head "array") (= (length kids) 3))
+      (let ((element (ir-canonical-type (second kids)))
+            (length (ir-layout-int (third kids))))
+        (when (and element (integerp length) (> length 0))
+          (cons element length))))))
+
+(defun ir-array-layout (element-type length)
+  "The (values stride align total) of an array of LENGTH elements of ELEMENT-TYPE.
+   The stride is align-up(size-of(T), align-of(T)) and the total size is LENGTH * stride.
+   Returns (values nil nil nil) when the element type has no scalar layout."
+  (when (and (stringp element-type) (integerp length) (> length 0))
+    (multiple-value-bind (size align) (ir-scalar-size-align element-type)
+      (when size
+        (let ((capped (min align *ir-max-align*)))
+          (let ((stride (ir-align-up size capped)))
+            (values stride capped (* stride length))))))))
+
+(defun ir-array-decl-for (type-node &optional arrays-table)
+  "The (element-type . length) of the array type TYPE-NODE, or nil when it is not one.
+   TYPE-NODE is a type name symbol resolved in ARRAYS-TABLE, which defaults to the arrays
+   declared by the module being checked, or a literal (array T N) node."
+  (let ((name (cond ((stringp type-node) type-node)
+                    ((ir-symbol-name type-node)))))
+    (cond
+      (name
+       (let ((table (or arrays-table
+                        (and *ir-module-env* (ir-module-env-arrays *ir-module-env*)))))
+         (cdr (and table (assoc name table :test #'string=)))))
+      ((ir-node-list-p type-node) (ir-array-spec-of type-node))
+      (t nil))))
+
+(defun ir-array-info (type-node &optional arrays-table)
+  "The (values element-type length stride align total) of the array type TYPE-NODE.
+   Returns (values nil nil nil nil nil) when TYPE-NODE is not a declared array type."
+  (let ((decl (ir-array-decl-for type-node arrays-table)))
+    (when decl
+      (multiple-value-bind (stride align total) (ir-array-layout (car decl) (cdr decl))
+        (when stride
+          (values (car decl) (cdr decl) stride align total))))))
+
+(defun ir-array-memory-op (element-type kind)
+  "The *ir-memory-ops* entry that transfers one element of ELEMENT-TYPE in linear memory."
+  (ir-field-memory-op element-type kind))
+
+(defun ir-check-declared-array-layout (name type-node layout-node)
+  "Report DRG-E3003 when the declared (layout ...) member of one array type disagrees
+   with the deterministic layout of docs/ABI.md section 4.2.
+   A layout member is optional. When it is present it MUST state the byte size, the
+   alignment, and, when given, the element stride that the shared ir-array-layout helper
+   computes, so a hand written declaration can never drift from the access arithmetic."
+  (let ((spec (and type-node (ir-array-spec-of type-node))))
+    (when spec
+      (multiple-value-bind (stride align total) (ir-array-layout (car spec) (cdr spec))
+        (when stride
+          (let ((declared-size nil)
+                (declared-align nil)
+                (declared-stride nil))
+            (dolist (entry (rest (ir-children layout-node)))
+              (cond
+                ((equal "size" (ir-head entry)) (setf declared-size (ir-layout-int (second (ir-children entry)))))
+                ((equal "align" (ir-head entry)) (setf declared-align (ir-layout-int (second (ir-children entry)))))
+                ((equal "stride" (ir-head entry)) (setf declared-stride (ir-layout-int (second (ir-children entry)))))))
+            (cond
+              ((and declared-size (/= declared-size total))
+               (ir-diag "DRG-E3003" (ir-span layout-node)
+                        :expected total
+                        :found declared-size
+                        :message (format nil "The declared size ~D of ~A disagrees with the deterministic array size ~D."
+                                         declared-size name total)
+                        :repair-hint (format nil "state (size ~D) or remove the layout member" total)))
+              ((and declared-align (/= declared-align align))
+               (ir-diag "DRG-E3003" (ir-span layout-node)
+                        :expected align
+                        :found declared-align
+                        :message (format nil "The declared alignment ~D of ~A disagrees with the deterministic array alignment ~D."
+                                         declared-align name align)
+                        :repair-hint (format nil "state (align ~D) or remove the layout member" align)))
+              ((and declared-stride (/= declared-stride stride))
+               (ir-diag "DRG-E3003" (ir-span layout-node)
+                        :expected stride
+                        :found declared-stride
+                        :message (format nil "The declared stride ~D of ~A disagrees with the deterministic element stride ~D."
+                                         declared-stride name stride)
+                        :repair-hint (format nil "state (stride ~D) or remove the layout member" stride))))))))))
 
 (defun ir-check-export (node)
   "Check one (name) or (name (capability tag)) export entry."
@@ -1246,6 +1361,12 @@
       ((string= head "field-get") (values (ir-check-field-get node scope labels sig) scope))
       ((string= head "field-set") (ir-check-field-set node scope labels sig) (values "unit" scope))
       ((string= head "struct-size") (values (ir-check-struct-size node) scope))
+      ((member head '("array-size" "array-len") :test #'string=)
+       (values (ir-check-array-size node head) scope))
+      ((string= head "array-get")
+       (values (ir-check-array-get node scope labels sig) scope))
+      ((string= head "array-set")
+       (values (ir-check-array-set node scope labels sig) scope))
       ((string= head "tag-get") (values "i32" scope))
       ((string= head "region-push")
        (ir-require-effect "alloc" (ir-span node) sig "region-push")
@@ -1896,6 +2017,108 @@
                                 value-type declared)
                :repair-hint (format nil "store a ~A value" declared)))
     nil))
+
+(defun ir-array-instruction-info (node type-node)
+  "The (values element-type length stride align total) of one array instruction.
+   Reports DRG-E3001 when TYPE-NODE does not name a declared fixed-size array type."
+  (let ((info (and type-node (ir-array-info type-node))))
+    (if info
+        info
+        (progn
+          (ir-diag "DRG-E3001" (ir-span (or type-node node))
+                   :expected "a fixed-size array type name declared in this module"
+                   :found (ir-describe type-node)
+                   :message (format nil "The array type ~A is not declared in this module."
+                                    (or (ir-symbol-name type-node) "in this position"))
+                   :repair-hint "declare it with (types (ir-type Name (array T N) (layout ...)))")
+          nil))))
+
+(defun ir-check-array-size (node head)
+  "Check (array-size Name) or (array-len Name) and return the i32 type.
+   Both read no memory and write no memory, so they are pure instructions: they report the
+   total byte size and the element length of docs/ABI.md section 4.2 as i32 constants."
+  (let* ((kids (ir-children node))
+         (type-node (second kids)))
+    (cond
+      ((/= (length kids) 2)
+       (ir-diag "DRG-E3002" (ir-span node)
+                :expected (format nil "(~A Name)" head)
+                :found (format nil "~D operands" (1- (length kids)))
+                :message (format nil "An ~A instruction takes exactly one array type name." head)
+                :repair-hint (format nil "write (~A Vec4)" head)))
+      (t (ir-array-instruction-info node type-node)))
+    "i32"))
+
+(defun ir-check-array-operands (node scope sig kind)
+  "Validate the pointer and the index, and the stored value for a store, shared by
+   array-get and array-set. Returns the element type of the addressed array, or nil.
+   The pointer and the index must be i32, and a stored value must have the element type."
+  (let* ((kids (ir-children node))
+         (pointer (second kids))
+         (type-node (third kids))
+         (index (fourth kids))
+         (value (fifth kids))
+         (head (ir-head node))
+         (element (ir-array-instruction-info node type-node))
+         (pointer-type (and pointer (ir-atom-type pointer scope sig)))
+         (index-type (and index (ir-atom-type index scope sig)))
+         (value-type (and value (ir-atom-type value scope sig))))
+    (when (and pointer-type (not (string= pointer-type "i32")))
+      (ir-diag "DRG-E3003" (ir-span pointer)
+               :expected "i32"
+               :found pointer-type
+               :message (format nil "An ~A pointer must have type i32." head)
+               :repair-hint "pass an i32 pointer"))
+    (when (and index-type (not (string= index-type "i32")))
+      (ir-diag "DRG-E3003" (ir-span index)
+               :expected "i32"
+               :found index-type
+               :message (format nil "An ~A index must have type i32." head)
+               :repair-hint "pass an i32 index"))
+    (when (and (eq kind :store) element value-type (not (string= element value-type)))
+      (ir-diag "DRG-E3003" (ir-span value)
+               :expected element
+               :found value-type
+               :message (format nil "The stored value has type ~A where the array element type is ~A."
+                                value-type element)
+               :repair-hint (format nil "store a ~A value" element)))
+    element))
+
+(defun ir-check-array-get (node scope labels sig)
+  "Check (array-get ptr Name idx) and return the element type of the array.
+   An array access reads linear memory, so it requires the alloc effect, and it traps
+   when idx is outside 0 <= idx < N."
+  (declare (ignore labels))
+  (let ((kids (ir-children node)))
+    (cond
+      ((/= (length kids) 4)
+       (ir-diag "DRG-E3002" (ir-span node)
+                :expected "(array-get ptr Name idx)"
+                :found (format nil "~D operands" (1- (length kids)))
+                :message "An array-get instruction takes exactly three operands."
+                :repair-hint "write (array-get ptr Vec4 idx)")
+       "unit")
+      (t
+       (ir-require-effect "alloc" (ir-span node) sig "array-get")
+       (or (ir-check-array-operands node scope sig :load) "unit")))))
+
+(defun ir-check-array-set (node scope labels sig)
+  "Check (array-set ptr Name idx val) and return unit.
+   An array write mutates linear memory, so it requires the alloc effect, and it traps
+   when idx is outside 0 <= idx < N."
+  (declare (ignore labels))
+  (let ((kids (ir-children node)))
+    (cond
+      ((/= (length kids) 5)
+       (ir-diag "DRG-E3002" (ir-span node)
+                :expected "(array-set ptr Name idx val)"
+                :found (format nil "~D operands" (1- (length kids)))
+                :message "An array-set instruction takes exactly four operands."
+                :repair-hint "write (array-set ptr Vec4 idx value)"))
+      (t
+       (ir-require-effect "alloc" (ir-span node) sig "array-set")
+       (ir-check-array-operands node scope sig :store)))
+    "unit"))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Structured control flow

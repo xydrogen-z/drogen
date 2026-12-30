@@ -57,6 +57,11 @@
   in declaration order. It is built from the (def-struct ...) members of the module before
   any function body is lowered, so a field access can be checked against it.")
 
+(defvar *lower-array-table* nil
+  "An alist of surface array name to its (element-type . length) declaration. It is built
+  from the (def-array ...) members of the module before any function body is lowered, so
+  an array access can be checked against it.")
+
 (defvar *lower-loop-bindings* nil
   "The Core IR types of the loop variables of the innermost enclosing surface loop, or
   nil when the form being lowered is not inside a loop body.")
@@ -298,6 +303,10 @@
          ((string= head "struct-size") (lower-struct-size-expr node env))
          ((string= head "field-get") (lower-field-access-expr node env :load))
          ((string= head "field-set") (lower-field-access-expr node env :store))
+         ((member head '("array-size" "array-len") :test #'string=)
+          (lower-array-const-expr node env head))
+         ((string= head "array-get") (lower-array-access-expr node env :load))
+         ((string= head "array-set") (lower-array-access-expr node env :store))
          ((lower-operator-name-p head) (lower-operator node env))
          (t (lower-call node env)))))))
 
@@ -522,6 +531,132 @@
                                                           node)))
                                 temp
                                 field-type)))))))))))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Surface array operations (issue #62)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; The four instructions of issue #62 are spelled the same way on the surface as in the
+;;; Core IR: (array-size Name), (array-len Name), (array-get ptr Name idx), and
+;;; (array-set ptr Name idx val). The array type is named, never inferred, and the name is
+;;; checked against the (def-array ...) member of the module before the form is lowered.
+
+(defun lower-array-decl (name)
+  "The (element-type . length) of the surface array NAME, or nil."
+  (and (stringp name)
+       (cdr (assoc name *lower-array-table* :test #'string=))))
+
+(defun lower-array-const-expr (node env head)
+  "Lower a surface (array-size Name) or (array-len Name) into one Core IR instruction.
+   Both report the i32 constant of docs/ABI.md section 4.2, so the result is an i32
+   temporary that composes with the arena primitives."
+  (declare (ignore env))
+  (let* ((kids (node-children node))
+         (type-node (second kids))
+         (name (node-symbol-name type-node)))
+    (cond
+      ((/= (length kids) 2)
+       (lower-diag node
+                   :expected (format nil "(~A Name)" head)
+                   :found (lower-describe node)
+                   :message (format nil "An ~A form takes exactly one array type name." head)
+                   :repair-hint (format nil "write (~A Vec4)" head))
+       (values '() nil nil))
+      ((null name)
+       (lower-diag type-node
+                   :expected "an array type name symbol"
+                   :found (lower-describe type-node)
+                   :message (format nil "An ~A form must name an array type." head)
+                   :repair-hint (format nil "write (~A Vec4)" head))
+       (values '() nil nil))
+      ((null (lower-array-decl name))
+       (lower-diag type-node
+                   :expected "an array declared by def-array in this module"
+                   :found name
+                   :message (format nil "The array type ~A is not declared in this module." name)
+                   :repair-hint "declare it with (def-array name T N)")
+       (values '() nil nil))
+      (t
+       (let* ((temp (lower-fresh-temp "i32" node))
+              (instruction (lower-form (list (lower-sym head node)
+                                             (lower-sym name node))
+                                       node)))
+         (values (list (lower-bind (ast-node-value temp) "i32" instruction node))
+                 temp
+                 "i32"))))))
+
+(defun lower-array-access-expr (node env kind)
+  "Lower a surface (array-get ptr Name idx) or (array-set ptr Name idx val).
+   KIND is :load or :store. The pointer, the index, and the stored value are flattened
+   into their own instructions first, so the Core IR instruction takes atoms only."
+  (let* ((kids (node-children node))
+         (head (node-symbol-name (first kids)))
+         (pointer-node (second kids))
+         (type-node (third kids))
+         (index-node (fourth kids))
+         (value-node (fifth kids))
+         (type-name (node-symbol-name type-node))
+         (decl (and type-name (lower-array-decl type-name)))
+         (wanted (if (eq kind :store) 5 4)))
+    (cond
+      ((/= (length kids) wanted)
+       (lower-diag node
+                   :expected (if (eq kind :store)
+                                 "(array-set ptr Name idx val)"
+                                 "(array-get ptr Name idx)")
+                   :found (lower-describe node)
+                   :message (format nil "An ~A form takes ~D operands." head (- wanted 1))
+                   :repair-hint (if (eq kind :store)
+                                    "write (array-set ptr Vec4 idx val)"
+                                    "write (array-get ptr Vec4 idx)"))
+       (values '() nil nil))
+      ((null type-name)
+       (lower-diag type-node
+                   :expected "an array type name symbol"
+                   :found (lower-describe type-node)
+                   :message (format nil "An ~A form must name the array type." head)
+                   :repair-hint "name a type declared by a def-array member")
+       (values '() nil nil))
+      ((null decl)
+       (lower-diag type-node
+                   :expected "an array declared by def-array in this module"
+                   :found type-name
+                   :message (format nil "The array type ~A is not declared in this module." type-name)
+                   :repair-hint "declare it with (def-array name T N)")
+       (values '() nil nil))
+      (t
+       (multiple-value-bind (indexed-instructions indexed-atoms)
+           (lower-argument-atoms (list pointer-node index-node) env)
+         (multiple-value-bind (value-instructions value-atoms)
+             (if (eq kind :store)
+                 (lower-argument-atoms (list value-node) env)
+                 (values '() '()))
+           (let ((pointer (first indexed-atoms))
+                 (index (second indexed-atoms))
+                 (value (first value-atoms)))
+             (cond
+               ((or (null pointer) (null index) (and (eq kind :store) (null value)))
+                (values (append indexed-instructions value-instructions) nil nil))
+               (t
+                (let* ((element (car decl))
+                       (form (lower-form
+                              (append (list (lower-sym head node)
+                                            pointer
+                                            (lower-sym type-name node)
+                                            index)
+                                      (if (eq kind :store) (list value) '()))
+                              node))
+                       (instructions (append indexed-instructions value-instructions)))
+                  (if (eq kind :store)
+                      (values (append instructions (list form)) (lower-unit node) "unit")
+                      (let ((temp (lower-fresh-temp element node)))
+                        (values (append instructions
+                                        (list (lower-bind (ast-node-value temp)
+                                                          element
+                                                          form
+                                                          node)))
+                                temp
+                                element)))))))))))))
 
 (defun lower-call (node env)
   "Lower a surface call (name arg ...) into ANF."
@@ -1231,52 +1366,163 @@
                nil)
              (list name fields entries total align)))))))
 
+;;; -------------------------------------------------------------------------------------
+;;; Surface array declarations (issue #62)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; The surface spelling of a fixed-size array is the top level module member
+;;;
+;;;   (def-array Vec4 i32 4)
+;;;
+;;; It lowers to exactly one entry of the Core IR (types ...) member:
+;;;
+;;;   (ir-type Vec4
+;;;     (array i32 4)
+;;;     (layout (size 16) (align 4) (stride 4)))
+;;;
+;;; so the declaration states its element type, its length, and its bytes in one place,
+;;; and the layout is the deterministic one of docs/ABI.md section 4.2.
+
+(defun lower-def-array-form-p (node)
+  "True when node is a surface (def-array ...) member."
+  (and (node-list-p node)
+       (equal "def-array" (node-symbol-name (first (node-children node))))))
+
+(defun lower-int-literal (node)
+  "The integer value of the literal node NODE, or nil when it is not an integer literal."
+  (and node
+       (ast-node-p node)
+       (eq :int (ast-node-kind node))
+       (let ((value (getf (ast-node-value node) :value)))
+         (and (integerp value) value))))
+
+(defun lower-def-array-record (member)
+  "Parse one (def-array Name T N) member into a record, or nil.
+   The record is (name element length stride align total) where the stride and the size
+   come from the shared ir-array-layout helper of the checker, so the declared layout can
+   never disagree with the arithmetic an array access emits."
+  (let* ((kids (node-children member))
+         (name-node (second kids))
+         (name (node-symbol-name name-node))
+         (element-node (third kids))
+         (length-node (fourth kids))
+         (element (lower-type-name element-node))
+         (length (lower-int-literal length-node)))
+    (cond
+      ((null name)
+       (lower-diag name-node
+                   :expected "an array name symbol"
+                   :found (lower-describe name-node)
+                   :message "A def-array declaration must name the array type."
+                   :repair-hint "write (def-array Vec4 i32 4)")
+       nil)
+      ((or (/= (length kids) 4) (null element))
+       (lower-diag member
+                   :expected "(def-array Name T N) with a scalar element type"
+                   :found (lower-describe member)
+                   :message (format nil "The array ~A is not declared with a scalar element type." name)
+                   :repair-hint "use bool, i32, u32, i64, u64, f32, or f64 as the element type")
+       nil)
+      ((or (null length) (<= length 0))
+       (lower-diag length-node
+                   :expected "a positive integer length"
+                   :found (lower-describe length-node)
+                   :message (format nil "The array ~A must declare a positive element count." name)
+                   :repair-hint "write a positive integer length such as 4")
+       nil)
+      (t
+       (multiple-value-bind (stride align total) (ir-array-layout element length)
+         (if (null stride)
+             (progn
+               (lower-diag member
+                           :expected "an element type with a scalar layout"
+                           :found element
+                           :message (format nil "The array ~A has no deterministic layout." name)
+                           :repair-hint "use bool, i32, u32, i64, u64, f32, or f64")
+               nil)
+             (list name element length stride align total)))))))
+
 (defun lower-struct-int (value source)
   "An i32 integer literal node holding VALUE with the span of SOURCE."
   (lower-make :int (list :value value :type "i32") source))
 
-(defun lower-types-member (records source)
-  "The Core IR (types ...) member of the surface struct RECORDS."
+(defun lower-struct-type-form (record source)
+  "The Core IR (ir-type ...) declaration of one struct RECORD."
+  (destructuring-bind (name fields entries total align) record
+    (declare (ignore fields))
+    (lower-form
+     (list (lower-sym "ir-type" source)
+           (lower-sym name source)
+           (lower-form
+            (cons (lower-sym "struct" source)
+                  (mapcar (lambda (entry)
+                            (lower-form
+                             (list (lower-sym (first entry) source)
+                                   (lower-sym (second entry) source))
+                             source))
+                          entries))
+            source)
+           (lower-form
+            (list (lower-sym "layout" source)
+                  (lower-form
+                   (list (lower-sym "size" source)
+                         (lower-struct-int total source))
+                   source)
+                  (lower-form
+                   (list (lower-sym "align" source)
+                         (lower-struct-int align source))
+                   source)
+                  (lower-form
+                   (cons (lower-sym "fields" source)
+                         (mapcar (lambda (entry)
+                                   (lower-form
+                                    (list (lower-sym (first entry) source)
+                                          (lower-struct-int (third entry) source))
+                                    source))
+                                 entries))
+                   source))
+            source))
+     source)))
+
+(defun lower-array-type-form (record source)
+  "The Core IR (ir-type ...) declaration of one array RECORD."
+  (destructuring-bind (name element length stride align total) record
+    (lower-form
+     (list (lower-sym "ir-type" source)
+           (lower-sym name source)
+           (lower-form
+            (list (lower-sym "array" source)
+                  (lower-sym element source)
+                  (lower-struct-int length source))
+            source)
+           (lower-form
+            (list (lower-sym "layout" source)
+                  (lower-form
+                   (list (lower-sym "size" source)
+                         (lower-struct-int total source))
+                   source)
+                  (lower-form
+                   (list (lower-sym "align" source)
+                         (lower-struct-int align source))
+                   source)
+                  (lower-form
+                   (list (lower-sym "stride" source)
+                         (lower-struct-int stride source))
+                   source))
+            source))
+     source)))
+
+(defun lower-types-member (declarations source)
+  "The Core IR (types ...) member of the surface struct and array DECLARATIONS.
+   Each declaration is a (kind . record) pair in module declaration order, so the
+   emitted types member is deterministic and keeps that order."
   (lower-form
    (cons (lower-sym "types" source)
-         (mapcar
-          (lambda (record)
-            (destructuring-bind (name fields entries total align) record
-              (declare (ignore fields))
-              (lower-form
-               (list (lower-sym "ir-type" source)
-                     (lower-sym name source)
-                     (lower-form
-                      (cons (lower-sym "struct" source)
-                            (mapcar (lambda (entry)
-                                      (lower-form
-                                       (list (lower-sym (first entry) source)
-                                             (lower-sym (second entry) source))
-                                       source))
-                                    entries))
-                      source)
-                     (lower-form
-                      (list (lower-sym "layout" source)
-                            (lower-form
-                             (list (lower-sym "size" source)
-                                   (lower-struct-int total source))
-                             source)
-                            (lower-form
-                             (list (lower-sym "align" source)
-                                   (lower-struct-int align source))
-                             source)
-                            (lower-form
-                             (cons (lower-sym "fields" source)
-                                   (mapcar (lambda (entry)
-                                             (lower-form
-                                              (list (lower-sym (first entry) source)
-                                                    (lower-struct-int (third entry) source))
-                                              source))
-                                           entries))
-                             source))
-                      source))
-               source)))
-          records))
+         (mapcar (lambda (declaration)
+                   (if (eq (car declaration) :array)
+                       (lower-array-type-form (cdr declaration) source)
+                       (lower-struct-type-form (cdr declaration) source)))
+                 declarations))
    source))
 
 (defun lower-module-form-p (node)
@@ -1327,7 +1573,8 @@
          (version-node nil)
          (exports-node nil)
          (records '())
-         (structs '())
+         (declarations '())
+         (arrays '())
          (table '()))
     (when (null name)
       (lower-diag name-node
@@ -1347,11 +1594,20 @@
       (when (lower-def-struct-form-p member)
         (let ((record (lower-def-struct-record member)))
           (when record
-            (push record structs)))))
+            (push (cons :struct record) declarations))))
+      (when (lower-def-array-form-p member)
+        (let ((record (lower-def-array-record member)))
+          (when record
+            (push (cons :array record) declarations)
+            (push (cons (first record) (cons (second record) (third record))) arrays)))))
     (setf records (nreverse records))
-    (setf structs (nreverse structs))
+    (setf declarations (nreverse declarations))
     (setf *lower-struct-table*
-          (mapcar (lambda (record) (cons (first record) (second record))) structs))
+          (mapcar (lambda (declaration)
+                    (cons (first (cdr declaration)) (second (cdr declaration))))
+                  (remove-if-not (lambda (declaration) (eq (car declaration) :struct))
+                                 declarations)))
+    (setf *lower-array-table* (nreverse arrays))
     (setf *lower-fn-table* (nreverse table))
     (dolist (member members)
       (let ((head (and (node-list-p member)
@@ -1372,17 +1628,17 @@
                          :found (lower-describe member)
                          :message "Imports are outside the v0.1 lowering subset."
                          :repair-hint "write an empty (imports) member")))
-          ((member head '("def-fn" "def-struct") :test #'string=) nil)
+          ((member head '("def-fn" "def-struct" "def-array") :test #'string=) nil)
           (t
            (lower-diag member
-                       :expected '("version" "exports" "imports" "def-fn" "def-struct")
+                       :expected '("version" "exports" "imports" "def-fn" "def-struct" "def-array")
                        :found head
                        :message (format nil "The surface member ~A is outside the v0.1 lowering subset."
                                         head)
-                       :repair-hint "use version, exports, imports, def-fn, or def-struct")))))
+                       :repair-hint "use version, exports, imports, def-fn, def-struct, or def-array")))))
     (let* ((fn-nodes (mapcar #'lower-build-ir-fn records))
-           (types-member (if structs
-                             (lower-types-member structs node)
+           (types-member (if declarations
+                             (lower-types-member declarations node)
                              (lower-form (list (lower-sym "types" node)) node)))
            (version-member (or version-node
                                (lower-form (list (lower-sym "version" node)
@@ -1414,6 +1670,7 @@
         (*lower-temp-index* 0)
         (*lower-fn-table* nil)
         (*lower-struct-table* nil)
+        (*lower-array-table* nil)
         (*lower-loop-bindings* nil))
     (multiple-value-bind (expanded trace expander-diagnostics) (expand-module nodes)
       (declare (ignore trace))

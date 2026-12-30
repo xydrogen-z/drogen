@@ -1476,6 +1476,284 @@
     (expect-diagnostic-fields "a declared layout that disagrees" diagnostics)))
 
 ;;; -------------------------------------------------------------------------------------
+;;; Fixed-size array types and bounds-checked indexing (issue #62)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; The layout helper is the single source of truth of docs/ABI.md section 4.2, so the
+;;; stride and the total size are pinned here first and the diagnostics of the four
+;;; instructions that use them are pinned after.
+
+(defun test-checker-array-layout ()
+  ;; (array i32 4): stride 4, size 16, align 4.
+  (multiple-value-bind (stride align total) (drogen::ir-array-layout "i32" 4)
+    (expect-equal "array i32 4 stride" 4 stride)
+    (expect-equal "array i32 4 align" 4 align)
+    (expect-equal "array i32 4 total" 16 total))
+  ;; (array f64 2): stride 8, size 16, align 8.
+  (multiple-value-bind (stride align total) (drogen::ir-array-layout "f64" 2)
+    (expect-equal "array f64 2 stride" 8 stride)
+    (expect-equal "array f64 2 align" 8 align)
+    (expect-equal "array f64 2 total" 16 total))
+  ;; (array bool 3): the bool carrier is the four byte i32 word, so stride 4, size 12.
+  (multiple-value-bind (stride align total) (drogen::ir-array-layout "bool" 3)
+    (expect-equal "array bool 3 stride" 4 stride)
+    (expect-equal "array bool 3 align" 4 align)
+    (expect-equal "array bool 3 total" 12 total))
+  ;; An element type without a scalar layout, or a length that is not positive, yields
+  ;; no layout rather than a guessed stride.
+  (multiple-value-bind (stride align total) (drogen::ir-array-layout "(struct (x i32))" 2)
+    (expect-true "a compound element yields no stride" (null stride))
+    (expect-true "a compound element yields no alignment" (null align))
+    (expect-true "a compound element yields no size" (null total)))
+  (multiple-value-bind (stride align total) (drogen::ir-array-layout "i32" 0)
+    (expect-true "a zero length yields no stride" (null stride))
+    (expect-true "a zero length yields no size" (null total))))
+
+(defun test-checker-array-access ()
+  ;; An array declaration with the deterministic layout, a store, a load, and the two
+  ;; pure constants are all accepted.
+  (expect-clean
+   "array-get, array-set, array-size, and array-len"
+   '(ir-module example/arrays
+      (version "0.1")
+      (imports)
+      (globals)
+      (types
+        (ir-type vec4
+          (array i32 4)
+          (layout (size 16) (align 4) (stride 4))))
+      (fns
+        (ir-fn round-trip
+          (params (p i32) (i i32) (v i32))
+          (ret i32)
+          (effects alloc)
+          (locals (a i32) (b i32) (n i32) (l i32))
+          (body
+            (array-set p vec4 i v)
+            (let a i32 (array-get p vec4 i))
+            (let b i32 (array-size vec4))
+            (let n i32 (array-len vec4))
+            (return a)))
+        (ir-fn constants
+          (params)
+          (ret i32)
+          (effects pure)
+          (locals (n i32))
+          (body
+            (let n i32 (array-size vec4))
+            (return n))))
+      (exports (round-trip) (constants))))
+  ;; The array helper reports the element type, the length, the stride, the alignment,
+  ;; and the total size of one declared array.
+  (multiple-value-bind (element length stride align total)
+      (drogen::ir-array-info "vec4" '( ("vec4" "i32" . 4) ))
+    (expect-equal "array helper element type" "i32" element)
+    (expect-equal "array helper length" 4 length)
+    (expect-equal "array helper stride" 4 stride)
+    (expect-equal "array helper align" 4 align)
+    (expect-equal "array helper total" 16 total))
+  ;; An unknown array type name is DRG-E3001.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/arrays-unknown-type
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn bad
+              (params (p i32) (i i32))
+              (ret i32)
+              (effects alloc)
+              (locals (a i32))
+              (body
+                (let a i32 (array-get p missing i))
+                (return a))))
+          (exports)))
+    (expect-rejected "array-get of an undeclared array type" diagnostics ok "DRG-E3001")
+    (expect-diagnostic-fields "array-get of an undeclared array type" diagnostics))
+  ;; array-get with too few operands is DRG-E3002.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/arrays-arity
+          (version "0.1")
+          (imports)
+          (globals)
+          (types
+            (ir-type vec4
+              (array i32 4)
+              (layout (size 16) (align 4) (stride 4))))
+          (fns
+            (ir-fn bad
+              (params (p i32))
+              (ret i32)
+              (effects alloc)
+              (locals (a i32))
+              (body
+                (let a i32 (array-get p vec4))
+                (return a))))
+          (exports)))
+    (expect-rejected "array-get with too few operands" diagnostics ok "DRG-E3002")
+    (expect-diagnostic-fields "array-get with too few operands" diagnostics))
+  ;; A stored value of the wrong type is DRG-E3003.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/arrays-wrong-value
+          (version "0.1")
+          (imports)
+          (globals)
+          (types
+            (ir-type vec4
+              (array i32 4)
+              (layout (size 16) (align 4) (stride 4))))
+          (fns
+            (ir-fn bad
+              (params (p i32) (i i32) (v i64))
+              (ret i32)
+              (effects alloc)
+              (locals (a i32))
+              (body
+                (array-set p vec4 i v)
+                (let a i32 0)
+                (return a))))
+          (exports)))
+    (expect-rejected "array-set of an i64 into an i32 array" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "array-set of an i64 into an i32 array" diagnostics))
+  ;; A pointer of the wrong type is DRG-E3003, and so is an index of the wrong type.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/arrays-wrong-pointer
+          (version "0.1")
+          (imports)
+          (globals)
+          (types
+            (ir-type vec4
+              (array i32 4)
+              (layout (size 16) (align 4) (stride 4))))
+          (fns
+            (ir-fn bad
+              (params (p i64) (i i32))
+              (ret i32)
+              (effects alloc)
+              (locals (a i32))
+              (body
+                (let a i32 (array-get p vec4 i))
+                (return a))))
+          (exports)))
+    (expect-rejected "array-get with an i64 pointer" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "array-get with an i64 pointer" diagnostics))
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/arrays-wrong-index
+          (version "0.1")
+          (imports)
+          (globals)
+          (types
+            (ir-type vec4
+              (array i32 4)
+              (layout (size 16) (align 4) (stride 4))))
+          (fns
+            (ir-fn bad
+              (params (p i32) (i i64))
+              (ret i32)
+              (effects alloc)
+              (locals (a i32))
+              (body
+                (let a i32 (array-get p vec4 i))
+                (return a))))
+          (exports)))
+    (expect-rejected "array-get with an i64 index" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "array-get with an i64 index" diagnostics))
+  ;; An array access reads or writes linear memory, so it requires the alloc effect.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/arrays-pure-get
+          (version "0.1")
+          (imports)
+          (globals)
+          (types
+            (ir-type vec4
+              (array i32 4)
+              (layout (size 16) (align 4) (stride 4))))
+          (fns
+            (ir-fn bad
+              (params (p i32) (i i32))
+              (ret i32)
+              (effects pure)
+              (locals (a i32))
+              (body
+                (let a i32 (array-get p vec4 i))
+                (return a))))
+          (exports)))
+    (expect-rejected "pure caller of array-get" diagnostics ok "DRG-E3004")
+    (expect-diagnostic-fields "pure caller of array-get" diagnostics))
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/arrays-pure-set
+          (version "0.1")
+          (imports)
+          (globals)
+          (types
+            (ir-type vec4
+              (array i32 4)
+              (layout (size 16) (align 4) (stride 4))))
+          (fns
+            (ir-fn bad
+              (params (p i32) (i i32) (v i32))
+              (ret unit)
+              (effects pure)
+              (locals)
+              (body
+                (array-set p vec4 i v)
+                (return (:unit)))))
+          (exports)))
+    (expect-rejected "pure caller of array-set" diagnostics ok "DRG-E3004")
+    (expect-diagnostic-fields "pure caller of array-set" diagnostics))
+  ;; array-size and array-len of an undeclared type is DRG-E3001.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/arrays-unknown-size
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn bad
+              (params)
+              (ret i32)
+              (effects pure)
+              (locals (n i32))
+              (body
+                (let n i32 (array-size missing))
+                (return n))))
+          (exports)))
+    (expect-rejected "array-size of an undeclared type" diagnostics ok "DRG-E3001")
+    (expect-diagnostic-fields "array-size of an undeclared type" diagnostics))
+  ;; A declared array layout that disagrees with the deterministic one is DRG-E3003.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/arrays-bad-layout
+          (version "0.1")
+          (imports)
+          (globals)
+          (types
+            (ir-type vec4
+              (array i32 4)
+              (layout (size 16) (align 4) (stride 8))))
+          (fns
+            (ir-fn f
+              (params)
+              (ret i32)
+              (effects pure)
+              (locals (n i32))
+              (body
+                (let n i32 (array-size vec4))
+                (return n))))
+          (exports)))
+    (expect-rejected "a declared array stride that disagrees" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "a declared array stride that disagrees" diagnostics)))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Entry point
 ;;; -------------------------------------------------------------------------------------
 
@@ -1506,4 +1784,6 @@
     (test-checker-arena-primitives)
     (test-checker-struct-layout)
     (test-checker-struct-access)
+    (test-checker-array-layout)
+    (test-checker-array-access)
     *check-count*))

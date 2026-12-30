@@ -216,6 +216,22 @@ DRG_MAYBE_UNUSED static inline int32_t drg_i32_mul(int32_t a, int32_t b) {
   return (int32_t)((uint32_t)a * (uint32_t)b);
 }
 
+/* The element address of one fixed-size array of docs/ABI.md section 4.2. The bound check
+ * 0 <= idx < len runs before any address arithmetic reaches memory, so an index of -1 or
+ * of len traps deterministically through drg_trap instead of reading outside the array.
+ * The element stride is the one the shared ir-array-layout helper of the checker fixes,
+ * and the byte offset is computed on the unsigned carrier so it never depends on signed
+ * overflow. The result is passed straight to the matching drg_mem_load_ or drg_mem_store_
+ * helper, which keeps its own bounds check against the 64 KiB page. */
+
+DRG_MAYBE_UNUSED static inline int32_t drg_array_addr(int32_t ptr, int32_t idx,
+                                                      uint32_t len, uint32_t stride) {
+  if (idx < 0 || (uint32_t)idx >= len) {
+    drg_trap("array index out of bounds");
+  }
+  return drg_i32_add(ptr, (int32_t)((uint32_t)idx * stride));
+}
+
 DRG_MAYBE_UNUSED static inline int32_t drg_i32_div_s(int32_t a, int32_t b) {
   if (b == 0) {
     drg_trap("i32.div: division by zero");
