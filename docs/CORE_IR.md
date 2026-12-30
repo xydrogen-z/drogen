@@ -692,6 +692,13 @@ the nesting without building a control flow graph first.
 - `return` carries exactly one atom whose type MUST equal the declared return type.
 - `unreachable` marks a point the type checker proved unreachable and reports the `panic`
   effect.
+- Executable contracts of `docs/SPEC.md` section 4.8 lower onto these same instructions
+  with no new Core IR form: a `pre`, `post`, or `invariant` check becomes an `if` whose
+  taken arm is an `i32` binding of `0i32` and whose trap arm is an `i32.div-s 1i32 0i32`
+  binding. Both arms have type `i32`, so the check is an expression statement before the
+  body, before every `return`, or at the loop header. Because `i32.div-s` traps, the
+  enclosing function declares the `panic` effect; `--contracts strip` removes the clauses
+  before lowering, so the emitted module is byte identical to the contract free one.
 
 ### 4.7 Complete instruction list
 
@@ -776,6 +783,12 @@ Lowering is effect preserving. A lowering step that introduces an allocation mus
 declaration already carries the tag, or rejected with `DRG-E3004` because the surface
 source was wrong. Lowering never edits a declared effect set. The tag a consumer sees in
 the Core IR is always the tag the author wrote.
+
+Contract lowering is either total or absent. In `--contracts check` mode a checked
+contract introduces the trapping division of section 4.6, so an enclosing declaration
+that omits `panic` is rejected with `DRG-E3004`. In `--contracts strip` mode the lowerer
+drops every clause before any instruction is emitted, so no effect is introduced and the
+emitted artifact is byte identical to the artifact of the same module without clauses.
 
 ## 6. Static Validation Invariants (Before Backend Emission)
 

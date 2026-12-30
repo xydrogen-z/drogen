@@ -216,12 +216,13 @@ place."
                   node))
             nodes)))
 
-(defun test-lower (nodes tests file)
+(defun test-lower (nodes tests file &key (contracts :check))
   "Lower the synthesized test module of the read NODES and return (values ir diagnostics).
 A module with a non-empty (imports ...) member is linked by the multi-module loader of
 issue #69, with the entry module replaced by its synthesized form, so a test can call a
-function an imported module exports."
-  (let ((synthesized (test-synthesize-nodes nodes tests)))
+function an imported module exports. CONTRACTS is the contract lowering mode."
+  (let ((*lower-contracts-mode* contracts)
+        (synthesized (test-synthesize-nodes nodes tests)))
     (if (test-module-imports nodes)
         (multiple-value-bind (program diagnostics) (load-program-modules file)
           (if diagnostics
@@ -359,13 +360,15 @@ message string per entry, empty unless the execution of that test failed."
           (push (if (eq status :pass) "" (or detail "")) details))))
     (values (nreverse entries) (nreverse details))))
 
-(defun run-module-tests (source &key (file "<input>") (format "text") executor)
+(defun run-module-tests (source &key (file "<input>") (format "text") executor
+                                      (contracts :check))
   "Extract, compile, and execute every (def-test ...) block of the surface module in
 SOURCE. FORMAT is text, json, or sexp. EXECUTOR is the function that runs one compiled
 wrapper function and returns (values status detail); it defaults to *test-executor*.
-Returns (values report-text diagnostics exit-code), where exit-code is 0 when every test
-passed, 1 when any test failed or the synthesized module was rejected, and diagnostics
-holds the structured diagnostics of a rejected module for the caller to report."
+CONTRACTS is the contract lowering mode of issue #77. Returns (values report-text
+diagnostics exit-code), where exit-code is 0 when every test passed, 1 when any test
+failed or the synthesized module was rejected, and diagnostics holds the structured
+diagnostics of a rejected module for the caller to report."
   (let ((run (or executor *test-executor*)))
     (unless run
       (error "drogen: no test executor is registered"))
@@ -386,7 +389,8 @@ holds the structured diagnostics of a rejected module for the caller to report."
          (multiple-value-bind (tests extract-diagnostics) (extract-module-tests nodes)
            (if extract-diagnostics
                (values (test-report-encode '() format :error-p t) extract-diagnostics 1)
-               (multiple-value-bind (ir lower-diagnostics) (test-lower nodes tests file)
+               (multiple-value-bind (ir lower-diagnostics)
+                   (test-lower nodes tests file :contracts contracts)
                  (if lower-diagnostics
                      (values (test-report-encode '() format :error-p t) lower-diagnostics 1)
                      (multiple-value-bind (ok check-diagnostics) (check-ir-module ir)
