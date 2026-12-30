@@ -39,7 +39,11 @@ jobs:
         run: brew install sbcl
       - name: Install SBCL (Windows)
         if: runner.os == 'Windows'
-        run: choco install sbcl -y
+        run: |
+          choco install sbcl -y
+          if [ -d "/c/Program Files/Steel Bank Common Lisp" ]; then
+            echo "C:\\Program Files\\Steel Bank Common Lisp" >> "$GITHUB_PATH"
+          fi
       - name: Build the standalone drogen binary
         env:
           ARTIFACT: ${{ matrix.artifact }}

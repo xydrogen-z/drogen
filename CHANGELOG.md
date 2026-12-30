@@ -6,6 +6,79 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 semantic versioning once it reaches 1.0.0. Until then the minor line tracks the language scope
 released from `docs/SPEC.md`.
 
+## [0.2.0] - 2026-12-30
+
+Major language, backend, tooling, and distribution release. Drogen now ships prebuilt standalone
+binaries for Linux x64, macOS arm64, and Windows x64, one-line installers, aggregate types
+(`struct`, fixed-size `array`, tagged-union `enum` with exhaustive `match`), an arena bump
+allocator, Core IR optimizations, macro pattern matching with expansion traces, a differential
+Wasm-vs-C99 oracle, reproducible builds, and the start of the standard library.
+
+### Added
+
+- Aggregate types and memory model:
+  - `def-struct` with deterministic field layout, `field-get`, `field-set`, and `struct-size`
+    (`examples/structs_demo.drg`, `#61`).
+  - `def-array` fixed-size arrays with bounds-checked `array-get`, `array-set`, `array-size`, and
+    `array-len` (`examples/arrays_demo.drg`, `#62`).
+  - `def-enum` tagged unions and exhaustive `match` with `DRG-E3005` (`examples/enums_demo.drg`,
+    `#63`).
+  - Full-width linear memory load/store for `i32`, `u32`, `i64`, `u64`, `f32`, `f64`, and `u8`
+    (`examples/memory_widths.drg`, `#65`).
+  - Deterministic arena bump allocator with `alloc-bytes`, `arena-mark`, and `arena-reset`
+    (`examples/arena_demo.drg`, `#66`).
+- Arithmetic and conversions:
+  - Bitwise remainder (`rem-s`, `rem-u`) and portable arithmetic right shift helpers in C99
+    (`examples/bitwise_ops.drg`, `#85`).
+  - Canonical numeric conversion table, 21 Wasm opcodes (`0xA7`-`0xBB`), and 8 bounds-checked C99
+    float-to-int truncation helpers (`examples/casts.drg`, `#86`).
+- Compiler and macro expander:
+  - Deterministic Core IR optimization pass in `src/opt/optimize.lisp` (constant folding, trivial
+    branch folding, dead pure temporary elimination, `#72`).
+  - Multi-clause structural pattern matching in `def-macro` with `DRG-E2001` and CLI expansion
+    traces via `drogen expand --trace --trace-format json|sexp` (`#71`).
+- Standard library and benchmarks:
+  - `stdlib/core.drg` (`#73`) and `stdlib/math.drg` (`#94`) with live Wasm and C99 conformance
+    harnesses.
+  - Real-world benchmarks: `examples/crc32.drg` (`0xCBF43926`) and `examples/mini_vm.drg` (`#83`).
+- CLI and distribution:
+  - `drogen query --format json|sexp` with pure ANSI Common Lisp SHA-256 and AST metadata
+    (`src/query.lisp`, `#78`).
+  - `drogen run <file> [--target wasm|c] [--fn <name>] [--args ...]` single-command compile and
+    execute (`#81`).
+  - Multi-OS release workflow (`.github/workflows/release.yml`, `#82`) publishing
+    `drogen-linux-x64`, `drogen-macos-arm64`, `drogen-windows-x64.exe`, `drogen_rt.h`, `LICENSE`,
+    and `SHA256SUMS.txt`.
+  - Cross-platform zero-dependency installers `scripts/install.sh` and `scripts/install.ps1` with
+    SHA-256 verification (`#137`).
+- Verification and security:
+  - Deterministic compiler fuzz suite in `tests/fuzz-tests.lisp` (`#97`).
+  - Differential Wasm-vs-C99 execution oracle (871 bit-exact vectors, `#98`).
+  - Reproducible builds CI job verifying 42/42 byte-identical artifacts across `wasm`, `wat`, and
+    `c` (`#99`).
+  - Draft 2020-12 JSON schema validator in `tests/conformance/validate_diagnostics.py` (`#100`).
+  - 2,749 total checks passing across the SBCL test suite.
+- Documentation and branding:
+  - `docs/ABI.md` (`#68`), `docs/SELF_HOSTING.md` (`#84`), `docs/CONCURRENCY.md` (`#95`),
+    `SECURITY.md` (`#101`), `docs/AI_COOKBOOK.md` (`#105`).
+  - Reconciled `docs/DIAGNOSTICS.md` envelope status (`ok`/`error`) and 19-code coverage matrix
+    (`#90`), and matched `docs/MACROS.md` to `ok`/`error`.
+  - Pure-vector SVG logo (`assets/drogen-logo.svg`), banner (`assets/drogen-banner.jpg`), and
+    updated `README.md` (`#111`).
+
+### Fixed
+
+- Surface `let` binding of a `unit` value no longer crashes the Wasm or C99 emitter (`#121`).
+- Windows release job now adds the Chocolatey SBCL install directory to `GITHUB_PATH` defensively.
+
+### Known Limitations
+
+- Single-module compilation only; multi-module imports (`#69`) and `call-indirect` (`#70`) are
+  planned next.
+- Built-in `opt`/`res`/`try` error propagation (`#64`), UTF-8 `str`/`slice` literals (`#67`),
+  and package manifests (`#102`) are in progress or queued for the next release.
+- Linear memory is a fixed 64 KiB region; dynamic `memory.grow` (`#107`) is planned.
+
 ## [0.1.0] - 2026-12-30
 
 First release of the Drogen bootstrap compiler. It covers the v0.1 subset of the surface language
@@ -55,4 +128,5 @@ plus a command line driver and a conformance suite that executes both emitted ar
 - Aggregate types (`struct`, `enum`, `slice`), multi-module imports, and garbage collection or
   allocator strategies beyond the bump and static arena are planned for future releases.
 
+[0.2.0]: https://github.com/xydrogen-z/drogen/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/xydrogen-z/drogen/releases/tag/v0.1.0
