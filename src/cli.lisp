@@ -31,7 +31,9 @@
                "  expand <file> [--trace]" (string #\Newline)
                "  build <file> --target wasm|c|wat -o <out> [--diag-format json|sexp]"
                (string #\Newline)
-               "  query <file> [--format json|sexp]" (string #\Newline))
+               "  query <file> [--format json|sexp]" (string #\Newline)
+               "  run <file> [--target wasm|c] [--fn <name>] [--args <v1,v2,...>]"
+               " [--diag-format json|sexp]" (string #\Newline))
   "The one line per command usage summary written to ERR on a usage error.")
 
 ;;; -------------------------------------------------------------------------------------
@@ -50,7 +52,8 @@
 
 (defun cli-value-option-p (token)
   "True when TOKEN is an option that consumes the next token as its value."
-  (member token '("--diag-format" "--target" "-o" "--format") :test #'string=))
+  (member token '("--diag-format" "--target" "-o" "--format" "--fn" "--args")
+          :test #'string=))
 
 (defun cli-positionals (args)
   "The positional tokens of ARGS, without option names and their values."
@@ -384,6 +387,331 @@ and 2 on invalid usage."
                    (progn (write-string text out) 0)))))))))
 
 ;;; -------------------------------------------------------------------------------------
+;;; run (#81)
+;;; -------------------------------------------------------------------------------------
+;;; The run subcommand compiles a source unit and executes one exported function of it in
+;;; a single command. It never mutates the source and never leaves anything behind:
+;;; every artifact of one invocation lives in a freshly allocated scratch directory that
+;;; is removed again by unwind-protect, whether the invocation succeeded or not.
+
+(defparameter *cli-run-driver-js*
+  (concatenate 'string
+               "import fs from \"node:fs\";" (string #\Newline)
+               "const argv = process.argv.slice(2);" (string #\Newline)
+               "const file = argv[0];" (string #\Newline)
+               "const name = argv[1];" (string #\Newline)
+               "const raw = argv[2] || \"\";" (string #\Newline)
+               "const args = raw.length === 0 ? [] : raw.split(\",\").map(Number);"
+               (string #\Newline)
+               "const bytes = fs.readFileSync(file);" (string #\Newline)
+               "const { instance } = await WebAssembly.instantiate(bytes, {});"
+               (string #\Newline)
+               "const target = instance.exports[name];" (string #\Newline)
+               "if (typeof target !== \"function\") {" (string #\Newline)
+               "  console.error(\"drogen run: \" + name + \" is not exported\");"
+               (string #\Newline)
+               "  process.exit(2);" (string #\Newline)
+               "}" (string #\Newline)
+               "console.log(target(...args));" (string #\Newline))
+  "The node script the wasm target of run writes into its scratch directory.")
+
+(defun cli-run-temp-root ()
+  "The base directory under which run allocates its scratch directory."
+  (let ((configured (or (uiop:getenv "TMPDIR") (uiop:getenv "TEMP") (uiop:getenv "TMP"))))
+    (if (and configured (> (length configured) 0))
+        (uiop:ensure-directory-pathname configured)
+        (uiop:temporary-directory))))
+
+(defun cli-run-make-temp-directory ()
+  "Create and return a fresh unique scratch directory for one run invocation."
+  (let ((root (cli-run-temp-root))
+        (stamp (get-universal-time)))
+    (loop for attempt from 0
+          for name = (format nil "drogen-run-~D-~D" stamp attempt)
+          for directory = (merge-pathnames (make-pathname :directory (list :relative name)) root)
+          unless (probe-file directory)
+            do (ensure-directories-exist directory)
+               (return directory))))
+
+(defun cli-run-delete-directory (directory)
+  "Delete DIRECTORY and every file under it, ignoring every error."
+  (ignore-errors
+    (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore)))
+
+(defun cli-run-execute (command output-path error-path)
+  "Run COMMAND, capturing its output streams into the given files.
+   Returns (values code output-text error-text), where code is nil when COMMAND could not
+   be started at all."
+  (let ((output (namestring output-path))
+        (failure (namestring error-path)))
+    (dolist (path (list output failure))
+      (when (probe-file path)
+        (ignore-errors (delete-file path))))
+    (handler-case
+        (let ((code (uiop:run-program command
+                                      :output output
+                                      :error-output failure
+                                      :ignore-error-status t)))
+          (values (or code 0)
+                  (or (cli-read-file output) "")
+                  (or (cli-read-file failure) "")))
+      (error () (values nil nil nil)))))
+
+(defun cli-run-program-text (command last-output-path last-error-path)
+  "Run COMMAND and return (values ok out-text err-text)."
+  (multiple-value-bind (code out-text err-text)
+      (cli-run-execute command last-output-path last-error-path)
+    (if (and code (= code 0))
+        (values t out-text err-text)
+        (values nil out-text (if code err-text "")))))
+
+(defun cli-run-parse-args (text)
+  "Parse the comma separated integer list TEXT of --args.
+   Returns (values ok values), where ok is nil when TEXT is malformed."
+  (let ((trimmed (and text (string-trim " " text))))
+    (if (or (null trimmed) (string= trimmed ""))
+        (values t '())
+        (let ((parts (uiop:split-string trimmed :separator ",")))
+          (if (every (lambda (part)
+                       (handler-case (integerp (parse-integer (string-trim " " part)))
+                         (error () nil)))
+                     parts)
+              (values t (mapcar (lambda (part) (parse-integer (string-trim " " part))) parts))
+              (values nil '()))))))
+
+(defun cli-run-ir-child (node head)
+  "The child node of NODE whose own head symbol is HEAD, or nil."
+  (when (node-list-p node)
+    (find-if (lambda (child) (equal (cli-node-head child) head))
+             (rest (node-children node)))))
+
+(defun cli-run-ir-exports (ir)
+  "The exported surface names of the validated ir-module node IR."
+  (let ((node (cli-run-ir-child ir "exports")))
+    (if (null node)
+        '()
+        (remove nil
+                (mapcar (lambda (child)
+                          (and (node-list-p child)
+                               (node-symbol-name (first (node-children child)))))
+                        (rest (node-children node)))))))
+
+(defun cli-run-ir-function (ir name)
+  "The parameter names and return type of the function NAME in IR.
+   Returns (values names return-type), both nil when IR has no function NAME."
+  (let ((fns (cli-run-ir-child ir "fns")))
+    (when fns
+      (dolist (fn (rest (node-children fns)))
+        (when (and (node-list-p fn)
+                   (equal (cli-node-head fn) "ir-fn")
+                   (equal (node-symbol-name (second (node-children fn))) name))
+          (let ((params (cli-run-ir-child fn "params"))
+                (ret (cli-run-ir-child fn "ret")))
+            (return-from cli-run-ir-function
+              (values (mapcar (lambda (param)
+                                (and (node-list-p param)
+                                     (node-symbol-name (first (node-children param)))))
+                              (if params (rest (node-children params)) '()))
+                      (and ret (node-symbol-name (second (node-children ret))))))))))
+    (values nil nil)))
+
+(defun cli-run-check-source (source file)
+  "Validate SOURCE and return (values ir diagnostics).
+   ir is the validated (ir-module ...) node, or nil when any diagnostic was recorded."
+  (multiple-value-bind (surface-p ir lower-diagnostics)
+      (cli-lower-surface source file)
+    (if surface-p
+        (if lower-diagnostics
+            (values nil lower-diagnostics)
+            (multiple-value-bind (ok diagnostics) (check-ir-module ir)
+              (values (and ok ir) diagnostics)))
+        (multiple-value-bind (nodes read-diagnostics) (read-source source :file file)
+          (cond
+            (read-diagnostics (values nil read-diagnostics))
+            ((/= (length nodes) 1)
+             (values nil (list (cli-form-count-diagnostic "cli-run" (length nodes)))))
+            (t (multiple-value-bind (ok diagnostics) (check-ir-module (first nodes))
+                 (values (and ok (first nodes)) diagnostics))))))))
+
+(defun cli-run-message (err message)
+  "Write the concise run message MESSAGE to ERR and return the usage exit code."
+  (write-string "drogen: run: " err)
+  (write-string message err)
+  (terpri err)
+  2)
+
+(defun cli-run-include-directory ()
+  "The include directory of this drogen installation, or nil when it is unknown."
+  (let ((root (ignore-errors (asdf:system-source-directory "drogen"))))
+    (when root
+      (let ((directory (merge-pathnames (make-pathname :directory '(:relative "include")) root)))
+        (when (probe-file directory)
+          (uiop:ensure-directory-pathname directory))))))
+
+(defun cli-run-wasm (ir fn-name arg-values out err)
+  "Emit IR as WebAssembly, run FN-NAME on ARG-VALUES with node, and write the result."
+  (multiple-value-bind (bytes emit-diagnostics) (emit-wasm-module ir)
+    (if emit-diagnostics
+        (progn (cli-emit-diagnostics emit-diagnostics err "json") 1)
+        (let ((directory (cli-run-make-temp-directory)))
+          (unwind-protect
+               (let* ((wasm-path (merge-pathnames "module.wasm" directory))
+                      (script-path (merge-pathnames "driver.mjs" directory))
+                      (stdout-path (merge-pathnames "stdout.txt" directory))
+                      (stderr-path (merge-pathnames "stderr.txt" directory)))
+                 (write-wasm-file bytes wasm-path)
+                 (cli-write-text-file *cli-run-driver-js* script-path)
+                 (multiple-value-bind (ok out-text err-text)
+                     (cli-run-program-text
+                      (list "node"
+                            (namestring script-path)
+                            (namestring wasm-path)
+                            fn-name
+                            (format nil "~{~D~^,~}" arg-values))
+                      stdout-path
+                      stderr-path)
+                   (cond
+                     ((null ok)
+                      (if (string= err-text "")
+                          (cli-run-message err "cannot run node")
+                          (progn (write-string err-text err) (terpri err) 1)))
+                     ((not (string= out-text "")) (write-string out-text out) 0)
+                     (t 0))))
+            (cli-run-delete-directory directory))))))
+
+(defun cli-run-c-return-text (return-type call)
+  "The C99 statement text that prints the value of CALL of RETURN-TYPE."
+  (cond
+    ((equal return-type "unit") (format nil "  ~A;~%" call))
+    ((member return-type '("f32" "f64") :test #'string=)
+     (format nil "  printf(\"%g\\n\", (double)(~A));~%" call))
+    (t (format nil "  printf(\"%lld\\n\", (long long)(~A));~%" call))))
+
+(defun cli-run-c-driver-text (fn-name arg-values return-type unit-name)
+  "The C99 driver translation unit that calls FN-NAME of the emitted UNIT-NAME."
+  (let ((call (format nil "drg_fn_~A(~{~D~^, ~})" (c99-safe-name fn-name) arg-values)))
+    (concatenate 'string
+                 "/* Generated by drogen run; removed again when the run ends. */"
+                 (string #\Newline)
+                 "#include \"drogen_rt.h\"" (string #\Newline)
+                 "#include \"" unit-name "\"" (string #\Newline)
+                 "#include <stdio.h>" (string #\Newline)
+                 (string #\Newline)
+                 "int main(void) {" (string #\Newline)
+                 (cli-run-c-return-text return-type call)
+                 "  return 0;" (string #\Newline)
+                 "}" (string #\Newline))))
+
+(defun cli-run-c-compile-and-run (directory out err)
+  "Compile the driver in DIRECTORY with the first available C compiler and run it.
+   Returns 0 when the call succeeded, 1 when the compilation or the call failed, and 2
+   when no C compiler is available at all."
+  (let* ((driver (namestring (merge-pathnames "driver.c" directory)))
+         (exe (namestring (merge-pathnames (if (uiop:os-windows-p) "prog.exe" "prog")
+                                           directory)))
+         (include (cli-run-include-directory))
+         (stdout-path (merge-pathnames "stdout.txt" directory))
+         (stderr-path (merge-pathnames "stderr.txt" directory))
+         (compiled nil)
+         (compile-error ""))
+    (dolist (compiler '("cc" "gcc" "clang"))
+      (unless (or compiled (not (string= compile-error "")))
+        (let* ((command (append (list compiler "-std=c99")
+                               (if include (list "-I" (namestring include)) '())
+                               (list "-o" exe driver)))
+               (code nil)
+               (err-text ""))
+          (multiple-value-bind (run-code out-text error-text)
+              (cli-run-execute command stdout-path stderr-path)
+            (declare (ignore out-text))
+            (setf code run-code err-text (or error-text "")))
+          (cond
+            ((null code) nil)
+            ((= code 0) (setf compiled t))
+            (t (setf compile-error err-text))))))
+    (cond
+      (compiled
+       (multiple-value-bind (ok out-text err-text)
+           (cli-run-program-text (list exe) stdout-path stderr-path)
+         (cond
+           ((not ok)
+            (write-string err-text err)
+            (terpri err)
+            1)
+           ((not (string= out-text "")) (write-string out-text out) 0)
+           (t 0))))
+      ((string= compile-error "")
+       (cli-run-message err "no C compiler found on PATH"))
+      (t
+       (write-string compile-error err)
+       (terpri err)
+       1))))
+
+(defun cli-run-native (ir fn-name arg-values return-type out err)
+  "Emit IR as C99, compile it with a tiny driver, and execute FN-NAME."
+  (multiple-value-bind (text emit-diagnostics) (emit-c99-module ir)
+    (if emit-diagnostics
+        (progn (cli-emit-diagnostics emit-diagnostics err "json") 1)
+        (let ((directory (cli-run-make-temp-directory)))
+          (unwind-protect
+               (progn
+                 (cli-write-text-file text (merge-pathnames "unit.c" directory))
+                 (cli-write-text-file (cli-run-c-driver-text fn-name arg-values return-type "unit.c")
+                                      (merge-pathnames "driver.c" directory))
+                 (cli-run-c-compile-and-run directory out err))
+            (cli-run-delete-directory directory))))))
+
+(defun cli-run-command (args out err)
+  "Compile the source in ARGS and execute one exported function of it, writing the
+   returned value to OUT. Exit code 0 when the call succeeded, 1 when the source was
+   rejected, and 2 on invalid usage or an unusable invocation."
+  (let* ((file (first (cli-positionals args)))
+         (target (or (cli-option-value args "--target") "wasm"))
+         (fn-name (or (cli-option-value args "--fn") "main"))
+         (diag-format (or (cli-option-value args "--diag-format") "json")))
+    (cond
+      ((null file) (cli-usage-error err "run: missing input file"))
+      ((not (member target '("wasm" "c") :test #'string=))
+       (cli-usage-error err "run: --target must be wasm or c"))
+      ((not (cli-diag-format-ok-p diag-format))
+       (cli-usage-error err "run: --diag-format must be json or sexp"))
+      (t
+       (multiple-value-bind (args-ok arg-values)
+           (cli-run-parse-args (cli-option-value args "--args"))
+         (cond
+           ((not args-ok)
+            (cli-usage-error err "run: --args must be a comma separated integer list"))
+           (t
+            (let ((source (cli-read-file file)))
+              (cond
+                ((null source) (cli-no-file err "run" file))
+                (t
+                 (multiple-value-bind (ir check-diagnostics)
+                     (cli-run-check-source source file)
+                   (if (null ir)
+                       (progn (cli-emit-diagnostics check-diagnostics err diag-format) 1)
+                       (multiple-value-bind (params return-type)
+                           (cli-run-ir-function ir fn-name)
+                         (cond
+                           ((not (member fn-name (cli-run-ir-exports ir) :test #'string=))
+                            (cli-run-message
+                             err
+                             (concatenate 'string "function " fn-name
+                                          " is not an export of the module")))
+                           ((null params)
+                            (cli-run-message
+                             err
+                             (concatenate 'string "module has no function " fn-name)))
+                           ((/= (length params) (length arg-values))
+                            (cli-run-message
+                             err
+                             (format nil "function ~A takes ~D argument~:P but ~D were given"
+                                     fn-name (length params) (length arg-values))))
+                           ((string= target "c")
+                            (cli-run-native ir fn-name arg-values return-type out err))
+                           (t (cli-run-wasm ir fn-name arg-values out err))))))))))))))))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Public entry points
 ;;; -------------------------------------------------------------------------------------
 
@@ -402,6 +730,7 @@ succeeded, 1 when a stage reported a diagnostic, and 2 on invalid usage."
       ((string= command "expand") (cli-expand rest out err))
       ((string= command "build") (cli-build rest out err))
       ((string= command "query") (cli-query rest out err))
+      ((string= command "run") (cli-run-command rest out err))
       (t (cli-usage-error err (concatenate 'string "unknown command " command))))))
 
 (defun main (&optional (args (uiop:command-line-arguments)))

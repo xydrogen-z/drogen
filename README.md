@@ -123,6 +123,14 @@ The driver lives in `src/cli.lisp`. `drogen:cli-run` is a pure function of its a
 | `check <file> [--diag-format json\|sexp]` | Parse, expand, lower, and validate a module; print diagnostic envelope. |
 | `expand <file> [--trace]` | Expand macros and print canonical output (with optional expansion trace). |
 | `build <file> --target wasm\|c\|wat -o <out> [--diag-format json\|sexp]` | Compile a surface `(module ...)` or Core IR `(ir-module ...)` unit. |
+| `run <file> [--target wasm\|c] [--fn <name>] [--args <v1,v2,...>] [--diag-format json\|sexp]` | Compile the unit and print the value one exported function returns for the given arguments. |
+
+`run` compiles and executes in a single command: `--target wasm` instantiates the emitted module with `node`, and `--target c` compiles the emitted C99 unit with a tiny driver using `cc`, `gcc`, or `clang`. Both write the returned value to stdout. The name given to `--fn` defaults to `main` and must be an export of the module, and `--args` is a comma separated list of integers such as `3,4`. A rejected source reports the diagnostic envelope and exits `1` without running anything, and a bad argument list or a missing export exits `2`. Nothing is left behind: each invocation works in a fresh scratch directory that is removed on exit.
+
+```
+drogen run examples/math_utils.drg --fn sum-of-squares --args 3,4
+drogen run examples/math_utils.drg --target c --fn square --args 7
+```
 
 `check` and `build` automatically detect whether the top-level form is a surface `(module ...)` program (optionally preceded by `def-macro` forms) or a Core IR `(ir-module ...)` unit.
 
