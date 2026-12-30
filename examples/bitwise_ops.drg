@@ -1,0 +1,42 @@
+;; bitwise_ops.drg: bitwise, shift, remainder, and boolean surface Drogen module.
+;;
+;; This is the dogfood example of issue #85. It exercises the v0.1 operators that the
+;; checker accepts on i32, i64, and bool and that both backends lower: i32.and, i32.or,
+;; i32.xor, i32.shl, i32.shr-s, i32.shr-u, i32.rem-s, i32.rem-u, i64.shl, i64.rem-s,
+;; bool.and, bool.or, and bool.not. The canonical operator spellings are hyphenated:
+;; rem-s, rem-u, shr-s, and shr-u.
+;;
+;; Two semantics are pinned by the conformance harnesses:
+;;   - a shift count is masked with width - 1, so a shift by 33 of an i32 value shifts by 1;
+;;   - a signed remainder of the most negative value divided by minus one is zero, which is
+;;     the WebAssembly rule, and a remainder by zero traps on both backends.
+;;
+;; Compile it straight from the command line:
+;;   drogen check examples/bitwise_ops.drg
+;;   drogen build examples/bitwise_ops.drg --target wasm -o bitwise_ops.wasm
+;;   drogen build examples/bitwise_ops.drg --target c -o bitwise_ops.c
+;;
+;; tests/conformance/run_bitwise_ops_wasm.mjs and tests/conformance/run_bitwise_ops_c99.c
+;; execute both emitted artifacts and assert the exact same results.
+
+(module bitwise-ops
+  (version "0.1")
+  (exports bit-mix shl-masked shr-signed shr-unsigned rem-signed rem-unsigned bool-combo
+           i64-rem-shift)
+  (imports)
+  (def-fn bit-mix ((a i32) (b i32)) -> i32 ! (pure)
+    (i32.xor (i32.or (i32.and a 255i32) (i32.shl b 4i32)) 90i32))
+  (def-fn shl-masked ((x i32) (s i32)) -> i32 ! (pure)
+    (i32.shl x s))
+  (def-fn shr-signed ((x i32) (s i32)) -> i32 ! (pure)
+    (i32.shr-s x s))
+  (def-fn shr-unsigned ((x i32) (s i32)) -> i32 ! (pure)
+    (i32.shr-u x s))
+  (def-fn rem-signed ((a i32) (b i32)) -> i32 ! (panic)
+    (i32.rem-s a b))
+  (def-fn rem-unsigned ((a i32) (b i32)) -> i32 ! (panic)
+    (i32.rem-u a b))
+  (def-fn bool-combo ((a bool) (b bool)) -> bool ! (pure)
+    (bool.and (bool.or a b) (bool.not (bool.and a b))))
+  (def-fn i64-rem-shift ((a i64) (b i64) (s i64)) -> i64 ! (panic)
+    (i64.shl (i64.rem-s a b) s)))

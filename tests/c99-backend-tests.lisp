@@ -410,6 +410,129 @@
                       (not (c99-contains-p "drg_mem_load_i32" source))))))
 
 ;;; -------------------------------------------------------------------------------------
+;;; bitwise, shift, remainder, and boolean operators (issue #85)
+;;; -------------------------------------------------------------------------------------
+
+(defun c99-bitwise-module ()
+  "A module that exercises the bitwise, shift, remainder, and boolean operators of #85."
+  '(ir-module example/bitwise
+     (version "0.1")
+     (imports)
+     (globals)
+     (types)
+     (fns
+       (ir-fn rem-signed-i32
+         (params (a i32) (b i32))
+         (ret i32)
+         (effects panic)
+         (locals (%t0 i32))
+         (body
+           (let %t0 i32 (binop i32.rem-s a b))
+           (return %t0)))
+       (ir-fn rem-unsigned-i32
+         (params (a i32) (b i32))
+         (ret i32)
+         (effects panic)
+         (locals (%t0 i32))
+         (body
+           (let %t0 i32 (binop i32.rem-u a b))
+           (return %t0)))
+       (ir-fn shr-signed-i32
+         (params (a i32) (b i32))
+         (ret i32)
+         (effects pure)
+         (locals (%t0 i32))
+         (body
+           (let %t0 i32 (binop i32.shr-s a b))
+           (return %t0)))
+       (ir-fn shr-unsigned-i32
+         (params (a i32) (b i32))
+         (ret i32)
+         (effects pure)
+         (locals (%t0 i32))
+         (body
+           (let %t0 i32 (binop i32.shr-u a b))
+           (return %t0)))
+       (ir-fn shl-i32
+         (params (a i32) (b i32))
+         (ret i32)
+         (effects pure)
+         (locals (%t0 i32))
+         (body
+           (let %t0 i32 (binop i32.shl a b))
+           (return %t0)))
+       (ir-fn shl-i64
+         (params (a i64) (b i64))
+         (ret i64)
+         (effects pure)
+         (locals (%t0 i64))
+         (body
+           (let %t0 i64 (binop i64.shl a b))
+           (return %t0)))
+       (ir-fn rem-signed-i64
+         (params (a i64) (b i64))
+         (ret i64)
+         (effects panic)
+         (locals (%t0 i64))
+         (body
+           (let %t0 i64 (binop i64.rem-s a b))
+           (return %t0)))
+       (ir-fn shr-signed-i64
+         (params (a i64) (b i64))
+         (ret i64)
+         (effects pure)
+         (locals (%t0 i64))
+         (body
+           (let %t0 i64 (binop i64.shr-s a b))
+           (return %t0)))
+       (ir-fn bool-combo
+         (params (a bool) (b bool))
+         (ret bool)
+         (effects pure)
+         (locals (%t0 bool) (%t1 bool) (%t2 bool))
+         (body
+           (let %t0 bool (binop bool.and a b))
+           (let %t1 bool (binop bool.or %t0 a))
+           (let %t2 bool (unop bool.not %t1))
+           (return %t2))))
+     (exports (rem-signed-i32 rem-unsigned-i32 shr-signed-i32 shr-unsigned-i32
+               shl-i32 shl-i64 rem-signed-i64 shr-signed-i64 bool-combo))))
+
+(defun test-c99-bitwise-remainder-shift ()
+  (multiple-value-bind (source diagnostics) (c99-emit (c99-bitwise-module))
+    (expect-equal "c99 bitwise: no diagnostics" 0 (length diagnostics))
+    (expect-true "c99 bitwise: emits a translation unit"
+                 (and (stringp source) (> (length source) 0)))
+    (expect-true "c99 bitwise: lowers i32.rem-s to the signed remainder helper"
+                 (c99-contains-p "drg_i32_rem_s(" source))
+    (expect-true "c99 bitwise: lowers i32.rem-u to the unsigned remainder helper"
+                 (c99-contains-p "drg_i32_rem_u(" source))
+    (expect-true "c99 bitwise: lowers i64.rem-s to the signed remainder helper"
+                 (c99-contains-p "drg_i64_rem_s(" source))
+    (expect-true "c99 bitwise: lowers i32.shr-s to the portable shift helper"
+                 (c99-contains-p "drg_i32_shr_s(" source))
+    (expect-true "c99 bitwise: lowers i64.shr-s to the portable shift helper"
+                 (c99-contains-p "drg_i64_shr_s(" source))
+    (expect-true "c99 bitwise: masks the i32 shift count with 31u"
+                 (c99-contains-p "& 31u" source))
+    (expect-true "c99 bitwise: masks the i64 shift count with 63u"
+                 (c99-contains-p "& 63u" source))
+    (expect-true "c99 bitwise: lowers bool.and to the logical and operator"
+                 (c99-contains-p "&&" source))
+    (expect-true "c99 bitwise: lowers bool.or to the logical or operator"
+                 (c99-contains-p "||" source))
+    (expect-true "c99 bitwise: lowers bool.not to a zero comparison"
+                 (c99-contains-p "== 0)" source))
+    (expect-true "c99 bitwise: includes the runtime header that defines the helpers"
+                 (c99-contains-p "#include \"drogen_rt.h\"" source))
+    (expect-true "c99 bitwise: lowers i32.shr-u to an unsigned shift with a masked count"
+                 (c99-contains-p "((int32_t)((uint32_t)(drg_v_a) >> ((uint32_t)(drg_v_b) & 31u)))"
+                                 source))
+    (multiple-value-bind (again again-diagnostics) (c99-emit (c99-bitwise-module))
+      (expect-equal "c99 bitwise: second run diagnostics" 0 (length again-diagnostics))
+      (expect-true "c99 bitwise: byte identical across runs" (string= source again)))))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Entry point
 ;;; -------------------------------------------------------------------------------------
 
@@ -424,5 +547,6 @@
     (test-c99-rejects-invalid-ir)
     (test-c99-loop-recur)
     (test-c99-memory-primitives)
+    (test-c99-bitwise-remainder-shift)
     (test-c99-source-api)
     *check-count*))

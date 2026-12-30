@@ -279,7 +279,8 @@
 
 (defparameter *c99-integer-helpers*
   '(("add" . "add") ("sub" . "sub") ("mul" . "mul")
-    ("div" . "div_s") ("div-s" . "div_s") ("div-u" . "div_u"))
+    ("div" . "div_s") ("div-s" . "div_s") ("div-u" . "div_u")
+    ("rem" . "rem_s") ("rem-s" . "rem_s") ("rem-u" . "rem_u"))
   "The drg_i32_* and drg_i64_* helper of each wrapping integer opcode.")
 
 (defun c99-comparison-text (op left right)
@@ -357,11 +358,13 @@
        (format nil "((~A)((~A)(~A) << ((~A)(~A) & ~Du)))"
                signed-cast unsigned-cast left unsigned-cast right (1- bits)))
       ((member op '("shr" "shr-s") :test #'string=)
-       (format nil "((~A)((~A) >> ((~A)(~A) & ~Du)))"
-               signed-cast left unsigned-cast right (1- bits)))
+       (format nil "drg_~A_shr_s((~A), (~A))" carrier left right))
       ((string= op "shr-u")
-       (format nil "((~A)((~A)(~A) >> ((~A)(~A) & ~Du)))"
-               signed-cast unsigned-cast left unsigned-cast right (1- bits)))
+       (let ((result-cast (if (member prefix '("u32" "u64") :test #'string=)
+                              unsigned-cast
+                              signed-cast)))
+         (format nil "((~A)((~A)(~A) >> ((~A)(~A) & ~Du)))"
+                 result-cast unsigned-cast left unsigned-cast right (1- bits))))
       (t nil))))
 
 (defun c99-float-binary-text (op left right)
