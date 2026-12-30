@@ -50,6 +50,9 @@
            #:expansion-step-marks-added
            #:expand-module
            #:expand-source
+           ;; Surface to Core IR lowering
+           #:lower-module
+           #:lower-source
            ;; Core IR checker
            #:check-ir-module
            #:check-ir-source

@@ -12,6 +12,9 @@ canonical reader
 macro expander
     |
     v
+surface to Core IR lowering
+    |
+    v
 Typed Core IR
     |
     v
@@ -36,6 +39,7 @@ every machine.
 | Canonical printer | `src/printer/` | Implemented (v0.1) | #5 |
 | Hygienic macro expander | `src/expander/` | Implemented (v0.1) | #24 |
 | Typed Core IR | `src/ir/` | Planned | #7 |
+| Surface to Core IR lowering | `src/lower/` | Implemented (v0.1 subset) | #35 |
 | IR validator and type/effect checker | `src/checker/` | Implemented (v0.1) | #8 |
 | WebAssembly MVP backend emitter | `src/backend/wasm/` | Implemented (v0.1 MVP) | #9 |
 | C99 native backend emitter and runtime header | `src/backend/native/`, `include/` | Implemented (v0.1 MVP) | #25 |
@@ -49,7 +53,9 @@ serializers for the v0.1 JSON envelope and its S-expression mirror
 (`src/diagnostics-format.lisp`, specified in [DIAGNOSTICS.md](DIAGNOSTICS.md)), the
 canonical reader (`src/reader/ast.lisp`, `src/reader/reader.lisp`), the canonical printer
 (`src/printer/printer.lisp`), the deterministic hygienic macro expander
-(`src/expander/expander.lisp`, specified in [MACROS.md](MACROS.md)), the Core IR validator
+(`src/expander/expander.lisp`, specified in [MACROS.md](MACROS.md)), the surface to Core IR
+lowering pass
+(`src/lower/lower.lisp`, v0.1 subset, issue #35), the Core IR validator
 and type/effect checker
 (`src/checker/ir-checker.lisp`), and the WebAssembly MVP backend emitter
 (`src/backend/wasm/wasm-emitter.lisp`, described in [BACKEND_WASM.md](BACKEND_WASM.md)), and the
@@ -57,11 +63,17 @@ cleanroom C99 emitter (`src/backend/native/c99-emitter.lisp`) with its runtime h
 (`include/drogen_rt.h`), described in [BACKEND_NATIVE.md](BACKEND_NATIVE.md), with their tests in
 `tests/reader-printer-tests.lisp`, `tests/checker-tests.lisp`, `tests/wasm-backend-tests.lisp`,
 and `tests/c99-backend-tests.lisp`; the diagnostic serializers are covered by
-`tests/diagnostics-format-tests.lisp` and the macro expander by
-`tests/expander-tests.lisp`. The end-to-end conformance harness of #11 lives in
+`tests/diagnostics-format-tests.lisp`, the macro expander by
+`tests/expander-tests.lisp`, and the lowering pass by `tests/lower-tests.lisp`. The
+end-to-end conformance harness of #11 lives in
 `tests/conformance-tests.lisp` and drives the fixtures under `tests/conformance/fixtures/`
 through the public pipeline. The expander implements the subset of
-[MACROS.md](MACROS.md) listed in its status section; the IR builder is still planned. The
+[MACROS.md](MACROS.md) listed in its status section. The lowering pass of #35 implements the
+v0.1 subset listed in its source header: the surface module form, `def-fn`, literals, symbol
+references, nested typed operators, calls, `let`, and a two armed `if`, lowering every nested
+expression into monotonic `%t0`, `%t1`, ... temporaries that are declared in the `locals`
+member of their function. Every other surface construct is rejected with DRG-E4001 at stage
+`lower`. The IR builder of #7 is still planned. The
 WebAssembly backend implements the MVP subset of [BACKEND_WASM.md](BACKEND_WASM.md) only, and
 the C99 backend implements the MVP subset of [BACKEND_NATIVE.md](BACKEND_NATIVE.md) only. Both
 backends share the same supported Core IR instruction set, and each rejects every other

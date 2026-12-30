@@ -1,0 +1,205 @@
+;;;; SPDX-License-Identifier: AGPL-3.0-or-later
+
+(in-package #:drogen/tests)
+
+;;; Tests for the surface to Core IR lowering pass (#35).
+;;;
+;;; The fixtures reuse the helpers of the earlier test files: the ast builder of
+;;; tests/checker-tests.lisp for surface forms that the canonical reader cannot spell
+;;; (typed opcodes such as i32.add carry a dot, which docs/SPEC.md section 2.3 forbids in
+;;; source text) and wasm-magic-p of tests/wasm-backend-tests.lisp for the binary check.
+;;; Every lowered module is checked three ways: by check-ir-module, by emit-wasm-module,
+;;; and by emit-c99-module.
+
+;;; -------------------------------------------------------------------------------------
+;;; Helpers
+;;; -------------------------------------------------------------------------------------
+
+(defun lt-source (&rest lines)
+  "Join LINES into one surface module source text separated by newlines."
+  (with-output-to-string (stream)
+    (dolist (line lines)
+      (write-string line stream)
+      (write-char #\Newline stream))))
+
+(defun lt-expect-backends (label ir)
+  "Check that one lowered module is accepted by the checker and by both backends."
+  (multiple-value-bind (ok check-diags) (drogen:check-ir-module ir)
+    (expect-equal (format nil "~A: the checker reports no diagnostics" label)
+                  0 (length check-diags))
+    (expect-true (format nil "~A: the checker accepts the lowered Core IR" label) ok))
+  (multiple-value-bind (bytes wasm-diags) (drogen:emit-wasm-module ir)
+    (expect-equal (format nil "~A: the wasm emitter reports no diagnostics" label)
+                  0 (length wasm-diags))
+    (expect-true (format nil "~A: the wasm module is a non-empty binary" label)
+                 (and (vectorp bytes) (> (length bytes) 8)))
+    (expect-true (format nil "~A: the wasm module carries the version 1 header" label)
+                 (and (vectorp bytes) (wasm-magic-p bytes))))
+  (multiple-value-bind (text c99-diags) (drogen:emit-c99-module ir)
+    (expect-equal (format nil "~A: the C99 emitter reports no diagnostics" label)
+                  0 (length c99-diags))
+    (expect-true (format nil "~A: the C99 translation unit is non-empty text" label)
+                 (and (stringp text) (> (length text) 0)))))
+
+(defun lt-lower-ast (form)
+  "Lower one surface module written as a test form. Returns (values ir diagnostics)."
+  (let ((*test-offset* 0))
+    (drogen:lower-module (list (ast form)))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Nested arithmetic
+;;; -------------------------------------------------------------------------------------
+
+(defun lt-check-arithmetic ()
+  (let ((form '(module example/arith
+                 (version "0.1")
+                 (exports scale)
+                 (imports)
+                 (def-fn scale ((x i32) (y i32)) -> i32 ! (pure)
+                   (i32.add (i32.mul x y) (:int "i32" 1))))))
+    (multiple-value-bind (ir diags) (lt-lower-ast form)
+      (expect-equal "lower: nested arithmetic reports no diagnostics" 0 (length diags))
+      (expect-true "lower: nested arithmetic produces Core IR" (not (null ir)))
+      (expect-true "lower: the lowered module is an ir-module form"
+                   (and ir (string= "ir-module" (drogen:ast-node-value (first (drogen:ast-node-value ir))))))
+      (expect-true "lower: the module name is preserved"
+                   (equal (drogen:ast-node-value (second (drogen:ast-node-value ir)))
+                          "example/arith"))
+      (lt-expect-backends "lower: nested arithmetic" ir)
+      (multiple-value-bind (again again-diags) (lt-lower-ast form)
+        (expect-equal "lower: a second lowering reports no diagnostics"
+                      0 (length again-diags))
+        (expect-equal "lower: lowering twice yields identical Core IR"
+                      (drogen:print-node ir)
+                      (drogen:print-node again))))))
+
+;;; -------------------------------------------------------------------------------------
+;;; let and if
+;;; -------------------------------------------------------------------------------------
+
+(defun lt-check-let-and-if ()
+  (let ((source (lt-source
+                 "(module example/pick"
+                 "  (version \"0.1\")"
+                 "  (exports pick)"
+                 "  (imports)"
+                 "  (def-fn pick ((c bool) (a i32) (b i32)) -> i32 ! (pure)"
+                 "    (let [(base i32 a)] (if c base b))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower: let and if report no diagnostics" 0 (length diags))
+      (expect-true "lower: let and if produce Core IR" (not (null ir)))
+      (lt-expect-backends "lower: let and if" ir)))
+  (let ((form '(module example/max
+                 (version "0.1")
+                 (exports bigger)
+                 (imports)
+                 (def-fn bigger ((a i32) (b i32)) -> i32 ! (pure)
+                   (let ((less bool (i32.lt a b)) (one i32 (:int "i32" 1)))
+                     (if less b one))))))
+    (multiple-value-bind (ir diags) (lt-lower-ast form)
+      (expect-equal "lower: let with a comparison reports no diagnostics" 0 (length diags))
+      (expect-true "lower: let with a comparison produces Core IR" (not (null ir)))
+      (lt-expect-backends "lower: let with a comparison" ir))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Macro expansion before lowering
+;;; -------------------------------------------------------------------------------------
+
+(defun lt-check-macro-expansion ()
+  (let ((source (lt-source
+                 "(def-macro choose-big (c a b) (if c a b))"
+                 "(module example/choose"
+                 "  (version \"0.1\")"
+                 "  (exports choose)"
+                 "  (imports)"
+                 "  (def-fn choose ((c bool) (a i32)) -> i32 ! (pure)"
+                 "    (choose-big c a 1i32)))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower: a macro using module reports no diagnostics" 0 (length diags))
+      (expect-true "lower: a macro using module produces Core IR" (not (null ir)))
+      (lt-expect-backends "lower: a macro using module" ir)
+      (expect-true "lower: the expanded conditional is lowered to a Core IR if"
+                   (not (null (search "(if c " (drogen:print-node ir)))))
+      (expect-true "lower: the expanded literal is lowered into the else arm"
+                   (not (null (search "(return 1i32)" (drogen:print-node ir))))))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Effect and capability propagation
+;;; -------------------------------------------------------------------------------------
+
+(defun lt-check-export-capability ()
+  (let ((source (lt-source
+                 "(module example/touch"
+                 "  (version \"0.1\")"
+                 "  (exports touch)"
+                 "  (imports)"
+                 "  (def-fn touch ((x i32)) -> i32 ! (io) x))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower: an io function reports no diagnostics" 0 (length diags))
+      (expect-true "lower: an io function produces Core IR" (not (null ir)))
+      (expect-true "lower: the io export carries its capability token"
+                   (not (null (search "(capability io)" (drogen:print-node ir)))))
+      (lt-expect-backends "lower: an io function" ir))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Unsupported surface constructs
+;;; -------------------------------------------------------------------------------------
+
+(defun lt-check-unsupported ()
+  (let ((source (lt-source
+                 "(module example/limit"
+                 "  (version \"0.1\")"
+                 "  (exports limit)"
+                 "  (imports)"
+                 "  (def-const limit-value i32 42i32)"
+                 "  (def-fn limit ((x i32)) -> i32 ! (pure) x))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-true "lower: an unsupported member returns no Core IR" (null ir))
+      (expect-true "lower: an unsupported member reports DRG-E4001"
+                   (has-code-p diags "DRG-E4001"))
+      (expect-true "lower: an unsupported member reports stage lower"
+                   (every (lambda (diag) (equal "lower" (drogen:diagnostic-stage diag))) diags))
+      (expect-true "lower: an unsupported member reports a span"
+                   (every (lambda (diag) (not (null (drogen:diagnostic-span diag)))) diags))))
+  (let ((form '(module example/unsupported
+                 (version "0.1")
+                 (exports pick)
+                 (imports)
+                 (def-fn pick ((x i32)) -> i32 ! (pure) (do x x)))))
+    (multiple-value-bind (ir diags) (lt-lower-ast form)
+      (expect-true "lower: an unsupported expression returns no Core IR" (null ir))
+      (expect-true "lower: an unsupported expression reports DRG-E4001"
+                   (has-code-p diags "DRG-E4001"))
+      (expect-true "lower: an unsupported expression names the construct"
+                   (some (lambda (diag)
+                           (equal "do" (drogen:diagnostic-found diag)))
+                         diags)))
+    (multiple-value-bind (ir diags) (lt-lower-ast form)
+      (declare (ignore diags))
+      (expect-true "lower: a rejected module never yields partial Core IR" (null ir))))
+  (let ((source (lt-source
+                 "(module example/empty"
+                 "  (version \"0.1\")"
+                 "  (exports none)"
+                 "  (imports)"
+                 "  (def-fn none ((x i32)) -> i32 ! (pure) (unknown x)))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-true "lower: an undeclared call target returns no Core IR" (null ir))
+      (expect-true "lower: an undeclared call target reports DRG-E4001"
+                   (has-code-p diags "DRG-E4001")))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Entry point
+;;; -------------------------------------------------------------------------------------
+
+(defun run-lower-tests ()
+  "Run every lowering check and return the number of checks that passed."
+  (let ((*check-count* 0))
+    (lt-check-arithmetic)
+    (lt-check-let-and-if)
+    (lt-check-macro-expansion)
+    (lt-check-export-capability)
+    (lt-check-unsupported)
+    (when (zerop *check-count*)
+      (error "lowering checks produced no checks"))
+    *check-count*))

@@ -1,0 +1,859 @@
+;;;; SPDX-License-Identifier: AGPL-3.0-or-later
+
+(in-package #:drogen)
+
+;;; Surface to Core IR lowering pass (issue #35, v0.1 subset).
+;;;
+;;; This stage consumes the surface Drogen AST of docs/SPEC.md section 4 after the
+;;; deterministic hygienic macro expander has run, and produces exactly one flat Core IR
+;;; (ir-module ...) node of docs/CORE_IR.md. Every instruction of the output is one of the
+;;; forms of docs/CORE_IR.md section 4, so the module is accepted by check-ir-module and by
+;;; both backends, emit-wasm-module and emit-c99-module.
+;;;
+;;; Lowering is total and deterministic. Every nested surface expression is flattened
+;;; left to right into monotonic temporaries %t0, %t1, ... and every temporary is declared
+;;; in the (locals ...) member of its function, so the result is canonical ANF with no
+;;; nesting left. Identical input always produces byte identical Core IR, because the
+;;; temporary counter, the local list, and the function table are per run state and never
+;;; depend on hash iteration order.
+;;;
+;;; Surface subset of v0.1:
+;;;
+;;;   (module name (version "0.1") (exports name ...) (imports) decl ...)
+;;;   (def-fn name ((p T) ...) -> R ! (eff ...) body)
+;;;   literals and symbol references
+;;;   nested typed operators such as (i32.add (i32.mul x y) 1i32)
+;;;   calls (f a1 ... aN)
+;;;   (let [(x T e) ...] body)
+;;;   the two armed conditional (if c t e)
+;;;
+;;; Every other surface construct is rejected with the structured diagnostic DRG-E4001 at
+;;; stage "lower". The pass never repairs a declaration silently, never infers a type that
+;;; the source does not state, and returns nil instead of a partial module whenever it
+;;; records a diagnostic.
+
+;;; -------------------------------------------------------------------------------------
+;;; Lowering state
+;;; -------------------------------------------------------------------------------------
+
+(defvar *lower-diagnostics* nil
+  "Diagnostics recorded by the current lowering run, most recent first.")
+
+(defvar *lower-locals* nil
+  "The (name . type) locals of the function under construction, most recent first.")
+
+(defvar *lower-temp-index* 0
+  "The monotonic temporary counter of the function under construction.")
+
+(defvar *lower-fn-table* nil
+  "An alist of surface function name to its (params ret effects) signature record.")
+
+(defparameter *lower-scalar-types*
+  '("unit" "bool" "i32" "i64" "u32" "u64" "f32" "f64" "str" "bytes")
+  "The Core IR scalar type names the v0.1 lowering subset understands.")
+
+(defparameter *lower-effect-tags*
+  '("pure" "alloc" "io" "ffi" "panic")
+  "The effect tags accepted in a surface effect set.")
+
+(defparameter *lower-bool-result-ops*
+  '("eq" "ne" "lt" "gt" "le" "ge"
+    "lt-s" "le-s" "gt-s" "ge-s" "lt-u" "le-u" "gt-u" "ge-u"
+    "eqz" "not")
+  "The typed opcode operations whose Core IR result type is bool.")
+
+(defparameter *lower-unsupported-expression-heads*
+  '("match" "loop" "recur" "do" "try")
+  "Surface expression heads that are outside the v0.1 lowering subset.")
+
+;;; -------------------------------------------------------------------------------------
+;;; Diagnostics and node helpers
+;;; -------------------------------------------------------------------------------------
+
+(defun lower-span-of (node)
+  "The source span of node when it is an AST node, otherwise nil."
+  (and node (ast-node-p node) (ast-node-span node)))
+
+(defun lower-diag (node &key expected found (message "") repair-hint)
+  "Record one DRG-E4001 diagnostic of stage lower and return nil."
+  (push (make-diagnostic :severity :error
+                         :code "DRG-E4001"
+                         :stage "lower"
+                         :span (lower-span-of node)
+                         :expected expected
+                         :found found
+                         :message message
+                         :repair-hint repair-hint)
+        *lower-diagnostics*)
+  nil)
+
+(defun lower-describe (node)
+  "A short deterministic description of node, for diagnostic found fields."
+  (cond
+    ((null node) "nothing")
+    ((not (ast-node-p node)) (princ-to-string node))
+    ((node-symbol-name node) (format nil "symbol ~A" (node-symbol-name node)))
+    ((node-list-p node)
+     (format nil "list headed by ~A"
+             (or (node-symbol-name (first (node-children node))) "a non symbol")))
+    (t (format nil "~(~A~) literal" (ast-node-kind node)))))
+
+(defun lower-make (kind value source)
+  "Build a node of KIND with VALUE, inheriting the span of SOURCE."
+  (make-ast-node kind value (lower-span-of source)))
+
+(defun lower-sym (name source)
+  "Build a symbol node named NAME with the span of SOURCE."
+  (lower-make :symbol name source))
+
+(defun lower-form (children source)
+  "Build a list node holding CHILDREN with the span of SOURCE."
+  (lower-make :list children source))
+
+(defun lower-unit (source)
+  "Build the unit literal node with the span of SOURCE."
+  (lower-make :unit :unit source))
+
+(defun lower-string (text source)
+  "Build a string literal node holding TEXT with the span of SOURCE."
+  (lower-make :string text source))
+
+(defun lower-fresh-temp (type source)
+  "Return one fresh temporary symbol node and record it as a declared local."
+  (let* ((name (format nil "%t~D" *lower-temp-index*))
+         (node (lower-sym name source)))
+    (setf *lower-temp-index* (1+ *lower-temp-index*))
+    (push (cons name (or type "unit")) *lower-locals*)
+    node))
+
+(defun lower-bind (name type value source)
+  "The Core IR binding instruction (let NAME TYPE VALUE)."
+  (lower-form (list (lower-sym "let" source)
+                    (lower-sym name source)
+                    (lower-sym type source)
+                    value)
+              source))
+
+(defun lower-return-form (atom source)
+  "The Core IR terminator (return ATOM)."
+  (lower-form (list (lower-sym "return" source) atom) source))
+
+;;; -------------------------------------------------------------------------------------
+;;; Types and typed opcodes
+;;; -------------------------------------------------------------------------------------
+
+(defun lower-type-name (node)
+  "The scalar type text of a surface type node, or nil when node is not one."
+  (let ((name (node-symbol-name node)))
+    (if (and name (member name *lower-scalar-types* :test #'string=))
+        name
+        nil)))
+
+(defun lower-operator-parts (opcode)
+  "Split a typed opcode such as i32.add into its type prefix and operation name."
+  (let ((dot (and (stringp opcode) (position #\. opcode))))
+    (if (null dot)
+        (values nil nil)
+        (values (subseq opcode 0 dot) (subseq opcode (1+ dot))))))
+
+(defun lower-operator-name-p (name)
+  "True when name is a typed opcode such as i32.add."
+  (multiple-value-bind (prefix operation) (lower-operator-parts name)
+    (and prefix (plusp (length prefix)) (plusp (length operation)))))
+
+(defun lower-operator-result-type (opcode)
+  "The Core IR result type text of the typed opcode OPCODE."
+  (multiple-value-bind (prefix operation) (lower-operator-parts opcode)
+    (if (member operation *lower-bool-result-ops* :test #'string=)
+        "bool"
+        prefix)))
+
+(defun lower-atom-type (node env)
+  "The Core IR type text of the atom NODE in ENV, or nil when it cannot be determined."
+  (case (ast-node-kind node)
+    (:int (getf (ast-node-value node) :type))
+    (:float (getf (ast-node-value node) :type))
+    (:bool "bool")
+    (:unit "unit")
+    (:string "str")
+    (:bytes "bytes")
+    (:symbol
+     (let* ((name (node-symbol-name node))
+            (entry (assoc name env :test #'string=)))
+       (if entry
+           (cdr entry)
+           (progn
+             (lower-diag node
+                         :expected "a parameter or a let binding in scope"
+                         :found name
+                         :message (format nil "Surface symbol ~A has no binding in scope." name)
+                         :repair-hint "declare it as a parameter or bind it with let")
+             nil))))
+    (otherwise nil)))
+
+;;; -------------------------------------------------------------------------------------
+;;; Expression lowering
+;;; -------------------------------------------------------------------------------------
+
+(declaim (ftype (function (t t &optional t) (values t t t)) lower-expr))
+(declaim (ftype (function (t t) t) lower-tail))
+
+(defun lower-expr (node env &optional wanted)
+  "Lower one surface expression in ENV.
+   WANTED is the Core IR type the context expects, used only when the expression
+   itself does not determine its type. Returns (values instructions atom type) where
+   instructions is a list of Core IR instruction nodes that compute the value of NODE
+   into the atom ATOM, and TYPE is the Core IR type text of that atom."
+  (cond
+    ((null node) (values '() nil nil))
+    ((not (node-list-p node))
+     (values '() node (lower-atom-type node env)))
+    (t
+     (let* ((kids (node-children node))
+            (head (node-symbol-name (first kids))))
+       (cond
+         ((null head)
+          (lower-diag node
+                      :expected "a surface expression headed by a symbol"
+                      :found (lower-describe node)
+                      :message "A surface expression must start with a symbol."
+                      :repair-hint "start the form with let, if, or a function name")
+          (values '() nil nil))
+         ((string= head "let") (lower-let node env wanted))
+         ((string= head "if") (lower-if node env wanted))
+         ((member head *lower-unsupported-expression-heads* :test #'string=)
+          (lower-diag node
+                      :expected "a surface expression inside the v0.1 lowering subset"
+                      :found head
+                      :message (format nil "The surface form ~A is outside the v0.1 lowering subset."
+                                       head)
+                      :repair-hint "use literals, symbol references, typed operators, calls, let, and if")
+          (values '() nil nil))
+         ((lower-operator-name-p head) (lower-operator node env))
+         (t (lower-call node env)))))))
+
+(defun lower-argument-atoms (args env)
+  "Lower ARGS of one operator or call left to right.
+   Returns (values instructions atoms) with the atoms in source order."
+  (let ((instructions '())
+        (atoms '()))
+    (dolist (arg args)
+      (multiple-value-bind (arg-instructions arg-atom) (lower-expr arg env)
+        (setf instructions (append instructions arg-instructions))
+        (push arg-atom atoms)))
+    (values instructions (nreverse atoms))))
+
+(defun lower-operator (node env)
+  "Lower a nested typed operator such as (i32.add (i32.mul x y) 1i32) into ANF."
+  (let* ((kids (node-children node))
+         (opcode (node-symbol-name (first kids)))
+         (args (rest kids)))
+    (multiple-value-bind (instructions atoms) (lower-argument-atoms args env)
+      (let ((type (lower-operator-result-type opcode)))
+        (cond
+          ((not (member (length args) '(1 2)))
+           (lower-diag node
+                       :expected "a unary or binary typed operator"
+                       :found (format nil "~D operands" (length args))
+                       :message (format nil "The operator ~A requires one or two operands." opcode)
+                       :repair-hint "supply exactly one or two operands")
+           (values instructions nil nil))
+          ((some #'null atoms) (values instructions nil nil))
+          (t
+           (let* ((temp (lower-fresh-temp type node))
+                  (instruction (lower-form (cons (lower-sym opcode node) atoms) node)))
+             (values (append instructions
+                             (list (lower-bind (ast-node-value temp) type instruction node)))
+                     temp
+                     type))))))))
+
+(defun lower-call (node env)
+  "Lower a surface call (name arg ...) into ANF."
+  (let* ((kids (node-children node))
+         (name-node (first kids))
+         (name (node-symbol-name name-node))
+         (args (rest kids)))
+    (multiple-value-bind (instructions atoms) (lower-argument-atoms args env)
+      (let* ((signature (cdr (assoc name *lower-fn-table* :test #'string=)))
+             (ret (second signature))
+             (call (lower-form (cons (lower-sym "call" node) (cons name-node atoms)) node)))
+        (cond
+          ((null signature)
+           (lower-diag name-node
+                       :expected "a function declared by def-fn in this module"
+                       :found name
+                       :message (format nil "Call target ~A is not a surface function of this module."
+                                        name)
+                       :repair-hint "declare the callee with def-fn in the same module")
+           (values instructions nil nil))
+          ((some #'null atoms) (values instructions nil nil))
+          ((equal ret "unit")
+           (values (append instructions (list call)) (lower-unit node) "unit"))
+          (t
+           (let ((temp (lower-fresh-temp ret node)))
+             (values (append instructions
+                             (list (lower-bind (ast-node-value temp) ret call node)))
+                     temp
+                     ret))))))))
+
+(defun lower-let-clause (clause env)
+  "Lower one surface let clause (name type expr).
+   Returns (values instructions name type atom), with name nil when the clause was
+   rejected and a diagnostic recorded."
+  (let* ((parts (node-children clause))
+         (name (node-symbol-name (first parts)))
+         (type-name (lower-type-name (second parts)))
+         (value-node (cond ((= (length parts) 3) (third parts))
+                           ((= (length parts) 2) (second parts))
+                           (t nil))))
+
+    (cond
+      ((null name)
+       (lower-diag clause
+                   :expected "a binding (name type expr)"
+                   :found (lower-describe clause)
+                   :message "A let binding must start with a name symbol."
+                   :repair-hint "write each binding as (name type expr)")
+       nil)
+      ((null value-node)
+       (lower-diag clause
+                   :expected "a binding (name type expr)"
+                   :found (lower-describe clause)
+                   :message "A let binding requires a value expression."
+                   :repair-hint "write each binding as (name type expr)")
+       nil)
+      (t
+       (multiple-value-bind (value-instructions atom type)
+           (lower-expr value-node env type-name)
+         (let ((declared (or type-name type)))
+           (if (or (null declared) (null atom))
+               (progn
+                 (unless (null atom)
+                   (lower-diag clause
+                               :expected "a binding with a v0.1 scalar type"
+                               :found (lower-describe (second parts))
+                               :message "The type of this let binding cannot be determined."
+                               :repair-hint "annotate the binding with a scalar type such as i32"))
+                 nil)
+               (values value-instructions name declared atom))))))))
+
+(defun lower-let (node env wanted)
+  "Lower (let [(x T e) ...] body) into sequential Core IR bindings plus the body."
+  (let* ((kids (node-children node))
+         (bindings-node (second kids))
+         (body (cddr kids)))
+    (if (or (null bindings-node) (not (node-list-p bindings-node)))
+        (progn
+          (lower-diag node
+                      :expected "(let [(name type expr) ...] body)"
+                      :found (lower-describe bindings-node)
+                      :message "A surface let requires a binding list."
+                      :repair-hint "write (let [(x i32 1i32)] body)")
+          (values '() nil nil))
+        (let ((instructions '())
+              (current env))
+          (dolist (clause (node-children bindings-node))
+            (multiple-value-bind (value-instructions name type atom)
+                (lower-let-clause clause current)
+              (when name
+                (setf instructions
+                      (append instructions
+                              value-instructions
+                              (list (lower-bind name type atom clause))))
+                (push (cons name type) *lower-locals*)
+                (setf current (cons (cons name type) current)))))
+          (cond
+            ((null body)
+             (lower-diag node
+                         :expected "a let body expression"
+                         :found "no body"
+                         :message "A surface let requires a body expression."
+                         :repair-hint "write (let [(x i32 1i32)] x)")
+             (values instructions nil nil))
+            (t
+             (multiple-value-bind (body-instructions atom type)
+                 (lower-expr (first body) current wanted)
+               (values (append instructions body-instructions) atom type))))))))
+
+(defun lower-if (node env wanted)
+  "Lower a two armed (if cond then else) into one temporary assigned by a Core IR if."
+  (let ((kids (node-children node)))
+    (if (or (null (second kids)) (null (third kids)) (null (fourth kids)))
+        (progn
+          (lower-diag node
+                      :expected "(if cond then else)"
+                      :found (lower-describe node)
+                      :message "A surface if requires a condition, a then arm, and an else arm."
+                      :repair-hint "write (if cond then-expr else-expr)")
+          (values '() nil nil))
+        (multiple-value-bind (condition-instructions condition-atom)
+            (lower-expr (second kids) env)
+          (multiple-value-bind (then-instructions then-atom then-type)
+              (lower-expr (third kids) env wanted)
+            (multiple-value-bind (else-instructions else-atom else-type)
+                (lower-expr (fourth kids) env wanted)
+              (let ((type (or then-type else-type wanted)))
+                (if (or (null type) (null condition-atom)
+                        (null then-atom) (null else-atom))
+                    (values condition-instructions nil nil)
+                    (let* ((temp (lower-fresh-temp type node))
+                           (name (ast-node-value temp))
+                           (if-node
+                             (lower-form
+                              (list (lower-sym "if" node)
+                                    condition-atom
+                                    (lower-form
+                                     (append (list (lower-sym "then" node))
+                                             then-instructions
+                                             (list (lower-bind name type then-atom node)))
+                                     node)
+                                    (lower-form
+                                     (append (list (lower-sym "else" node))
+                                             else-instructions
+                                             (list (lower-bind name type else-atom node)))
+                                     node))
+                              node)))
+                      (values (append condition-instructions (list if-node)) temp type))))))))))
+
+(defun lower-if-form-p (node)
+  "True when node is a surface (if ...) form."
+  (and (node-list-p node)
+       (equal "if" (node-symbol-name (first (node-children node))))))
+
+(defun lower-tail (node env)
+  "Lower one surface expression in tail position into terminating Core IR instructions."
+  (if (lower-if-form-p node)
+      (lower-tail-if node env)
+      (multiple-value-bind (instructions atom) (lower-expr node env)
+        (if (null atom)
+            instructions
+            (append instructions (list (lower-return-form atom node)))))))
+
+(defun lower-tail-if (node env)
+  "Lower a surface if whose arms both return, so the if itself terminates the function."
+  (let ((kids (node-children node)))
+    (if (or (null (second kids)) (null (third kids)) (null (fourth kids)))
+        (progn
+          (lower-diag node
+                      :expected "(if cond then else)"
+                      :found (lower-describe node)
+                      :message "A surface if requires a condition, a then arm, and an else arm."
+                      :repair-hint "write (if cond then-expr else-expr)")
+          '())
+        (multiple-value-bind (condition-instructions condition-atom)
+            (lower-expr (second kids) env)
+          (let ((then-instructions (lower-tail (third kids) env))
+                (else-instructions (lower-tail (fourth kids) env)))
+            (append condition-instructions
+                    (list (lower-form
+                           (list (lower-sym "if" node)
+                                 condition-atom
+                                 (lower-form (cons (lower-sym "then" node)
+                                                   then-instructions)
+                                             node)
+                                 (lower-form (cons (lower-sym "else" node)
+                                                   else-instructions)
+                                             node))
+                           node))))))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Function declarations
+;;; -------------------------------------------------------------------------------------
+
+(defun lower-member-of (members head)
+  "The first member of MEMBERS whose head symbol is HEAD, or nil."
+  (find-if (lambda (member)
+             (and (node-list-p member)
+                  (equal head (node-symbol-name (first (node-children member))))))
+           members))
+
+(defun lower-member-form-p (member heads)
+  "True when MEMBER is a list form headed by one of the symbols in HEADS."
+  (and (node-list-p member)
+       (not (null (member (node-symbol-name (first (node-children member)))
+                          heads
+                          :test #'string=)))))
+
+(defun lower-def-fn-form-p (node)
+  "True when node is a surface (def-fn ...) declaration."
+  (and (node-list-p node)
+       (equal "def-fn" (node-symbol-name (first (node-children node))))))
+
+(defun lower-parse-params (node)
+  "The ((name type) ...) pairs of a surface parameter list, or nil after a diagnostic."
+  (if (not (node-list-p node))
+      (progn
+        (lower-diag node
+                    :expected "a parameter list of (name type) pairs"
+                    :found (lower-describe node)
+                    :message "A function signature requires a parameter list."
+                    :repair-hint "write the parameters as ((a i32) (b i32))")
+        nil)
+      (let ((result '())
+            (ok t))
+        (dolist (entry (node-children node))
+          (let* ((parts (node-children entry))
+                 (name (node-symbol-name (first parts)))
+                 (type (lower-type-name (second parts))))
+            (cond
+              ((or (null name) (null type))
+               (lower-diag entry
+                           :expected "a parameter (name type)"
+                           :found (lower-describe entry)
+                           :message "A parameter must be a list of a name and a v0.1 scalar type."
+                           :repair-hint "write each parameter as (name i32)")
+               (setf ok nil))
+              (t (push (list name type) result)))))
+        (if ok (nreverse result) nil))))
+
+(defun lower-parse-effect-set (node)
+  "The effect tags of a surface effect set, or nil after a diagnostic."
+  (let ((tags '())
+        (ok t))
+    (if (null (node-children node))
+        (progn
+          (lower-diag node
+                      :expected "at least one effect tag"
+                      :found "an empty effect set"
+                      :message "An effect set must contain at least one tag."
+                      :repair-hint "write (pure) for a function with no effects")
+          nil)
+        (progn
+          (dolist (tag-node (node-children node))
+            (let ((name (node-symbol-name tag-node)))
+              (cond
+                ((null name)
+                 (lower-diag tag-node
+                             :expected "an effect tag"
+                             :found (lower-describe tag-node)
+                             :message "An effect set entry must be a bare effect tag."
+                             :repair-hint "write one of pure, alloc, io, ffi, panic")
+                 (setf ok nil))
+                ((not (member name *lower-effect-tags* :test #'string=))
+                 (lower-diag tag-node
+                             :expected *lower-effect-tags*
+                             :found name
+                             :message (format nil "Unknown effect tag ~A." name)
+                             :repair-hint "write one of pure, alloc, io, ffi, panic")
+                 (setf ok nil))
+                (t (push name tags)))))
+          (if ok (nreverse tags) nil)))))
+
+(defun lower-finish-def-fn (name params-node ret-node effects-node body node)
+  "Validate the four parts of a surface def-fn and return its record, or nil.
+   The record is the list (name params ret effects body node)."
+  (let ((params (and params-node (lower-parse-params params-node)))
+        (ret (and ret-node (lower-type-name ret-node)))
+        (effects (and effects-node
+                      (node-list-p effects-node)
+                      (lower-parse-effect-set effects-node))))
+    (cond
+      ((null params-node)
+       (lower-diag node
+                   :expected "a parameter list of (name type) pairs"
+                   :found (lower-describe node)
+                   :message "A def-fn declaration requires a parameter list."
+                   :repair-hint "write the parameters as ((a i32) (b i32))")
+       nil)
+      ((null params) nil)
+      ((null ret-node)
+       (lower-diag node
+                   :expected "a return type"
+                   :found (lower-describe node)
+                   :message "A def-fn declaration requires a return type."
+                   :repair-hint "write -> i32 after the parameter list")
+       nil)
+      ((null ret)
+       (lower-diag ret-node
+                   :expected "a v0.1 scalar return type"
+                   :found (lower-describe ret-node)
+                   :message "The return type of the function is not a v0.1 scalar type."
+                   :repair-hint "use one of unit, bool, i32, i64, u32, u64, f32, f64")
+       nil)
+      ((null effects-node)
+       (lower-diag node
+                   :expected "an effect set"
+                   :found (lower-describe node)
+                   :message "A def-fn declaration requires an effect set."
+                   :repair-hint "write the effect set after the ! marker")
+       nil)
+      ((not (node-list-p effects-node))
+       (lower-diag effects-node
+                   :expected "an effect set such as (pure)"
+                   :found (lower-describe effects-node)
+                   :message "An effect set must be a list of effect tags."
+                   :repair-hint "write (pure) after the ! marker")
+       nil)
+      ((null effects) nil)
+      ((null body)
+       (lower-diag node
+                   :expected "a body expression"
+                   :found "no body"
+                   :message "A def-fn declaration requires a body expression."
+                   :repair-hint "write the body expression after the effect set")
+       nil)
+      (t (list name params ret effects body node)))))
+
+(defun lower-member-body (body-member rest-kids)
+  "The body expression of a member style def-fn.
+   It is the second element of an explicit (body ...) member, or else the first form of
+   REST-KIDS that is not a params, ret, or effects member."
+  (if body-member
+      (second (node-children body-member))
+      (find-if-not (lambda (member)
+                     (lower-member-form-p member '("params" "ret" "effects")))
+                   rest-kids)))
+
+(defun lower-parse-def-fn (node)
+  "Parse one surface (def-fn ...) declaration into a record, or nil.
+   Both the docs/SPEC.md section 4.3 signature and a member style convenience form
+   with (ret ...) and (effects ...) members are accepted."
+  (let* ((kids (node-children node))
+         (name-node (second kids))
+         (name (node-symbol-name name-node))
+         (rest-kids (cddr kids))
+         (params-member (lower-member-of rest-kids "params")))
+    (cond
+      ((null name)
+       (lower-diag name-node
+                   :expected "a function name symbol"
+                   :found (lower-describe name-node)
+                   :message "A def-fn declaration must start with a function name."
+                   :repair-hint "write (def-fn name ((p i32)) -> i32 ! (pure) body)")
+       nil)
+      (params-member
+       (let* ((ret-member (lower-member-of rest-kids "ret"))
+              (effects-member (lower-member-of rest-kids "effects"))
+              (body-member (lower-member-of rest-kids "body"))
+              (body (lower-member-body body-member rest-kids)))
+         (lower-finish-def-fn name
+                              (second (node-children params-member))
+                              (and ret-member (second (node-children ret-member)))
+                              effects-member
+                              body
+                              node)))
+      (t
+       (let ((arrow-node (second rest-kids))
+             (bang-node (fourth rest-kids)))
+         (cond
+           ((not (equal "->" (node-symbol-name arrow-node)))
+            (lower-diag node
+                        :expected "the signature ((p T) ...) -> T ! (effects) body"
+                        :found (lower-describe node)
+                        :message "A def-fn signature requires -> before the return type."
+                        :repair-hint "write (def-fn name ((p i32)) -> i32 ! (pure) body)")
+            nil)
+           ((not (equal "!" (node-symbol-name bang-node)))
+            (lower-diag node
+                        :expected "the signature ((p T) ...) -> T ! (effects) body"
+                        :found (lower-describe node)
+                        :message "A def-fn signature requires ! before the effect set."
+                        :repair-hint "write (def-fn name ((p i32)) -> i32 ! (pure) body)")
+            nil)
+           (t
+            (lower-finish-def-fn name
+                                 (first rest-kids)
+                                 (third rest-kids)
+                                 (fifth rest-kids)
+                                 (sixth rest-kids)
+                                 node))))))))
+
+(defun lower-build-ir-fn (record)
+  "Build the (ir-fn ...) node of one parsed surface function record."
+  (destructuring-bind (name params ret effects body node) record
+    (let ((*lower-locals* nil)
+          (*lower-temp-index* 0)
+          (env (mapcar (lambda (param) (cons (first param) (second param))) params)))
+      (let ((instructions (lower-tail body env)))
+        (lower-form
+         (list (lower-sym "ir-fn" node)
+               (lower-sym name node)
+               (lower-form (cons (lower-sym "params" node)
+                                 (mapcar (lambda (param)
+                                           (lower-form (list (lower-sym (first param) node)
+                                                             (lower-sym (second param) node))
+                                                       node))
+                                         params))
+                           node)
+               (lower-form (list (lower-sym "ret" node) (lower-sym ret node)) node)
+               (lower-form (cons (lower-sym "effects" node)
+                                 (mapcar (lambda (tag) (lower-sym tag node)) effects))
+                           node)
+               (lower-form (cons (lower-sym "locals" node)
+                                 (mapcar (lambda (local)
+                                           (lower-form (list (lower-sym (car local) node)
+                                                             (lower-sym (cdr local) node))
+                                                       node))
+                                         (nreverse *lower-locals*)))
+                           node)
+               (lower-form (cons (lower-sym "body" node) instructions) node))
+         node)))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Module lowering
+;;; -------------------------------------------------------------------------------------
+
+(defun lower-module-form-p (node)
+  "True when node is a surface (module ...) form."
+  (and (node-list-p node)
+       (equal "module" (node-symbol-name (first (node-children node))))))
+
+(defun lower-export-entry (entry node)
+  "The Core IR export entry of one surface export name, or nil."
+  (cond
+    ((node-symbol-name entry)
+     (let* ((name (node-symbol-name entry))
+            (signature (cdr (assoc name *lower-fn-table* :test #'string=)))
+            (effects (third signature))
+            (capability (cond ((member "io" effects :test #'string=) "io")
+                              ((member "ffi" effects :test #'string=) "ffi")
+                              (t nil))))
+       (if capability
+           (lower-form (list entry
+                             (lower-form (list (lower-sym "capability" node)
+                                               (lower-sym capability node))
+                                         node))
+                       node)
+           (lower-form (list entry) node))))
+    ((node-list-p entry) entry)
+    (t
+     (lower-diag entry
+                 :expected "an exported function name"
+                 :found (lower-describe entry)
+                 :message "An export entry must name a declared function."
+                 :repair-hint "write (exports name ...)")
+     nil)))
+
+(defun lower-exports-member (node source)
+  "The Core IR (exports ...) member of the surface (exports ...) member NODE."
+  (let ((entries '()))
+    (dolist (entry (if node (rest (node-children node)) '()))
+      (let ((converted (lower-export-entry entry source)))
+        (when converted (push converted entries))))
+    (lower-form (cons (lower-sym "exports" source) (nreverse entries)) source)))
+
+(defun lower-module-node (node)
+  "Lower one surface (module ...) node into one Core IR (ir-module ...) node."
+  (let* ((kids (node-children node))
+         (name-node (second kids))
+         (name (node-symbol-name name-node))
+         (members (cddr kids))
+         (version-node nil)
+         (exports-node nil)
+         (records '())
+         (table '()))
+    (when (null name)
+      (lower-diag name-node
+                  :expected "a module name symbol"
+                  :found (lower-describe name-node)
+                  :message "A surface module must name itself with a symbol."
+                  :repair-hint "write (module name (version \"0.1\") ...)")
+      (return-from lower-module-node nil))
+    (dolist (member members)
+      (when (lower-def-fn-form-p member)
+        (let ((record (lower-parse-def-fn member)))
+          (when record
+            (push record records)
+            (push (cons (first record)
+                        (list (second record) (third record) (fourth record)))
+                  table)))))
+    (setf records (nreverse records))
+    (setf *lower-fn-table* (nreverse table))
+    (dolist (member members)
+      (let ((head (and (node-list-p member)
+                       (node-symbol-name (first (node-children member))))))
+        (cond
+          ((null head)
+           (lower-diag member
+                       :expected "a module member headed by a symbol"
+                       :found (lower-describe member)
+                       :message "A surface module member must be a list headed by a symbol."
+                       :repair-hint "use version, exports, imports, or def-fn"))
+          ((string= head "version") (setf version-node member))
+          ((string= head "exports") (setf exports-node member))
+          ((string= head "imports")
+           (when (rest (node-children member))
+             (lower-diag member
+                         :expected "(imports)"
+                         :found (lower-describe member)
+                         :message "Imports are outside the v0.1 lowering subset."
+                         :repair-hint "write an empty (imports) member")))
+          ((string= head "def-fn") nil)
+          (t
+           (lower-diag member
+                       :expected '("version" "exports" "imports" "def-fn")
+                       :found head
+                       :message (format nil "The surface member ~A is outside the v0.1 lowering subset."
+                                        head)
+                       :repair-hint "use version, exports, imports, or def-fn")))))
+    (let* ((fn-nodes (mapcar #'lower-build-ir-fn records))
+           (version-member (or version-node
+                               (lower-form (list (lower-sym "version" node)
+                                                 (lower-string "0.1" node))
+                                           node))))
+      (lower-form
+       (list (lower-sym "ir-module" node)
+             (lower-sym name node)
+             version-member
+             (lower-form (list (lower-sym "imports" node)) node)
+             (lower-form (list (lower-sym "globals" node)) node)
+             (lower-form (list (lower-sym "types" node)) node)
+             (lower-form (cons (lower-sym "fns" node) fn-nodes) node)
+             (lower-exports-member exports-node node))
+       node))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Public API
+;;; -------------------------------------------------------------------------------------
+
+(defun lower-module (nodes)
+  "Lower surface Drogen module AST NODES into one Core IR (ir-module ...) node.
+   Macros are expanded first by the deterministic expander of stage expander, so the
+   lowering always sees the same expanded tree. Returns (values ir-node diagnostics).
+   ir-node is nil whenever any diagnostic was recorded, so a rejected module never
+   yields a partial Core IR tree."
+  (let ((*lower-diagnostics* nil)
+        (*lower-locals* nil)
+        (*lower-temp-index* 0)
+        (*lower-fn-table* nil))
+    (multiple-value-bind (expanded trace expander-diagnostics) (expand-module nodes)
+      (declare (ignore trace))
+      (if expander-diagnostics
+          (values nil expander-diagnostics)
+          (let ((modules (remove-if-not #'lower-module-form-p expanded))
+                (others (remove-if #'lower-module-form-p expanded)))
+            (cond
+              ((null modules)
+               (lower-diag nil
+                           :expected "one (module ...) form"
+                           :found "no surface module form"
+                           :message "Lowering requires exactly one surface module form."
+                           :repair-hint "wrap the program in (module name (version \"0.1\") ...)")
+               (values nil (nreverse *lower-diagnostics*)))
+              ((rest modules)
+               (lower-diag (second modules)
+                           :expected "one (module ...) form"
+                           :found "more than one surface module form"
+                           :message "Lowering accepts exactly one surface module form."
+                           :repair-hint "remove the extra module form")
+               (values nil (nreverse *lower-diagnostics*)))
+              (t
+               (dolist (other others)
+                 (lower-diag other
+                             :expected "a surface module form"
+                             :found (lower-describe other)
+                             :message "A top level form outside the module is not lowered."
+                             :repair-hint "remove the form or move it inside the module"))
+               (let ((ir (lower-module-node (first modules))))
+                 (if *lower-diagnostics*
+                     (values nil (nreverse *lower-diagnostics*))
+                     (values ir nil))))))))))
+
+(defun lower-source (source &key (file "<input>"))
+  "Read surface SOURCE text, expand its macros, and lower it to Core IR.
+   Returns (values ir-node diagnostics). Reader diagnostics of stage reader and expander
+   diagnostics of stage expander are returned as recorded."
+  (multiple-value-bind (nodes reader-diagnostics) (read-source source :file file)
+    (if reader-diagnostics
+        (values nil reader-diagnostics)
+        (lower-module nodes))))

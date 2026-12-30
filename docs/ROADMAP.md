@@ -43,6 +43,17 @@ Milestones are staged and each item maps to exactly one GitHub issue.
 | #26 | Command line driver | Done |
 | #27 | End-to-end Wasm validation and strict C99 compile verification in CI | Done |
 
+## Wave 3 - Frontend Lowering
+
+| Issue | Item | Status |
+| --- | --- | --- |
+| #35 | Surface to Core IR lowering pass (v0.1 subset) | Done |
+
+The lowering pass of #35 lives in `src/lower/lower.lisp` and is covered by
+`tests/lower-tests.lisp`. It lowers the v0.1 surface subset of `docs/SPEC.md` section 4 into
+flat Core IR that passes `check-ir-module`, `emit-wasm-module`, and `emit-c99-module`, and it
+rejects every other surface construct with DRG-E4001 at stage `lower`.
+
 Wave 2 is complete: the diagnostic serializers of #23, the hygienic macro expander of #24, the
 portable C99 backend and its runtime header `include/drogen_rt.h` of #25, the command line driver of
 #26, and the end-to-end Wasm validation and strict C99 compile verification in CI of #27.
