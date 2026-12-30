@@ -8,8 +8,8 @@
 ;;; deterministic, content addressed store for compiler artifacts:
 ;;;
 ;;;   cache-key          the SHA-256 digest of the compiler version, the target name, the
-;;;                      linear memory page ceiling, and the source text, as 64 lower
-;;;                      case hex digits
+;;;                      linear memory page ceiling, the fuel metering budget, and the
+;;;                      source text, as 64 lower case hex digits
 ;;;   cache-lookup       the path of the artifact stored under one key, or NIL
 ;;;   cache-store        write one artifact under one key, atomically
 ;;;   cache-clear        remove every artifact the cache itself wrote under one directory
@@ -45,17 +45,22 @@ and non-empty, and build/cache/ otherwise. Returned as a string."
   "VALUE as a string."
   (if (stringp value) value (format nil "~A" value)))
 
-(defun cache-key (source-text target &key version max-mem)
+(defun cache-key (source-text target &key version max-mem max-fuel)
   "The 64 character lower case SHA-256 digest of the compiler VERSION, the TARGET name,
-the MAX-MEM linear memory page ceiling, and the SOURCE-TEXT, joined by newline bytes.
-VERSION defaults to the drogen version, so a compiler release that changes emission
-never reuses an older artifact, and MAX-MEM is part of the key because the ceiling is
-written into the emitted artifact, so two builds of one source with different --max-mem
-limits can never share an artifact. MAX-MEM is a page count, and NIL records no ceiling
-as 0."
+the MAX-MEM linear memory page ceiling, the MAX-FUEL metering budget, and the
+SOURCE-TEXT, joined by newline bytes. VERSION defaults to the drogen version, so a
+compiler release that changes emission never reuses an older artifact, and MAX-MEM is
+part of the key because the ceiling is written into the emitted artifact, so two builds
+of one source with different --max-mem limits can never share an artifact. MAX-FUEL is
+part of the key for the same reason: a metered build emits the fuel global and one tick
+per function entry and loop body, so it can never share an artifact with the unmetered
+build of the same source. MAX-MEM is a page count, and NIL records no ceiling as 0; a
+MAX-FUEL of NIL records an unmetered build as 0, and a budget is always positive, so the
+two cases can never collide."
   (let ((version-text (cache-text (or version (version))))
         (target-text (cache-text target))
         (memory-text (cache-text (or max-mem 0)))
+        (fuel-text (cache-text (or max-fuel 0)))
         (source (cache-text source-text)))
     (query-sha256-hex (concatenate 'string
                                    version-text
@@ -63,6 +68,8 @@ as 0."
                                    target-text
                                    (string #\Newline)
                                    memory-text
+                                   (string #\Newline)
+                                   fuel-text
                                    (string #\Newline)
                                    source))))
 

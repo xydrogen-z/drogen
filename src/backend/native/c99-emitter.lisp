@@ -299,6 +299,11 @@
       ((c99-opt-res-constructor-p head) (c99-opt-res-constructor-text node))
       ((c99-arena-builtin-p head) (c99-arena-expression head (rest kids) node))
       ((string= head "const") (c99-const-expression node))
+      ((string= head "fuel-tick")
+       (let ((test (c99-fuel-tick-text node)))
+         (if test
+             (format nil "(~A ? (drg_trap(\"fuel exhausted\"), 0) : 0)" test)
+             "0")))
       ((string= head "global-get") (c99-global-expression node))
       ((string= head "global-set") (c99-global-set-expression node))
       ((string= head "if") (c99-if-expression node))
@@ -422,6 +427,31 @@
                  :repair-hint "declare the global in (globals ...)")
        nil)
       (t (cdr entry)))))
+
+(defun c99-fuel-tick-text (node)
+  "The C99 expression text of one (fuel-tick) instruction of issue #96, or NIL after a
+   DRG-E4001 diagnostic.
+   The tick charges the fuel global of the module and reports whether the budget is spent,
+   so the caller can turn it into a statement or into a comma expression."
+  (let* ((name *fuel-global-name*)
+         (entry (and name (assoc name *c99-globals* :test #'string=))))
+    (cond
+      ((null entry)
+       (c99-diag "DRG-E4001" (ir-span node)
+                 :expected "a declared fuel global"
+                 :found (or name "nothing")
+                 :message "The fuel global is not available to the C99 emitter."
+                 :repair-hint "instrument the module with instrument-ir-fuel")
+       nil)
+      (t (format nil "((--~A) < 0)" (c99-global-id (c99-global-name (cdr entry))))))))
+
+(defun c99-fuel-tick-lines (node level)
+  "The C99 statements of one (fuel-tick) instruction: charge one unit of the deterministic
+   fuel budget and trap through drg_trap when the budget is spent."
+  (let ((test (c99-fuel-tick-text node)))
+    (if test
+        (list (format nil "~Aif (~A) drg_trap(\"fuel exhausted\");" (c99-indent level) test))
+        '())))
 
 (defun c99-global-expression (node)
   "C99 expression text for (global-get Name): the module level variable of the global."
@@ -1327,6 +1357,7 @@
            ((string= head "recur") (c99-recur-lines node level))
            ((member head '("unreachable" "trap") :test #'string=)
             (list (format nil "~Adrg_trap(\"unreachable\");" indent)))
+           ((string= head "fuel-tick") (c99-fuel-tick-lines node level))
            ((member head '("then" "else") :test #'string=)
             (c99-body-lines (rest kids) level))
            ((string= head "call")
@@ -2019,12 +2050,16 @@
 ;;; Public API
 ;;; -------------------------------------------------------------------------------------
 
-(defun emit-c99-module (node &key (max-mem-pages *c99-default-max-mem-pages*))
+(defun emit-c99-module (node &key (max-mem-pages *c99-default-max-mem-pages*) max-fuel)
   "Emit the deterministic C99 source of one validated Core IR module node.
    Returns (values source diagnostics). source is nil when any diagnostic was recorded,
    so a failed emission never yields a partial translation unit. max-mem-pages is the page
-   ceiling the emitted unit configures, sixteen pages unless --max-mem changes it."
-  (let ((*c99-diagnostics* nil)
+   ceiling the emitted unit configures, sixteen pages unless --max-mem changes it. max-fuel
+   meters the module with instrument-ir-fuel of issue #96 before emission, so a metered
+   unit traps through drg_trap when its budget is spent; a NIL max-fuel emits the module
+   exactly as it was handed in."
+  (let ((node (if max-fuel (instrument-ir-fuel node max-fuel) node))
+        (*c99-diagnostics* nil)
         (*c99-functions* nil)
         (*c99-globals* nil)
         (*c99-types* nil)
@@ -2072,10 +2107,11 @@
                   nil)))))
 
 (defun emit-c99-source (source &key (file "<input>") (max-mem-pages
-                                                   *c99-default-max-mem-pages*))
+                                                   *c99-default-max-mem-pages*)
+                                  max-fuel)
   "Read, validate, and emit C99 source for Core IR source text.
    Returns (values text diagnostics). max-mem-pages is the page ceiling the emitted unit
-   configures."
+   configures, and max-fuel meters the module as emit-c99-module does."
   (multiple-value-bind (nodes reader-diagnostics) (read-source source :file file)
     (cond
       (reader-diagnostics (values nil reader-diagnostics))
@@ -2089,7 +2125,8 @@
                       :found (format nil "~D top level forms" (length nodes))
                       :message "The C99 backend emits exactly one ir-module per source unit."
                       :repair-hint "write exactly one ir-module in the source text"))))
-      (t (emit-c99-module (first nodes) :max-mem-pages max-mem-pages)))))
+      (t (emit-c99-module (first nodes) :max-mem-pages max-mem-pages
+                                        :max-fuel max-fuel)))))
 
 (defun write-c99-file (c-source path)
   "Write the C99 text c-source to path as a UTF-8 file and return path."

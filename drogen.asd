@@ -18,6 +18,10 @@
                ;; backends read, so it is loaded before the stages that consult it
                (:file "src/checker/ir-checker")
                (:file "src/opt/optimize")
+               ;; the fuel meter reads the Core IR shape the checker fixes and the emitters
+               ;; honour, and the driver threads its budget into both backends, so it
+               ;; loads after the checker and before the backends
+               (:file "src/opt/fuel")
                (:file "src/lower/lower")
                (:file "src/backend/wasm/wasm-emitter")
                (:file "src/backend/native/c99-emitter")
@@ -66,6 +70,7 @@
                (:file "tests/cache-tests")
                (:file "tests/fix-tests")
                (:file "tests/test-runner-tests")
+               (:file "tests/fuel-tests")
                (:file "tests/suite"))
   :perform (test-op (o s)
              (uiop:symbol-call :drogen/tests :run)))

@@ -193,7 +193,7 @@ drogen fix examples/math_utils.drg --apply
 
 ### Build cache
 
-`build` keeps a deterministic, content addressed cache of emitted artifacts (`src/cache.lisp`). The key of one build is `SHA-256(version + "\n" + target + "\n" + max-mem + "\n" + source text)`, so the same source, the same target, the same `--max-mem` ceiling, and the same compiler version always map to the same artifact, and any edit to the source, the ceiling, or the target produces a new key. A cache hit copies the stored bytes onto `-o` byte for byte, and a cache miss compiles and then stores the emitted bytes. A rejected build is never stored, so caching never changes the output of `drogen build`.
+`build` keeps a deterministic, content addressed cache of emitted artifacts (`src/cache.lisp`). The key of one build is `SHA-256(version + "\n" + target + "\n" + max-mem + "\n" + max-fuel + "\n" + source text)`, so the same source, the same target, the same `--max-mem` ceiling, the same `--max-fuel` budget, and the same compiler version always map to the same artifact, and any edit to the source, the ceiling, the budget, or the target produces a new key. A cache hit copies the stored bytes onto `-o` byte for byte, and a cache miss compiles and then stores the emitted bytes. A rejected build is never stored, so caching never changes the output of `drogen build`.
 
 | Flag | Effect |
 | --- | --- |
@@ -205,6 +205,26 @@ The cache root defaults to the `DROGEN_CACHE_DIR` environment variable when it i
 ```
 python scripts/bench_cache.py --drogen build/drogen
 ```
+
+### Fuel metering
+
+`drogen build --max-fuel <N>` and `drogen run --max-fuel <N>` meter a program so that it always
+stops. The optional pass (`src/opt/fuel.lisp`) appends one mutable `i64` global that starts at
+`N` and charges one unit of fuel at the entry of every function body and at the head of every
+loop body, and both backends turn an empty budget into their own trap: WebAssembly
+`unreachable` and C99 `drg_trap`. A program that would run forever therefore ends
+deterministically instead of hanging, while a program that fits inside its budget returns
+exactly the result the unmetered build returns. A build without the flag never runs the pass,
+so its emitted bytes are byte-identical to the build produced before metering existed. `N` must be a positive integer, and `0` or any other value exits `2`.
+
+```
+drogen build examples/fuel_demo.drg --target wasm --max-fuel 1000 -o fuel_demo.wasm
+drogen run examples/fuel_demo.drg --fn sum-loop --args 5 --max-fuel 1000
+```
+
+The example `examples/fuel_demo.drg` mixes a finite loop, a finite recursion, and a loop that
+never ends, and `tests/conformance/run_fuel_demo_wasm.mjs` and
+`tests/conformance/run_fuel_demo_c99.c` execute the metered build of it under `timeout 5`.
 
 ## MCP tool server
 

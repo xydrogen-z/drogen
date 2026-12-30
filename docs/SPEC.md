@@ -702,3 +702,18 @@ A conforming Drogen v0.1 tool:
 3. MUST format every accepted module into the canonical layout of Section 2.7.
 4. MUST compute the canonical AST hash of Section 2.7 deterministically, so that identical inputs
    produce byte-identical output.
+
+### 8.1 Optional fuel metering
+
+A conforming driver MAY offer an optional deterministic fuel budget, written `drogen build
+--max-fuel <N>` and `drogen run --max-fuel <N>` (issue #96). A metered build declares one mutable
+budget that starts at `N`, charges one unit of fuel at the entry of every function body and at
+the head of every loop body, and traps deterministically through the trap of its backend,
+WebAssembly `unreachable` and C99 `drg_trap`, when the budget is spent. A program that does not
+terminate on its own therefore always stops instead of hanging, and the point where it stops
+depends only on the source and on `N`.
+
+Metering is required to be the only observable difference. A program that fits inside its budget
+returns exactly the result the unmetered build returns, in the same order, on both backends, and
+a build without `--max-fuel` MUST emit the byte-identical artifact the same build emitted before
+metering existed. A budget MUST be a positive integer; `0` and any other value are a usage error.

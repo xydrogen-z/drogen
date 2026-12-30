@@ -63,7 +63,8 @@ never rely on inference.
 | `drogen check <file> [--diag-format json\|sexp]` | Read, expand, lower, check. |
 | `drogen fix <file> [--apply] [--format json\|sexp\|text]` | Propose the safe repairs (bare literals, missing effect tags, formatting drift) and write them with `--apply`. |
 | `drogen expand <file> [--trace] [--trace-format json\|sexp]` | Print the expanded surface, with the expansion trace when `--trace` is given. |
-| `drogen build <file> --target wasm\|c\|wat -o <out>` | Emit a backend artifact. |
+| `drogen build <file> --target wasm\|c\|wat -o <out> [--max-mem <pages>] [--max-fuel <ticks>]` | Emit a backend artifact. `--max-fuel` meters the program so it traps instead of hanging. |
+| `drogen run <file> [--target wasm\|c] [--fn <name>] [--args <v1,v2,...>] [--max-fuel <ticks>]` | Compile, call one export, print the value. |
 
 Exit codes: `0` success, `1` diagnostics, `2` invalid usage. The JSON envelope is
 `{"schema_version","status","diagnostics"}` with `status` `"ok"` or `"error"`.

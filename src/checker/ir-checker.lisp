@@ -1770,6 +1770,8 @@
       ((string= head "trap")
        (ir-require-effect "panic" (ir-span node) sig "trap")
        (values "unit" scope))
+      ((string= head "fuel-tick")
+       (values (ir-check-fuel-tick node) scope))
       ((string= head "block") (values (ir-check-labelled node scope labels sig "block") scope))
       ((string= head "loop") (values (ir-check-loop node scope labels sig) scope))
       ((string= head "recur") (values (ir-check-recur node scope labels sig) scope))
@@ -2366,6 +2368,23 @@
                                  (or (ir-symbol-name type-node) "in this position"))
                 :repair-hint "declare the type in (types ...) or use a scalar type")))
     "i32"))
+
+(defun ir-check-fuel-tick (node)
+  "Check (fuel-tick) of issue #96 and return the unit type.
+   A fuel tick charges one unit of the deterministic fuel budget that the instrumented
+   module declares as its mutable global, and it traps when the budget is spent. It is
+   the instrumentation the fuel meter of src/opt/fuel.lisp writes, so it takes no operands
+   and reports no effect tag: any function may carry one, metered or not. Whether the
+   module actually declares the fuel global is the concern of each backend, which reports
+   DRG-E4001 for a tick it cannot charge against a declared global."
+  (let ((kids (ir-children node)))
+    (when (/= 1 (length kids))
+      (ir-diag "DRG-E3003" (ir-span node)
+               :expected "(fuel-tick)"
+               :found (ir-describe node)
+               :message "The fuel-tick instruction takes no operands."
+               :repair-hint "write (fuel-tick)"))
+    "unit"))
 
 (defun ir-check-global-get (node)
   "Check (global-get Name) and return the declared type of the global."

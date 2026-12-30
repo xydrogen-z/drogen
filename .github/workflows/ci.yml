@@ -161,6 +161,27 @@ jobs:
             --eval '(drogen:main (list "build" "examples/loops.drg" "--target" "c" "-o" "/tmp/loops.c"))'
           gcc -std=c99 -Wall -Wextra -Werror -Iinclude -c /tmp/loops.c -o /tmp/loops.o
           rm -f /tmp/loops.o
+      - name: Compile the metered surface fuel_demo example
+        run: |
+          set -euo pipefail
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "check" "examples/fuel_demo.drg"))'
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "build" "examples/fuel_demo.drg" "--target" "wasm" "--max-fuel" "1000" "-o" "/tmp/fuel_demo.wasm"))'
+          node -e 'const fs=require("fs"); const b=fs.readFileSync(process.argv[1]); try { new WebAssembly.Module(b); console.log("Valid WASM:", process.argv[1], b.length, "bytes"); } catch (e) { console.error("Invalid WASM:", process.argv[1], e.message); process.exit(1); }' /tmp/fuel_demo.wasm
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "build" "examples/fuel_demo.drg" "--target" "c" "--max-fuel" "1000" "-o" "/tmp/fuel_demo.c"))'
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -c /tmp/fuel_demo.c -o /tmp/fuel_demo.o
+          rm -f /tmp/fuel_demo.o
       - name: Compile the surface bitwise_ops example
         run: |
           set -euo pipefail
@@ -479,6 +500,29 @@ jobs:
           set -euo pipefail
           gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_UNIT='"/tmp/loops.c"' tests/conformance/run_loops_c99.c -o /tmp/run_loops_c99
           /tmp/run_loops_c99
+      - name: Execute the metered fuel_demo Wasm module
+        run: |
+          set -euo pipefail
+          timeout 5 node tests/conformance/run_fuel_demo_wasm.mjs /tmp
+      - name: Execute the metered fuel_demo C99 unit
+        run: |
+          set -euo pipefail
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_UNIT='"/tmp/fuel_demo.c"' tests/conformance/run_fuel_demo_c99.c -o /tmp/run_fuel_demo_c99
+          timeout 5 /tmp/run_fuel_demo_c99
+      - name: Prove the metered fuel_demo C99 unit traps instead of hanging
+        run: |
+          set -euo pipefail
+          for mode in trap trap-recursion; do
+            set +e
+            timeout 5 /tmp/run_fuel_demo_c99 "$mode"
+            code=$?
+            set -e
+            if [ "$code" -eq 0 ] || [ "$code" -eq 124 ]; then
+              echo "the metered unit did not trap in mode $mode (exit $code)"
+              exit 1
+            fi
+            echo "metered trap mode $mode exited $code"
+          done
       - name: Execute the emitted math_utils Wasm module
         run: |
           set -euo pipefail
@@ -708,6 +752,7 @@ jobs:
           rm -f /tmp/pos-add.c /tmp/pos-branch.c /tmp/pos-call.c
           rm -f /tmp/math_utils.wasm /tmp/math_utils.c
           rm -f /tmp/loops.wasm /tmp/loops.c
+          rm -f /tmp/fuel_demo.wasm /tmp/fuel_demo.c /tmp/fuel_demo.o /tmp/run_fuel_demo_c99
           rm -f /tmp/float_math.wasm /tmp/float_math.c
           rm -f /tmp/bitwise_ops.wasm /tmp/bitwise_ops.c
           rm -f /tmp/casts.wasm /tmp/casts.c /tmp/casts.o

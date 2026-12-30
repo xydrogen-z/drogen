@@ -20,6 +20,16 @@ released from `docs/SPEC.md`.
     with one exported zero argument wrapper per test, runs them in declaration order, and
     reports `PASS`/`FAIL` lines or the JSON and S-expression record, exiting `0` when every
     test passed, `1` when one failed or the module was rejected, and `2` on invalid usage.
+- Deterministic fuel metering (`#96`):
+  - The optional Core IR pass `instrument-ir-fuel` of `src/opt/fuel.lisp` appends one mutable
+    `i64` budget global after every declared global and charges it through a `(fuel-tick)` at
+    the entry of every function body and at the head of every loop body.
+  - `drogen build --max-fuel <ticks>` and `drogen run --max-fuel <ticks>` meter both backends,
+    which turn an empty budget into their own deterministic trap: WebAssembly `unreachable` and
+    C99 `drg_trap`. An invalid budget exits `2`, and a build without the flag emits the
+    byte-identical artifact it emitted before (`examples/fuel_demo.drg`).
+  - The build cache key covers the budget, so a metered build can never reuse the artifact of an
+    unmetered one.
 - Dynamic linear memory growth (`#107`):
   - `(mem-pages)` and `(mem-grow delta)` Core IR primitives with the `alloc` effect, checked
     from the shared built-in table, lowered to `memory.size` and `memory.grow` on Wasm and to
