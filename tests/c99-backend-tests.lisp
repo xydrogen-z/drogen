@@ -95,6 +95,24 @@
            (return %t-0))))
      (exports (my-fn))))
 
+(defun c99-io-module ()
+  "An io module that prints its parameter through the capability gated print-i32 shim."
+  '(ir-module example/io-print
+     (version "0.1")
+     (imports)
+     (globals)
+     (types)
+     (fns
+       (ir-fn shout
+         (params (n i32))
+         (ret unit)
+         (effects io)
+         (locals)
+         (body
+           (print-i32 n)
+           (return (:unit)))))
+     (exports (shout (capability io)))))
+
 (defun c99-invalid-module ()
   "A module the checker rejects: the symbol missing has no binding in scope."
   '(ir-module example/broken
@@ -207,6 +225,43 @@
 ;;; Negative tests
 ;;; -------------------------------------------------------------------------------------
 
+(defun test-c99-io-print-i32 ()
+  (multiple-value-bind (source diagnostics) (c99-emit (c99-io-module))
+    (expect-equal "c99 io: no diagnostics" 0 (length diagnostics))
+    (expect-true "c99 io: emits a statement for the io print shim"
+                 (c99-contains-p "drg_io_print_i32(drg_v_n);" source))
+    (expect-true "c99 io: includes the runtime header that defines the hook"
+                 (c99-contains-p "#include \"drogen_rt.h\"" source))
+    (expect-true "c99 io: keeps the return of the unit function"
+                 (c99-contains-p "  return;" source))
+    (multiple-value-bind (again again-diagnostics) (c99-emit (c99-io-module))
+      (expect-equal "c99 io: second run diagnostics" 0 (length again-diagnostics))
+      (expect-true "c99 io: byte identical across runs" (string= source again))))
+  (multiple-value-bind (source diagnostics)
+      (c99-emit
+       '(ir-module example/io-call-print
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn shout
+              (params (n i32))
+              (ret unit)
+              (effects io)
+              (locals)
+              (body
+                (call print-i32 n)
+                (return (:unit)))))
+          (exports (shout (capability io)))))
+    (expect-equal "c99 io call form: no diagnostics" 0 (length diagnostics))
+    (expect-true "c99 io call form: lowers to the same hook"
+                 (c99-contains-p "drg_io_print_i32(drg_v_n);" source)))
+  (multiple-value-bind (source diagnostics) (c99-emit (c99-add-module))
+    (expect-equal "c99 io pure: no diagnostics" 0 (length diagnostics))
+    (expect-true "c99 io pure: a pure module never reaches the io hook"
+                 (not (c99-contains-p "drg_io_print_i32" source)))))
+
 (defun test-c99-rejects-invalid-ir ()
   (multiple-value-bind (source diagnostics) (c99-emit (c99-invalid-module))
     (expect-true "c99 invalid: no source emitted" (null source))
@@ -241,6 +296,7 @@
     (test-c99-determinism)
     (test-c99-identifier-sanitization)
     (test-c99-params-not-redeclared)
+    (test-c99-io-print-i32)
     (test-c99-rejects-invalid-ir)
     (test-c99-source-api)
     *check-count*))

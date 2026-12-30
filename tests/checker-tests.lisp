@@ -288,6 +288,118 @@
                                 (search "io" hint))))
                        diagnostics))))
 
+;; The built-in print-i32 shim is the only capability gated hook of v0.1 Core IR. It takes
+;; exactly one i32 argument, returns unit, and requires the io effect on the caller.
+(defun test-checker-print-i32-effect ()
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/pure-print
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn shout
+              (params)
+              (ret unit)
+              (effects pure)
+              (locals)
+              (body
+                (print-i32 (:int "i32" 42))
+                (return (:unit)))))
+          (exports)))
+    (expect-rejected "pure caller of print-i32" diagnostics ok "DRG-E3004")
+    (expect-diagnostic-fields "pure caller of print-i32" diagnostics)
+    (expect-true "print-i32 repair hint names the io effect"
+                 (some (lambda (diag)
+                         (let ((hint (drogen:diagnostic-repair-hint diag)))
+                           (and (stringp hint) (search "io" hint))))
+                       diagnostics)))
+  (expect-clean
+   "io caller of print-i32"
+   '(ir-module example/io-print
+      (version "0.1")
+      (imports)
+      (globals)
+      (types)
+      (fns
+        (ir-fn shout
+          (params (n i32))
+          (ret unit)
+          (effects io)
+          (locals)
+          (body
+            (print-i32 n)
+            (return (:unit)))))
+      (exports (shout (capability io)))))
+  (expect-clean
+   "io caller of print-i32 through a call form"
+   '(ir-module example/io-call-print
+      (version "0.1")
+      (imports)
+      (globals)
+      (types)
+      (fns
+        (ir-fn shout
+          (params (n i32))
+          (ret unit)
+          (effects io)
+          (locals)
+          (body
+            (call print-i32 n)
+            (return (:unit)))))
+      (exports (shout (capability io)))))
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/print-arity
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn shout
+              (params)
+              (ret unit)
+              (effects io)
+              (locals)
+              (body
+                (print-i32)
+                (return (:unit)))))
+          (exports (shout (capability io)))))
+    (expect-rejected "print-i32 with no argument" diagnostics ok "DRG-E3002"))
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/print-type
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn shout
+              (params)
+              (ret unit)
+              (effects io)
+              (locals)
+              (body
+                (print-i32 (:int "i64" 1))
+                (return (:unit)))))
+          (exports (shout (capability io)))))
+    (expect-rejected "print-i32 with an i64 argument" diagnostics ok "DRG-E3003"))
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/shadow-print
+          (version "0.1")
+          (fns
+            (ir-fn print-i32
+              (params (n i32))
+              (ret unit)
+              (effects pure)
+              (locals)
+              (body (return (:unit)))))
+          (exports)))
+    (expect-rejected "a function may not shadow the print-i32 built-in" diagnostics ok
+                     "DRG-E3001")))
+
 ;; The alloc fixture is built as nodes rather than read as text: a layout member carries
 ;; bare sizes such as (size 4), and read-source requires a width suffix on every integer
 ;; literal, so the reader would reject the fixture with DRG-E1005 before the checker ran.
@@ -399,6 +511,7 @@
     (test-checker-return-type-mismatch)
     (test-checker-operator-type-mismatch)
     (test-checker-undeclared-io-effect)
+    (test-checker-print-i32-effect)
     (test-checker-undeclared-alloc-effect)
     (test-checker-invalid-branch-label)
     (test-checker-diagnostic-order)

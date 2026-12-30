@@ -39,6 +39,19 @@ DRG_MAYBE_UNUSED static inline void drg_trap(const char *msg) {
 }
 
 /* ---------------------------------------------------------------------------------------
+ * Capability gated io hooks
+ *
+ * The print_i32 shim is the only io hook the v0.1 backends lower. The emitted
+ * translation unit reaches it only when the module declares the io effect and carries the
+ * io capability token, so the set of hooks a unit touches can be enumerated by scanning
+ * the generated text.
+ * ------------------------------------------------------------------------------------- */
+
+DRG_MAYBE_UNUSED static inline void drg_io_print_i32(int32_t v) {
+  printf("%d\n", (int)v);
+}
+
+/* ---------------------------------------------------------------------------------------
  * Wrapping two's complement arithmetic
  *
  * Signed overflow is undefined behaviour in C99, so every arithmetic helper performs the

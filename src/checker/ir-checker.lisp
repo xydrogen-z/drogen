@@ -371,6 +371,33 @@
   (push (cons (ir-signature-name sig) sig) (ir-module-env-fns *ir-module-env*))
   sig)
 
+;;; -------------------------------------------------------------------------------------
+;;; Built-in boundary functions
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; A built-in is a Core IR function the language provides instead of the module. The v0.1
+;;; built-in surface is one capability gated shim, print-i32, which writes one i32 value
+;;; under the io effect. A module may call it as (print-i32 value) or as
+;;; (call print-i32 value); both spellings check identically, return unit, and require the
+;;; io effect on the calling function.
+
+(defparameter *ir-builtins*
+  (list (cons "print-i32"
+              (make-ir-signature :name "print-i32"
+                                 :params '(("value" . "i32"))
+                                 :ret "unit"
+                                 :effects '("io")
+                                 :import-p t)))
+  "The built-in functions of v0.1 Core IR, keyed by name.")
+
+(defun ir-builtin-signature (name)
+  "The signature of the built-in function called name, or nil."
+  (cdr (assoc name *ir-builtins* :test #'string=)))
+
+(defun ir-callable-signature (name)
+  "The signature a call to name reaches: a module function, an import, or a built-in."
+  (or (ir-fn-lookup name) (ir-builtin-signature name)))
+
 (defun ir-parse-bindings (node kind)
   "Parse a (params ...) or (locals ...) member into an alist of name and type text."
   (let ((result '())
@@ -439,6 +466,13 @@
                 :message (format nil "The function name ~A is already declared in this module." name)
                 :repair-hint "rename the function or remove the duplicate declaration")
        nil)
+      ((ir-builtin-signature name)
+       (ir-diag "DRG-E3001" (ir-span (second kids))
+                :expected "a unique function name"
+                :found name
+                :message (format nil "The name ~A is reserved for a built-in function." name)
+                :repair-hint "rename the function; print-i32 is provided by the language")
+       nil)
       ((or (null params-node) (null ret-node) (null effects-node)
            (null locals-node) (null body-node))
        (ir-diag "DRG-E3003" (ir-span node)
@@ -502,6 +536,13 @@
                 :found name
                 :message (format nil "The import name ~A is already declared in this module." name)
                 :repair-hint "rename the import or remove the duplicate declaration")
+       nil)
+      ((ir-builtin-signature name)
+       (ir-diag "DRG-E3001" (ir-span (second kids))
+                :expected "a unique import name"
+                :found name
+                :message (format nil "The name ~A is reserved for a built-in function." name)
+                :repair-hint "rename the import; print-i32 is provided by the language")
        nil)
       ((or (null params-node) (null ret-node) (null effects-node))
        (ir-diag "DRG-E3003" (ir-span node)
@@ -806,6 +847,7 @@
       ((string= head "return") (values (ir-check-return node scope labels sig) scope))
       ((string= head "if") (values (ir-check-if node scope labels sig) scope))
       ((string= head "call") (values (ir-check-call node scope labels sig) scope))
+      ((string= head "print-i32") (values (ir-check-builtin-form head node scope labels sig) scope))
       ((string= head "binop")
        (values (ir-check-binop (ir-symbol-name (second kids)) (cddr kids) node scope labels sig)
                scope))
@@ -1100,6 +1142,27 @@
                            :repair-hint (format nil "pass a ~A argument to ~A" expected name)))))))
   nil)
 
+(defun ir-check-builtin-form (name node scope labels sig)
+  "Check a bare built-in call such as (print-i32 value).
+   The argument count, the argument types, and the required effects are those of the
+   built-in signature, so (print-i32 v) and (call print-i32 v) check identically."
+  (let ((callee (ir-builtin-signature name))
+        (args (rest (ir-children node))))
+    (cond
+      ((null callee)
+       (ir-diag "DRG-E3001" (ir-span node)
+                :expected "a built-in function name"
+                :found (or name "nothing")
+                :message (format nil "The built-in function ~A is not provided by v0.1 Core IR."
+                                 (or name "in this position"))
+                :repair-hint "call print-i32, or declare the callee in (fns ...)")
+       nil)
+      (t
+       (ir-check-call-arguments name args (ir-signature-param-types callee)
+                                node scope labels sig)
+       (ir-check-call-effects name callee (ir-span node) sig)
+       (ir-signature-ret callee)))))
+
 (defun ir-check-call (node scope labels sig)
   "Check (call name arg ...) and return the declared return type of the callee."
   (let* ((kids (ir-children node))
@@ -1115,14 +1178,14 @@
                 :repair-hint "write (call name arg ...)")
        nil)
       (t
-       (let ((callee (ir-fn-lookup name)))
+       (let ((callee (ir-callable-signature name)))
          (if (null callee)
              (progn
                (ir-diag "DRG-E3001" (ir-span target-node)
                         :expected "a declared function or import"
                         :found name
                         :message (format nil "Call target ~A is not declared in this module." name)
-                        :repair-hint (format nil "declare a function named ~A in (fns ...) or (imports ...)"
+                        :repair-hint (format nil "declare a function named ~A in (fns ...) or (imports ...), or call the built-in print-i32"
                                              name))
                nil)
              (progn
