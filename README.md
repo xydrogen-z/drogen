@@ -138,6 +138,7 @@ The driver lives in `src/cli.lisp`. `drogen:cli-run` is a pure function of its a
 | Document | Purpose |
 | --- | --- |
 | [docs/SPEC.md](docs/SPEC.md) | Drogen v0.1 AI-native Lisp language specification. |
+| [docs/AI_COOKBOOK.md](docs/AI_COOKBOOK.md) | Token-efficient AI agent cookbook: grammar, CLI, diagnostic repair table, valid patterns. |
 | [docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md) | Machine-readable diagnostic envelope and code schema. |
 | [docs/MACROS.md](docs/MACROS.md) | Deterministic hygienic macro model and trace format. |
 | [docs/CORE_IR.md](docs/CORE_IR.md) | Typed Core IR representation and effect lattice. |

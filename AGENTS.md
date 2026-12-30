@@ -95,6 +95,8 @@ gitignored, so a built image is never committed.
 
 ## References
 
+- [docs/AI_COOKBOOK.md](docs/AI_COOKBOOK.md) for the compact grammar, CLI, and diagnostic
+  repair reference an agent needs before writing or fixing Drogen source.
 - [CONTRIBUTING.md](CONTRIBUTING.md)
 - [docs/CLEANROOM.md](docs/CLEANROOM.md)
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
