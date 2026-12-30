@@ -12,10 +12,25 @@ backends, and the CLI driver in `src/cli.lisp`. |
 | `tests/` | Test root: `tests/package.lisp`, per-stage test files, conformance fixtures, and
 `tests/suite.lisp`. |
 | `examples/` | Compilable Drogen programs; `examples/math_utils.drg` is the surface dogfood example. |
+| `stdlib/` | Reusable pure surface modules; `stdlib/core.drg` exports the core helpers below. |
 | `scripts/` | Helper scripts; `scripts/build-cli.lisp` builds a standalone `drogen` executable image. |
 | `docs/` | Cleanroom, architecture, and roadmap documents. |
 | `.github/workflows/ci.yml` | CI jobs `hygiene` and `sbcl-test`. |
 | `.github/pull_request_template.md` | Required pull request sections and cleanroom checkboxes. |
+
+## Standard library
+
+`stdlib/core.drg` is a pure, zero-dependency surface module named `stdlib-core`. Reuse an
+export instead of re-deriving it, and keep any change to it pinned by
+`tests/conformance/run_stdlib_core_wasm.mjs` and `tests/conformance/run_stdlib_core_c99.c`:
+
+- `i32`: `i32-min`, `i32-max`, `i32-abs`, `i32-clamp`, `i32-sign`.
+- `i64`: `i64-min`, `i64-max`, `i64-abs`, `i64-clamp`.
+- `f64`: `f64-min`, `f64-max`, `f64-abs`, `f64-clamp`.
+- bits (`i32`): `bit-get`, `bit-set`, `bit-clear`, `bit-toggle`, `is-pow2` (returns `bool`).
+
+Every helper is `! (pure)`. `i32-abs` of `INT32_MIN` and `i64-abs` of `INT64_MIN` wrap
+back to the input, and the bit helpers mask `pos` with `31` per the WebAssembly shift rule.
 
 ## Language invariants
 
