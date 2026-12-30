@@ -33,6 +33,7 @@
                (string #\Newline)
                "  query <file> [--format json|sexp]" (string #\Newline)
                "  pkg verify [<dir>] [--format json|sexp]" (string #\Newline)
+               "  mcp" (string #\Newline)
                "  run <file> [--target wasm|c] [--fn <name>] [--args <v1,v2,...>]"
                " [--diag-format json|sexp]" (string #\Newline))
   "The one line per command usage summary written to ERR on a usage error.")
@@ -431,6 +432,19 @@ and 2 on invalid usage."
       (t (cli-usage-error err (concatenate 'string "pkg: unknown subcommand " subcommand))))))
 
 ;;; -------------------------------------------------------------------------------------
+;;; mcp (#103)
+;;; -------------------------------------------------------------------------------------
+;;; The mcp subcommand hands the process over to the Model Context Protocol tool server of
+;;; src/mcp/server.lisp: it reads newline delimited JSON-RPC 2.0 requests from the standard
+;;; input and writes every response line to the standard output until end of file.
+
+(defun cli-mcp (args out err)
+  "Serve the MCP tool server on the standard streams and return 0."
+  (declare (ignore args out err))
+  (mcp-serve *standard-input* *standard-output*)
+  0)
+
+;;; -------------------------------------------------------------------------------------
 ;;; run (#81)
 ;;; -------------------------------------------------------------------------------------
 ;;; The run subcommand compiles a source unit and executes one exported function of it in
@@ -775,6 +789,7 @@ succeeded, 1 when a stage reported a diagnostic, and 2 on invalid usage."
       ((string= command "build") (cli-build rest out err))
       ((string= command "query") (cli-query rest out err))
       ((string= command "pkg") (cli-pkg rest out err))
+      ((string= command "mcp") (cli-mcp rest out err))
       ((string= command "run") (cli-run-command rest out err))
       (t (cli-usage-error err (concatenate 'string "unknown command " command))))))
 

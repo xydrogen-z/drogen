@@ -143,6 +143,7 @@ The driver lives in `src/cli.lisp`. `drogen:cli-run` is a pure function of its a
 | `build <file> --target wasm\|c\|wat -o <out> [--diag-format json\|sexp]` | Compile a surface `(module ...)` or Core IR `(ir-module ...)` unit. |
 | `run <file> [--target wasm\|c] [--fn <name>] [--args <v1,v2,...>] [--diag-format json\|sexp]` | Compile the unit and print the value one exported function returns for the given arguments. |
 | `pkg verify [<dir>] [--format json\|sexp]` | Check a package root against its `drogen.pkg.drg` manifest and its `drogen.lock` lockfile. |
+| `mcp` | Serve the Model Context Protocol tool server on stdin and stdout. |
 
 `pkg verify` recomputes the SHA-256 digest of every declared entrypoint and dependency and
 prints the diagnostic envelope. It exits `0` when every digest matches, `1` when the
@@ -157,6 +158,25 @@ drogen run examples/math_utils.drg --target c --fn square --args 7
 ```
 
 `check` and `build` automatically detect whether the top-level form is a surface `(module ...)` program (optionally preceded by `def-macro` forms) or a Core IR `(ir-module ...)` unit.
+
+## MCP tool server
+
+`drogen mcp` serves newline delimited JSON-RPC 2.0 (Model Context Protocol) over stdin and
+stdout. It answers `initialize`, `ping`, `tools/list`, and `tools/call`, and exposes the
+tools `drogen_version`, `drogen_check`, `drogen_format`, `drogen_expand`, `drogen_query`,
+`drogen_build`, and `drogen_pkg_verify`, each returning the same JSON text and exit status
+its command line counterpart reports. Register the built binary with an MCP client:
+
+```json
+{
+  "mcpServers": {
+    "drogen": {
+      "command": "drogen",
+      "args": ["mcp"]
+    }
+  }
+}
+```
 
 ## Brand assets
 

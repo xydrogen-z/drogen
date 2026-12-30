@@ -70,8 +70,9 @@ sbcl --non-interactive --eval '(require :asdf)' --eval '(push (truename ".") asd
 
 Subcommands: `version`, `format <file>`, `check <file> [--diag-format json|sexp]`,
 `expand <file> [--trace] [--trace-format json|sexp]`, `build <file> --target wasm|c|wat -o <out> [--diag-format
-json|sexp]`, `query <file> [--format json|sexp]`, and `run <file> [--target wasm|c] [--fn
-<name>] [--args <v1,v2,...>] [--diag-format json|sexp]`.
+json|sexp]`, `query <file> [--format json|sexp]`, `pkg verify [<dir>] [--format json|sexp]`,
+`mcp`, and `run <file> [--target wasm|c] [--fn <name>] [--args <v1,v2,...>] [--diag-format
+json|sexp]`.
 
 `run` compiles the source, invokes the named export (`--fn`, default `main`) with the
 comma separated integer `--args` values, and prints the returned value on stdout. The wasm
@@ -105,6 +106,28 @@ DROGEN_OUT=build/drogen sbcl --non-interactive --load scripts/build-cli.lisp
 variable, defaulting to `build/drogen`, creates the parent directory, and dumps the image with
 `sb-ext:save-lisp-and-die` on a zero argument toplevel that calls `drogen:main`. `build/` is
 gitignored, so a built image is never committed.
+
+## MCP tool server
+
+`src/mcp/server.lisp` implements a minimal stdio Model Context Protocol server, entered
+with `drogen mcp`. It speaks newline delimited JSON-RPC 2.0 (`initialize`, `ping`,
+`tools/list`, `tools/call`) and exposes the tools `drogen_version`, `drogen_check`,
+`drogen_format`, `drogen_expand`, `drogen_query`, `drogen_build`, and `drogen_pkg_verify`.
+The pure helpers `drogen:mcp-serve` and `drogen:mcp-handle-line` are what `tests/mcp-tests.lisp`
+drives in process, so a tool can be tested without spawning a subprocess.
+
+Point an MCP client at the built image:
+
+```json
+{
+  "mcpServers": {
+    "drogen": {
+      "command": "drogen",
+      "args": ["mcp"]
+    }
+  }
+}
+```
 
 ## Rules
 
