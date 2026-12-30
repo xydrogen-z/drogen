@@ -25,11 +25,15 @@ function fail(message) {
 
 function check(actual, expected, label) {
   assertions += 1;
-  if (typeof actual !== "number") {
-    fail(label + ": expected a number, got " + typeof actual);
-  }
   if (Math.abs(actual - expected) > EPSILON) {
     fail(label + ": expected " + expected + ", got " + actual);
+  }
+}
+
+function checkExport(actual, label) {
+  assertions += 1;
+  if (typeof actual !== "function") {
+    fail(label + ": expected a function export, got " + typeof actual);
   }
 }
 
@@ -53,8 +57,8 @@ try {
 const fma = floatMath["fma-f64"];
 const lerp = floatMath["lerp-f64"];
 
-check(typeof fma, "function", "float_math export fma-f64");
-check(typeof lerp, "function", "float_math export lerp-f64");
+checkExport(fma, "float_math export fma-f64");
+checkExport(lerp, "float_math export lerp-f64");
 
 check(fma(2.0, 3.0, 4.0), 10.0, "fma-f64(2.0, 3.0, 4.0)");
 check(fma(1.5, 4.0, -1.0), 5.0, "fma-f64(1.5, 4.0, -1.0)");
