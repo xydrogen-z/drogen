@@ -97,9 +97,11 @@ Keep that approach when you edit `.github/workflows/ci.yml`.
 ## Tagging a Release
 
 Releases are cut from tags. An annotated tag whose name starts with `v` triggers
-`.github/workflows/release.yml`, which builds the standalone `drogen` binary on Linux x64,
-smoke-tests it, packages `include/drogen_rt.h`, `LICENSE` and `SHA256SUMS.txt` alongside it,
-and publishes every asset on a GitHub Release.
+`.github/workflows/release.yml`, which builds the standalone `drogen` binary on three runners:
+Linux x64 (`drogen-linux-x64`), macOS arm64 (`drogen-macos-arm64`) and Windows x64
+(`drogen-windows-x64.exe`). Each binary is smoke-tested on its own runner, then collected into
+a single release job that packages the three binaries, `include/drogen_rt.h`, `LICENSE` and one
+combined `SHA256SUMS.txt` listing all of them, and publishes every asset on a GitHub Release.
 
 ```
 git tag -a v0.1.0 -m "Drogen v0.1.0"
