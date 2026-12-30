@@ -1,0 +1,330 @@
+;; selfhost/printer.drg: cleanroom self-hosted canonical S-expression printer (issue #108).
+;;
+;; This is the stage-1 printer of docs/SELF_HOSTING.md milestone M1. It is pure Drogen: a
+;; single v0.1 surface module with an empty import list that formats the flat node table of
+;; selfhost/reader.drg back into canonical UTF-8 source bytes, byte for byte identical to
+;; print-program of src/printer/printer.lisp:
+;;
+;;   symbols      their payload bytes
+;;   keywords     ":" followed by the payload bytes
+;;   booleans     "#t" when payload-len is 1, "#f" otherwise
+;;   unit         "#unit"
+;;   int, float   their payload bytes (the reader keeps the canonical source text)
+;;   strings      a double quote, the payload bytes with \\ \" \n \t \r escaped, a quote
+;;   bytes        "#b[" then the payload byte values in decimal joined by single spaces "]"
+;;   lists        "(" children joined by single spaces ")"
+;;   bracket-list "[" children joined by single spaces "]"
+;;   program      every top level node followed by one LF, so the file ends with one LF
+;;
+;; The reader and the printer are two modules because the v0.1 surface language has no
+;; imports yet. The printer therefore reads the node table of the reader through a binding
+;; of three addresses instead of a shared symbol:
+;;
+;;   sh-print-bind(nodes-ptr, root-head, src-ptr) -> i32
+;;
+;; stores the base address of the node table, the index of the first top level node, and
+;; the source buffer address in three cells at 0xFE00 (65024); sh-print-program(out-ptr,
+;; out-cap) then formats the bound program and returns the number of bytes written, or -1
+;; when the output does not fit in out-cap, or -2 when sh-print-bind has not run. The
+;; payload pointers of the node records already address the copied source slice or the
+;; decoded arena payload inside the same address space, so the printer needs no fourth
+;; table; src-ptr is kept in the binding for symmetry with the reader and to document the
+;; source the node spans refer to. In a C99 harness both emitted units share the one 64 KiB
+;; page of include/drogen_rt.h, so the reader's addresses are directly usable; a Wasm
+;; harness copies the page across with sh-peek and sh-print-poke before it binds and prints.
+;;
+;; Node record layout (40 bytes, node index times 40 from the node table base), shared with
+;; selfhost/reader.drg:
+;;
+;;   +0 kind          +4 span-start   +8 span-end     +12 line     +16 col
+;;   +20 payload-ptr  +24 payload-len +28 first-child +32 next-sibling  (+36 padding)
+;;
+;; Node kinds:
+;;   1 list   2 bracket-list   3 symbol   4 keyword   5 bool
+;;   6 unit   7 int           8 float    9 string   10 bytes
+;;
+;; The printer allocates nothing from the arena: it only reads the node table, the payload
+;; bytes, and the binding cells, and writes to the output buffer the caller provides. Every
+;; node is visited once, in source order, and list nesting drives the call depth, so the
+;; output bytes depend on the node table alone.
+;;
+;; Memory layout used by the printer inside the 64 KiB page of docs/ABI.md section 3.3:
+;;
+;;   0xFE00 + 0   node table base address
+;;   0xFE00 + 4   root head node index (-1 when the program has no top level node)
+;;   0xFE00 + 8   source buffer address
+;;   0xFE00 + 12  binding flag (1 after sh-print-bind)
+;;
+;; The input and output buffers and the reader's context block at 0xFF00 are chosen by the
+;; caller and never touched by the printer except through the addresses it is handed.
+;;
+;; Compile it straight from the command line:
+;;   drogen check selfhost/printer.drg
+;;   drogen build selfhost/printer.drg --target wasm -o printer.wasm
+;;   drogen build selfhost/printer.drg --target c -o printer.c
+
+(module selfhost-printer
+  (version "0.1")
+  (exports sh-print-bind sh-print-program sh-print-peek sh-print-poke)
+  (imports)
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Binding cells at 0xFE00 (65024)
+  ;; ------------------------------------------------------------------------------------
+
+  (def-fn pr-get ((off i32)) -> i32 ! (alloc)
+    (mem-load-i32 (i32.add 65024i32 off)))
+
+  (def-fn pr-put ((off i32) (v i32)) -> unit ! (alloc)
+    (mem-store-i32 (i32.add 65024i32 off) v))
+
+  ;; Bind the node table base address, the first root node index, and the source buffer
+  ;; address the printer formats. Returns 0.
+  (def-fn sh-print-bind ((nodes i32) (root i32) (src i32)) -> i32 ! (alloc)
+    (let [(u0 unit (pr-put 0i32 nodes))
+          (u1 unit (pr-put 4i32 root))
+          (u2 unit (pr-put 8i32 src))
+          (u3 unit (pr-put 12i32 1i32))]
+      0i32))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Output buffer
+  ;; ------------------------------------------------------------------------------------
+
+  ;; Write byte B at POS. Returns the next position, or -1 once the output does not fit,
+  ;; and a -1 that arrives as POS is passed straight through.
+  (def-fn pr-write ((out i32) (cap i32) (pos i32) (b i32)) -> i32 ! (alloc)
+    (if (i32.lt-s pos 0i32)
+        -1i32
+        (if (i32.ge-s pos cap)
+            -1i32
+            (let [(u unit (mem-store-u8 (i32.add out pos) (i32.to-u32 b)))]
+              (i32.add pos 1i32)))))
+
+  (def-fn pr-copy-one ((out i32) (pos i32) (ptr i32) (i i32)) -> i32 ! (alloc)
+    (let [(u unit (mem-store-u8 (i32.add out (i32.add pos i))
+                                (mem-load-u8 (i32.add ptr i))))]
+      (i32.add i 1i32)))
+
+  ;; Copy LEN bytes from PTR into the output buffer at POS. Returns the position after the
+  ;; last copied byte, or -1 when the buffer cannot hold them all.
+  (def-fn pr-write-n ((out i32) (cap i32) (pos i32) (ptr i32) (len i32)) -> i32 ! (alloc)
+    (loop [(i i32 0i32)]
+      (if (i32.lt-s pos 0i32)
+          -1i32
+          (if (i32.gt-s (i32.add pos len) cap)
+              -1i32
+              (if (i32.ge-s i len)
+                  (i32.add pos len)
+                  (recur (pr-copy-one out pos ptr i)))))))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Decimal byte values of a #b[...] payload
+  ;; ------------------------------------------------------------------------------------
+
+  (def-fn pr-hundreds ((v i32)) -> i32 ! (pure)
+    (if (i32.ge-s v 200i32) 2i32 (if (i32.ge-s v 100i32) 1i32 0i32)))
+
+  (def-fn pr-tens ((r i32)) -> i32 ! (pure)
+    (if (i32.ge-s r 90i32)
+        9i32
+        (if (i32.ge-s r 80i32)
+            8i32
+            (if (i32.ge-s r 70i32)
+                7i32
+                (if (i32.ge-s r 60i32)
+                    6i32
+                    (if (i32.ge-s r 50i32)
+                        5i32
+                        (if (i32.ge-s r 40i32)
+                            4i32
+                            (if (i32.ge-s r 30i32)
+                                3i32
+                                (if (i32.ge-s r 20i32)
+                                    2i32
+                                    (if (i32.ge-s r 10i32) 1i32 0i32))))))))))
+
+  ;; Write the byte value V (0 .. 255) in decimal without a division opcode.
+  (def-fn pr-write-u8-dec ((out i32) (cap i32) (pos i32) (v i32)) -> i32 ! (alloc)
+    (if (i32.ge-s v 100i32)
+        (let [(h i32 (pr-hundreds v))
+              (r1 i32 (i32.sub v (i32.mul h 100i32)))
+              (t1 i32 (pr-tens r1))
+              (d1 i32 (i32.sub r1 (i32.mul t1 10i32)))
+              (p0 i32 (pr-write out cap pos (i32.add 48i32 h)))]
+          (let [(p1 i32 (pr-write out cap p0 (i32.add 48i32 t1)))]
+            (pr-write out cap p1 (i32.add 48i32 d1))))
+        (if (i32.ge-s v 10i32)
+            (let [(t2 i32 (pr-tens v))
+                  (d2 i32 (i32.sub v (i32.mul t2 10i32)))
+                  (p2 i32 (pr-write out cap pos (i32.add 48i32 t2)))]
+              (pr-write out cap p2 (i32.add 48i32 d2)))
+            (pr-write out cap pos (i32.add 48i32 v)))))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Node records
+  ;; ------------------------------------------------------------------------------------
+
+  (def-fn pr-node-addr ((nodes i32) (idx i32)) -> i32 ! (pure)
+    (i32.add nodes (i32.mul idx 40i32)))
+
+  (def-fn pr-node-get ((nodes i32) (idx i32) (off i32)) -> i32 ! (alloc)
+    (mem-load-i32 (i32.add (pr-node-addr nodes idx) off)))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Literals
+  ;; ------------------------------------------------------------------------------------
+
+  ;; String literal bytes: quote, the payload bytes with the five canonical escapes, quote.
+  (def-fn pr-str-byte ((out i32) (cap i32) (pos i32) (b i32)) -> i32 ! (alloc)
+    (if (i32.eq b 92i32)
+        (pr-write out cap (pr-write out cap pos 92i32) 92i32)
+        (if (i32.eq b 34i32)
+            (pr-write out cap (pr-write out cap pos 92i32) 34i32)
+            (if (i32.eq b 10i32)
+                (pr-write out cap (pr-write out cap pos 92i32) 110i32)
+                (if (i32.eq b 9i32)
+                    (pr-write out cap (pr-write out cap pos 92i32) 116i32)
+                    (if (i32.eq b 13i32)
+                        (pr-write out cap (pr-write out cap pos 92i32) 114i32)
+                        (pr-write out cap pos b)))))))
+
+  (def-fn pr-string-loop ((out i32) (cap i32) (pos i32) (pp i32) (pl i32)) -> i32 ! (alloc)
+    (loop [(i i32 0i32) (p i32 pos)]
+      (if (i32.lt-s p 0i32)
+          -1i32
+          (if (i32.ge-s i pl)
+              (pr-write out cap p 34i32)
+              (recur (i32.add i 1i32)
+                     (pr-str-byte out cap p (u32.to-i32 (mem-load-u8 (i32.add pp i)))))))))
+
+  (def-fn pr-string ((out i32) (cap i32) (pos i32) (pp i32) (pl i32)) -> i32 ! (alloc)
+    (pr-string-loop out cap (pr-write out cap pos 34i32) pp pl))
+
+  (def-fn pr-bytes-elem ((out i32) (cap i32) (pos i32) (i i32) (v i32)) -> i32 ! (alloc)
+    (if (i32.eq i 0i32)
+        (pr-write-u8-dec out cap pos v)
+        (pr-write-u8-dec out cap (pr-write out cap pos 32i32) v)))
+
+  (def-fn pr-bytes-loop ((out i32) (cap i32) (pos i32) (pp i32) (pl i32)) -> i32 ! (alloc)
+    (loop [(i i32 0i32) (p i32 pos)]
+      (if (i32.lt-s p 0i32)
+          -1i32
+          (if (i32.ge-s i pl)
+              (pr-write out cap p 93i32)
+              (recur (i32.add i 1i32)
+                     (pr-bytes-elem out cap p i (u32.to-i32 (mem-load-u8 (i32.add pp i)))))))))
+
+  ;; "#b[" followed by the decimal payload bytes separated by single spaces and "]".
+  (def-fn pr-bytes ((out i32) (cap i32) (pos i32) (pp i32) (pl i32)) -> i32 ! (alloc)
+    (let [(p0 i32 (pr-write out cap pos 35i32))
+          (p1 i32 (pr-write out cap p0 98i32))
+          (p2 i32 (pr-write out cap p1 91i32))]
+      (pr-bytes-loop out cap p2 pp pl)))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Nodes
+  ;; ------------------------------------------------------------------------------------
+
+  ;; A list or bracket list: the open delimiter, the children joined by single spaces, and
+  ;; the close delimiter. The sibling walk is a loop, so the call depth follows nesting.
+  (def-fn pr-children ((nodes i32) (out i32) (cap i32) (child i32) (pos i32) (first i32)
+                       (close i32)) -> i32 ! (alloc)
+    (loop [(c i32 child) (p i32 pos) (f i32 first)]
+      (if (i32.lt-s p 0i32)
+          -1i32
+          (if (i32.lt-s c 0i32)
+              (pr-write out cap p close)
+              (recur (pr-node-get nodes c 32i32)
+                     (pr-child nodes out cap c p f)
+                     (i32.add f 1i32))))))
+
+  (def-fn pr-child ((nodes i32) (out i32) (cap i32) (child i32) (pos i32) (first i32))
+      -> i32 ! (alloc)
+    (if (i32.eq first 0i32)
+        (pr-node nodes out cap child pos)
+        (pr-node nodes out cap child (pr-write out cap pos 32i32))))
+
+  (def-fn pr-list ((nodes i32) (out i32) (cap i32) (idx i32) (pos i32) (open i32)
+                   (close i32)) -> i32 ! (alloc)
+    (pr-children nodes out cap (pr-node-get nodes idx 28i32)
+                 (pr-write out cap pos open) 0i32 close))
+
+  (def-fn pr-node-by-kind ((nodes i32) (out i32) (cap i32) (idx i32) (pos i32) (kind i32))
+      -> i32 ! (alloc)
+    (if (i32.lt-s pos 0i32)
+        -1i32
+        (if (i32.eq kind 1i32)
+            (pr-list nodes out cap idx pos 40i32 41i32)
+            (if (i32.eq kind 2i32)
+                (pr-list nodes out cap idx pos 91i32 93i32)
+                (if (i32.eq kind 3i32)
+                    (pr-write-n out cap pos
+                                (pr-node-get nodes idx 20i32)
+                                (pr-node-get nodes idx 24i32))
+                    (if (i32.eq kind 4i32)
+                        (pr-write-n out cap (pr-write out cap pos 58i32)
+                                    (pr-node-get nodes idx 20i32)
+                                    (pr-node-get nodes idx 24i32))
+                        (if (i32.eq kind 5i32)
+                            (if (i32.eq (pr-node-get nodes idx 24i32) 1i32)
+                                (pr-write out cap (pr-write out cap pos 35i32) 116i32)
+                                (pr-write out cap (pr-write out cap pos 35i32) 102i32))
+                            (if (i32.eq kind 6i32)
+                                (let [(p0 i32 (pr-write out cap pos 35i32))
+                                      (p1 i32 (pr-write out cap p0 117i32))
+                                      (p2 i32 (pr-write out cap p1 110i32))
+                                      (p3 i32 (pr-write out cap p2 105i32))]
+                                  (pr-write out cap p3 116i32))
+                                (if (i32.eq kind 7i32)
+                                    (pr-write-n out cap pos
+                                                (pr-node-get nodes idx 20i32)
+                                                (pr-node-get nodes idx 24i32))
+                                    (if (i32.eq kind 8i32)
+                                        (pr-write-n out cap pos
+                                                    (pr-node-get nodes idx 20i32)
+                                                    (pr-node-get nodes idx 24i32))
+                                        (if (i32.eq kind 9i32)
+                                            (pr-string out cap pos
+                                                       (pr-node-get nodes idx 20i32)
+                                                       (pr-node-get nodes idx 24i32))
+                                            (if (i32.eq kind 10i32)
+                                                (pr-bytes out cap pos
+                                                          (pr-node-get nodes idx 20i32)
+                                                          (pr-node-get nodes idx 24i32))
+                                                -1i32))))))))))))
+
+  (def-fn pr-node ((nodes i32) (out i32) (cap i32) (idx i32) (pos i32)) -> i32 ! (alloc)
+    (pr-node-by-kind nodes out cap idx pos (pr-node-get nodes idx 0i32)))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Program
+  ;; ------------------------------------------------------------------------------------
+
+  ;; One top level node followed by the LF that ends its line.
+  (def-fn pr-root ((nodes i32) (out i32) (cap i32) (idx i32) (pos i32)) -> i32 ! (alloc)
+    (pr-write out cap (pr-node nodes out cap idx pos) 10i32))
+
+  (def-fn pr-roots ((nodes i32) (out i32) (cap i32) (idx i32) (pos i32)) -> i32 ! (alloc)
+    (loop [(c i32 idx) (p i32 pos)]
+      (if (i32.lt-s p 0i32)
+          -1i32
+          (if (i32.lt-s c 0i32)
+              p
+              (recur (pr-node-get nodes c 32i32)
+                     (pr-root nodes out cap c p))))))
+
+  ;; Format the bound program into the CAP bytes at OUT. Returns the number of bytes
+  ;; written, -1 when the output does not fit in CAP, or -2 when nothing is bound.
+  (def-fn sh-print-program ((out i32) (cap i32)) -> i32 ! (alloc)
+    (if (i32.ne (pr-get 12i32) 1i32)
+        -2i32
+        (pr-roots (pr-get 0i32) out cap (pr-get 4i32) 0i32)))
+
+  ;; Host helpers: one byte read and one byte write into linear memory, so a harness can
+  ;; copy a node table and a source buffer into the printer instance and read the output.
+  (def-fn sh-print-peek ((addr i32)) -> u32 ! (alloc)
+    (mem-load-u8 addr))
+
+  (def-fn sh-print-poke ((addr i32) (b u32)) -> unit ! (alloc)
+    (mem-store-u8 addr b)))

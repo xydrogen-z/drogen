@@ -14,12 +14,17 @@ the stage definitions, the required language features, the planned module layout
 `selfhost/`, the fixed-point verification protocol, and the exit criteria for every
 self-hosting milestone.
 
-**Self-hosting is planned and is not implemented today.** The only working compiler is the
-stage-0 Common Lisp (SBCL) bootstrap compiler under `src/`, loaded as the ASDF system
-`drogen`. No file under `selfhost/`, no `stdlib/` module, and no stage-1 or later binary
-exists in this repository yet. Every item below is a roadmap plan until the corresponding
-tracking issue lands with tests. Nothing in this document MAY be read as a claim that a
-self-hosted stage, a standard library module, or a fixed-point build is implemented.
+**Self-hosting is partially implemented.** The only working compiler is the stage-0 Common
+Lisp (SBCL) bootstrap compiler under `src/`, loaded as the ASDF system `drogen`, and it
+produces the stage-1 artifacts. Milestone M1 landed in issue #108: `selfhost/reader.drg`
+and `selfhost/printer.drg` read and print the canonical surface language, verified byte for
+byte against the stage-0 reader and printer by
+`tests/conformance/run_selfhost_reader_printer.mjs` and
+`tests/conformance/run_selfhost_reader_printer_c99.c`. No stage-1 binary, no `selfhost/`
+module beyond the reader and printer, and no fixed-point build exists in this repository
+yet. Every remaining item below is a roadmap plan until the corresponding tracking issue
+lands with tests. Nothing in this document MAY be read as a claim that a fixed-point build
+or any later milestone is implemented.
 
 The key words MUST, MUST NOT, SHOULD, and MAY are normative and carry the meaning given in
 `docs/CORE_IR.md`.
@@ -146,14 +151,15 @@ Each module is one `.drg` file under `selfhost/` and communicates only through t
 Core IR types and declared effect sets of `docs/CORE_IR.md`. No module reads global mutable
 state outside the arena tree of its caller.
 
-| Planned module | Responsibility | Tracking issue |
-| --- | --- | --- |
-| `selfhost/reader.drg` | Canonical reader and printer: bytes to canonical S-expressions and back, byte-identical round-trip. | #108 |
-| `selfhost/ast.drg` | Surface AST and Core IR node types as `struct` and `enum` declarations, with the canonical layout from `docs/ABI.md`. | Follow-up under #84 |
-| `selfhost/checker.drg` | Core IR validator and static type/effect checker, producing structured diagnostics. | Follow-up under #84 |
-| `selfhost/wasm.drg` | Core IR to WebAssembly MVP emitter and the native C99 emitter driver. | #109 |
-| `selfhost/diag.drg` | Diagnostic records, codes, and the JSON and S-expression serializers matching `docs/DIAGNOSTICS.md`. | Follow-up under #84 |
-| `selfhost/cli.drg` | Subcommand dispatch matching `src/cli.lisp`: `version`, `format`, `check`, `expand`, `build`, returning an integer exit code. | Follow-up under #84 |
+| Module | Responsibility | State | Tracking issue |
+| --- | --- | --- | --- |
+| `selfhost/reader.drg` | Canonical reader: UTF-8 bytes in linear memory to a flat arena node table with spans and structured diagnostics (section 4.1). | Implemented | #108 |
+| `selfhost/printer.drg` | Canonical printer: the reader node table back to canonical UTF-8 bytes, byte-identical to `src/printer/printer.lisp` (section 4.1). | Implemented | #108 |
+| `selfhost/ast.drg` | Surface AST and Core IR node types as `struct` and `enum` declarations, with the canonical layout from `docs/ABI.md`. | Planned | Follow-up under #84 |
+| `selfhost/checker.drg` | Core IR validator and static type/effect checker, producing structured diagnostics. | Planned | Follow-up under #84 |
+| `selfhost/wasm.drg` | Core IR to WebAssembly MVP emitter and the native C99 emitter driver. | Planned | #109 |
+| `selfhost/diag.drg` | Diagnostic records, codes, and the JSON and S-expression serializers matching `docs/DIAGNOSTICS.md`. | Planned | Follow-up under #84 |
+| `selfhost/cli.drg` | Subcommand dispatch matching `src/cli.lisp`: `version`, `format`, `check`, `expand`, `build`, returning an integer exit code. | Planned | Follow-up under #84 |
 
 Rules:
 
@@ -168,6 +174,78 @@ Rules:
 - The exact file list, the ownership of `selfhost/wasm.drg` between the Wasm and C99
   emitters, and the symbol naming across modules are finalized by the milestone issues
   (#108, #109) and MUST be recorded in this document when they land.
+
+### 4.1 Stage-1 Reader and Printer (issue #108)
+
+The milestone M1 file list is `selfhost/reader.drg`, `selfhost/printer.drg`,
+`tests/conformance/run_selfhost_reader_printer.mjs`, and
+`tests/conformance/run_selfhost_reader_printer_c99.c`. Both modules are pure v0.1 surface
+modules with an empty import list, and both build with `drogen check` and with
+`drogen build --target wasm|c`. The v0.1 surface language has no imports, so the two
+modules never share a symbol: the printer consumes the node table of the reader through an
+explicit binding.
+
+`selfhost/reader.drg` keeps its state in one fixed context block at `0xFF00` of the 64 KiB
+page (92 bytes) and allocates the node table and the decoded string and byte payloads from
+the bump arena. Its exported entry points are:
+
+| Entry point | Signature | Result |
+| --- | --- | --- |
+| `sh-read-init` | `() -> i32` | resets the context and hands the previous arena suffix back to the bump pointer |
+| `sh-read-source` | `(ptr i32) (len i32) -> i32` | `0` on success, the numeric part of the first diagnostic (`1001` .. `1006`) on a malformed source, `99` before `sh-read-init`, `-1` when the parse does not fit below the context block |
+| `sh-node-count` | `() -> i32` | number of nodes in the node table |
+| `sh-node-kind` | `(idx i32) -> i32` | node kind of one node |
+| `sh-node-table` | `() -> i32` | base address of the node table |
+| `sh-root-head`, `sh-root-count` | `() -> i32` | index of the first top level node, and the number of top level forms |
+| `sh-node-line`, `sh-node-col` | `(idx i32) -> i32` | 1-based line and column of the span start |
+| `sh-node-span-start`, `sh-node-span-end` | `(idx i32) -> i32` | byte offsets of the span |
+| `sh-node-payload-ptr`, `sh-node-payload-len` | `(idx i32) -> i32` | payload slice of one node |
+| `sh-node-first-child`, `sh-node-next-sibling` | `(idx i32) -> i32` | child and sibling links |
+| `sh-diag-code`, `sh-diag-line`, `sh-diag-col`, `sh-diag-byte` | `() -> i32` | first diagnostic: code, span start line, column, and byte offset |
+| `sh-peek`, `sh-poke` | `(addr i32) -> u32`, `(addr i32) (b u32) -> unit` | one byte read and one byte write for a host harness |
+
+One node is a 40 byte arena record `(kind, span-start, span-end, line, col, payload-ptr,
+payload-len, first-child, next-sibling)` plus four bytes of padding, stored in one flat
+table indexed from 0 in source order (a parent is indexed before its children). The kinds
+are `1` list, `2` bracket-list, `3` symbol, `4` keyword, `5` bool, `6` unit, `7` int, `8`
+float, `9` string, and `10` bytes. Symbol, keyword, int, and float payloads are slices of
+the source buffer; a string payload is its decoded UTF-8 bytes in the arena; a byte vector
+payload is one decoded byte value per payload byte; a bool stores `1` for `#t` and `0` for
+`#f` in `payload-len`. `sh-read-source` validates UTF-8 first (DRG-E1001), then runs the
+reader in count mode to size the table and report the first diagnostic, then runs the same
+reader in emit mode to fill the exact-size table, so the two passes agree on every node
+index. The first diagnostic is the smallest one by `(byte-start, byte-end, code)`, the order
+in which the stage-0 serializers of `docs/DIAGNOSTICS.md` sort diagnostics. The reader
+rejects a source whose node table would reach the context block at `0xFF00` with `-1`,
+which is the one bounded resource of the module today.
+
+`selfhost/printer.drg` formats a node table back to canonical bytes, byte-identical to
+`print-program` of `src/printer/printer.lisp` (single space between siblings, top level
+newline after every form, so the program ends with one LF). Its exported entry points are
+`sh-print-bind(nodes-ptr, root-head, src-ptr) -> i32`, which parks the node table base, the
+first root index, and the source address in three cells at `0xFE00`, `sh-print-program(out-ptr,
+out-cap) -> i32`, which returns the number of bytes written, `-1` when the output does not
+fit, or `-2` when nothing is bound, and the byte helpers `sh-print-peek(addr) -> u32` and
+`sh-print-poke(addr, b) -> unit`. The printer allocates nothing from the arena.
+
+The conformance harness runs both backends over every `tests/conformance/fixtures/*.drg`
+fixture, `examples/math_utils.drg`, `examples/loops.drg`, `stdlib/core.drg`, and a table of
+token parity vectors covering DRG-E1001 .. DRG-E1006 and every accepted literal spelling:
+
+```
+drogen build selfhost/reader.drg --target wasm -o /tmp/reader.wasm
+drogen build selfhost/printer.drg --target wasm -o /tmp/printer.wasm
+drogen build selfhost/reader.drg --target c -o /tmp/reader.c
+drogen build selfhost/printer.drg --target c -o /tmp/printer.c
+clang -std=c99 -Wall -Wextra -Werror -Iinclude \
+  -DDRG_READER_UNIT='"/tmp/reader.c"' -DDRG_PRINTER_UNIT='"/tmp/printer.c"' \
+  tests/conformance/run_selfhost_reader_printer_c99.c -o /tmp/run_selfhost_c99
+node tests/conformance/run_selfhost_reader_printer.mjs /tmp /tmp/run_selfhost_c99
+```
+
+The JavaScript harness takes the artifact directory as its first argument (default
+`build/selfhost`) and the compiled C99 runner as its second, and it finds the stage-0 CLI
+through `--cli <path>`, `$DROGEN_CLI`, `build/drogen.exe`, `build/drogen`, or `/tmp/drogen`.
 
 ## 5. Fixed-Point Verification Protocol and CI Gate
 
@@ -254,6 +332,9 @@ fail.
 
 ### 6.1 Self-Host M1: Reader and Printer (#108)
 
+**State:** the reader and the printer landed in issue #108; see section 4.1 for the module
+layout, the entry points, and the harness commands. The exit criteria verified today are:
+
 - `selfhost/reader.drg` reads every conformance fixture and every `selfhost/*.drg` source,
   and its printer output is byte-identical to the Stage 0 printer output on every input.
 - Round-trip parity: reading, printing, and reading again produces the identical canonical
@@ -261,6 +342,18 @@ fail.
   output byte for byte.
 - Reader and printer diagnostics carry the same stable codes and structured fields as the
   Stage 0 diagnostics, serialized in both the JSON and S-expression forms.
+
+What the harness compares today: for every fixture, `examples/math_utils.drg`,
+`examples/loops.drg`, `stdlib/core.drg`, and every token parity vector, the printed bytes
+against the Stage 0 `format` output, the first diagnostic code, line, column, and byte
+offset against `check --diag-format json` (a sibling `.expected` file pins the code text
+when one exists), the round-trip tree node by node, and the printed bytes against the
+emitted C99 build of the same two modules. The two invalid UTF-8 vectors state their
+expectation in the harness itself, because the stage-0 CLI reads a source file with a UTF-8
+external format and refuses those files before the reader runs; the expectations are the
+first diagnostic of the stage-0 `read-source-bytes` entry point for the same octets. The
+JSON and S-expression diagnostic serializers of `selfhost/diag.drg` and the harness wiring
+into CI are follow-up work.
 
 ### 6.2 Self-Host M2: Checker (#84 follow-up)
 
