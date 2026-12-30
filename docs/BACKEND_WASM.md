@@ -1,0 +1,173 @@
+# Drogen WebAssembly MVP Backend Emitter v0.1
+
+| Field | Value |
+| --- | --- |
+| Status | Implemented (v0.1 MVP subset) |
+| Version | 0.1 |
+| License | `AGPL-3.0-or-later` |
+| Provenance | Cleanroom, original work. No third-party source, compiler tables, or emitter tables. |
+| Issue | #9 (Implement cleanroom WebAssembly MVP backend emitter) |
+| Implementation state | Implemented in `src/backend/wasm/wasm-emitter.lisp` and covered by `tests/wasm-backend-tests.lisp`. Only the MVP subset listed below is implemented. |
+| Depends on | `docs/CORE_IR.md` (v0.1 draft), `docs/DIAGNOSTICS.md` (v0.1 draft) |
+
+This document describes the WebAssembly MVP backend emitter that issue #9 adds. It states
+exactly which Core IR constructs the emitter accepts, which binary sections it writes, and
+which parts of the Core IR are still refused. Anything not listed as supported is refused
+with a structured diagnostic; the emitter never guesses.
+
+## 1. Entry Points
+
+| Function | Purpose |
+| --- | --- |
+| `(emit-wasm-module node &key memory)` | Emit the `.wasm` bytes of one validated `ir-module` AST node. Returns `(values bytes diagnostics)`. |
+| `(emit-wasm-source source &key file)` | Read text with `read-source`, validate with `check-ir-module`, then emit bytes. Returns `(values bytes diagnostics)`. |
+| `(emit-wat-module node)` | Emit deterministic WebAssembly text for the same validated module. Returns `(values text diagnostics)`. |
+| `(write-wasm-file bytes path)` | Write the emitted byte vector to `path` in binary mode. |
+
+Every one of these entry points validates the module with `check-ir-module` first. When
+validation records any diagnostic, the emitter returns `nil` bytes together with the
+checker diagnostics, so a rejected module never produces a partial `.wasm` file.
+
+## 2. Supported Core IR Subset
+
+### 2.1 Types
+
+| Core IR type | WebAssembly carrier | Value type byte |
+| --- | --- | --- |
+| `unit` | none | empty block result |
+| `bool` | `i32` (`0` or `1`) | `#x7F` |
+| `i32` | `i32` | `#x7F` |
+| `u32` | `i32` | `#x7F` |
+| `i64` | `i64` | `#x7E` |
+| `u64` | `i64` | `#x7E` |
+| `f32` | `f32` | `#x7D` |
+| `f64` | `f64` | `#x7C` |
+
+`str`, `bytes`, and every compound type (`ptr`, `slice`, `array`, `struct`, `enum`, `opt`,
+`res`, `tuple`) are refused with `DRG-E4001`.
+
+### 2.2 Instructions
+
+| Core IR form | WebAssembly opcodes emitted |
+| --- | --- |
+| Integer and bool literals | `i32.const`, `i64.const` |
+| Float literals | `f32.const`, `f64.const` |
+| Parameter, local, and temporary reads | `local.get` |
+| `let` and `const` bindings | value code followed by `local.set` |
+| `call` | arguments, then `call` |
+| `return` | value code, then `return` |
+| `unreachable`, `trap` | `unreachable` |
+| `if` with `then` and `else` | `if`, `else`, `end` |
+| `block`, `loop` | `block`, `loop`, `end` |
+| `br`, `br-if` | `br`, `br_if` |
+| `global-get` | the literal initializer of the global |
+| `binop`, `unop`, and bare opcode forms | the matching numeric opcode |
+
+Supported integer and bool operations, for the `i32`, `u32`, `i64`, `u64`, and `bool`
+prefixes: `add`, `sub`, `mul`, `div`, `div-s`, `div-u`, `rem`, `rem-s`, `rem-u`, `and`,
+`or`, `xor`, `shl`, `shr`, `shr-s`, `shr-u`, `eq`, `ne`, `lt`, `lt-s`, `lt-u`, `gt`,
+`gt-s`, `gt-u`, `le`, `le-s`, `le-u`, `ge`, `ge-s`, `ge-u`, `eqz`, `clz`, `ctz`, and
+`bool.not`. Supported float operations, for the `f32` and `f64` prefixes: `add`, `sub`,
+`mul`, `div`, `eq`, `ne`, `lt`, `gt`, `le`, `ge`, `abs`, and `neg`.
+
+An unsuffixed `div`, `rem`, `shr`, `lt`, `gt`, `le`, or `ge` on an integer carrier maps to
+the signed WebAssembly opcode (`div_s`, `rem_s`, `shr_s`, `lt_s`, and so on), because the
+Core IR spelling carries no signedness of its own.
+
+A comparison never changes the carrier width: `i32.lt` becomes `i32.lt_s` and its result is
+the `i32` value `0` or `1`, which is how `bool` is carried.
+
+### 2.3 Constructs refused with `DRG-E4001`
+
+- Import declarations. The MVP emitter writes no Import section, so a module with
+  `(imports ...)` entries is refused.
+- `alloc`, `region-push`, `region-pop`, `load`, `store`, `field-get`, `field-set`, and
+  `tag-get`. These need the linear memory model of `docs/CORE_IR.md` section 3.5, which
+  the MVP subset does not cover yet.
+- `str`, `bytes`, string literals, bytes literals, and every compound type.
+- A value producing `if` whose result type the backend cannot determine, which means an
+  `if` that is the value of an untyped binding.
+
+Every refusal is a `DRG-E4001` diagnostic at stage `backend-wasm` carrying the span of the
+offending node, an `expected` field, a `found` field, a message, and a repair hint.
+
+## 3. Binary Layout
+
+The emitter writes the eight byte header first: the magic bytes `#x00 #x61 #x73 #x6D`
+followed by the version `#x01 #x00 #x00 #x00`. Sections follow in ascending id order:
+
+| Section | Id | Emitted when |
+| --- | --- | --- |
+| Type | 1 | the module declares at least one function |
+| Function | 3 | the module declares at least one function |
+| Memory | 5 | the caller passes `:memory t` to `emit-wasm-module` |
+| Export | 7 | the module exports at least one function |
+| Code | 10 | the module declares at least one function |
+
+Each section is the id byte, the unsigned LEB128 length of the payload, and the payload.
+Function signatures in the Type section are deduplicated in first appearance order, so two
+functions with the same parameter and return types share one type entry. The Export
+section lists exported functions in the declaration order of the `(exports ...)` member.
+Every function body ends with `#x0B`.
+
+## 4. Determinism Guarantee
+
+The emitter is a pure function of the input AST node.
+
+- No hash tables, timestamps, host names, process ids, absolute paths, or file system order
+  influence the output. Every collection is a list processed in declaration order.
+- Type indices are assigned in first appearance order, and function indices follow the
+  `(fns ...)` declaration order.
+- Floats are encoded by a portable IEEE-754 encoder that does not print and re-read text.
+- Two calls to `emit-wasm-module` on the same module return byte identical vectors, and
+  two calls to `emit-wat-module` return identical text. Both properties are covered by
+  `tests/wasm-backend-tests.lisp`.
+
+## 5. Limitations of the MVP Subset
+
+- No imports, no linear memory instructions, and no data segments.
+- No GC, no reference types, no SIMD, no threads, no atomics, no exceptions.
+- No `call_indirect`, no tables, no multiple return values.
+- Aggregates are refused until the layout and region model of `docs/CORE_IR.md` section 3.5
+  is lowered to memory instructions.
+- Floating point literals that cannot be decoded on the host are encoded as the matching
+  infinity, and subnormal values are truncated toward zero. Both cases are deterministic.
+- The WAT emitter is a readable rendering of the same lowered program. Its identifiers are
+  sanitised for text output and its float literals are decimal approximations; the binary
+  module is the normative output.
+
+## 6. Inspecting an Emitted Module
+
+Bytes can be inspected with the standard WebAssembly tools once they are installed:
+
+```
+wasm-objdump -h module.wasm
+wasm-validate module.wasm
+wasm2wat module.wasm
+```
+
+Without any external tool, the emitted binary can be checked with the small section walker
+in `tests/wasm-backend-tests.lisp`: it decodes the header, walks every section, and asserts
+that the section lengths sum exactly to the length of the module.
+
+## 7. Tests
+
+`tests/wasm-backend-tests.lisp` covers:
+
+| Test | What it checks |
+| --- | --- |
+| pure `add` module | header, section framing, canonical section order, determinism |
+| branch and call module | `if` with two arms, `i32.lt`, `call`, `global-get`, framing |
+| memory section | `:memory t` places section 5 between the function and export sections |
+| WAT emitter | non-empty `(module ...)` text, identical across runs |
+| source entry point | `emit-wasm-source` reads, validates, and emits |
+| invalid IR | no bytes for a type mismatch and for a `pure` function calling an `io` import |
+| unsupported type | `DRG-E4001` at stage `backend-wasm`, no bytes emitted |
+| encoders | unsigned and signed LEB128 boundary values, names, IEEE-754 bytes |
+
+## 8. Related Documents
+
+- [CORE_IR.md](CORE_IR.md)
+- [DIAGNOSTICS.md](DIAGNOSTICS.md)
+- [ARCHITECTURE.md](ARCHITECTURE.md)
+- [CLEANROOM.md](CLEANROOM.md)
