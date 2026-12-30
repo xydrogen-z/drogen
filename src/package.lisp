@@ -60,6 +60,8 @@
            ;; Core IR checker
            #:check-ir-module
            #:check-ir-source
+           ;; Core IR optimizer
+           #:optimize-ir-module
            ;; WebAssembly MVP backend
            #:emit-wasm-module
            #:emit-wasm-source

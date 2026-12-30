@@ -17,6 +17,7 @@
                ;; the checker owns the shared *ir-memory-ops* table the lowerer and both
                ;; backends read, so it is loaded before the stages that consult it
                (:file "src/checker/ir-checker")
+               (:file "src/opt/optimize")
                (:file "src/lower/lower")
                (:file "src/backend/wasm/wasm-emitter")
                (:file "src/backend/native/c99-emitter")
@@ -37,6 +38,7 @@
                (:file "tests/cli-tests")
                (:file "tests/lower-tests")
                (:file "tests/fuzz-tests")
+               (:file "tests/opt-tests")
                (:file "tests/suite"))
   :perform (test-op (o s)
              (uiop:symbol-call :drogen/tests :run)))
