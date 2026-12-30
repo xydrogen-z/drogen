@@ -9,13 +9,13 @@ Implemented and accepted: `struct`, `array`, `enum` with an exhaustive `match`, 
 `(res T E)` with the `opt/none`, `opt/some`, `res/ok`, `res/err` constructors and an explicit
 `(try e (x T) (er E) body)` propagation, `str` and byte `slice` views, `def-const` and
 `def-global`, `def-extern` FFI declarations, `def-test` blocks, `pre`/`post`/`invariant`
-contracts, parametric generics, multi-module `imports`, and first-class function references
-with `call-indirect`.
+contracts, parametric generics, multi-module `imports`, first-class function references
+with `call-indirect`, and the explicit closures of issue #88.
 
 Still specified but **not** implemented, and refused with `DRG-E4001` or `DRG-E3003`: `do`,
 views other than `str`/`slice`, `(tuple ...)`, `i8`, recursive types, the
-`region`/`region-push`/`region-pop` arenas, the concurrency constructs of
-[CONCURRENCY.md](CONCURRENCY.md), and the closures of issue #88.
+`region`/`region-push`/`region-pop` arenas, and the concurrency constructs of
+[CONCURRENCY.md](CONCURRENCY.md).
 
 ## 1. Grammar and Surface Cheat-Sheet
 
@@ -50,6 +50,14 @@ views other than `str`/`slice`, `(tuple ...)`, `i8`, recursive types, the
 - Calls are `(f arg ...)` for a `def-fn` of the same module, `(alias/f arg ...)` for an imported
   module, or `(call-indirect (fn (...) -> ...) index arg ...)` for a first-class function
   reference taken with `(fn-ref f)`.
+- A function is a value of type `(fn [T...] -> R ! (eff...))`: a bare `def-fn` name used
+  as an expression becomes a function reference, and a binding of function type is called
+  with `(f arg ...)`.
+- A closure declares every binding it captures:
+  `(closure (captures (k i32)) ((x i32)) -> i32 ! (pure) body)`. Creating one needs
+  `! (alloc)`, every capture must be a binding of the enclosing function, and the body
+  may not read any other binding of it. Call it with `(closure-call c arg ...)`, or with
+  `(c arg ...)` when `c` is a binding of closure type.
 - `(def-const name T literal)` declares an immutable module constant and `(def-global name T
   literal)` a mutable module global. A module constant is read with a bare symbol and needs
   no effect. Writing a mutable global is `(global-set name value)`, which has type `unit`

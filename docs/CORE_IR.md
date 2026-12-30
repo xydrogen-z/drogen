@@ -295,6 +295,35 @@ canonicalized to the fixed order `pure`, `alloc`, `io`, `ffi`, `panic`, `fs`, `e
 written `(effects pure)`. A function type is a value type: its runtime carrier is one
 i32 slot of the module function reference table, so it is never a numeric value.
 
+### 3.2.2 Closure types (issue #88)
+
+A closure type names the same signature and effect set a function type names, and adds a
+second kind of callable value:
+
+```
+(closure (i32) i32 (effects pure))
+```
+
+That is the canonical text of the type. The surface writes the same type as
+`(closure [i32] -> i32 ! (pure))`, the short `(closure (i32) i32)` spelling is accepted
+for an effect set of `pure`, and every spelling normalizes to the canonical text, so two
+closure types are equal exactly when their canonical texts are equal.
+
+The two callable types are never interchangeable. A function type is one `i32` slot of the
+module function reference table, and a closure type is one `i32` byte offset of a closure
+environment record in linear memory, so a value of one type is `DRG-E3003` where the other
+is expected.
+
+The surface spelling of one closure declares its whole environment:
+
+```
+(closure (captures (k i32)) ((x i32)) -> i32 ! (alloc)
+  (i32.add x k))
+```
+
+Nothing is captured implicitly. A body that reads a binding of the enclosing function
+which the `(captures ...)` list does not name is `DRG-E3001`.
+
 ### 3.3 Deterministic layout
 
 Layout is a deterministic function of the type alone. There is no target-dependent padding
@@ -429,6 +458,15 @@ instruction.
   returns `unit`.
 - A callee whose return type is `unit` MAY be called as a bare instruction
   `(call drain %p)`, because its result is never needed.
+- `call-indirect` accepts a callee atom of function type or of closure type. The two
+  shapes are distinct at run time and in the emitted code: the atom of function type is
+  the table slot itself, while the atom of closure type is the byte offset of one
+  environment record, so the call reads the slot from offset `0` of the record and passes
+  the record offset as the extra leading argument of the lifted trampoline. Both shapes
+  check the argument count as `DRG-E3002`, the argument types as `DRG-E3003`, and the
+  effect set of the callee type against the enclosing function as `DRG-E3004`.
+- `closure-make` is the instruction of issue #88 that builds one environment record (section
+  4.5.5). It reports the `alloc` effect.
 
 ### 4.4 Operators
 
@@ -700,6 +738,30 @@ the nesting without building a control flow graph first.
   enclosing function declares the `panic` effect; `--contracts strip` removes the clauses
   before lowering, so the emitted module is byte identical to the contract free one.
 
+### 4.5.5 Closure environment records (issue #88)
+
+```
+(let %slot (fn (i32 i32) i32 (effects alloc)) (fn-ref %clos-fn-0))
+(let %c (closure (i32) i32 (effects pure))
+  (closure-make %clos-env-0 (closure (i32) i32 (effects pure)) %slot %k))
+```
+
+- The first operand names the declared struct type of the environment record. Its first
+  field is the function slot of the lifted trampoline and its remaining fields are the
+  captured bindings in declaration order, laid out by the rules of section 3.3.
+- The second operand is the canonical closure type text of the value the instruction
+  produces. It MUST be the signature of the trampoline without the leading environment
+  `i32`, or the instruction is `DRG-E3003`.
+- The third operand is the atom that carries the table slot of the trampoline; its type
+  MUST be the function type of the slot field of the record.
+- Every remaining operand is one captured value, in the order the record declares them, and
+  its type MUST be the declared field type (`DRG-E3003`).
+- A `closure-make` allocates the record out of the bump arena of section 3.5 and writes the
+  slot at offset `0` and every capture at its own offset, so it requires the `alloc` effect
+  of the enclosing function (`DRG-E3004`). No other instruction can write a record field,
+  so an environment record is immutable once it exists.
+- The emitted bytes are the ones of `docs/ABI.md` section 6.7 on both backends.
+
 ### 4.7 Complete instruction list
 
 | Instruction | Binds | Effects |
@@ -710,6 +772,7 @@ the nesting without building a control flow graph first.
 | `binop`, `unop` | one temporary | none, except trapping `div`, `rem`, and trapping conversions which report `panic` |
 | `call`, `call-indirect` | one temporary | the declared effect set of the callee |
 | `fn-ref` | one temporary | none |
+| `closure-make` | one temporary | `alloc` |
 | `load`, `store` | `load` binds one, `store` none | none |
 | `alloc`, `region-push`, `region-pop` | `alloc` binds one | `alloc` |
 | `field-get`, `field-set`, `tag-get` | `field-get` and `tag-get` bind one, `field-set` none | `field-get` and `field-set` report `alloc` (section 4.5.1); `tag-get` reports none |

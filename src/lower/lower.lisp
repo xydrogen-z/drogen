@@ -98,6 +98,24 @@
   function. The default is :check, so a module without contract clauses is unchanged in
   either mode.")
 
+(defvar *lower-closure-types* nil
+  "The synthesized closure environment struct records of the module being lowered, newest
+  first. Each record is (name fields entries total align) and becomes one (ir-type ...)
+  entry of the (types ...) member of issue #88.")
+
+(defvar *lower-closure-fns* nil
+  "The lifted closure trampoline functions of the module being lowered, newest first.
+  Every one of them becomes one (ir-fn ...) entry of the (fns ...) member of issue #88.")
+
+(defvar *lower-closure-index* 0
+  "The monotonic closure counter of the module being lowered. It names the environment
+  struct type and the trampoline function of one closure, so the emitted module is a
+  deterministic function of its source.")
+
+(defvar *lower-closure-outer-names* nil
+  "The names bound by the function whose closure body is being lowered. A body symbol that
+  names one of them is an implicit capture of issue #88 and is rejected with DRG-E3001.")
+
 (defparameter *lower-scalar-types*
   '("unit" "bool" "i32" "i64" "u32" "u64" "f32" "f64" "str" "bytes")
   "The Core IR scalar type names the v0.1 lowering subset understands.")
@@ -318,15 +336,23 @@
   "The canonical Core IR type text of a surface function type node, or nil.
    Both the docs/SPEC.md section 3.2 spelling (fn [T...] -> R ! (eff...)) and the short
    spelling (fn (T...) R) lower to the one canonical text of ir-fn-type-text."
+  (lower-callable-type-name node "fn"))
+
+(defun lower-callable-type-name (node head)
+  "The canonical Core IR type text of the surface callable type node NODE.
+   HEAD is fn for the function type of issue #70 or closure for the closure type of
+   issue #88. Both spell a parameter type list, a return type, and an effect set, so both
+   accept the docs/SPEC.md section 3.2 spelling (HEAD [T...] -> R ! (eff...)) and the
+   short spelling (HEAD (T...) R)."
   (let* ((kids (node-children node))
          (params-node (second kids)))
     (cond
       ((not (node-list-p params-node))
        (lower-diag node
-                   :expected "a function type (fn [T...] -> R ! (eff...))"
+                   :expected (format nil "a ~A type (~A [T...] -> R ! (eff...))" head head)
                    :found (lower-describe node)
-                   :message "A function type must start with its parameter type list."
-                   :repair-hint "write (fn [i32] -> i32 ! (pure))")
+                   :message (format nil "A ~A type must start with its parameter type list." head)
+                   :repair-hint (format nil "write (~A [i32] -> i32 ! (pure))" head))
        nil)
       (t
        (let ((params '())
@@ -360,11 +386,11 @@
                       (lower-diag node
                                   :expected "a return type after ->"
                                   :found (lower-describe node)
-                                  :message "A function type requires a return type."
-                                  :repair-hint "write (fn [i32] -> i32 ! (pure))")
+                                  :message (format nil "A ~A type requires a return type." head)
+                                  :repair-hint (format nil "write (~A [i32] -> i32 ! (pure))" head))
                       nil)
                      ((null ret) nil)
-                     ((null eff-node) (ir-fn-type-text params ret '("pure")))
+                     ((null eff-node) (lower-callable-type-text head params ret '("pure")))
                      ((not (node-list-p eff-node))
                       (lower-diag eff-node
                                   :expected "an effect set such as (pure)"
@@ -374,7 +400,14 @@
                       nil)
                      (t
                       (let ((tags (lower-fn-type-effect-tags eff-node)))
-                        (and tags (ir-fn-type-text params ret tags))))))))))))))
+                        (and tags (lower-callable-type-text head params ret tags))))))))))))))
+
+(defun lower-callable-type-text (head params ret tags)
+  "The canonical type text of one callable type of HEAD, or nil for another head."
+  (cond
+    ((string= head "fn") (ir-fn-type-text params ret tags))
+    ((string= head "closure") (ir-closure-type-text params ret tags))
+    (t nil)))
 
 (defun lower-type-name (node)
   "The Core IR type text of a surface type node, or nil when node is not one.
@@ -388,6 +421,9 @@
       ((and (node-list-p node)
             (equal "fn" (node-symbol-name (first (node-children node)))))
        (lower-fn-type-name node))
+      ((and (node-list-p node)
+            (equal "closure" (node-symbol-name (first (node-children node)))))
+       (lower-callable-type-name node "closure"))
       ((and (node-list-p node)
             (equal "opt" (node-symbol-name (first (node-children node)))))
        (let ((payload (lower-type-name (second (node-children node)))))
@@ -433,6 +469,31 @@
       ((lower-conversion-result-type operation))
       (t prefix))))
 
+(defun lower-implicit-capture-p (name)
+  "True when NAME is a binding of the function whose closure body is being lowered.
+   Such a binding is never captured implicitly of issue #88: a closure reads only the
+   bindings its own (captures ...) list declares."
+  (and (stringp name)
+       (not (null (member name *lower-closure-outer-names* :test #'string=)))))
+
+(defun lower-unbound-symbol-diag (node name)
+  "Report the diagnostic of the surface symbol NAME that has no binding in scope, and
+   return nil. A name that is bound by the enclosing function of a closure body is the
+   implicit capture of issue #88, reported as DRG-E3001."
+  (if (lower-implicit-capture-p name)
+      (lower-diag node
+                  :expected "a capture declared by this closure"
+                  :found name
+                  :message (format nil "The closure body reads ~A, which is not listed in its captures." name)
+                  :repair-hint (format nil "add ~A to the (captures ...) list of the closure" name)
+                  :code "DRG-E3001")
+      (lower-diag node
+                  :expected "a parameter, a let binding, or a module constant in scope"
+                  :found name
+                  :message (format nil "Surface symbol ~A has no binding in scope." name)
+                  :repair-hint "declare it as a parameter, bind it with let, or declare it with def-const"))
+  nil)
+
 (defun lower-atom-type (node env)
   "The Core IR type text of the atom NODE in ENV, or nil when it cannot be determined."
   (case (ast-node-kind node)
@@ -449,13 +510,7 @@
        (cond
          (entry (cdr entry))
          (const (second const))
-         (t
-          (lower-diag node
-                      :expected "a parameter, a let binding, or a module constant in scope"
-                      :found name
-                      :message (format nil "Surface symbol ~A has no binding in scope." name)
-                      :repair-hint "declare it as a parameter, bind it with let, or declare it with def-const")
-          nil))))
+         ((stringp name) (lower-unbound-symbol-diag node name)))))
     (otherwise nil)))
 
 ;;; -------------------------------------------------------------------------------------
@@ -612,6 +667,8 @@
          ((string= head "enum-is") (lower-enum-access-expr node env :is))
          ((string= head "enum-payload") (lower-enum-access-expr node env :payload))
          ((string= head "match") (lower-match-expr node env wanted))
+         ((string= head "closure") (lower-closure-expr node env))
+         ((string= head "closure-call") (lower-closure-call-expr node env))
          ((lower-opt-res-constructor-p head) (lower-opt-or-res-constructor node env))
          ((string= head "try") (lower-try-expr node env))
          ((lower-operator-name-p head) (lower-operator node env))
@@ -1619,6 +1676,422 @@
                        temp
                        ret)))))))))
 
+;;; -------------------------------------------------------------------------------------
+;;; Explicit closures (issue #88)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; A closure declares every binding it captures together with its type:
+;;;
+;;;   (closure (captures (k i32)) ((x i32)) -> i32 ! (pure)
+;;;     (i32.add x k))
+;;;
+;;; Nothing is captured implicitly: a body that mentions a binding of the enclosing
+;;; function which is not listed in (captures ...) is rejected with DRG-E3001.
+;;;
+;;; Lowering lifts the body into a top level trampoline function that takes the environment
+;;; pointer followed by the declared parameters, and loads every capture from its
+;;; deterministic offset in that record. The creation site allocates the record out of the
+;;; arena of issue #66, stores the table slot of the trampoline at offset 0, and stores
+;;; every captured value at its offset. The record is laid out by the shared
+;;; ir-struct-layout helper of issue #61, so the creation site, the trampoline, and both
+;;; backends reach the offsets of docs/ABI.md section 6.7.
+
+(defparameter *lower-closure-env-param* "%env"
+  "The name of the environment pointer parameter of a lifted closure trampoline. The
+   leading percent puts it out of the reach of a surface binding name.")
+
+(defparameter *lower-closure-slot-field* "fn-slot"
+  "The field label of the function slot of a closure environment record.")
+
+(defun lower-closure-form-p (node)
+  "True when node is a surface (closure ...) form."
+  (and (node-list-p node)
+       (equal "closure" (node-symbol-name (first (node-children node))))))
+
+(defun lower-closure-captures (node env)
+  "The (values captures ok) of one surface (captures (name type) ...) member.
+   Every capture must name a binding of the enclosing scope ENV and repeat its type
+   exactly, so a capture list states the whole environment of the closure."
+  (let ((kids (and (node-list-p node) (node-children node))))
+    (cond
+      ((or (null kids) (not (equal "captures" (node-symbol-name (first kids)))))
+       (lower-diag (or node node)
+                   :expected "a capture list (captures (name type) ...)"
+                   :found (lower-describe node)
+                   :message "A closure form must declare its captured bindings."
+                   :repair-hint "write (captures (k i32)) after the closure keyword"
+                   :code "DRG-E3002")
+       (values nil nil))
+      (t
+       (let ((captures '())
+             (ok t))
+         (dolist (entry (rest kids))
+           (let* ((parts (and (node-list-p entry) (node-children entry)))
+                  (name (node-symbol-name (first parts)))
+                  (type (lower-type-name (second parts)))
+                  (bound (and name (assoc name env :test #'string=))))
+             (cond
+               ((/= (length parts) 2)
+                (lower-diag entry
+                            :expected "a capture (name type)"
+                            :found (lower-describe entry)
+                            :message "A capture is a list of a name and its declared type."
+                            :repair-hint "write each capture as (k i32)"
+                            :code "DRG-E3002")
+                (setf ok nil))
+               ((null name)
+                (lower-diag entry
+                            :expected "a capture name symbol"
+                            :found (lower-describe (first parts))
+                            :message "A capture must start with a binding name."
+                            :repair-hint "write each capture as (k i32)"
+                            :code "DRG-E3003")
+                (setf ok nil))
+               ((null type)
+                (lower-diag (second parts)
+                            :expected "a v0.1 scalar capture type"
+                            :found (lower-describe (second parts))
+                            :message (format nil "The capture ~A is not declared with a scalar type." name)
+                            :repair-hint "use bool, i32, u32, i64, u64, f32, or f64"
+                            :code "DRG-E3003")
+                (setf ok nil))
+               ((string= name *lower-closure-slot-field*)
+                (lower-diag entry
+                            :expected "a capture name distinct from the slot field"
+                            :found name
+                            :message (format nil "The capture name ~A is reserved for the closure slot."
+                                             name)
+                            :repair-hint "rename the captured binding"
+                            :code "DRG-E3003")
+                (setf ok nil))
+               ((assoc name captures :test #'string=)
+                (lower-diag entry
+                            :expected "a distinct capture name"
+                            :found name
+                            :message (format nil "The binding ~A is captured twice." name)
+                            :repair-hint "remove the duplicate capture"
+                            :code "DRG-E3003")
+                (setf ok nil))
+               ((null bound)
+                (lower-diag entry
+                            :expected "a binding of the enclosing function"
+                            :found name
+                            :message (format nil "The capture ~A has no binding in the enclosing function." name)
+                            :repair-hint "capture a parameter or a let binding of the enclosing function"
+                            :code "DRG-E3001")
+                (setf ok nil))
+               ((not (string= (cdr bound) type))
+                (lower-diag entry
+                            :expected (cdr bound)
+                            :found type
+                            :message (format nil "The capture ~A is declared ~A but the enclosing binding has type ~A."
+                                             name type (cdr bound))
+                            :repair-hint (format nil "declare the capture as (~A ~A)" name (cdr bound))
+                            :code "DRG-E3003")
+                (setf ok nil))
+               (t (push (cons name type) captures)))))
+         (values (nreverse captures) ok))))))
+
+(defun lower-closure-body-params (params)
+  "The names bound by the parameter list PARAMS of one closure."
+  (mapcar #'first params))
+
+(defun lower-closure-trampoline-effects (effects)
+  "The effect set of the lifted trampoline of a closure declared with EFFECTS.
+   Reading the environment record is a memory access, so the checker requires the alloc
+   effect of a field-get; the effect set of the closure type itself stays the declared one,
+   so no caller is ever asked for alloc."
+  (ir-fn-type-canonical-effects
+   (remove-if (lambda (tag) (string= tag "pure")) (cons "alloc" effects))))
+
+(defun lower-closure-trampoline (node fn-name env-name params ret effects captures body
+                                   outer-names)
+  "Build the (ir-fn ...) node of the lifted trampoline function of one closure.
+   The trampoline takes the environment pointer followed by the declared parameters, loads
+   every capture out of the environment record at its deterministic offset, and then runs
+   the declared body with the parameters and the captures in scope. Reading the record is a
+   memory access, so the trampoline declares the alloc effect the checker requires of a
+   field-get; the effect set of the closure type itself is the declared one, so no caller
+   is asked for alloc. OUTER-NAMES are the bindings of the enclosing function, so a body
+   that reads one of them without listing it in the capture list is rejected with
+   DRG-E3001."
+  (let* ((*lower-locals* nil)
+         (effects (lower-closure-trampoline-effects effects))
+         (*lower-temp-index* 0)
+         (*lower-loop-bindings* nil)
+         (env (append (mapcar (lambda (param) (cons (first param) (second param))) params)
+                      captures))
+         (*lower-closure-outer-names* outer-names)
+         (loads '()))
+    (dolist (capture captures)
+      (push (cons (first capture) (cdr capture)) *lower-locals*)
+      (push (lower-bind (first capture) (cdr capture)
+                        (lower-form (list (lower-sym "field-get" node)
+                                          (lower-sym *lower-closure-env-param* node)
+                                          (lower-sym env-name node)
+                                          (lower-sym (first capture) node))
+                                    node)
+                        node)
+            loads))
+    (let* ((instructions (append (nreverse loads) (lower-tail body env))))
+      (lower-form
+       (list (lower-sym "ir-fn" node)
+             (lower-sym fn-name node)
+             (lower-form
+              (cons (lower-sym "params" node)
+                    (cons (lower-form (list (lower-sym *lower-closure-env-param* node)
+                                            (lower-sym "i32" node))
+                                      node)
+                          (mapcar (lambda (param)
+                                    (lower-form (list (lower-sym (first param) node)
+                                                      (lower-sym (second param) node))
+                                                node))
+                                  params)))
+              node)
+             (lower-form (list (lower-sym "ret" node) (lower-sym ret node)) node)
+             (lower-form (cons (lower-sym "effects" node)
+                               (mapcar (lambda (tag) (lower-sym tag node)) effects))
+                         node)
+             (lower-form (cons (lower-sym "locals" node)
+                               (mapcar (lambda (local)
+                                         (lower-form (list (lower-sym (car local) node)
+                                                           (lower-sym (cdr local) node))
+                                                     node))
+                                       (nreverse *lower-locals*)))
+                         node)
+             (lower-form (cons (lower-sym "body" node) instructions) node))
+       node))))
+
+(defun lower-closure-expr (node env)
+  "Lower one surface closure form into the Core IR of its environment record.
+   The value of the form is the i32 pointer of one freshly allocated environment record
+   of docs/ABI.md section 6.7, carrying the table slot of the lifted trampoline at offset
+   0 and every captured value at its own offset. Returns (values instructions atom type)
+   where TYPE is the canonical closure type text."
+  (let* ((kids (node-children node))
+         (captures-node (second kids))
+         (params-node (third kids))
+         (arrow-node (fourth kids))
+         (ret-node (fifth kids))
+         (bang-node (sixth kids))
+         (effects-node (seventh kids))
+         (body-node (eighth kids)))
+    (cond
+      ((/= (length kids) 8)
+       (lower-diag node
+                   :expected "(closure (captures (name type) ...) ((p T) ...) -> R ! (effects) body)"
+                   :found (format nil "~D parts" (length kids))
+                   :message "A closure form takes a capture list, a parameter list, a return type, an effect set, and a body."
+                   :repair-hint "write (closure (captures (k i32)) ((x i32)) -> i32 ! (alloc) (i32.add x k))"
+                   :code "DRG-E3002")
+       (values '() nil nil))
+      ((not (equal "->" (node-symbol-name arrow-node)))
+       (lower-diag node
+                   :expected "the closure signature (captures ...) ((p T) ...) -> T ! (effects) body"
+                   :found (lower-describe node)
+                   :message "A closure signature requires -> before the return type."
+                   :repair-hint "write (closure (captures (k i32)) ((x i32)) -> i32 ! (alloc) body)"
+                   :code "DRG-E3002")
+       (values '() nil nil))
+      ((not (equal "!" (node-symbol-name bang-node)))
+       (lower-diag node
+                   :expected "the closure signature (captures ...) ((p T) ...) -> T ! (effects) body"
+                   :found (lower-describe node)
+                   :message "A closure signature requires ! before the effect set."
+                   :repair-hint "write (closure (captures (k i32)) ((x i32)) -> i32 ! (alloc) body)"
+                   :code "DRG-E3002")
+       (values '() nil nil))
+      (t
+       (multiple-value-bind (captures captures-ok) (lower-closure-captures captures-node env)
+         (let ((params (and (node-list-p params-node) (lower-parse-params params-node)))
+               (ret (and ret-node (lower-type-name ret-node)))
+               (effects (and (node-list-p effects-node)
+                             (lower-parse-effect-set effects-node))))
+           (cond
+             ((not captures-ok) (values '() nil nil))
+             ((null params-node)
+              (lower-diag node
+                          :expected "a closure parameter list of (name type) pairs"
+                          :found (lower-describe node)
+                          :message "A closure form requires a parameter list."
+                          :repair-hint "write the parameters as ((x i32))"
+                          :code "DRG-E3002")
+              (values '() nil nil))
+             ((and (null params) (node-children params-node)) (values '() nil nil))
+             ((null ret-node)
+              (lower-diag node
+                          :expected "a return type"
+                          :found (lower-describe node)
+                          :message "A closure form requires a return type."
+                          :repair-hint "write -> i32 after the parameter list"
+                          :code "DRG-E3002")
+              (values '() nil nil))
+             ((null ret)
+              (lower-diag ret-node
+                          :expected "a v0.1 scalar return type"
+                          :found (lower-describe ret-node)
+                          :message "The return type of the closure is not a v0.1 scalar type."
+                          :repair-hint "use one of unit, bool, i32, i64, u32, u64, f32, f64"
+                          :code "DRG-E3003")
+              (values '() nil nil))
+             ((null effects-node)
+              (lower-diag node
+                          :expected "an effect set"
+                          :found (lower-describe node)
+                          :message "A closure form requires an effect set."
+                          :repair-hint "write the effect set after the ! marker"
+                          :code "DRG-E3002")
+              (values '() nil nil))
+             ((null effects) (values '() nil nil))
+             ((null body-node)
+              (lower-diag node
+                          :expected "a body expression"
+                          :found "no body"
+                          :message "A closure form requires a body expression."
+                          :repair-hint "write the body expression after the effect set"
+                          :code "DRG-E3002")
+              (values '() nil nil))
+             (t (lower-closure-build node env params ret effects body-node captures)))))))))
+
+(defun lower-closure-build (node env params ret effects body captures)
+  "Lower the closure NODE of the parsed PARAMS, RET, EFFECTS, BODY, and CAPTURES."
+  (let* ((clash (find-if (lambda (name)
+                           (member name (lower-closure-body-params params) :test #'string=))
+                         (mapcar #'car captures))))
+    (cond
+      ((not (null clash))
+       (lower-diag node
+                   :expected "a capture name distinct from the parameter names"
+                   :found clash
+                   :message (format nil "The name ~A is both a parameter and a capture of the closure."
+                                    clash)
+                   :repair-hint "rename the parameter or the capture"
+                   :code "DRG-E3003")
+       (values '() nil nil))
+      (t
+       (let* ((trampoline-effects (lower-closure-trampoline-effects effects))
+              ;; the trampoline of the closure takes the environment pointer first, so the
+              ;; function reference stored at offset 0 of the record has the signature of
+              ;; the lifted function and not the one of the closure type.
+              (slot-type (ir-fn-type-text (cons "i32" (mapcar #'second params)) ret
+                                          trampoline-effects))
+              (type (ir-closure-type-text (mapcar #'second params) ret effects))
+              (fields (cons (cons *lower-closure-slot-field* slot-type) captures)))
+         (multiple-value-bind (entries total align) (ir-struct-layout fields)
+           (cond
+             ((null total)
+              (lower-diag node
+                          :expected "capture types with a deterministic layout"
+                          :found (mapcar #'cdr captures)
+                          :message "A closure captures only values with a scalar carrier."
+                          :repair-hint "capture bool, i32, u32, i64, u64, f32, or f64 values"
+                          :code "DRG-E3003")
+              (values '() nil nil))
+             (t (lower-closure-site node env params ret effects body captures
+                                    slot-type type fields entries total align)))))))))
+
+(defun lower-closure-site (node env params ret effects body captures
+                           slot-type type fields entries total align)
+  "Build the creation site of one closure and record its trampoline and environment type."
+  (let* ((index *lower-closure-index*)
+         (fn-name (format nil "%clos-fn-~D" index))
+         (env-name (format nil "%clos-env-~D" index)))
+    (setf *lower-closure-index* (1+ index))
+    (push (list env-name fields entries total align) *lower-closure-types*)
+    (let* ((saved-locals *lower-locals*)
+           (saved-temp *lower-temp-index*)
+           (saved-loops *lower-loop-bindings*)
+           (saved-outer *lower-closure-outer-names*)
+           (trampoline (lower-closure-trampoline node fn-name env-name params ret effects
+                                                 captures body (mapcar #'car env))))
+      (setf *lower-locals* saved-locals
+            *lower-temp-index* saved-temp
+            *lower-loop-bindings* saved-loops
+            *lower-closure-outer-names* saved-outer)
+      (push trampoline *lower-closure-fns*)
+      (let* ((slot-temp (lower-fresh-temp slot-type node))
+             (slot-name (ast-node-value slot-temp))
+             (closure-temp (lower-fresh-temp type node))
+             (closure-name (ast-node-value closure-temp))
+             (instructions
+               (list (lower-bind slot-name slot-type
+                                 (lower-form (list (lower-sym "fn-ref" node)
+                                                   (lower-sym fn-name node))
+                                             node)
+                                 node))))
+        ;; Every captured value becomes one operand of the closure-make instruction, in
+        ;; the order the capture list declares them, so the record layout and the
+        ;; operand order of the instruction agree by construction.
+        (let ((atoms '())
+              (ok t))
+          (dolist (capture captures)
+            (multiple-value-bind (value-instructions value-atoms)
+                (lower-argument-atoms (list (lower-sym (first capture) node)) env)
+              (setf instructions (append instructions value-instructions))
+              (if (null (first value-atoms))
+                  (setf ok nil)
+                  (push (first value-atoms) atoms))))
+          (when ok
+            (let ((form (lower-form
+                         (append (list (lower-sym "closure-make" node)
+                                       (lower-sym env-name node)
+                                       (lower-sym type node)
+                                       (lower-sym slot-name node))
+                                 (nreverse atoms))
+                         node)))
+              (setf instructions
+                    (append instructions
+                            (list (lower-bind closure-name type form node)))))))
+        (values instructions closure-temp type)))))
+
+(defun lower-closure-call-expr (node env)
+  "Lower one surface (closure-call c arg ...) form into one Core IR call-indirect.
+   The operand c must be a binding of closure type, so the call loads the function slot out
+   of the environment record and passes the record pointer as the environment argument."
+  (let* ((kids (node-children node))
+         (callee-node (second kids))
+         (args (cddr kids)))
+    (cond
+      ((null callee-node)
+       (lower-diag node
+                   :expected "(closure-call c arg ...)"
+                   :found (lower-describe node)
+                   :message "A closure-call requires a closure operand."
+                   :repair-hint "write (closure-call c arg ...)"
+                   :code "DRG-E3002")
+       (values '() nil nil))
+      (t
+       (multiple-value-bind (callee-instructions callee callee-type)
+           (lower-expr callee-node env)
+         (multiple-value-bind (arg-instructions arg-atoms) (lower-argument-atoms args env)
+           (progn
+             (multiple-value-bind (params ret effects ok) (ir-closure-type-parts callee-type)
+               (declare (ignore params effects))
+               (cond
+                 ((null callee) (values (append callee-instructions arg-instructions) nil nil))
+                 ((not ok)
+                  (lower-diag callee-node
+                              :expected "a closure type such as (closure [i32] -> i32 ! (pure))"
+                              :found (or callee-type "an unknown type")
+                              :message "The target of closure-call is not of closure type."
+                              :repair-hint "declare the operand with a (closure ...) type"
+                              :code "DRG-E3003")
+                  (values (append callee-instructions arg-instructions) nil nil))
+                 ((some #'null arg-atoms)
+                  (values (append callee-instructions arg-instructions) nil nil))
+                 (t
+                  (let ((call (lower-form (cons (lower-sym "call-indirect" node)
+                                                (cons callee arg-atoms))
+                                          node)))
+                    (if (equal ret "unit")
+                        (values (append callee-instructions arg-instructions (list call))
+                                (lower-unit node) "unit")
+                        (let ((temp (lower-fresh-temp ret node)))
+                          (values (append callee-instructions arg-instructions
+                                          (list (lower-bind (ast-node-value temp) ret call node)))
+                                  temp
+                                  ret))))))))))))))
+
 (defun lower-call (node env)
   "Lower a surface call (name arg ...) into ANF."
   (let* ((kids (node-children node))
@@ -1637,12 +2110,19 @@
              (call (lower-form (cons (lower-sym "call" node) (cons target-node atoms)) node)))
         (cond
           ((null signature)
-           (lower-diag name-node
-                       :expected "a function declared by def-fn in this module"
-                       :found name
-                       :message (format nil "Call target ~A is not a surface function of this module."
-                                        name)
-                       :repair-hint "declare the callee with def-fn in the same module")
+           (if (lower-implicit-capture-p name)
+               (lower-diag name-node
+                           :expected "a capture declared by this closure"
+                           :found name
+                           :message (format nil "The closure body calls ~A, which is not listed in its captures." name)
+                           :repair-hint (format nil "add ~A to the (captures ...) list of the closure" name)
+                           :code "DRG-E3001")
+               (lower-diag name-node
+                           :expected "a function declared by def-fn in this module"
+                           :found name
+                           :message (format nil "Call target ~A is not a surface function of this module."
+                                            name)
+                           :repair-hint "declare the callee with def-fn in the same module"))
            (values instructions nil nil))
           ((eq status :unexported)
            (lower-link-diag name-node "DRG-E6003"
@@ -3300,9 +3780,13 @@
                        :message (format nil "The surface member ~A is outside the v0.1 lowering subset."
                                         head)
                        :repair-hint "use version, exports, imports, def-fn, def-extern, def-struct, def-array, def-enum, def-const, def-global, or def-test")))))
-    (let* ((fn-nodes (mapcar #'lower-build-ir-fn records))
-           (types-member (if declarations
-                             (lower-types-member declarations node)
+    (let* ((fn-nodes (append (mapcar #'lower-build-ir-fn records)
+                             (nreverse *lower-closure-fns*)))
+           (closure-declarations (mapcar (lambda (record) (cons :struct record))
+                                         (nreverse *lower-closure-types*)))
+           (all-declarations (append declarations closure-declarations))
+           (types-member (if all-declarations
+                             (lower-types-member all-declarations node)
                              (lower-form (list (lower-sym "types" node)) node)))
            (externs-member (when externs
                              (lower-form (cons (lower-sym "externs" node)
@@ -3354,7 +3838,11 @@
         (*lower-array-table* nil)
         (*lower-enum-table* nil)
         (*lower-const-table* nil)
-        (*lower-loop-bindings* nil))
+        (*lower-loop-bindings* nil)
+        (*lower-closure-types* nil)
+        (*lower-closure-fns* nil)
+        (*lower-closure-index* 0)
+        (*lower-closure-outer-names* nil))
     (multiple-value-bind (expanded trace expander-diagnostics) (expand-module nodes)
       (declare (ignore trace))
       (if expander-diagnostics

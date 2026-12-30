@@ -69,6 +69,25 @@ signatures, nothing depends on a GCC extension, and `clang -std=c99 -Wall -Wextr
 stays clean. A module that never mentions `fn-ref` or `call-indirect` emits no typedef and
 no dispatch function and stays byte identical.
 
+### 0.2 Closures (issue #88)
+
+A closure type `(closure (T...) R (effects ...))` maps to `int32_t`, the byte offset of one
+environment record of `docs/ABI.md` section 6.7, exactly like a function type maps to the
+`int32_t` slot it replaces.
+
+A `(closure-make EnvType ClosureType slot capture ...)` node lowers to a call of one
+emitted constructor per environment record type,
+`drg_closure_<env>(int32_t slot, capture ...)`, which allocates the record with
+`drg_arena_alloc_bytes` and writes the slot and every capture with `drg_mem_store_*` at the
+offsets the shared `ir-struct-layout` helper fixes. The constructors are emitted after the
+dispatch tables and before the function bodies, and a module that mentions no
+`closure-make` emits none of them.
+
+A `(call-indirect callee arg ...)` whose callee atom has closure type loads the slot from
+offset `0` of the record with `drg_mem_load_i32` and calls the dispatch function of the
+trampoline signature `(i32 T...) -> R`, passing the record pointer as the leading argument
+and the arguments after it.
+
 Wrapping arithmetic never uses a bare C operator. `i32.add`, `i32.sub`, `i32.mul`,
 `i32.div`, and `i32.div-u` (and the `i64` equivalents) lower to the `drg_i32_*` and
 `drg_i64_*` helpers of `include/drogen_rt.h`, which operate on the matching unsigned type and

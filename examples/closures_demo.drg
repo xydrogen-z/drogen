@@ -1,0 +1,42 @@
+;; closures_demo.drg: explicit closures with declared capture lists and effects (issue #88).
+;;
+;; Every closure of this module declares the bindings it captures together with their
+;; types, and nothing is captured implicitly. make-adder captures one i32 binding and
+;; make-affine captures two, so the two environment records have different byte layouts of
+;; docs/ABI.md section 6.7: the trampoline slot sits at offset 0 in both of them, and the
+;; captures follow it in declaration order at the offsets the deterministic struct layout
+;; of issue #61 fixes.
+;;
+;; apply-closure and apply-twice-closure are the higher order callers. They take a value of
+;; closure type and call it, so the same closure value is used from two different
+;; functions, and apply-twice-closure reads one environment record twice.
+;;
+;; Constructing a closure allocates its environment record out of the bump arena, so every
+;; function that builds one declares the alloc effect. Calling a closure needs the effect
+;; set of the closure type and nothing else, so both callers below stay pure.
+;;
+;; Compile it straight from the command line:
+;;   drogen check examples/closures_demo.drg
+;;   drogen build examples/closures_demo.drg --target wasm -o closures_demo.wasm
+;;   drogen build examples/closures_demo.drg --target c -o closures_demo.c
+;;
+;; tests/conformance/run_closures_demo_wasm.mjs and
+;; tests/conformance/run_closures_demo_c99.c execute both emitted artifacts and assert the
+;; exact same results.
+
+(module closures-demo
+  (version "0.1")
+  (exports make-adder make-affine apply-closure apply-twice-closure adder-sum)
+  (imports)
+  (def-fn make-adder ((k i32)) -> (closure [i32] -> i32 ! (pure)) ! (alloc)
+    (closure (captures (k i32)) ((x i32)) -> i32 ! (pure)
+      (i32.add x k)))
+  (def-fn make-affine ((a i32) (b i32)) -> (closure [i32] -> i32 ! (pure)) ! (alloc)
+    (closure (captures (a i32) (b i32)) ((x i32)) -> i32 ! (pure)
+      (i32.add (i32.mul a x) b)))
+  (def-fn apply-closure ((c (closure [i32] -> i32 ! (pure))) (v i32)) -> i32 ! (pure)
+    (closure-call c v))
+  (def-fn apply-twice-closure ((c (closure [i32] -> i32 ! (pure))) (v i32)) -> i32 ! (pure)
+    (closure-call c (closure-call c v)))
+  (def-fn adder-sum ((k i32) (x i32) (y i32)) -> i32 ! (alloc)
+    (closure-call (make-adder k) (i32.add x y))))

@@ -480,6 +480,49 @@ divided by minus one, a linear memory access outside the page, an array index ou
 `0 <= idx < N`, an invalid enum tag, and arena exhaustion. Exit codes of a native host are
 proposed in `docs/BACKEND_NATIVE.md` section 5.4 and are not part of this ABI.
 
+### 6.7 Closure environment records (implemented)
+
+A closure of issue #88 is one record in linear memory, and a closure value is the `i32`
+byte offset of that record. The carrier is a fat pointer shaped exactly like a view of
+section 5, with the function slot in place of a length:
+
+| Offset | Field | Carrier type | Meaning |
+| --- | --- | --- | --- |
+| `0` | `fn-slot` | `i32` | the function reference table slot of the lifted trampoline of the closure |
+| `4` | first capture | carrier of the declared capture type | the first binding of the `(captures ...)` list |
+| ... | ... | ... | one field per capture in declaration order |
+| `align-up(offset, align)` | total | `i32` | the byte size of the whole record |
+
+The record is a struct whose first field is the function slot and whose remaining fields are
+the captured bindings in declaration order, so the layout of section 4.1 applies to it
+unchanged: every `align-up`, every offset, and the trailing pad are the ones that rule fixes,
+and the two backends read them from the single shared `ir-struct-layout` helper. The record
+of a closure that captures one `i32` binding is therefore eight bytes, with the slot at `0`
+and the capture at `4`; the record of a closure that captures an `i32` and an `i64` binding is
+sixteen bytes with an alignment of eight, with the slot at `0`, the `i32` at `4`, and the
+`i64` at `8`.
+
+The lifted trampoline keeps the calling convention of section 6.4 with one extra leading
+parameter: it is a top level function of the module with the Core IR signature
+`(i32 <declared parameters>) -> <declared return type>`, where the leading `i32` is the byte
+offset of the record. It reads each capture from its own offset before running the declared
+body. A call of a closure pushes the record offset, then the declared arguments, then the
+slot read back from offset `0` of the record, and dispatches through the function table of
+`docs/BACKEND_WASM.md` section 3 with that trampoline signature.
+
+Constructing a closure allocates the record out of the bump arena of `docs/CORE_IR.md`
+section 3.5, so it always requires the `alloc` effect on the enclosing function and is never
+an implicit heap allocation:
+
+| Backend | What a construction emits |
+| --- | --- |
+| WebAssembly | `i32.const <size>`, a call to the internal `alloc-bytes` helper, then one `i32.store` for the slot at offset `0` and one store of the matching width per capture, leaving the record address on the stack |
+| C99 | one emitted `drg_closure_<env>` constructor per environment record type of the module, which calls `drg_arena_alloc_bytes` and `drg_mem_store_*` and returns the `int32_t` address |
+
+An environment record is immutable once it is built: no instruction of the v0.1 Core IR can
+write a closure record field, so the captures and the slot a call reads are exactly the ones
+the construction site wrote.
+
 ## 7. Host Capability Import/Export ABI
 
 ### 7.1 The v0.1 host hooks

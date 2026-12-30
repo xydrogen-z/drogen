@@ -78,6 +78,11 @@
   indirect call signature in first use order. Each record is (group-index signature
   entries), where entries is a list of (slot . c99-function-record) pairs.")
 
+(defvar *c99-closure-helpers* nil
+  "The closure environment constructors of issue #88 the module uses, most recent first.
+  Each record is (name fields offsets total). One constructor is emitted per distinct
+  environment record type, and every closure-make of that record calls it.")
+
 (defvar *c99-temp-index* 0
   "The monotonic scratch counter of the function under emission. A try form of issue #64
   evaluates its operand once into a block scoped temporary before it compares the tag, so
@@ -287,6 +292,7 @@
       ((string= head "call") (c99-call-expression node))
       ((string= head "fn-ref") (c99-fn-ref-text node))
       ((string= head "call-indirect") (c99-call-indirect-expression node))
+      ((string= head "closure-make") (c99-closure-make-expression node))
       ((c99-io-builtin-p head) (c99-io-expression head (rest kids) node))
       ((c99-host-builtin-p head) (c99-host-expression head (rest kids) node))
       ((c99-memory-builtin-p head) (c99-memory-expression head (rest kids) node))
@@ -340,7 +346,10 @@
       (t (format nil "~D" slot)))))
 
 (defun c99-call-indirect-signature (node)
-  "The (params ret) signature key of the callee NODE of a call-indirect, or nil."
+  "The (params ret) signature key of the callee NODE of a call-indirect, or nil.
+   A callee of closure type of issue #88 calls a lifted trampoline, whose parameters are
+   the environment pointer followed by the declared ones, so its key carries the leading
+   i32 of that environment argument."
   (let ((type (cond
                 ((ir-symbol-name node) (c99-atom-type-text node))
                 ((and (ir-node-list-p node) (equal "fn-ref" (ir-head node)))
@@ -351,12 +360,97 @@
                                             '("pure"))))))))
     (multiple-value-bind (params ret effects ok) (ir-fn-type-parts type)
       (declare (ignore effects))
-      (when ok (list params ret)))))
+      (when ok
+        (list (if (ir-closure-type-p type) (cons "i32" params) params) ret)))))
 
 (defun c99-call-indirect-group (node)
   "The dispatch record of the callee signature of the call-indirect NODE, or nil."
   (let ((key (c99-call-indirect-signature (second (ir-children node)))))
     (and key (find key *c99-dispatch-groups* :key #'second :test #'equal))))
+
+(defun c99-closure-record (node)
+  "The (values name fields entries total) of the environment record type of one
+   closure-make node, or nil when the record is not a declared struct type."
+  (let* ((env-node (second (ir-children node)))
+         (name (and env-node (ir-symbol-name env-node)))
+         (fields (and name (cdr (assoc name *c99-types* :test #'string=)))))
+    (when fields
+      (multiple-value-bind (entries total align) (ir-struct-layout fields)
+        (declare (ignore align))
+        (when total
+          (values name fields entries total))))))
+
+(defun c99-closure-helper (node)
+  "The constructor record of the environment record type of the closure-make NODE.
+   The record is registered on first use, so one constructor is emitted per record type
+   and the emitted unit stays a deterministic function of the module."
+  (multiple-value-bind (name fields entries total) (c99-closure-record node)
+    (cond
+      ((null name)
+       (c99-diag "DRG-E4001" (ir-span node)
+                 :expected "a closure environment record type declared in the module"
+                 :found (ir-describe (second (ir-children node)))
+                 :message "The environment record type of a closure-make has no declared struct layout."
+                 :repair-hint "declare the record in the (types ...) member")
+       nil)
+      (t
+       (or (find name *c99-closure-helpers* :key #'first :test #'string=)
+           (let ((record (list name fields entries total)))
+             (push record *c99-closure-helpers*)
+             record))))))
+
+(defun c99-closure-make-expression (node)
+  "C99 expression text for (closure-make EnvType ClosureType slot capture ...).
+   The environment record of docs/ABI.md section 6.7 is allocated out of the arena of
+   issue #66 by the emitted constructor, which stores the table slot of the trampoline at
+   offset 0 and every captured value at the offset the shared ir-struct-layout helper
+   fixes. The value of the expression is the int32_t address of that record."
+  (let* ((kids (ir-children node))
+         (slot (fourth kids))
+         (captures (cddddr kids))
+         (record (c99-closure-helper node)))
+    (cond
+      ((null record)
+       (c99-fail (ir-span node) "a closure environment record with no declared layout")
+       "0")
+      (t
+       (format nil "~A(~{~A~^, ~})"
+               (c99-closure-helper-id (first record))
+               (cons (c99-expression slot) (mapcar #'c99-expression captures)))))))
+
+(defun c99-closure-helper-id (name)
+  "The C99 identifier of the constructor of the closure record called NAME."
+  (format nil "drg_closure_~A" (c99-safe-name name)))
+
+(defun c99-closure-helper-lines (record)
+  "The C99 constructor function of one closure environment record RECORD."
+  (destructuring-bind (name fields entries total) record
+    (declare (ignore fields))
+    (let* ((params (mapcar (lambda (entry)
+                             (format nil "~A ~A"
+                                     (or (c99-type-name (second entry)) "int32_t")
+                                     (c99-variable (first entry))))
+                           entries))
+           (lines (list (format nil "DRG_MAYBE_UNUSED static int32_t ~A(~{~A~^, ~}) {"
+                                (c99-closure-helper-id name) params)
+                        (format nil "  int32_t record = drg_arena_alloc_bytes(~D);" total))))
+      (dolist (entry entries)
+        (let ((carrier (or (ir-field-carrier-type (second entry)) "i32")))
+          (setf lines
+                (append lines
+                        (list (format nil "  ~A(drg_i32_add(record, ~D), ~A);"
+                                      (c99-memory-helper-name (format nil "mem-store-~A" carrier))
+                                      (third entry)
+                                      (c99-variable (first entry))))))))
+      (append lines (list "  return record;" "}")))))
+
+(defun c99-closure-helper-lines-all ()
+  "The C99 constructors of every closure environment record type the module uses."
+  (let ((lines '()))
+    (dolist (record (reverse *c99-closure-helpers*))
+      (dolist (line (c99-closure-helper-lines record))
+        (push line lines)))
+    (nreverse lines)))
 
 (defun c99-call-indirect-expression (node)
   "C99 expression text for (call-indirect callee arg ...)."
@@ -375,10 +469,25 @@
                  :message "The signature of the indirect callee has no dispatch table."
                  :repair-hint "reference a function of the same signature with fn-ref")
        "0")
+      ((ir-closure-type-p (c99-callee-type-text callee))
+       ;; A closure of issue #88 is the i32 pointer of one environment record of
+       ;; docs/ABI.md section 6.7: the trampoline takes that pointer as its first argument
+       ;; and the table slot is the i32 word at offset 0 of the record.
+       (format nil "drg_fnty_~D_apply(~{~A~^, ~})"
+               (first group)
+               (cons (format nil "drg_mem_load_i32(~A)" (c99-expression callee))
+                     (cons (c99-expression callee) (mapcar #'c99-expression args)))))
       (t
        (format nil "drg_fnty_~D_apply(~{~A~^, ~})"
                (first group)
                (cons (c99-expression callee) (mapcar #'c99-expression args)))))))
+
+(defun c99-callee-type-text (node)
+  "The Core IR type text of the callee atom NODE of a call-indirect, or nil."
+  (cond
+    ((null node) nil)
+    ((ir-symbol-name node) (c99-atom-type-text node))
+    (t nil)))
 
 (defun c99-call-expression (node)
   "C99 expression text for (call name arg ...)."
@@ -1427,6 +1536,8 @@
                   (list (format nil "~A(void)(~A);" indent text)))))
            ((string= head "fn-ref")
             (list (format nil "~A(void)(~A);" indent (c99-instruction-expression node))))
+           ((string= head "closure-make")
+            (list (format nil "~A(void)(~A);" indent (c99-instruction-expression node))))
            ((c99-io-builtin-p head)
             (list (c99-io-statement-line head (rest kids) node level)))
            ((c99-host-builtin-p head)
@@ -2131,6 +2242,11 @@
       (push "" lines)
       (dolist (line (c99-dispatch-lines))
         (push line lines)))
+    (when *c99-closure-helpers*
+      (push "" lines)
+      (push "/* Closure environment constructors of issue #88. */" lines)
+      (dolist (line (c99-closure-helper-lines-all))
+        (push line lines)))
     (dolist (fn functions)
       (push "" lines)
       (push (format nil "~A {" (c99-function-signature fn)) lines)
@@ -2165,6 +2281,7 @@
         (*c99-loop-context* nil)
         (*c99-fn-table* nil)
         (*c99-dispatch-groups* nil)
+        (*c99-closure-helpers* nil)
         (*c99-current-return* "unit"))
     (multiple-value-bind (ok check-diagnostics) (check-ir-module node)
       (unless ok

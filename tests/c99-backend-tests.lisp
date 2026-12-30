@@ -1189,6 +1189,7 @@
     (test-c99-opt-res-try)
     (test-c99-view-primitives)
     (test-c99-function-references)
+    (test-c99-closures)
     (test-c99-externs)
     (test-c99-host-shims)
     *check-count*))
@@ -1468,6 +1469,89 @@
     (expect-equal "c99 fn-ref: a reference free module diagnostics" 0 (length diagnostics))
     (expect-true "c99 fn-ref: a reference free module emits no function type table"
                  (not (c99-contains-p "drg_fnty_" source)))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Closure environment records (issue #88)
+;;; -------------------------------------------------------------------------------------
+
+(defun c99-closure-module ()
+  "One module with a closure environment record, its lifted trampoline, the maker that
+   allocates the record, and the higher order caller that calls the closure."
+  `(ir-module example/closures
+     (version "0.1")
+     (imports)
+     (globals)
+     (types
+       (ir-type |%clos-env-0|
+         (struct (fn-slot ,(intern "(fn (i32 i32) i32 (effects alloc))" :keyword)) (k i32))
+         (layout (size 8) (align 4) (fields (fn-slot 0) (k 4)))))
+     (fns
+       (ir-fn |%clos-fn-0|
+         (params (|%env| i32) (x i32))
+         (ret i32)
+         (effects alloc)
+         (locals (k i32))
+         (body
+           (let k i32 (field-get |%env| |%clos-env-0| k))
+           (return (i32.add x k))))
+       (ir-fn make
+         (params (k i32))
+         (ret ,(intern "(closure (i32) i32 (effects pure))" :keyword))
+         (effects alloc)
+         (locals (t0 ,(intern "(fn (i32 i32) i32 (effects alloc))" :keyword))
+                  (t1 ,(intern "(closure (i32) i32 (effects pure))" :keyword)))
+         (body
+           (let t0 ,(intern "(fn (i32 i32) i32 (effects alloc))" :keyword)
+             (fn-ref |%clos-fn-0|))
+           (let t1 ,(intern "(closure (i32) i32 (effects pure))" :keyword)
+             (closure-make |%clos-env-0|
+                           ,(intern "(closure (i32) i32 (effects pure))" :keyword)
+                           t0 k))
+           (return t1)))
+       (ir-fn apply
+         (params (f ,(intern "(closure (i32) i32 (effects pure))" :keyword)) (x i32))
+         (ret i32)
+         (effects pure)
+         (locals)
+         (body (return (call-indirect f x)))))
+     (exports)))
+
+(defun test-c99-closures ()
+  (multiple-value-bind (source diagnostics) (c99-emit (c99-closure-module))
+    (expect-equal "c99 closure: no diagnostics" 0 (length diagnostics))
+    (expect-true "c99 closure: the unit is non empty text"
+                 (and (stringp source) (> (length source) 0)))
+    (when source
+      (expect-true "c99 closure: the closure parameter is an int32_t record pointer"
+                   (c99-contains-p
+                    "DRG_MAYBE_UNUSED static int32_t drg_fn_apply(int32_t drg_v_f, int32_t drg_v_x)"
+                    source))
+      (expect-true "c99 closure: one constructor is emitted per environment record"
+                   (c99-contains-p
+                    "DRG_MAYBE_UNUSED static int32_t drg_closure__x0025clos_x002denv_x002d0(int32_t drg_v_fn_x002dslot, int32_t drg_v_k) {"
+                    source))
+      (expect-true "c99 closure: the constructor allocates the deterministic record size"
+                   (c99-contains-p "int32_t record = drg_arena_alloc_bytes(8);" source))
+      (expect-true "c99 closure: the constructor stores the slot at offset 0"
+                   (c99-contains-p "drg_mem_store_i32(drg_i32_add(record, 0), drg_v_fn_x002dslot);"
+                                   source))
+      (expect-true "c99 closure: the constructor stores the capture at offset 4"
+                   (c99-contains-p "drg_mem_store_i32(drg_i32_add(record, 4), drg_v_k);" source))
+      (expect-true "c99 closure: the trampoline loads the capture from its offset"
+                   (c99-contains-p
+                    "drg_v_k = drg_mem_load_i32(drg_i32_add(drg_v__x0025env, 4));" source))
+      (expect-true "c99 closure: the closure call reads the slot out of the record"
+                   (c99-contains-p
+                    "drg_fnty_0_apply(drg_mem_load_i32(drg_v_f), drg_v_f, drg_v_x)"
+                    source)))
+    (multiple-value-bind (again again-diagnostics) (c99-emit (c99-closure-module))
+      (expect-equal "c99 closure: second run diagnostics" 0 (length again-diagnostics))
+      (expect-true "c99 closure: byte identical across runs" (string= source again))))
+  ;; A module that never mentions closure-make emits no environment constructor.
+  (multiple-value-bind (source diagnostics) (c99-emit (c99-add-module))
+    (expect-equal "c99 closure: a closure free module diagnostics" 0 (length diagnostics))
+    (expect-true "c99 closure: a closure free module emits no constructor"
+                 (not (c99-contains-p "drg_closure_" source)))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Deterministic FFI declarations (issue #76)

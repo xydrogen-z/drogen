@@ -59,8 +59,9 @@
     "def-test" "def-macro"
     ;; the surface type constructors of docs/SPEC.md section 3.2 spell their parameters in
     ;; a bracket list too, as (fn [i32] -> i32 ! (pure)) does, so they never name a
-    ;; generic declaration either
-    "fn" "opt" "res" "slice")
+    ;; generic declaration either. The closure type of issue #88 spells its parameters the
+    ;; same way.
+    "fn" "closure" "opt" "res" "slice")
   "The form heads that never name a generic declaration, so a list headed by one of them
    is never read as an instantiation site even when its second element is a bracket
    list, as the binding list of a let is.")

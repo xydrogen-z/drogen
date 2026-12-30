@@ -61,7 +61,8 @@ refused with `DRG-E4001`.
 | `let` and `const` bindings | value code followed by `local.set` |
 | `call` | arguments, then `call` |
 | `fn-ref` | `i32.const <slot>` of the referenced function (issue #70) |
-| `call-indirect` | arguments, the callee slot, then `call_indirect <type-index> #x00` (issue #70) |
+| `call-indirect` | arguments, the callee slot, then `call_indirect <type-index> #x00` (issue #70); a callee of closure type of issue #88 pushes the environment record pointer first, then the arguments, then the slot read from offset `0` of the record |
+| `closure-make` | `i32.const <size>`, a call to the internal `alloc-bytes` helper, one `i32.store` of the trampoline slot at offset `0`, one store per capture at its layout offset, then the record pointer (issue #88) |
 | `return` | value code, then `return` |
 | `unreachable`, `trap` | `unreachable` |
 | `if` with `then` and `else` | `if`, `else`, `end` |

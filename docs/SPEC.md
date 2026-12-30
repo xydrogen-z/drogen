@@ -217,6 +217,7 @@ The following MUST NOT exist and MUST each produce a lexical or parse error:
 
     type      = primitive | "(" compound ")" ;
     compound  = "fn" "[" { type } "]" "->" type effects
+              | "closure" "[" { type } "]" "->" type effects
               | "tuple" { type }
               | "struct" { field }
               | "enum" { variant }
@@ -229,6 +230,10 @@ The following MUST NOT exist and MUST each produce a lexical or parse error:
 
 - `(fn [T1 T2 ...] -> R ! (eff ...))` is the function type. `R` is the return type, `eff` is the
   effect set. An empty parameter list is written `[]`.
+- `(closure [T1 T2 ...] -> R ! (eff ...))` is the closure type of issue #88. It names the same
+  signature and effect set a function type names, and its value is the environment record of
+  `docs/ABI.md` section 6.7, never a bare function reference. The two callable types are not
+  interchangeable.
 - `(tuple T1 T2 ...)` has at least two elements. A one-element tuple is an error
   (`DRG-E3003`).
 - `(struct (field1 T1) ...)` declares a product type. Field labels are keywords. Field labels MUST
@@ -363,6 +368,8 @@ Every expression has exactly one type. The table below is normative.
 | `(try e (x T) (er E) body)` | `e` MUST have type `(res T E)`. `x` is bound to `T` and `er` to `E` inside `body`. On `res/err`, the error is propagated to the enclosing function, which MUST have return type `(res R E)` with the identical `E`. Otherwise the enclosing function MUST NOT use `try` (`DRG-E3003`). The type of the form is the type of `body`. |
 | `(f a1 ... an)` | A call. `f` MUST be a symbol naming a `def-fn`, an imported function, or a `let`/parameter binding of function type. Arguments MUST be evaluated left to right. Effects of the call are the declared effects of `f`. |
 | `(global-set name value)` | `name` MUST be a `def-global` of this module and `value` MUST have the declared type. The type of the form is `unit` and its effect set is `alloc`. A write to a `def-const` is an error, because a constant is immutable. |
+| `(closure (captures (x T) ...) ((p U) ...) -> R ! (eff ...) body)` | Builds one closure. Every capture MUST name a binding of the enclosing function and repeat its type exactly, and `body` MUST NOT read any other binding of the enclosing function (`DRG-E3001`). `body` MUST have type `R` and its effects MUST fit `eff`. The type of the form is `(closure [U ...] -> R ! (eff ...))` and its effect set is `alloc`, because the environment record is allocated out of the arena. |
+| `(closure-call c a1 ... an)` | `c` MUST have type `(closure [U1 ... Un] -> R ! (eff ...))`, every `ai` MUST have type `Ui`, and the effect set `eff` MUST fit the effects of the enclosing function. The type of the form is `R`. |
 
 Additional rules:
 
