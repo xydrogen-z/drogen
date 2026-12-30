@@ -1,0 +1,22 @@
+;; float_math.drg: f64 floating-point surface Drogen module.
+;;
+;; This is the f64 end-to-end example of issue #53. It uses only the v0.1 surface subset
+;; that the canonical reader accepts and that src/lower/lower.lisp lowers, exercising the
+;; f64 typed operators f64.add, f64.mul, and f64.sub with f64 literals.
+;;
+;; Compile it straight from the command line:
+;;   drogen check examples/float_math.drg
+;;   drogen build examples/float_math.drg --target wasm -o float_math.wasm
+;;   drogen build examples/float_math.drg --target c -o float_math.c
+;;
+;; tests/conformance/run_float_math_wasm.mjs and tests/conformance/run_float_math_c99.c
+;; execute both emitted artifacts and assert the exact same four results within 1e-9.
+
+(module float-math
+  (version "0.1")
+  (exports fma-f64 lerp-f64)
+  (imports)
+  (def-fn fma-f64 ((a f64) (b f64) (c f64)) -> f64 ! (pure)
+    (f64.add (f64.mul a b) c))
+  (def-fn lerp-f64 ((a f64) (b f64) (t f64)) -> f64 ! (pure)
+    (f64.add a (f64.mul (f64.sub b a) t))))
