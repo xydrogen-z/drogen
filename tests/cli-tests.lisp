@@ -225,6 +225,89 @@
      (cli-test-build-target "c")
      (cli-test-build-target "wat")))
 
+(defun cli-test-max-mem-parse ()
+  "The --max-mem value parser of issue #107 and the usage errors it reports."
+  (let ((checks 0))
+    (dolist (case '(;; text expected pages
+                    ("1" 1)
+                    ("4" 4)
+                    ("16" 16)
+                    ("1k" 1)
+                    ("64k" 1)
+                    ("65k" 2)
+                    ("1m" 16)
+                    ("2m" 32)))
+      (multiple-value-bind (ok pages) (drogen::cli-parse-max-mem (first case))
+        (incf checks (cli-test-expect-true (format nil "max-mem ~A ok" (first case)) ok))
+        (incf checks (cli-test-expect (format nil "max-mem ~A pages" (first case))
+                                     (second case) pages))))
+    (dolist (text '("0" "-1" "abc" "" "4x" "m" "1.5" "99999999999999999999999"))
+      (multiple-value-bind (ok pages) (drogen::cli-parse-max-mem text)
+        (declare (ignore pages))
+        (incf checks (cli-test-expect (format nil "max-mem ~S rejected" text) nil ok))))
+    checks))
+
+(defun cli-test-file-contains-p (path needle)
+  "True when the file at PATH holds NEEDLE, a string or a byte vector."
+  (cond
+    ((stringp needle) (and (search needle (uiop:read-file-string path)) t))
+    (t
+     (with-open-file (stream path :element-type '(unsigned-byte 8))
+       (let ((data (make-array (file-length stream)
+                               :element-type '(unsigned-byte 8))))
+         (read-sequence data stream)
+         (and (search needle data) t))))))
+
+(defun cli-test-max-mem-build (target needle)
+  "Build the mem_grow_demo example for TARGET with --max-mem 4 and look for NEEDLE."
+  (let* ((path (merge-pathnames (format nil "drogen-cli-maxmem-~A.bin" target)
+                                (uiop:temporary-directory)))
+         (source (namestring (cli-test-example "mem_grow_demo")))
+         (checks 0))
+    (when (probe-file path)
+      (ignore-errors (delete-file path)))
+    (unwind-protect
+         (multiple-value-bind (code out err)
+             (cli-test-invoke (list "build" source "--target" target "-o" (namestring path)
+                                    "--max-mem" "4"))
+           (declare (ignore out))
+           (incf checks (cli-test-expect (format nil "max-mem build ~A code" target) 0 code))
+           (incf checks (cli-test-expect (format nil "max-mem build ~A stderr" target) "" err))
+           (incf checks
+                 (cli-test-expect-true (format nil "max-mem build ~A file" target)
+                                       (probe-file path)))
+           (when (probe-file path)
+             (incf checks
+                   (cli-test-expect-true
+                    (format nil "max-mem build ~A carries the ceiling" target)
+                    (cli-test-file-contains-p path needle)))))
+      (when (probe-file path)
+        (ignore-errors (delete-file path))))
+    checks))
+
+(defun cli-test-max-mem ()
+  "The --max-mem option of issue #107 on build and run."
+  (let ((checks 0))
+    (incf checks (cli-test-max-mem-parse))
+    ;; The wasm Memory section declares one page with a ceiling of 4 after --max-mem 4.
+    (incf checks (cli-test-max-mem-build "wasm" (coerce #(1 1 1 4) '(vector (unsigned-byte 8)))))
+    ;; The C99 unit writes the ceiling macro before it includes the runtime header.
+    (incf checks (cli-test-max-mem-build "c" "#define DRG_MEM_MAX_PAGES 4u"))
+    ;; An invalid --max-mem is a usage error on both build and run.
+    (dolist (invocation (list (list "build" (namestring (cli-test-example "mem_grow_demo"))
+                                    "--target" "wasm" "-o" "drogen-cli-none.wasm"
+                                    "--max-mem" "0")
+                              (list "run" (namestring (cli-test-example "mem_grow_demo"))
+                                    "--max-mem" "nope")))
+      (multiple-value-bind (code out err) (cli-test-invoke invocation)
+        (declare (ignore out))
+        (incf checks (cli-test-expect (format nil "max-mem invalid ~A code" (first invocation))
+                                     2 code))
+        (incf checks (cli-test-expect-true
+                      (format nil "max-mem invalid ~A message" (first invocation))
+                      (and (search "--max-mem" err) t)))))
+    checks))
+
 (defun cli-test-check-surface-example ()
   "Check the surface math_utils example through the CLI and return the checks done."
   (multiple-value-bind (code out err)
@@ -630,6 +713,7 @@
      (cli-test-expand)
      (cli-test-expand-trace)
      (cli-test-build)
+     (cli-test-max-mem)
      (cli-test-surface-example)
      (cli-test-query)
      (cli-test-usage)

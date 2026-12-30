@@ -42,25 +42,107 @@ DRG_MAYBE_UNUSED static inline void drg_trap(const char *msg) {
 }
 
 /* ---------------------------------------------------------------------------------------
- * Default linear memory
+ * Growable linear memory (issue #107)
  *
  * A generated unit reaches linear memory only through the drg_mem_store_* and
  * drg_mem_load_* helpers, so a unit that never uses the memory primitives of Core IR never
- * touches the buffer. The buffer is one 64 KiB page, which matches the single page of
- * minimum one that the WebAssembly emitter declares in the Memory section. Every access
- * is bounds checked against that page and traps through drg_trap when the bytes it needs
- * are not inside it, so an out of bounds access is always a deterministic trap and never
- * undefined behaviour. The transfer itself goes through memcpy in both directions,
- * so the emitter never performs an unaligned access and never violates strict aliasing.
+ * touches the buffer. Linear memory is a sequence of 64 KiB pages, exactly like the
+ * WebAssembly linear memory the Wasm backend emits, and it starts at one page:
+ *
+ *   drg_mem_size_pages()  the page count the memory currently holds
+ *   drg_mem_grow(delta)   the previous page count, or -1 when the request would pass the
+ *                         configured ceiling drg_mem_max_pages or the host cannot get the
+ *                         memory. A request that succeeds exposes new pages that are
+ *                         zero filled, and a request that fails changes nothing.
+ *
+ * Every access is bounds checked against the current page count and traps through
+ * drg_trap when the bytes it needs are not inside it, so an out of bounds access is
+ * always a deterministic trap and never undefined behaviour. The transfer itself goes
+ * through memcpy in both directions, so the emitter never performs an unaligned access
+ * and never violates strict aliasing.
+ *
+ * The first page lives in a file scope buffer and drg_mem starts out pointing at it, so
+ * drg_mem is a valid pointer from the very first statement of the program: a generated
+ * unit, or a harness that indexes drg_mem directly, never sees a null pointer and never
+ * needs a start-up hook. The first successful growth copies that page into a heap buffer
+ * that later growth resizes with realloc.
  * ------------------------------------------------------------------------------------- */
 
-#define DRG_MEM_SIZE 65536u
+#define DRG_PAGE_SIZE 65536u
 
-DRG_MAYBE_UNUSED static uint8_t drg_mem[DRG_MEM_SIZE];
+/* The size of one page keeps its original name, so every unit and every harness that was
+ * written against the single 64 KiB page of issue #54 keeps compiling. */
+#define DRG_MEM_SIZE DRG_PAGE_SIZE
+
+/* The default page ceiling is 16 pages, one MiB, which is the same ceiling the WebAssembly
+ * emitter declares as the maximum of its Memory section. A unit may raise or lower it by
+ * defining DRG_MEM_MAX_PAGES before it includes this header. */
+#ifndef DRG_MEM_MAX_PAGES
+#define DRG_MEM_MAX_PAGES 16u
+#endif
+
+/* The largest linear memory this configuration can address. */
+#define DRG_MEM_BYTES ((size_t)DRG_PAGE_SIZE * (size_t)DRG_MEM_MAX_PAGES)
+
+DRG_MAYBE_UNUSED static uint8_t drg_mem_page0[DRG_PAGE_SIZE];
+DRG_MAYBE_UNUSED static uint8_t *drg_mem = drg_mem_page0;
+DRG_MAYBE_UNUSED static uint32_t drg_mem_pages = 1u;
+DRG_MAYBE_UNUSED static uint32_t drg_mem_max_pages = DRG_MEM_MAX_PAGES;
+
+/* The byte size of the pages the memory currently holds. */
+DRG_MAYBE_UNUSED static inline size_t drg_mem_bytes(void) {
+  return (size_t)drg_mem_pages * (size_t)DRG_PAGE_SIZE;
+}
+
+/* The mem-pages primitive of issue #107: the current page count. */
+DRG_MAYBE_UNUSED static inline int32_t drg_mem_size_pages(void) {
+  return (int32_t)drg_mem_pages;
+}
+
+/* The mem-grow primitive of issue #107: grow the memory by delta_pages pages and return
+ * the previous page count, or -1 when the request is negative, when it would pass the
+ * configured ceiling, or when the host cannot allocate the pages. */
+DRG_MAYBE_UNUSED static inline int32_t drg_mem_grow(int32_t delta_pages) {
+  uint32_t prev = drg_mem_pages;
+  uint32_t want;
+  uint8_t *grown;
+  if (delta_pages < 0) {
+    return -1;
+  }
+  if (drg_mem_pages > drg_mem_max_pages) {
+    return -1;
+  }
+  if ((uint32_t)delta_pages > drg_mem_max_pages - drg_mem_pages) {
+    return -1;
+  }
+  want = prev + (uint32_t)delta_pages;
+  if (want == prev) {
+    return (int32_t)prev;
+  }
+  if (drg_mem == drg_mem_page0) {
+    grown = (uint8_t *)calloc((size_t)want * (size_t)DRG_PAGE_SIZE, 1u);
+    if (grown == NULL) {
+      return -1;
+    }
+    memcpy(grown, drg_mem_page0, (size_t)DRG_PAGE_SIZE);
+  } else {
+    grown = (uint8_t *)realloc(drg_mem, (size_t)want * (size_t)DRG_PAGE_SIZE);
+    if (grown == NULL) {
+      return -1;
+    }
+    /* The pages this growth adds start out zero filled, the rule the WebAssembly memory.grow
+     * instruction follows. */
+    memset(grown + (size_t)prev * (size_t)DRG_PAGE_SIZE, 0,
+           (size_t)(want - prev) * (size_t)DRG_PAGE_SIZE);
+  }
+  drg_mem = grown;
+  drg_mem_pages = want;
+  return (int32_t)prev;
+}
 
 /* The bump pointer of the deterministic arena of issue #66. Addresses 0..7 are the null
  * sentinel of docs/ABI.md, so the heap pointer starts at 8 and every allocation is eight
- * byte aligned inside the same 64 KiB page the memory primitives address. */
+ * byte aligned inside the linear memory the memory primitives address. */
 
 #define DRG_HEAP_BASE 8u
 
@@ -74,7 +156,7 @@ DRG_MAYBE_UNUSED static uint32_t drg_heap_ptr = DRG_HEAP_BASE;
 DRG_MAYBE_UNUSED static uint32_t drg_heap_base = DRG_HEAP_BASE;
 
 DRG_MAYBE_UNUSED static inline void drg_mem_store_i32(int32_t addr, int32_t val) {
-  if (addr < 0 || (size_t)addr + 4u > (size_t)DRG_MEM_SIZE) {
+  if (addr < 0 || (size_t)addr + 4u > drg_mem_bytes()) {
     drg_trap("mem-store-i32 OOB");
   }
   memcpy(&drg_mem[(size_t)addr], &val, 4u);
@@ -82,7 +164,7 @@ DRG_MAYBE_UNUSED static inline void drg_mem_store_i32(int32_t addr, int32_t val)
 
 DRG_MAYBE_UNUSED static inline int32_t drg_mem_load_i32(int32_t addr) {
   int32_t val = 0;
-  if (addr < 0 || (size_t)addr + 4u > (size_t)DRG_MEM_SIZE) {
+  if (addr < 0 || (size_t)addr + 4u > drg_mem_bytes()) {
     drg_trap("mem-load-i32 OOB");
   }
   memcpy(&val, &drg_mem[(size_t)addr], 4u);
@@ -96,7 +178,7 @@ DRG_MAYBE_UNUSED static inline int32_t drg_mem_load_i32(int32_t addr) {
  * extends the byte it reads into the range 0..255. */
 
 DRG_MAYBE_UNUSED static inline void drg_mem_store_u32(int32_t addr, uint32_t val) {
-  if (addr < 0 || (size_t)addr + 4u > (size_t)DRG_MEM_SIZE) {
+  if (addr < 0 || (size_t)addr + 4u > drg_mem_bytes()) {
     drg_trap("mem-store-u32 OOB");
   }
   memcpy(&drg_mem[(size_t)addr], &val, 4u);
@@ -104,7 +186,7 @@ DRG_MAYBE_UNUSED static inline void drg_mem_store_u32(int32_t addr, uint32_t val
 
 DRG_MAYBE_UNUSED static inline uint32_t drg_mem_load_u32(int32_t addr) {
   uint32_t val = 0u;
-  if (addr < 0 || (size_t)addr + 4u > (size_t)DRG_MEM_SIZE) {
+  if (addr < 0 || (size_t)addr + 4u > drg_mem_bytes()) {
     drg_trap("mem-load-u32 OOB");
   }
   memcpy(&val, &drg_mem[(size_t)addr], 4u);
@@ -112,7 +194,7 @@ DRG_MAYBE_UNUSED static inline uint32_t drg_mem_load_u32(int32_t addr) {
 }
 
 DRG_MAYBE_UNUSED static inline void drg_mem_store_i64(int32_t addr, int64_t val) {
-  if (addr < 0 || (size_t)addr + 8u > (size_t)DRG_MEM_SIZE) {
+  if (addr < 0 || (size_t)addr + 8u > drg_mem_bytes()) {
     drg_trap("mem-store-i64 OOB");
   }
   memcpy(&drg_mem[(size_t)addr], &val, 8u);
@@ -120,7 +202,7 @@ DRG_MAYBE_UNUSED static inline void drg_mem_store_i64(int32_t addr, int64_t val)
 
 DRG_MAYBE_UNUSED static inline int64_t drg_mem_load_i64(int32_t addr) {
   int64_t val = 0;
-  if (addr < 0 || (size_t)addr + 8u > (size_t)DRG_MEM_SIZE) {
+  if (addr < 0 || (size_t)addr + 8u > drg_mem_bytes()) {
     drg_trap("mem-load-i64 OOB");
   }
   memcpy(&val, &drg_mem[(size_t)addr], 8u);
@@ -128,7 +210,7 @@ DRG_MAYBE_UNUSED static inline int64_t drg_mem_load_i64(int32_t addr) {
 }
 
 DRG_MAYBE_UNUSED static inline void drg_mem_store_u64(int32_t addr, uint64_t val) {
-  if (addr < 0 || (size_t)addr + 8u > (size_t)DRG_MEM_SIZE) {
+  if (addr < 0 || (size_t)addr + 8u > drg_mem_bytes()) {
     drg_trap("mem-store-u64 OOB");
   }
   memcpy(&drg_mem[(size_t)addr], &val, 8u);
@@ -136,7 +218,7 @@ DRG_MAYBE_UNUSED static inline void drg_mem_store_u64(int32_t addr, uint64_t val
 
 DRG_MAYBE_UNUSED static inline uint64_t drg_mem_load_u64(int32_t addr) {
   uint64_t val = 0u;
-  if (addr < 0 || (size_t)addr + 8u > (size_t)DRG_MEM_SIZE) {
+  if (addr < 0 || (size_t)addr + 8u > drg_mem_bytes()) {
     drg_trap("mem-load-u64 OOB");
   }
   memcpy(&val, &drg_mem[(size_t)addr], 8u);
@@ -144,7 +226,7 @@ DRG_MAYBE_UNUSED static inline uint64_t drg_mem_load_u64(int32_t addr) {
 }
 
 DRG_MAYBE_UNUSED static inline void drg_mem_store_f32(int32_t addr, float val) {
-  if (addr < 0 || (size_t)addr + 4u > (size_t)DRG_MEM_SIZE) {
+  if (addr < 0 || (size_t)addr + 4u > drg_mem_bytes()) {
     drg_trap("mem-store-f32 OOB");
   }
   memcpy(&drg_mem[(size_t)addr], &val, 4u);
@@ -152,7 +234,7 @@ DRG_MAYBE_UNUSED static inline void drg_mem_store_f32(int32_t addr, float val) {
 
 DRG_MAYBE_UNUSED static inline float drg_mem_load_f32(int32_t addr) {
   float val = 0.0f;
-  if (addr < 0 || (size_t)addr + 4u > (size_t)DRG_MEM_SIZE) {
+  if (addr < 0 || (size_t)addr + 4u > drg_mem_bytes()) {
     drg_trap("mem-load-f32 OOB");
   }
   memcpy(&val, &drg_mem[(size_t)addr], 4u);
@@ -160,7 +242,7 @@ DRG_MAYBE_UNUSED static inline float drg_mem_load_f32(int32_t addr) {
 }
 
 DRG_MAYBE_UNUSED static inline void drg_mem_store_f64(int32_t addr, double val) {
-  if (addr < 0 || (size_t)addr + 8u > (size_t)DRG_MEM_SIZE) {
+  if (addr < 0 || (size_t)addr + 8u > drg_mem_bytes()) {
     drg_trap("mem-store-f64 OOB");
   }
   memcpy(&drg_mem[(size_t)addr], &val, 8u);
@@ -168,7 +250,7 @@ DRG_MAYBE_UNUSED static inline void drg_mem_store_f64(int32_t addr, double val) 
 
 DRG_MAYBE_UNUSED static inline double drg_mem_load_f64(int32_t addr) {
   double val = 0.0;
-  if (addr < 0 || (size_t)addr + 8u > (size_t)DRG_MEM_SIZE) {
+  if (addr < 0 || (size_t)addr + 8u > drg_mem_bytes()) {
     drg_trap("mem-load-f64 OOB");
   }
   memcpy(&val, &drg_mem[(size_t)addr], 8u);
@@ -177,14 +259,14 @@ DRG_MAYBE_UNUSED static inline double drg_mem_load_f64(int32_t addr) {
 
 DRG_MAYBE_UNUSED static inline void drg_mem_store_u8(int32_t addr, uint32_t val) {
   uint8_t byte = (uint8_t)(val & 0xFFu);
-  if (addr < 0 || (size_t)addr + 1u > (size_t)DRG_MEM_SIZE) {
+  if (addr < 0 || (size_t)addr + 1u > drg_mem_bytes()) {
     drg_trap("mem-store-u8 OOB");
   }
   memcpy(&drg_mem[(size_t)addr], &byte, 1u);
 }
 
 DRG_MAYBE_UNUSED static inline uint32_t drg_mem_load_u8(int32_t addr) {
-  if (addr < 0 || (size_t)addr + 1u > (size_t)DRG_MEM_SIZE) {
+  if (addr < 0 || (size_t)addr + 1u > drg_mem_bytes()) {
     drg_trap("mem-load-u8 OOB");
   }
   return (uint32_t)drg_mem[(size_t)addr];
@@ -215,7 +297,7 @@ DRG_MAYBE_UNUSED static inline void drg_io_print_i32(int32_t v) {
 
 DRG_MAYBE_UNUSED static inline void drg_print_str(int32_t ptr, int32_t len) {
   int32_t i;
-  if (ptr < 0 || len < 0 || (size_t)ptr + (size_t)len > (size_t)DRG_MEM_SIZE) {
+  if (ptr < 0 || len < 0 || (size_t)ptr + (size_t)len > drg_mem_bytes()) {
     drg_trap("print-str OOB");
   }
   for (i = 0; i < len; i += 1) {
@@ -500,31 +582,42 @@ typedef struct drg_arena {
 #define DRG_ARENA_ALIGNMENT 8u
 
 /* ---------------------------------------------------------------------------------------
- * Deterministic arena bump allocator (issue #66)
+ * Deterministic arena bump allocator (issue #66 and issue #107)
  *
  * The three helpers below are the runtime half of the alloc-bytes, arena-mark, and
  * arena-reset primitives of Core IR. They bump one file scope pointer inside the same
- * 64 KiB page the memory primitives address, they align every allocation up to eight
- * bytes, and they report both a negative request and an exhausted page through drg_trap,
- * so an allocation failure is always a deterministic trap. These three helpers bump one
- * file scope pointer, so the arena needs no caller owned descriptor: the caller owns only
- * the returned offsets, and arena-reset hands a whole suffix of the page back to the next
- * allocation.
+ * linear memory the memory primitives address, they align every allocation up to eight
+ * bytes, and they report a negative request through drg_trap, so an allocation failure is
+ * always a deterministic trap. These three helpers bump one file scope pointer, so the
+ * arena needs no caller owned descriptor: the caller owns only the returned offsets, and
+ * arena-reset hands a whole suffix of the memory back to the next allocation.
+ *
+ * Issue #107 lifts the fixed 64 KiB limit: an allocation that does not fit the pages the
+ * memory currently holds grows the memory through drg_mem_grow for exactly the pages it
+ * needs, so the bump pointer walks across page boundaries without ever losing a byte, and
+ * the allocation traps only when the growth would pass the configured ceiling.
  * ------------------------------------------------------------------------------------- */
 
 DRG_MAYBE_UNUSED static inline int32_t drg_arena_alloc_bytes(int32_t size) {
   uint32_t aligned;
   uint32_t next;
+  uint32_t need_pages;
   if (size < 0) {
     drg_trap("alloc-bytes: negative size");
   }
   aligned = (drg_heap_ptr + 7u) & ~(uint32_t)7u;
-  if (aligned > DRG_MEM_SIZE || (uint32_t)size > DRG_MEM_SIZE - aligned) {
-    drg_trap("alloc-bytes: out of memory");
-  }
   next = aligned + (uint32_t)size;
   if (next < aligned) {
     drg_trap("alloc-bytes: out of memory");
+  }
+  /* The pages the whole allocation needs, rounded up. The sum is computed in uint64_t so a
+   * request near the top of the address space cannot wrap the page count back down. */
+  need_pages = (uint32_t)(((uint64_t)next + (uint64_t)(DRG_PAGE_SIZE - 1u)) /
+                          (uint64_t)DRG_PAGE_SIZE);
+  if (need_pages > drg_mem_pages) {
+    if (drg_mem_grow((int32_t)(need_pages - drg_mem_pages)) < 0) {
+      drg_trap("alloc-bytes: out of memory");
+    }
   }
   drg_heap_ptr = next;
   return (int32_t)aligned;

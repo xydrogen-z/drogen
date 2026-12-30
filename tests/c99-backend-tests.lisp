@@ -768,6 +768,67 @@
                  (not (c99-contains-p "drg_arena_" source)))))
 
 ;;; -------------------------------------------------------------------------------------
+;;; Dynamic linear memory growth (issue #107)
+;;; -------------------------------------------------------------------------------------
+
+(defun c99-mem-grow-module ()
+  "A module that reads the page count and grows the linear memory."
+  '(ir-module example/c99-mem-grow
+     (version "0.1")
+     (imports)
+     (globals)
+     (types)
+     (fns
+       (ir-fn pages
+         (params)
+         (ret i32)
+         (effects alloc)
+         (locals (%n i32))
+         (body
+           (let %n i32 (mem-pages))
+           (return %n)))
+       (ir-fn grow
+         (params (delta i32))
+         (ret i32)
+         (effects alloc)
+         (locals (%prev i32))
+         (body
+           (let %prev i32 (mem-grow delta))
+           (return %prev))))
+     (exports (pages) (grow))))
+
+(defun test-c99-mem-grow ()
+  (multiple-value-bind (source diagnostics) (c99-emit (c99-mem-grow-module))
+    (expect-equal "c99 growth: no diagnostics" 0 (length diagnostics))
+    (expect-true "c99 growth: includes the runtime header that defines the helpers"
+                 (c99-contains-p "#include \"drogen_rt.h\"" source))
+    (expect-true "c99 growth: lowers mem-pages to drg_mem_size_pages"
+                 (c99-contains-p "drg_v__x0025n = drg_mem_size_pages();" source))
+    (expect-true "c99 growth: lowers mem-grow to drg_mem_grow"
+                 (c99-contains-p "drg_v__x0025prev = drg_mem_grow(drg_v_delta);" source))
+    ;; The default ceiling is the one include/drogen_rt.h carries, so the unit writes no
+    ;; DRG_MEM_MAX_PAGES macro of its own.
+    (expect-true "c99 growth: the default unit writes no DRG_MEM_MAX_PAGES macro"
+                 (not (c99-contains-p "DRG_MEM_MAX_PAGES" source)))
+    (multiple-value-bind (again again-diagnostics) (c99-emit (c99-mem-grow-module))
+      (expect-equal "c99 growth: second run diagnostics" 0 (length again-diagnostics))
+      (expect-true "c99 growth: byte identical across runs" (string= source again))))
+  ;; --max-mem writes the ceiling the unit configures before the header is read.
+  (multiple-value-bind (source diagnostics)
+      (drogen:emit-c99-module (ast (c99-mem-grow-module)) :max-mem-pages 4)
+    (expect-equal "c99 growth: max-mem diagnostics" 0 (length diagnostics))
+    (expect-true "c99 growth: max-mem 4 writes the ceiling macro"
+                 (c99-contains-p "#define DRG_MEM_MAX_PAGES 4u" source))
+    (expect-true "c99 growth: the ceiling macro precedes the header include"
+                 (< (search "#define DRG_MEM_MAX_PAGES" source)
+                    (search "#include \"drogen_rt.h\"" source))))
+  ;; A pure module never reaches the growth helpers.
+  (multiple-value-bind (source diagnostics) (c99-emit (c99-add-module))
+    (expect-equal "c99 growth pure: no diagnostics" 0 (length diagnostics))
+    (expect-true "c99 growth pure: a pure module never reaches a growth helper"
+                 (not (c99-contains-p "drg_mem_" source)))))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Struct layout and field access (issue #61)
 ;;; -------------------------------------------------------------------------------------
 
@@ -1120,6 +1181,7 @@
     (test-c99-numeric-conversions)
     (test-c99-memory-widths)
     (test-c99-arena-primitives)
+    (test-c99-mem-grow)
     (test-c99-globals)
     (test-c99-struct-field-access)
     (test-c99-array-access)

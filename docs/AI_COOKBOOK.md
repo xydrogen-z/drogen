@@ -33,6 +33,10 @@ never rely on inference.
 - Casts are `(source).to-(dest)`: `i32.to-i64-s`, `i64.to-i32-wrap`, `i32.to-f64-s`,
   `f64.to-i32-trunc-s`.
 - `(mem-load-i32 addr)` -> `i32` and `(mem-store-i32 addr value)` -> `unit` need `! (alloc)`.
+- `(mem-pages)` -> `i32` is the page count of linear memory and `(mem-grow delta)` -> `i32`
+  grows it by `delta` pages and returns the previous count, or `-1i32` past the ceiling;
+  both need `! (alloc)`. `(alloc-bytes n)` grows the memory by itself, so a caller never
+  has to grow it before an allocation.
 - Calls are `(f arg ...)` for a `def-fn` of the same module; no imports exist.
 - `(def-const name T literal)` declares an immutable module constant and `(def-global name T
   literal)` a mutable module global. A module constant is read with a bare symbol and needs

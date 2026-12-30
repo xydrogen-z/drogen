@@ -66,6 +66,8 @@ refused with `DRG-E4001`.
 | `br`, `br-if` | `br`, `br_if` |
 | `global-get` | `global.get` of the index the Global section gives the global |
 | `global-set` | the value, then `global.set` of the index of the mutable global |
+| `mem-pages`, `call mem-pages` | `memory.size` with memory index `0`, which pushes the page count of the linear memory |
+| `mem-grow`, `call mem-grow` | the delta argument, then `memory.grow` with memory index `0`, which pushes the previous page count or `-1` |
 | `print-i32`, `call print-i32` | the argument, then `call` of the `env.print_i32` import |
 | `print-str`, `call print-str` | the fat pointer into a scratch i32 local, then the payload offset at byte 0 and the length at byte 4, then `call` of the `env.print_str` import |
 | `print-i64`, `call print-i64` | the argument, then `call` of the `env.print_i64` import |
@@ -198,7 +200,7 @@ followed by the version `#x01 #x00 #x00 #x00`. Sections follow in ascending id o
 | Type | 1 | the module declares at least one function, or uses any io primitive of section 2.4 |
 | Import | 2 | the module uses any capability gated io primitive of section 2.4 |
 | Function | 3 | the module declares at least one function |
-| Memory | 5 | the caller passes `:memory t` to `emit-wasm-module`, the module uses any load or store of `*ir-memory-ops*`, uses a view primitive or literal of section 2.7, or calls any arena primitive of section 2.6 |
+| Memory | 5 | the caller passes `:memory t` to `emit-wasm-module`, the module uses any load or store of `*ir-memory-ops*`, uses a view primitive or literal of section 2.7, calls any arena primitive of section 2.6, or calls `mem-pages` or `mem-grow` |
 | Global | 6 | the module declares at least one global in `(globals ...)`, or calls any arena primitive of section 2.6 |
 | Export | 7 | the module exports at least one function, or the module uses `print-str` and therefore exports its memory under the name `memory` |
 | Code | 10 | the module declares at least one function |
@@ -206,6 +208,14 @@ followed by the version `#x01 #x00 #x00 #x00`. Sections follow in ascending id o
 
 Each section is the id byte, the unsigned LEB128 length of the payload, and the payload.
 The Import section is id 2, so it sits between the Type and the Function section.
+
+The Memory section payload is one memory entry: the count `1`, the limits flag `#x01`, the
+minimum `1` page, and the maximum `16` pages of `*wasm-max-mem-pages*`. The payload is
+therefore the four bytes `01 01 01 10`. The maximum is the deterministic ceiling of issue
+#107: `memory.grow` refuses a request past it and leaves `-1` on the stack instead of
+consuming all the memory the host has, and the same sixteen pages are the `DRG_MEM_MAX_PAGES`
+default of `include/drogen_rt.h`. A build may lower or raise the ceiling with
+`--max-mem <pages>`, which writes the requested page count as the maximum instead.
 
 The Global section of issue #89 holds the arena bump pointer of issue #66 first, when the
 module needs it, so that global keeps index 0 and every arena instruction of the emitter
@@ -288,6 +298,7 @@ that the section lengths sum exactly to the length of the module.
 | view primitives and static data | section 11 Data section with one active segment at byte offset 8, the descriptor bytes of the interned literals, determinism, and the WAT data line |
 | arena primitives | `alloc-bytes`, `arena-mark`, and `arena-reset` place sections 5 and 6 between the function and export sections, encode one mutable `i32` global initialized to `8`, append the `$__drg_alloc_bytes` and `$__drg_arena_reset` helpers, render `(global $__drg_heap_ptr (mut i32) (i32.const 8))` in the WAT text, and stay deterministic |
 | pure module without the arena | no section 6 and no internal helper, so a pure module and a memory only module keep their bytes unchanged |
+| dynamic memory growth of issue #107 | `memory.size` and `memory.grow` are in `*wasm-opcodes*` with their bytes `#x3F` and `#x40`, `mem-pages` and `mem-grow` encode them with memory index `0`, the Memory section declares one page and a ceiling of sixteen, `--max-mem 4` declares a ceiling of four, the internal `$__drg_alloc_bytes` helper carries `memory.size`, `memory.grow`, and the `-1` comparison whose body traps, and the WAT text renders `(memory 1 16)`, `memory.size`, and `memory.grow` |
 | module globals of issue #89 | the Global section lists the arena bump pointer at index 0 followed by every module global in declaration order, an immutable `def-const` as `mut=0` and a mutable `def-global` as `mut=1`, the WAT text names each one, and a module without globals keeps its bytes unchanged |
 | unsupported type | `DRG-E4001` at stage `backend-wasm`, no bytes emitted |
 | encoders | unsigned and signed LEB128 boundary values, names, IEEE-754 bytes |

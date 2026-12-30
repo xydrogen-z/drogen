@@ -284,6 +284,31 @@
       (lt-expect-backends "lower: the arena primitives" ir))))
 
 ;;; -------------------------------------------------------------------------------------
+;;; Dynamic linear memory primitives (issue #107)
+;;; -------------------------------------------------------------------------------------
+
+(defun lt-check-mem-grow-primitives ()
+  ;; The two growth primitives of issue #107 are provided by the language, so the lowerer
+  ;; recognises (mem-pages) and (mem-grow delta) by name like the arena primitives.
+  (expect-true "lower: the primitive table registers mem-pages"
+               (drogen::lower-memory-primitive-p "mem-pages"))
+  (expect-true "lower: the primitive table registers mem-grow"
+               (drogen::lower-memory-primitive-p "mem-grow"))
+  (let ((source (lt-source
+                 "(module example/mem-grow"
+                 "  (version \"0.1\")"
+                 "  (exports grow)"
+                 "  (imports)"
+                 "  (def-fn grow ((delta i32)) -> i32 ! (alloc)"
+                 "    (let [(prev i32 (mem-grow delta))"
+                 "          (pages i32 (mem-pages))]"
+                 "      (i32.add prev pages))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower: the growth primitives report no diagnostics" 0 (length diags))
+      (expect-true "lower: the growth primitives produce Core IR" (not (null ir)))
+      (lt-expect-backends "lower: the growth primitives" ir))))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Surface struct declarations (issue #61)
 ;;; -------------------------------------------------------------------------------------
 
@@ -635,6 +660,7 @@
     (lt-check-recur-outside-loop)
     (lt-check-unsupported)
     (lt-check-arena-primitives)
+    (lt-check-mem-grow-primitives)
     (lt-check-def-struct)
     (lt-check-def-array)
     (lt-check-def-enum)

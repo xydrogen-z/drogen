@@ -1,0 +1,108 @@
+;; mem_grow_demo.drg: dynamic linear memory growth (issue #107).
+;;
+;; This is the dogfood example of issue #107. Linear memory stops being a fixed 64 KiB
+;; page and becomes a sequence of 64 KiB pages the module can grow deterministically. The
+;; two primitives that grow it appear here with their exact checked signatures:
+;;
+;;   (mem-pages)         () -> i32          ! (alloc)
+;;   (mem-grow delta)    (delta i32) -> i32 ! (alloc)
+;;
+;; mem-pages is the page count of the linear memory in 64 KiB units, and mem-grow grows it
+;; by delta pages and returns the previous page count, or -1i32 when the request would pass
+;; the page ceiling the module was built with. The ceiling is sixteen pages, one MiB, for
+;; the WebAssembly Memory section of the Wasm backend and for the DRG_MEM_MAX_PAGES macro
+;; of include/drogen_rt.h, so both backends refuse exactly the same growth requests. A
+;; build may lower or raise it with --max-mem <pages>.
+;;
+;; alloc-bytes grows the memory by itself: when the bump pointer would pass the pages the
+;; memory holds, it grows for exactly the pages the allocation needs, so an allocation
+;; crosses the 64 KiB boundary without losing a byte and traps only when the growth would
+;; pass the ceiling. The memory the allocator hands out is still the eight byte aligned
+;; bump arena of issue #66, still starting at DRG_HEAP_BASE 8.
+;;
+;; Three properties are pinned by the conformance harnesses:
+;;   - a module starts with one page, and mem-grow 1 returns 1 and leaves two pages, after
+;;     which a store at an address at or past 65536 round trips cleanly;
+;;   - an allocation of 70000 bytes crosses the page boundary, and the bytes the previous
+;;     allocation wrote at offset 8 survive the growth;
+;;   - a growth request past the ceiling leaves -1 on the stack and changes nothing, and
+;;     an allocation that would need more pages than the ceiling is a deterministic trap.
+;;
+;; Compile it straight from the command line:
+;;   drogen check examples/mem_grow_demo.drg
+;;   drogen build examples/mem_grow_demo.drg --target wasm -o mem_grow_demo.wasm
+;;   drogen build examples/mem_grow_demo.drg --target c -o mem_grow_demo.c
+;;   drogen build examples/mem_grow_demo.drg --target wasm --max-mem 4 -o small.wasm
+;;
+;; tests/conformance/run_mem_grow_demo_wasm.mjs and
+;; tests/conformance/run_mem_grow_demo_c99.c execute both emitted artifacts and assert the
+;; same results and the same traps.
+
+(ir-module mem-grow-demo
+  (version "0.1")
+  (imports)
+  (globals)
+  (types)
+  (fns
+    ;; The page count of the linear memory, which is one page on a fresh instance.
+    (ir-fn page-count
+      (params)
+      (ret i32)
+      (effects alloc)
+      (locals (n i32))
+      (body
+        (let n i32 (mem-pages))
+        (return n)))
+    ;; Grow the memory by delta pages and return the previous page count, or -1 when the
+    ;; request would pass the ceiling.
+    (ir-fn grow-n
+      (params (delta i32))
+      (ret i32)
+      (effects alloc)
+      (locals (prev i32))
+      (body
+        (let prev i32 (mem-grow delta))
+        (return prev)))
+    ;; Write v at offset 65544, which is inside the second page, and read it back. The
+    ;; round trip is only reachable once the memory holds two pages.
+    (ir-fn write-read-far
+      (params (v i32))
+      (ret i32)
+      (effects alloc)
+      (locals (p i32) (r i32))
+      (body
+        (let p i32 (i32.add 65536i32 8i32))
+        (mem-store-i32 p v)
+        (let r i32 (mem-load-i32 p))
+        (return r)))
+    ;; Allocate eight bytes, write 111 there, then allocate 70000 bytes so the bump
+    ;; pointer crosses the page boundary, write 222 there, read both back, reset the
+    ;; arena, and return the sum. The sum is 333 only when the growth kept the bytes the
+    ;; first allocation wrote.
+    (ir-fn alloc-cross
+      (params)
+      (ret i32)
+      (effects alloc)
+      (locals (m i32) (a i32) (b i32) (r1 i32) (r2 i32) (s i32))
+      (body
+        (let m i32 (arena-mark))
+        (let a i32 (alloc-bytes 8i32))
+        (mem-store-i32 a 111i32)
+        (let b i32 (alloc-bytes 70000i32))
+        (mem-store-i32 b 222i32)
+        (let r2 i32 (mem-load-i32 b))
+        (let r1 i32 (mem-load-i32 a))
+        (arena-reset m)
+        (let s i32 (i32.add r1 r2))
+        (return s)))
+    ;; The trap path: two million bytes is thirty one pages, past the sixteen page
+    ;; ceiling, so the growth the allocation needs fails and alloc-bytes traps.
+    (ir-fn alloc-too-big
+      (params)
+      (ret i32)
+      (effects alloc)
+      (locals (p i32))
+      (body
+        (let p i32 (alloc-bytes 2000000i32))
+        (return p))))
+  (exports (page-count) (grow-n) (write-read-far) (alloc-cross) (alloc-too-big)))

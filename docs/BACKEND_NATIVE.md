@@ -122,20 +122,35 @@ its temporary before the first assignment, a simultaneous update such as
 `(recur b (i32.add a b))` can never alias. The generated unit compiles clean under
 `gcc -std=c99 -Wall -Wextra -Werror`.
 
-The linear memory primitives of issue #54 and issue #65 reach the default 64 KiB page
-that `include/drogen_rt.h` declares. Every primitive of `*ir-memory-ops*` lowers to the
+The linear memory primitives of issue #54 and issue #65 reach the pages of linear memory
+that `include/drogen_rt.h` declares, one 64 KiB page to start with. Every primitive of `*ir-memory-ops*` lowers to the
 helper the suffix of its Core IR name spells: `(mem-store-i64 addr value)` lowers to the
 statement `drg_mem_store_i64(addr, value);`, and `(mem-load-u8 addr)` lowers to the
 expression `drg_mem_load_u8(addr)`. The fourteen helpers, `drg_mem_store_` and
 `drg_mem_load_` for `i32`, `u32`, `i64`, `u64`, `f32`, `f64`, and `u8`, each bounds check
-the address against the page, trap through `drg_trap` when the bytes they need are not
-inside it, and transfer through `memcpy`, so the generated unit never performs an unaligned
+the address against `drg_mem_bytes()`, the size of the pages the memory currently holds,
+trap through `drg_trap` when the bytes they need are not inside it, and transfer through
+`memcpy`, so the generated unit never performs an unaligned
 access and never violates strict aliasing. The single byte store keeps the low eight bits
 of its `u32` value and the single byte load zero extends the byte it reads. These
 primitives are the only way a generated unit reaches linear memory until the region
 passes land.
 
-The deterministic arena bump allocator of issue #66 sits on top of that page. Per
+The two dynamic growth primitives of issue #107 lower to the helpers of the same header:
+`(mem-pages)` lowers to the expression `drg_mem_size_pages()`, which is the current page
+count, and `(mem-grow delta)` lowers to the expression `drg_mem_grow(delta)`, which returns
+the previous page count or `-1` when the request is negative or would pass the ceiling.
+The ceiling is `DRG_MEM_MAX_PAGES`, sixteen pages unless the unit defines it first, which
+`--max-mem <pages>` does: such a unit writes `#undef DRG_MEM_MAX_PAGES` and
+`#define DRG_MEM_MAX_PAGES <pages>u` before its `#include "drogen_rt.h"`, so a unit that
+is compiled on its own, or through `drogen run`, carries the ceiling, while a harness that
+includes the runtime header before the unit keeps the default of the header. The first page lives in a file scope buffer that `drg_mem` points
+at, so a generated unit and a harness may index `drg_mem` directly from the first
+statement, and the first growth copies that page into a heap buffer that later growth
+resizes with `realloc`. Every added page starts out zero filled, the rule the WebAssembly
+`memory.grow` instruction follows.
+
+The deterministic arena bump allocator of issue #66 sits on top of that memory. Per
 `docs/ABI.md`, addresses `0..7` are the null sentinel, so the bump pointer starts at
 `DRG_HEAP_BASE` `8` and every allocation is eight byte aligned. For a module with literal
 static data of issue #67 the emitted module local `drg_data_init` raises both
@@ -145,10 +160,13 @@ require the `alloc` effect on the calling function, and each lowers to the helpe
 same name in `include/drogen_rt.h`: `(alloc-bytes size)` lowers to the expression
 `drg_arena_alloc_bytes(size)`, `(arena-mark)` lowers to `drg_arena_mark()`, and
 `(arena-reset mark)` lowers to the statement `drg_arena_reset(mark);`. The allocation traps
-through `drg_trap` on a negative size, on an aligned mark above the page, and on a size
-that does not fit in the page, and the reset traps on a mark below `8` or above the current
-bump pointer, so an allocation failure is always a deterministic trap. The caller owned
-drg_arena struct and drg_arena_alloc helper stay in the header unchanged.
+through `drg_trap` on a negative size, on a size whose end wraps the address space, and on
+a growth that `drg_mem_grow` refuses, which is the case of a request past the ceiling, and
+the reset traps on a mark below `8` or above the current bump pointer, so an allocation
+failure is always a deterministic trap. An allocation that passes the current page count
+grows the memory for exactly the pages it needs, so it crosses the 64 KiB boundary without
+losing a byte. The caller owned drg_arena struct and drg_arena_alloc helper stay in the
+header unchanged.
 
 The static data region and view primitives of issue #67 are emitted by the C99 backend.
 Every distinct string (UTF-8) and bytes literal is interned once into the module local
