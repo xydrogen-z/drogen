@@ -7,6 +7,9 @@
   :components ((:file "src/package")
                (:file "src/diagnostics")
                (:file "src/diagnostics-format")
+               ;; the query module reuses the JSON string escaping and the canonical
+               ;; printer, so it loads after diagnostics-format and before the driver
+               (:file "src/query")
                (:file "src/reader/ast")
                (:file "src/reader/reader")
                (:file "src/printer/printer")

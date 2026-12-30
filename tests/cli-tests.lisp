@@ -209,6 +209,201 @@
        (cli-test-expect "build without output code" 2 code))))
 
 ;;; -------------------------------------------------------------------------------------
+;;; query (#78)
+;;; -------------------------------------------------------------------------------------
+
+(defun cli-test-write-temp (name text)
+  "Write TEXT to a temporary file called NAME and return its namestring."
+  (let ((path (merge-pathnames name (uiop:temporary-directory))))
+    (with-open-file (stream path
+                            :direction :output
+                            :external-format :utf-8
+                            :if-exists :supersede
+                            :if-does-not-exist :create)
+      (write-string text stream))
+    (namestring path)))
+
+(defun cli-test-json-member-text (text marker)
+  "The JSON text that starts at MARKER in TEXT and ends after the first ] that closes it."
+  (let ((start (search marker text)))
+    (when start
+      (let ((end (position #\] text :start (+ start (length marker)))))
+        (when end (subseq text start (1+ end)))))))
+
+(defun cli-test-query-function-text (text name)
+  "The JSON function record called NAME inside TEXT, from its name to the next record."
+  (let* ((marker (format nil "\"name\": ~S" name))
+         (start (search marker text)))
+    (when start
+      (let ((next (search "\"name\":" text :start2 (+ start (length marker)))))
+        (subseq text start (or next (length text)))))))
+
+(defun cli-test-query-calls-text (text name)
+  "The calls array of the JSON function record called NAME inside TEXT."
+  (let ((record (cli-test-query-function-text text name)))
+    (when record (cli-test-json-member-text record "\"calls\": ["))))
+
+(defun cli-test-query-module-digest (text)
+  "The module digest recorded in the JSON TEXT, or nil when it is absent."
+  (let* ((marker "\"module_sha256\": \"")
+         (start (search marker text)))
+    (when start
+      (let ((from (+ start (length marker))))
+        (subseq text from (+ from 64))))))
+
+(defun cli-test-query-function-digest (text name)
+  "The digest of the JSON function record called NAME inside TEXT."
+  (let ((record (cli-test-query-function-text text name)))
+    (when record
+      (let* ((marker "\"sha256\": \"")
+             (start (search marker record)))
+        (when start
+          (let ((from (+ start (length marker))))
+            (subseq record from (+ from 64))))))))
+
+(defun cli-test-query-sha256 ()
+  "Check the pure SHA-256 implementation against the FIPS 180-4 vectors."
+  (+ (cli-test-expect "query sha256 empty"
+                      "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                      (drogen:query-sha256-hex ""))
+     (cli-test-expect "query sha256 abc"
+                      "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+                      (drogen:query-sha256-hex "abc"))
+     (cli-test-expect "query sha256 two blocks"
+                      "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+                      (drogen:query-sha256-hex
+                       "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"))))
+
+(defun cli-test-query-json ()
+  "Query the surface math_utils example in JSON and check its metadata record."
+  (multiple-value-bind (code out err)
+      (cli-test-invoke (list "query" (namestring (cli-test-example "math_utils"))
+                             "--format" "json"))
+    (let ((exports (cli-test-json-member-text out "\"exports\": ["))
+          (calls (cli-test-query-calls-text out "sum-of-squares")))
+      (+ (cli-test-expect "query json code" 0 code)
+         (cli-test-expect "query json stderr" "" err)
+         (cli-test-expect-true "query json module name"
+                               (search "\"module\": \"math-utils\"" out))
+         (cli-test-expect-true "query json kind"
+                               (search "\"kind\": \"surface\"" out))
+         (cli-test-expect-true "query json module digest"
+                               (search "\"module_sha256\": \"" out))
+         (cli-test-expect-true "query json exports present" exports)
+         (cli-test-expect-true "query json export square"
+                               (and exports (search "\"square\"" exports)))
+         (cli-test-expect-true "query json export clamp-positive"
+                               (and exports (search "\"clamp-positive\"" exports)))
+         (cli-test-expect-true "query json export sum-of-squares"
+                               (and exports (search "\"sum-of-squares\"" exports)))
+         (cli-test-expect-true "query json call graph edge"
+                               (and calls (search "\"square\"" calls)))
+         (cli-test-expect-true "query json call graph sorted"
+                               (and calls
+                                    (search "\"i32.add\"" calls)
+                                    (< (search "\"i32.add\"" calls)
+                                       (search "\"square\"" calls))))))))
+
+(defun cli-test-query-reformatted-source ()
+  "The math_utils module rewritten with new comments and different whitespace."
+  (with-output-to-string (out)
+    (write-line ";; a reformatted copy of the math_utils example" out)
+    (write-line "(module   math-utils   ;; the module name is unchanged" out)
+    (write-line "  (version \"0.1\")" out)
+    (write-line "  (exports square clamp-positive sum-of-squares)" out)
+    (write-line "  (imports)" out)
+    (write-line "  ;; the first function keeps its canonical shape on one line" out)
+    (write-line "  (def-fn square ((x i32)) -> i32 ! (pure) (i32.mul x x))" out)
+    (write-line "  (def-fn clamp-positive ((x i32)) -> i32 ! (pure)" out)
+    (write-line "    (if (i32.lt x 0i32) 0i32 x))" out)
+    (write-line ";; an unindented function body and a trailing comment" out)
+    (write-line "(def-fn sum-of-squares ((a i32) (b i32)) -> i32 ! (pure)" out)
+    (write-line "  (let [(sa i32 (square a))" out)
+    (write-line "        (sb i32 (square b))]" out)
+    (write-line "    (i32.add sa sb)))) ;; end of module" out)))
+
+(defun cli-test-query-digest-stability ()
+  "Reformatting and commenting the example must not change any digest."
+  (let ((path (cli-test-write-temp "drogen-query-reformatted.drg"
+                                   (cli-test-query-reformatted-source))))
+    (unwind-protect
+         (multiple-value-bind (code-a out-a err-a)
+             (cli-test-invoke (list "query" (namestring (cli-test-example "math_utils"))))
+           (declare (ignore err-a))
+           (multiple-value-bind (code-b out-b err-b)
+               (cli-test-invoke (list "query" path))
+             (declare (ignore err-b))
+             (+ (cli-test-expect "query digest code original" 0 code-a)
+                (cli-test-expect "query digest code reformatted" 0 code-b)
+                (cli-test-expect "query digest identical record" out-a out-b)
+                (cli-test-expect-true "query digest module value"
+                                      (search (format nil "\"module_sha256\": ~S"
+                                                      (cli-test-query-module-digest out-a))
+                                              out-b))
+                (cli-test-expect-true "query digest square value"
+                                      (search (format nil "\"sha256\": ~S"
+                                                      (cli-test-query-function-digest out-a "square"))
+                                              out-b)))))
+      (when (probe-file path)
+        (ignore-errors (delete-file path))))))
+
+(defun cli-test-query-sexp ()
+  "Query the example in S-expression format and read the result back."
+  (multiple-value-bind (code out err)
+      (cli-test-invoke (list "query" (namestring (cli-test-example "math_utils"))
+                             "--format" "sexp"))
+    (multiple-value-bind (nodes diagnostics) (drogen:read-source out :file "query.sexp")
+      (+ (cli-test-expect "query sexp code" 0 code)
+         (cli-test-expect "query sexp stderr" "" err)
+         (cli-test-expect "query sexp readable" nil diagnostics)
+         (cli-test-expect "query sexp one form" 1 (length nodes))
+         (cli-test-expect-true "query sexp head" (search "(query" out))
+         (cli-test-expect-true "query sexp module" (search "module \"math-utils\"" out))
+         (cli-test-expect-true "query sexp exports"
+                               (search "exports (\"square\" \"clamp-positive\" \"sum-of-squares\")"
+                                       out))
+         (cli-test-expect-true "query sexp digest member" (search "module-sha256" out))))))
+
+(defun cli-test-query-invalid ()
+  "A source the reader rejects must exit 1 and report a structured diagnostic."
+  (let ((path (cli-test-write-temp "drogen-query-invalid.drg" "(module broken")))
+    (unwind-protect
+         (multiple-value-bind (code out err)
+             (cli-test-invoke (list "query" path))
+           (declare (ignore out))
+           (+ (cli-test-expect "query invalid code" 1 code)
+              (cli-test-expect-true "query invalid diagnostic" (search "DRG-E" err))))
+      (when (probe-file path)
+        (ignore-errors (delete-file path))))))
+
+(defun cli-test-query-usage ()
+  "Query usage errors must exit 2 without touching the output stream."
+  (+ (multiple-value-bind (code out err)
+         (cli-test-invoke (list "query"))
+       (declare (ignore out err))
+       (cli-test-expect "query without file code" 2 code))
+     (multiple-value-bind (code out err)
+         (cli-test-invoke (list "query"
+                                (namestring (cli-test-example "math_utils"))
+                                "--format"
+                                "bogus"))
+       (declare (ignore out err))
+       (cli-test-expect "query bad format code" 2 code))
+     (multiple-value-bind (code out err)
+         (cli-test-invoke (list "query" "tests/query-test-no-such-file.drg"))
+       (declare (ignore out err))
+       (cli-test-expect "query missing file code" 2 code))))
+
+(defun cli-test-query ()
+  "Run the query subcommand tests and return the checks performed."
+  (+ (cli-test-query-sha256)
+     (cli-test-query-json)
+     (cli-test-query-digest-stability)
+     (cli-test-query-sexp)
+     (cli-test-query-invalid)
+     (cli-test-query-usage)))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Suite entry point
 ;;; -------------------------------------------------------------------------------------
 
@@ -221,4 +416,5 @@
      (cli-test-expand)
      (cli-test-build)
      (cli-test-surface-example)
+     (cli-test-query)
      (cli-test-usage)))
