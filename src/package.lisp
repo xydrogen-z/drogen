@@ -37,7 +37,12 @@
            #:print-program
            ;; Core IR checker
            #:check-ir-module
-           #:check-ir-source))
+           #:check-ir-source
+           ;; WebAssembly MVP backend
+           #:emit-wasm-module
+           #:emit-wasm-source
+           #:emit-wat-module
+           #:write-wasm-file))
 
 (in-package #:drogen)
 

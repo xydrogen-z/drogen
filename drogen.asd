@@ -8,7 +8,8 @@
                (:file "src/reader/ast")
                (:file "src/reader/reader")
                (:file "src/printer/printer")
-               (:file "src/checker/ir-checker"))
+               (:file "src/checker/ir-checker")
+               (:file "src/backend/wasm/wasm-emitter"))
   :in-order-to ((test-op (test-op "drogen/tests"))))
 
 (asdf:defsystem "drogen/tests"
@@ -17,6 +18,7 @@
   :components ((:file "tests/package")
                (:file "tests/reader-printer-tests")
                (:file "tests/checker-tests")
+               (:file "tests/wasm-backend-tests")
                (:file "tests/suite"))
   :perform (test-op (o s)
              (uiop:symbol-call :drogen/tests :run)))

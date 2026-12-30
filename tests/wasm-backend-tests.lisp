@@ -1,0 +1,312 @@
+;;;; SPDX-License-Identifier: AGPL-3.0-or-later
+
+(in-package #:drogen/tests)
+
+;;; Tests for the cleanroom WebAssembly MVP backend emitter (#9).
+;;;
+;;; The fixtures reuse the ast helper of tests/checker-tests.lisp, so every module below is
+;;; written as the same test form the checker tests use. The fixtures are checked twice: by
+;;; the emitter (which re-validates with check-ir-module) and, for the binary output, by the
+;;; small section walker defined here.
+
+;;; -------------------------------------------------------------------------------------
+;;; Binary helpers
+;;; -------------------------------------------------------------------------------------
+
+(defun wasm-emit (form)
+  "Emit a Core IR module test form and return (values bytes diagnostics)."
+  (drogen:emit-wasm-module (ast form)))
+
+(defun wasm-magic-p (bytes)
+  "True when bytes starts with the wasm magic and version 1."
+  (and (>= (length bytes) 8)
+       (every (lambda (i) (= (aref bytes i) (aref #(0 97 115 109) i)))
+              '(0 1 2 3))
+       (every (lambda (i) (= (aref bytes i) (aref #(1 0 0 0) (- i 4))))
+              '(4 5 6 7))))
+
+(defun wasm-read-u32 (bytes index)
+  "Decode an unsigned LEB128 at index. Returns (values value next-index)."
+  (let ((result 0)
+        (shift 0)
+        (i index))
+    (loop
+      (let ((byte (aref bytes i)))
+        (setf result (+ result (ash (logand byte #x7F) shift)))
+        (setf i (1+ i))
+        (setf shift (+ shift 7))
+        (when (or (zerop (logand byte #x80)) (>= shift 36))
+          (return (values result i)))))))
+
+(defun wasm-sections (bytes)
+  "Walk the section framing of a wasm binary. Returns (values sections ok-p)."
+  (let ((total (length bytes))
+        (index 8)
+        (sections '())
+        (ok t))
+    (loop while (< index total)
+          do (let* ((id (aref bytes index))
+                    (start index))
+               (multiple-value-bind (size next) (wasm-read-u32 bytes (1+ index))
+                 (let ((end (+ next size)))
+                   (if (or (> end total) (< end next))
+                       (progn
+                         (setf ok nil)
+                         (setf index total))
+                       (progn
+                         (push (list id start end) sections)
+                         (setf index end)))))))
+    (values (nreverse sections) (and ok (= index total)))))
+
+(defun wasm-section-ids (sections)
+  "The section ids of a walked section list, in file order."
+  (mapcar #'first sections))
+
+(defun wasm-diagnostic-codes (diagnostics)
+  "The diagnostic codes of diagnostics."
+  (mapcar #'drogen:diagnostic-code diagnostics))
+
+;;; -------------------------------------------------------------------------------------
+;;; Fixtures
+;;; -------------------------------------------------------------------------------------
+
+(defun wasm-add-module ()
+  "A pure add(a: i32, b: i32) -> i32 module."
+  '(ir-module example/add
+     (version "0.1")
+     (imports)
+     (globals)
+     (types)
+     (fns
+       (ir-fn add
+         (params (a i32) (b i32))
+         (ret i32)
+         (effects pure)
+         (locals (%t0 i32))
+         (body
+           (let %t0 (binop i32.add a b))
+           (return %t0))))
+     (exports (add))))
+
+(defun wasm-branch-module ()
+  "A module with a comparison, an if with two arms, a call, and a global read."
+  '(ir-module example/choose
+     (version "0.1")
+     (imports)
+     (globals (global Limit i32 (init i32 42)))
+     (types)
+     (fns
+       (ir-fn add
+         (params (a i32) (b i32))
+         (ret i32)
+         (effects pure)
+         (locals)
+         (body
+           (return (binop i32.add a b))))
+       (ir-fn choose
+         (params (c bool) (n i32))
+         (ret i32)
+         (effects pure)
+         (locals (%t0 i32) (%t1 bool) (%t2 i32) (%t3 i32))
+         (body
+           (let %t0 (binop i32.add n 1))
+           (let %t1 bool (binop i32.lt n %t0))
+           (if %t1
+             (then
+               (let %t2 (call add %t0 n))
+               (return %t2))
+             (else
+               (let %t3 (global-get Limit))
+               (return %t3))))))
+     (exports (add choose))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Positive tests
+;;; -------------------------------------------------------------------------------------
+
+(defun test-wasm-pure-add ()
+  (let ((form (wasm-add-module)))
+    (multiple-value-bind (bytes diagnostics) (wasm-emit form)
+      (expect-equal "wasm add: no diagnostics" 0 (length diagnostics))
+      (expect-true "wasm add: emits a simple byte vector"
+                   (and (typep bytes '(simple-array (unsigned-byte 8) (*)))
+                        (> (length bytes) 8)))
+      (expect-true "wasm add: starts with the wasm magic and version 1" (wasm-magic-p bytes))
+      (multiple-value-bind (sections ok) (wasm-sections bytes)
+        (expect-true "wasm add: section lengths sum to the module length" ok)
+        (expect-equal "wasm add: canonical section order" (list 1 3 7 10)
+                      (wasm-section-ids sections))
+        (expect-true "wasm add: every section is non empty"
+                     (every (lambda (section) (> (- (third section) (second section)) 2))
+                            sections)))
+      (multiple-value-bind (again again-diagnostics) (wasm-emit form)
+        (expect-equal "wasm add: second run diagnostics" 0 (length again-diagnostics))
+        (expect-true "wasm add: byte identical across runs" (equalp bytes again))))))
+
+(defun test-wasm-branch-and-call ()
+  (let ((form (wasm-branch-module)))
+    (multiple-value-bind (bytes diagnostics) (wasm-emit form)
+      (expect-equal "wasm branch: no diagnostics" 0 (length diagnostics))
+      (expect-true "wasm branch: starts with the wasm magic and version 1" (wasm-magic-p bytes))
+      (multiple-value-bind (sections ok) (wasm-sections bytes)
+        (expect-true "wasm branch: section lengths sum to the module length" ok)
+        (expect-equal "wasm branch: canonical section order" (list 1 3 7 10)
+                      (wasm-section-ids sections)))
+      (multiple-value-bind (again again-diagnostics) (wasm-emit form)
+        (expect-equal "wasm branch: second run diagnostics" 0 (length again-diagnostics))
+        (expect-true "wasm branch: byte identical across runs" (equalp bytes again))))))
+
+(defun test-wasm-memory-section ()
+  (multiple-value-bind (bytes diagnostics)
+      (drogen:emit-wasm-module (ast (wasm-add-module)) :memory t)
+    (expect-equal "wasm memory: no diagnostics" 0 (length diagnostics))
+    (expect-true "wasm memory: starts with the wasm magic and version 1" (wasm-magic-p bytes))
+    (multiple-value-bind (sections ok) (wasm-sections bytes)
+      (expect-true "wasm memory: section lengths sum to the module length" ok)
+      (expect-equal "wasm memory: memory section sits between function and export"
+                    (list 1 3 5 7 10)
+                    (wasm-section-ids sections)))))
+
+(defun test-wasm-wat ()
+  (let ((form (wasm-add-module)))
+    (multiple-value-bind (text diagnostics) (drogen:emit-wat-module (ast form))
+      (expect-equal "wat: no diagnostics" 0 (length diagnostics))
+      (expect-true "wat: emits text" (and (stringp text) (> (length text) 0)))
+      (expect-true "wat: opens with a module form"
+                   (and (>= (length text) 7) (string= "(module" (subseq text 0 7))))
+      (expect-true "wat: carries the add function" (search "(func $add" text))
+      (expect-true "wat: carries the export" (search "(export \"add\"" text))
+      (expect-true "wat: carries the i32.add instruction" (search "i32.add" text))
+      (multiple-value-bind (again again-diagnostics) (drogen:emit-wat-module (ast form))
+        (expect-equal "wat: second run diagnostics" 0 (length again-diagnostics))
+        (expect-equal "wat: deterministic text" text again)))))
+
+(defun test-wasm-source-api ()
+  (multiple-value-bind (bytes diagnostics)
+      (drogen:emit-wasm-source
+       "(ir-module example/add (version \"0.1\") (imports) (globals) (types) (fns (ir-fn add (params (a i32) (b i32)) (ret i32) (effects pure) (locals) (body (return a)))) (exports (add)))"
+       :file "wasm-source-test.drg")
+    (expect-equal "wasm source: no diagnostics" 0 (length diagnostics))
+    (expect-true "wasm source: emits a simple byte vector"
+                 (and (typep bytes '(simple-array (unsigned-byte 8) (*)))
+                      (wasm-magic-p bytes)))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Rejection tests
+;;; -------------------------------------------------------------------------------------
+
+(defun test-wasm-rejects-invalid-ir ()
+  (let ((type-mismatch
+         '(ir-module example/bad
+            (version "0.1")
+            (imports)
+            (globals)
+            (types)
+            (fns
+              (ir-fn bad
+                (params (a i32))
+                (ret i64)
+                (effects pure)
+                (locals)
+                (body (return a))))
+            (exports (bad)))))
+    (multiple-value-bind (bytes diagnostics) (wasm-emit type-mismatch)
+      (expect-true "wasm type mismatch: no bytes emitted" (null bytes))
+      (expect-true "wasm type mismatch: diagnostics reported" (> (length diagnostics) 0))
+      (expect-true "wasm type mismatch: reports DRG-E3003"
+                   (member "DRG-E3003" (wasm-diagnostic-codes diagnostics) :test #'string=))
+      (expect-true "wasm type mismatch: diagnostics come from the checker"
+                   (every (lambda (diag) (string= "checker" (drogen:diagnostic-stage diag)))
+                          diagnostics))))
+  (let ((pure-calls-io
+         '(ir-module example/pure-io
+            (version "0.1")
+            (imports
+              (import drogen/read-port
+                (params (x i32))
+                (ret i32)
+                (effects io)
+                (capability io)))
+            (globals)
+            (types)
+            (fns
+              (ir-fn poll
+                (params (enabled bool))
+                (ret i32)
+                (effects pure)
+                (locals (%t0 i32))
+                (body
+                  (let %t0 (call drogen/read-port 1))
+                  (return %t0))))
+            (exports (poll)))))
+    (multiple-value-bind (bytes diagnostics) (wasm-emit pure-calls-io)
+      (expect-true "wasm io violation: no bytes emitted" (null bytes))
+      (expect-true "wasm io violation: diagnostics reported" (> (length diagnostics) 0))
+      (expect-true "wasm io violation: reports DRG-E3004"
+                   (member "DRG-E3004" (wasm-diagnostic-codes diagnostics) :test #'string=))
+      (expect-true "wasm io violation: diagnostics come from the checker"
+                   (every (lambda (diag) (string= "checker" (drogen:diagnostic-stage diag)))
+                          diagnostics))))
+  (let ((unsupported-type
+         '(ir-module example/text
+            (version "0.1")
+            (imports)
+            (globals)
+            (types)
+            (fns
+              (ir-fn echo
+                (params (s str))
+                (ret str)
+                (effects pure)
+                (locals)
+                (body (return s))))
+            (exports (echo)))))
+    (multiple-value-bind (bytes diagnostics) (wasm-emit unsupported-type)
+      (expect-true "wasm unsupported type: no bytes emitted" (null bytes))
+      (expect-true "wasm unsupported type: reports DRG-E4001"
+                   (member "DRG-E4001" (wasm-diagnostic-codes diagnostics) :test #'string=))
+      (expect-true "wasm unsupported type: diagnostics come from the backend"
+                   (every (lambda (diag) (string= "backend-wasm" (drogen:diagnostic-stage diag)))
+                          diagnostics))
+      (expect-true "wasm unsupported type: every diagnostic carries a message"
+                   (every (lambda (diag) (> (length (drogen:diagnostic-message diag)) 0))
+                          diagnostics)))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Encoder tests
+;;; -------------------------------------------------------------------------------------
+
+(defun test-wasm-leb128-encoders ()
+  (expect-true "u32 leb128 of 0" (equalp (drogen::encode-u32-leb128 0) (vector 0)))
+  (expect-true "u32 leb128 of 127" (equalp (drogen::encode-u32-leb128 127) (vector 127)))
+  (expect-true "u32 leb128 of 128" (equalp (drogen::encode-u32-leb128 128) (vector 128 1)))
+  (expect-true "u32 leb128 of 624485"
+               (equalp (drogen::encode-u32-leb128 624485) (vector 229 142 38)))
+  (expect-true "s32 leb128 of 0" (equalp (drogen::encode-s32-leb128 0) (vector 0)))
+  (expect-true "s32 leb128 of 127" (equalp (drogen::encode-s32-leb128 127) (vector 255 0)))
+  (expect-true "s32 leb128 of -1" (equalp (drogen::encode-s32-leb128 -1) (vector 127)))
+  (expect-true "s32 leb128 of -128" (equalp (drogen::encode-s32-leb128 -128) (vector 128 127)))
+  (expect-true "s64 leb128 of -1" (equalp (drogen::encode-s64-leb128 -1) (vector 127)))
+  (expect-true "s64 leb128 of -624485"
+               (equalp (drogen::encode-s64-leb128 -624485) (vector 155 241 89)))
+  (expect-true "name encoding of ab"
+               (equalp (drogen::encode-name "ab") (vector 2 97 98)))
+  (expect-true "f32 little endian bytes of 1.0"
+               (equalp (drogen::encode-f32-le 1.0) (vector 0 0 128 63)))
+  (expect-true "f64 little endian bytes of 1.0"
+               (equalp (drogen::encode-f64-le 1.0d0) (vector 0 0 0 0 0 0 240 63))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Entry point
+;;; -------------------------------------------------------------------------------------
+
+(defun run-wasm-backend-tests ()
+  (let ((*check-count* 0))
+    (test-wasm-pure-add)
+    (test-wasm-branch-and-call)
+    (test-wasm-memory-section)
+    (test-wasm-wat)
+    (test-wasm-source-api)
+    (test-wasm-rejects-invalid-ir)
+    (test-wasm-leb128-encoders)
+    *check-count*))

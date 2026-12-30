@@ -1,0 +1,1408 @@
+;;;; SPDX-License-Identifier: AGPL-3.0-or-later
+
+(in-package #:drogen)
+
+;;; Cleanroom WebAssembly MVP backend emitter (issue #9).
+;;;
+;;; The emitter consumes a validated Core IR ast-node tree and produces either a
+;;; deterministic WebAssembly MVP binary or deterministic WebAssembly text. Every module is
+;;; validated with check-ir-module first, so a module that fails validation never reaches
+;;; byte emission and no partial wasm buffer is ever returned.
+;;;
+;;; Supported subset (details in docs/BACKEND_WASM.md):
+;;;
+;;;   types     unit, bool, i32, u32, i64, u64, f32, f64
+;;;   constants i32.const, i64.const, f32.const, f64.const
+;;;   locals    local.get, local.set
+;;;   calls     call, return, unreachable
+;;;   control   block, loop, if, else, end, br, br_if
+;;;   integer   add, sub, mul, div_s, div_u, eq, ne, lt_s, lt_u, gt_s, gt_u, and, or, xor
+;;;   float     f32 and f64 add, sub, mul, div and their comparisons
+;;;
+;;; Anything outside that subset becomes a structured DRG-E4001 diagnostic at stage
+;;; "backend-wasm" and the emission is abandoned.
+;;;
+;;; Nothing here is copied from a third party: the encoder, the opcode table, and the
+;;; section layout are written from the WebAssembly MVP definition and from
+;;; docs/CORE_IR.md.
+
+;;; -------------------------------------------------------------------------------------
+;;; Deterministic byte buffers
+;;; -------------------------------------------------------------------------------------
+
+(defun wasm-buffer (&optional (size 0))
+  "A fresh adjustable buffer of unsigned bytes."
+  (make-array size
+              :element-type '(unsigned-byte 8)
+              :adjustable t
+              :fill-pointer 0))
+
+(defun wasm-push-byte (buffer byte)
+  "Append the low eight bits of byte to buffer and return buffer."
+  (vector-push-extend (logand byte #xFF) buffer)
+  buffer)
+
+(defun wasm-append-bytes (buffer bytes)
+  "Append every byte of the vector bytes to buffer and return buffer."
+  (let ((n (length bytes)))
+    (loop for i from 0 below n
+          do (wasm-push-byte buffer (aref bytes i))))
+  buffer)
+
+(defun wasm-finish (buffer)
+  "Copy the filled prefix of buffer into a fresh simple byte vector."
+  (let* ((n (length buffer))
+         (result (make-array n :element-type '(unsigned-byte 8))))
+    (loop for i from 0 below n
+          do (setf (aref result i) (aref buffer i)))
+    result))
+
+(defparameter *wasm-magic* #(0 97 115 109)
+  "The WebAssembly binary magic, the ASCII codes of the four magic bytes.")
+
+(defparameter *wasm-version* #(1 0 0 0)
+  "The WebAssembly binary format version 1.")
+
+;;; -------------------------------------------------------------------------------------
+;;; LEB128 encoders
+;;; -------------------------------------------------------------------------------------
+
+(defun wasm-wrap-signed (value width)
+  "Wrap value into the signed two's complement range of a width bit integer."
+  (let* ((modulus (ash 1 width))
+         (half (ash 1 (1- width)))
+         (wrapped (mod value modulus)))
+    (if (>= wrapped half) (- wrapped modulus) wrapped)))
+
+(defun encode-u32-leb128 (value)
+  "The unsigned LEB128 bytes of the low 32 bits of value."
+  (let ((buffer (wasm-buffer 5))
+        (n (logand value #xFFFFFFFF)))
+    (loop repeat 5
+          do (let ((byte (logand n #x7F)))
+               (setf n (ash n -7))
+               (if (zerop n)
+                   (progn (wasm-push-byte buffer byte) (return))
+                   (wasm-push-byte buffer (logior byte #x80)))))
+    (wasm-finish buffer)))
+
+(defun wasm-encode-sleb (value width)
+  "The signed LEB128 bytes of value wrapped to a width bit signed integer."
+  (let ((buffer (wasm-buffer width))
+        (n (wasm-wrap-signed value width)))
+    (loop repeat 10
+          do (let* ((byte (logand n #x7F))
+                    (rest (floor n 128))
+                    (sign-set (not (zerop (logand byte #x40))))
+                    (done (or (and (zerop rest) (not sign-set))
+                              (and (= rest -1) sign-set))))
+               (setf n rest)
+               (if done
+                   (progn (wasm-push-byte buffer byte) (return))
+                   (wasm-push-byte buffer (logior byte #x80)))))
+    (wasm-finish buffer)))
+
+(defun encode-s32-leb128 (value)
+  "The signed LEB128 bytes of a 32 bit signed integer."
+  (wasm-encode-sleb value 32))
+
+(defun encode-s64-leb128 (value)
+  "The signed LEB128 bytes of a 64 bit signed integer."
+  (wasm-encode-sleb value 64))
+
+;;; -------------------------------------------------------------------------------------
+;;; IEEE-754 little endian encoders
+;;; -------------------------------------------------------------------------------------
+
+(defun wasm-le-bytes (word byte-count)
+  "The low byte-count bytes of the non negative integer word, least significant first."
+  (let ((buffer (wasm-buffer byte-count)))
+    (loop for i from 0 below byte-count
+          do (wasm-push-byte buffer (logand (ash word (* -8 i)) #xFF)))
+    (wasm-finish buffer)))
+
+(defun wasm-float-bits (value precision exponent-bits)
+  "The IEEE-754 bit pattern of value at the given precision and exponent width."
+  (let* ((exponent-max (1- (ash 1 exponent-bits)))
+         (bias (1- (ash 1 (1- exponent-bits))))
+         (fraction-bits (1- precision))
+         (sign-bit (ash 1 (1- (+ precision exponent-bits))))
+         (negative (and (realp value) (< value 0)))
+         (sign (if negative sign-bit 0))
+         (magnitude (if negative (- value) value)))
+    (cond
+      ((not (realp magnitude))
+       (logior sign (ash exponent-max fraction-bits)))
+      ((zerop magnitude) sign)
+      (t
+       (multiple-value-bind (sig exp sg) (ignore-errors (integer-decode-float magnitude))
+         (declare (ignore sg))
+         (if (null sig)
+             (logior sign (ash exponent-max fraction-bits))
+             (let* ((sig-bits (integer-length sig))
+                    (mantissa (ash sig (- precision sig-bits)))
+                    (exponent (+ exp sig-bits -1 bias)))
+               (cond
+                 ((>= exponent exponent-max)
+                  (logior sign (ash exponent-max fraction-bits)))
+                 ((<= exponent 0)
+                  (let* ((shift (+ exp bias fraction-bits -1))
+                         (fraction (if (>= shift 0) (ash sig shift) 0)))
+                    (if (>= fraction (ash 1 fraction-bits))
+                        (logior sign (ash 1 fraction-bits))
+                        (logior sign fraction))))
+                 (t
+                  (logior sign
+                          (ash exponent fraction-bits)
+                          (logand mantissa (1- (ash 1 fraction-bits)))))))))))))
+
+(defun encode-f32-le (value)
+  "The IEEE-754 binary32 little endian bytes of value."
+  (wasm-le-bytes (wasm-float-bits (float value 1.0) 24 8) 4))
+
+(defun encode-f64-le (value)
+  "The IEEE-754 binary64 little endian bytes of value."
+  (wasm-le-bytes (wasm-float-bits (float value 1.0d0) 53 11) 8))
+
+;;; -------------------------------------------------------------------------------------
+;;; Names and section framing
+;;; -------------------------------------------------------------------------------------
+
+(defun wasm-utf8-bytes (string)
+  "The UTF-8 encoding of string as a byte vector."
+  (let ((buffer (wasm-buffer (length string))))
+    (loop for character across string
+          for code = (char-code character)
+          do (cond
+               ((< code #x80)
+                (wasm-push-byte buffer code))
+               ((< code #x800)
+                (wasm-push-byte buffer (logior #xC0 (ash code -6)))
+                (wasm-push-byte buffer (logior #x80 (logand code #x3F))))
+               ((< code #x10000)
+                (wasm-push-byte buffer (logior #xE0 (ash code -12)))
+                (wasm-push-byte buffer (logior #x80 (logand (ash code -6) #x3F)))
+                (wasm-push-byte buffer (logior #x80 (logand code #x3F))))
+               (t
+                (wasm-push-byte buffer (logior #xF0 (ash code -18)))
+                (wasm-push-byte buffer (logior #x80 (logand (ash code -12) #x3F)))
+                (wasm-push-byte buffer (logior #x80 (logand (ash code -6) #x3F)))
+                (wasm-push-byte buffer (logior #x80 (logand code #x3F))))))
+    (wasm-finish buffer)))
+
+(defun encode-name (string)
+  "The WebAssembly name encoding of string: a u32 length followed by UTF-8 bytes."
+  (let* ((text (wasm-utf8-bytes string))
+         (buffer (wasm-buffer (+ 4 (length text)))))
+    (wasm-append-bytes buffer (encode-u32-leb128 (length text)))
+    (wasm-append-bytes buffer text)
+    (wasm-finish buffer)))
+
+(defun encode-section (section-id payload)
+  "A WebAssembly section: the id, the u32 length of payload, then payload."
+  (let* ((body (if payload (wasm-finish payload) (wasm-buffer)))
+         (buffer (wasm-buffer (+ 1 (length body)))))
+    (wasm-push-byte buffer section-id)
+    (wasm-append-bytes buffer (encode-u32-leb128 (length body)))
+    (wasm-append-bytes buffer body)
+    (wasm-finish buffer)))
+
+;;; -------------------------------------------------------------------------------------
+;;; WebAssembly MVP opcode table
+;;; -------------------------------------------------------------------------------------
+
+(defparameter *wasm-opcodes*
+  '(("unreachable" . #x00)
+    ("nop" . #x01)
+    ("block" . #x02)
+    ("loop" . #x03)
+    ("if" . #x04)
+    ("else" . #x05)
+    ("end" . #x0B)
+    ("br" . #x0C)
+    ("br_if" . #x0D)
+    ("return" . #x0F)
+    ("call" . #x10)
+    ("drop" . #x1A)
+    ("local.get" . #x20)
+    ("local.set" . #x21)
+    ("i32.const" . #x41)
+    ("i64.const" . #x42)
+    ("f32.const" . #x43)
+    ("f64.const" . #x44)
+    ("i32.eqz" . #x45)
+    ("i32.eq" . #x46)
+    ("i32.ne" . #x47)
+    ("i32.lt_s" . #x48)
+    ("i32.lt_u" . #x49)
+    ("i32.gt_s" . #x4A)
+    ("i32.gt_u" . #x4B)
+    ("i32.le_s" . #x4C)
+    ("i32.le_u" . #x4D)
+    ("i32.ge_s" . #x4E)
+    ("i32.ge_u" . #x4F)
+    ("i64.eqz" . #x50)
+    ("i64.eq" . #x51)
+    ("i64.ne" . #x52)
+    ("i64.lt_s" . #x53)
+    ("i64.lt_u" . #x54)
+    ("i64.gt_s" . #x55)
+    ("i64.gt_u" . #x56)
+    ("i64.le_s" . #x57)
+    ("i64.le_u" . #x58)
+    ("i64.ge_s" . #x59)
+    ("i64.ge_u" . #x5A)
+    ("f32.eq" . #x5B)
+    ("f32.ne" . #x5C)
+    ("f32.lt" . #x5D)
+    ("f32.gt" . #x5E)
+    ("f32.le" . #x5F)
+    ("f32.ge" . #x60)
+    ("f64.eq" . #x61)
+    ("f64.ne" . #x62)
+    ("f64.lt" . #x63)
+    ("f64.gt" . #x64)
+    ("f64.le" . #x65)
+    ("f64.ge" . #x66)
+    ("i32.clz" . #x67)
+    ("i32.ctz" . #x68)
+    ("i32.add" . #x6A)
+    ("i32.sub" . #x6B)
+    ("i32.mul" . #x6C)
+    ("i32.div_s" . #x6D)
+    ("i32.div_u" . #x6E)
+    ("i32.rem_s" . #x6F)
+    ("i32.rem_u" . #x70)
+    ("i32.and" . #x71)
+    ("i32.or" . #x72)
+    ("i32.xor" . #x73)
+    ("i32.shl" . #x74)
+    ("i32.shr_s" . #x75)
+    ("i32.shr_u" . #x76)
+    ("i64.clz" . #x79)
+    ("i64.ctz" . #x7A)
+    ("i64.add" . #x7C)
+    ("i64.sub" . #x7D)
+    ("i64.mul" . #x7E)
+    ("i64.div_s" . #x7F)
+    ("i64.div_u" . #x80)
+    ("i64.rem_s" . #x81)
+    ("i64.rem_u" . #x82)
+    ("i64.and" . #x83)
+    ("i64.or" . #x84)
+    ("i64.xor" . #x85)
+    ("i64.shl" . #x86)
+    ("i64.shr_s" . #x87)
+    ("i64.shr_u" . #x88)
+    ("f32.abs" . #x8B)
+    ("f32.neg" . #x8C)
+    ("f32.add" . #x92)
+    ("f32.sub" . #x93)
+    ("f32.mul" . #x94)
+    ("f32.div" . #x95)
+    ("f64.abs" . #x99)
+    ("f64.neg" . #x9A)
+    ("f64.add" . #xA0)
+    ("f64.sub" . #xA1)
+    ("f64.mul" . #xA2)
+    ("f64.div" . #xA3))
+  "The WebAssembly MVP opcodes this backend can emit, keyed by text mnemonic.")
+
+(defun wasm-value-type (type-text)
+  "The WebAssembly value type byte of a Core IR scalar type, or nil when unsupported."
+  (cond
+    ((null type-text) nil)
+    ((or (string= type-text "i32") (string= type-text "u32") (string= type-text "bool")) #x7F)
+    ((or (string= type-text "i64") (string= type-text "u64")) #x7E)
+    ((string= type-text "f32") #x7D)
+    ((string= type-text "f64") #x7C)
+    (t nil)))
+
+(defun wasm-supportable-type-p (type-text)
+  "True when type-text is a Core IR type this backend can represent."
+  (and (stringp type-text)
+       (or (string= type-text "unit")
+           (not (null (wasm-value-type type-text))))))
+
+(defun wasm-block-type (type-text)
+  "The WebAssembly block type keyword of a Core IR type text, or nil when unknown."
+  (cond
+    ((null type-text) nil)
+    ((string= type-text "unit") :void)
+    (t
+     (let ((byte (wasm-value-type type-text)))
+       (cond
+         ((eql byte #x7F) :i32)
+         ((eql byte #x7E) :i64)
+         ((eql byte #x7D) :f32)
+         ((eql byte #x7C) :f64)
+         (t nil))))))
+
+(defun wasm-block-type-byte (block)
+  "The block type immediate byte of a block type keyword."
+  (case block
+    (:i32 #x7F)
+    (:i64 #x7E)
+    (:f32 #x7D)
+    (:f64 #x7C)
+    (otherwise #x40)))
+
+;;; -------------------------------------------------------------------------------------
+;;; Emitter state and diagnostics
+;;; -------------------------------------------------------------------------------------
+
+(defvar *wasm-diagnostics* nil
+  "Diagnostics collected by the current emit run.")
+
+(defvar *wasm-functions* nil
+  "The wasm-function records of the module being emitted, in declaration order.")
+
+(defvar *wasm-globals* nil
+  "An alist of global name to initializer node for the module being emitted.")
+
+(defvar *wasm-local-table* nil
+  "An alist of local name to WebAssembly local index for the function being emitted.")
+
+(defvar *wasm-labels* nil
+  "The stack of enclosing block and loop labels, innermost first.")
+
+(defvar *wasm-current-return* nil
+  "The declared return type of the function being emitted.")
+
+(defvar *wasm-memory-used* nil
+  "True when the module being emitted requires a linear memory.")
+
+(defun wasm-diag (code span &key expected found message repair-hint)
+  "Record one backend diagnostic and return nil."
+  (push (make-diagnostic :severity :error
+                         :code code
+                         :stage "backend-wasm"
+                         :span span
+                         :expected expected
+                         :found found
+                         :message (or message "")
+                         :repair-hint repair-hint)
+        *wasm-diagnostics*)
+  nil)
+
+(defun wasm-fail (span what)
+  "Report DRG-E4001 for an unsupported construct and return nil."
+  (wasm-diag "DRG-E4001" span
+             :expected "a Core IR construct supported by the WebAssembly MVP backend"
+             :found what
+             :message (format nil "~A is not supported by the WebAssembly MVP backend yet." what)
+             :repair-hint "use only the supported Core IR subset documented in docs/BACKEND_WASM.md")
+  nil)
+
+;;; -------------------------------------------------------------------------------------
+;;; Typed opcode names
+;;; -------------------------------------------------------------------------------------
+
+(defparameter *wasm-integer-op-aliases*
+  '(("div" . "div_s")
+    ("rem" . "rem_s")
+    ("shr" . "shr_s")
+    ("lt" . "lt_s")
+    ("gt" . "gt_s")
+    ("le" . "le_s")
+    ("ge" . "ge_s")
+    ("div-s" . "div_s")
+    ("div-u" . "div_u")
+    ("rem-s" . "rem_s")
+    ("rem-u" . "rem_u")
+    ("shr-s" . "shr_s")
+    ("shr-u" . "shr_u")
+    ("lt-s" . "lt_s")
+    ("lt-u" . "lt_u")
+    ("le-s" . "le_s")
+    ("le-u" . "le_u")
+    ("gt-s" . "gt_s")
+    ("gt-u" . "gt_u")
+    ("ge-s" . "ge_s")
+    ("ge-u" . "ge_u"))
+  "The Drogen integer opcode names that differ from their WebAssembly spelling.")
+
+(defparameter *wasm-integer-plain-ops*
+  '("add" "sub" "mul" "and" "or" "xor" "shl" "eq" "ne")
+  "Integer and bool opcode names spelled the same in Core IR and WebAssembly.")
+
+(defparameter *wasm-integer-unary-ops* '("eqz" "clz" "ctz")
+  "Integer unary opcode names spelled the same in Core IR and WebAssembly.")
+
+(defparameter *wasm-float-binary-ops*
+  '("add" "sub" "mul" "div" "eq" "ne" "lt" "gt" "le" "ge")
+  "Float binary opcode names spelled the same in Core IR and WebAssembly.")
+
+(defparameter *wasm-float-unary-ops* '("abs" "neg")
+  "Float unary opcode names spelled the same in Core IR and WebAssembly.")
+
+(defun wasm-binary-op-name (carrier op)
+  "The operation part of the WebAssembly mnemonic for a binary op, or nil."
+  (cond
+    ((member carrier '("f32" "f64") :test #'string=)
+     (and (member op *wasm-float-binary-ops* :test #'string=) op))
+    (t
+     (cond
+       ((member op *wasm-integer-plain-ops* :test #'string=) op)
+       (t (cdr (assoc op *wasm-integer-op-aliases* :test #'string=)))))))
+
+(defun wasm-unary-op-name (carrier op)
+  "The operation part of the WebAssembly mnemonic for a unary op, or nil."
+  (cond
+    ((member carrier '("f32" "f64") :test #'string=)
+     (and (member op *wasm-float-unary-ops* :test #'string=) op))
+    (t
+     (cond
+       ((member op *wasm-integer-unary-ops* :test #'string=) op)
+       ((equal op "not") "eqz")
+       (t nil)))))
+
+(defun wasm-opcode-mnemonic (opcode kind)
+  "The WebAssembly mnemonic of a Drogen typed opcode, or nil when unsupported."
+  (multiple-value-bind (prefix op) (ir-opcode-parts opcode)
+    (cond
+      ((or (null prefix) (null op)) nil)
+      (t
+       (let ((carrier (cond
+                        ((or (string= prefix "i32")
+                             (string= prefix "u32")
+                             (string= prefix "bool"))
+                         "i32")
+                        ((or (string= prefix "i64") (string= prefix "u64")) "i64")
+                        ((string= prefix "f32") "f32")
+                        ((string= prefix "f64") "f64")
+                        (t nil))))
+         (when carrier
+           (let ((name (if (eq kind :unary)
+                           (wasm-unary-op-name carrier op)
+                           (wasm-binary-op-name carrier op))))
+             (when name
+               (format nil "~A.~A" carrier name)))))))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Module records
+;;; -------------------------------------------------------------------------------------
+
+(defstruct wasm-function
+  (name "" :type string)
+  (node nil)
+  (params '())
+  (locals '())
+  (return-type "unit" :type string)
+  (body-nodes '())
+  (instructions '())
+  (index 0))
+
+(defun wasm-function-type (fn)
+  "The signature key of fn: the ordered parameter types and the return type."
+  (list (mapcar #'cdr (wasm-function-params fn))
+        (wasm-function-return-type fn)))
+
+(defun wasm-find-function (name)
+  "The function record named name, or nil."
+  (find name *wasm-functions* :key #'wasm-function-name :test #'string=))
+
+(defun wasm-local-table (fn)
+  "An alist mapping every parameter and local name of fn to its local index."
+  (let ((index 0)
+        (table '()))
+    (dolist (binding (wasm-function-params fn))
+      (push (cons (car binding) index) table)
+      (setf index (1+ index)))
+    (dolist (binding (wasm-function-locals fn))
+      (push (cons (car binding) index) table)
+      (setf index (1+ index)))
+    (nreverse table)))
+
+(defun wasm-type-text (node)
+  "The Core IR type text of a type node, or nil when node is not a type."
+  (or (ir-canonical-type node)
+      (ir-symbol-name node)))
+
+(defun wasm-parse-bindings (node)
+  "The ((name . type) ...) alist of a params or locals member."
+  (let ((result '()))
+    (dolist (entry (rest (ir-children node)))
+      (let* ((kids (ir-children entry))
+             (name (ir-symbol-name (first kids)))
+             (type-node (second kids))
+             (type (and type-node (wasm-type-text type-node))))
+        (when (and name type)
+          (push (cons name type) result))))
+    (nreverse result)))
+
+(defun wasm-collect-globals (members)
+  "An alist of global name to its initializer node."
+  (let ((result '())
+        (globals-node (ir-member members "globals")))
+    (when globals-node
+      (dolist (entry (rest (ir-children globals-node)))
+        (let* ((kids (ir-children entry))
+               (name (ir-symbol-name (second kids)))
+               (init-node (fourth kids))
+               (init-kids (ir-children init-node))
+               (value (third init-kids)))
+          (when (and name value)
+            (push (cons name value) result)))))
+    (nreverse result)))
+
+(defun wasm-collect-functions (members)
+  "The wasm-function records of a module, in declaration order."
+  (let ((result '())
+        (fns-node (ir-member members "fns")))
+    (when fns-node
+      (dolist (fn-node (rest (ir-children fns-node)))
+        (let* ((kids (ir-children fn-node))
+               (name (ir-symbol-name (second kids)))
+               (fn-members (cddr kids))
+               (params-node (ir-member fn-members "params"))
+               (ret-node (ir-member fn-members "ret"))
+               (locals-node (ir-member fn-members "locals"))
+               (body-node (ir-member fn-members "body"))
+               (params (if params-node (wasm-parse-bindings params-node) '()))
+               (locals (if locals-node (wasm-parse-bindings locals-node) '()))
+               (ret (if ret-node
+                        (or (wasm-type-text (second (ir-children ret-node))) "unit")
+                        "unit"))
+               (body (if body-node (rest (ir-children body-node)) '())))
+          (when name
+            (push (make-wasm-function :name name
+                                      :node fn-node
+                                      :params params
+                                      :locals locals
+                                      :return-type ret
+                                      :body-nodes body)
+                  result)))))
+    (nreverse result)))
+
+;;; -------------------------------------------------------------------------------------
+;;; Lowered instruction forms
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; A lowered instruction is a list (mnemonic . operands). The same list is encoded to
+;;; bytes and rendered to text, so the binary and the text emitter always agree.
+
+(defun wasm-lower-atom (node &optional wanted)
+  "Lower an atom node to instructions that leave its value on the stack.
+   wanted is the Core IR type the context expects, used for value producing if forms."
+  (cond
+    ((null node)
+     (wasm-fail nil "an instruction with a missing operand")
+     '())
+    ((ir-symbol-name node)
+     (let* ((name (ir-symbol-name node))
+            (entry (assoc name *wasm-local-table* :test #'string=)))
+       (cond
+         (entry (list (list "local.get" (cdr entry))))
+         (t
+          (wasm-diag "DRG-E4001" (ir-span node)
+                     :expected "a parameter, local, or temporary in scope"
+                     :found name
+                     :message (format nil "Symbol ~A has no WebAssembly local slot." name)
+                     :repair-hint "declare it in params or in the locals member of the ir-fn")
+          '()))))
+    ((eq :int (ast-node-kind node))
+     (let ((type (getf (ast-node-value node) :type))
+           (value (getf (ast-node-value node) :value)))
+       (cond
+         ((or (equal type "i32") (equal type "u32"))
+          (list (list "i32.const" value)))
+         ((or (equal type "i64") (equal type "u64"))
+          (list (list "i64.const" value)))
+         (t
+          (wasm-fail (ir-span node) (format nil "an integer literal of type ~A" type))
+          '()))))
+    ((eq :bool (ast-node-kind node))
+     (list (list "i32.const" (if (ast-node-value node) 1 0))))
+    ((eq :float (ast-node-kind node))
+     (let* ((type (getf (ast-node-value node) :type))
+            (raw (getf (ast-node-value node) :raw))
+            (value (and (stringp raw)
+                        (let ((*read-default-float-format* 'double-float))
+                          (ignore-errors (read-from-string raw))))))
+       (cond
+         ((not (realp value))
+          (wasm-fail (ir-span node) "a float literal that is not a readable number")
+          '())
+         ((equal type "f32") (list (list "f32.const" (float value 1.0))))
+         ((equal type "f64") (list (list "f64.const" (float value 1.0d0))))
+         (t
+          (wasm-fail (ir-span node) (format nil "a float literal of type ~A" type))
+          '()))))
+    ((eq :unit (ast-node-kind node)) '())
+    ((eq :string (ast-node-kind node))
+     (wasm-fail (ir-span node) "a string literal")
+     '())
+    ((eq :bytes (ast-node-kind node))
+     (wasm-fail (ir-span node) "a bytes literal")
+     '())
+    ((ir-node-list-p node) (wasm-lower-expression node wanted))
+    (t
+     (wasm-fail (ir-span node) (format nil "an unsupported ~(~A~) atom" (ast-node-kind node)))
+     '())))
+
+(defun wasm-lower-expression (node wanted)
+  "Lower a list node in value position: an operator, a call, a global, or an if."
+  (let ((head (ir-head node))
+        (kids (ir-children node)))
+    (cond
+      ((null head)
+       (wasm-fail (ir-span node) "an instruction without a head symbol")
+       '())
+      ((string= head "binop") (wasm-lower-operator (ir-symbol-name (second kids)) (cddr kids) node))
+      ((string= head "unop") (wasm-lower-operator (ir-symbol-name (second kids)) (cddr kids) node))
+      ((string= head "call") (wasm-lower-call node))
+      ((string= head "const") (wasm-lower-const node))
+      ((string= head "global-get") (wasm-lower-global-get node))
+      ((string= head "if") (wasm-lower-if-value node wanted))
+      ((find #\. head) (wasm-lower-operator head (rest kids) node))
+      (t
+       (wasm-fail (ir-span node) (format nil "the instruction ~A in value position" head))
+       '()))))
+
+(defun wasm-lower-operator (opcode args node)
+  "Lower a typed opcode applied to one or two atom arguments."
+  (let ((mnemonic (wasm-opcode-mnemonic opcode
+                                        (if (= (length args) 1) :unary :binary))))
+    (cond
+      ((null opcode)
+       (wasm-fail (ir-span node) "a typed operator without a name")
+       '())
+      ((null mnemonic)
+       (wasm-fail (ir-span node) (format nil "the operator ~A" opcode))
+       '())
+      (t
+       (let ((instructions '())
+             (wanted (subseq opcode 0 (or (position #\. opcode) 0))))
+         (dolist (arg args)
+           (setf instructions (append instructions (wasm-lower-atom arg wanted))))
+         (append instructions (list (list mnemonic))))))))
+
+(defun wasm-lower-call (node)
+  "Lower (call name arg ...) to instructions that leave the result on the stack."
+  (let* ((kids (ir-children node))
+         (name (ir-symbol-name (second kids)))
+         (args (cddr kids))
+         (callee (and name (wasm-find-function name))))
+    (cond
+      ((null name)
+       (wasm-fail (ir-span node) "a call without a callee name")
+       '())
+      ((null callee)
+       (wasm-diag "DRG-E4001" (ir-span node)
+                  :expected "a function declared in this module"
+                  :found name
+                  :message (format nil "Call target ~A is not available to the WebAssembly emitter." name)
+                  :repair-hint "declare the callee in (fns ...); imported functions are not supported")
+       '())
+      (t
+       (let ((instructions '()))
+         (dolist (arg args)
+           (setf instructions (append instructions (wasm-lower-atom arg))))
+         (append instructions (list (list "call" (wasm-function-index callee)))))))))
+
+(defun wasm-call-return-type (node)
+  "The declared return type of the callee named by a call node, or nil."
+  (let* ((name (ir-symbol-name (second (ir-children node))))
+         (callee (and name (wasm-find-function name))))
+    (and callee (wasm-function-return-type callee))))
+
+(defun wasm-lower-const (node)
+  "Lower (const type value) in value position."
+  (let ((rest (rest (ir-children node))))
+    (cond
+      ((= (length rest) 2) (wasm-lower-atom (second rest)))
+      (t
+       (wasm-fail (ir-span node) "a const form in value position")
+       '()))))
+
+(defun wasm-lower-global-get (node)
+  "Lower (global-get Name) to the initializer of the named global."
+  (let* ((name (ir-symbol-name (second (ir-children node))))
+         (entry (and name (assoc name *wasm-globals* :test #'string=))))
+    (cond
+      ((null entry)
+       (wasm-diag "DRG-E4001" (ir-span node)
+                  :expected "a declared global"
+                  :found (or name "nothing")
+                  :message (format nil "Global ~A is not available to the WebAssembly emitter."
+                                   (or name "nothing"))
+                  :repair-hint "declare the global in (globals ...)")
+       '())
+      (t (wasm-lower-atom (cdr entry))))))
+
+(defun wasm-lower-if-value (node wanted)
+  "Lower an if form used as a value. Both arms produce one value of type wanted."
+  (let* ((kids (ir-children node))
+         (cond-node (second kids))
+         (then-node (third kids))
+         (else-node (fourth kids))
+         (block (wasm-block-type wanted)))
+    (cond
+      ((null block)
+       (wasm-diag "DRG-E4001" (ir-span node)
+                  :expected "an if form whose result type the backend knows"
+                  :found "a value producing if without a known result type"
+                  :message "The WebAssembly MVP backend cannot place this if form."
+                  :repair-hint "return from both arms with (return value) instead")
+       '())
+      ((null else-node)
+       (wasm-fail (ir-span node) "an if form without an else arm")
+       '())
+      (t
+       (append (wasm-lower-atom cond-node)
+               (list (list "if" block))
+               (wasm-lower-arm-value then-node wanted)
+               (list (list "else"))
+               (wasm-lower-arm-value else-node wanted)
+               (list (list "end")))))))
+
+(defun wasm-lower-arm-value (node wanted)
+  "Lower one arm of a value producing if form."
+  (cond
+    ((null node) '())
+    ((and (ir-node-list-p node)
+          (member (ir-head node) '("then" "else") :test #'string=))
+     (let ((body (rest (ir-children node))))
+       (if (= (length body) 1)
+           (wasm-lower-atom (first body) wanted)
+           (progn
+             (wasm-fail (ir-span node) "an if arm with more than one instruction")
+             '()))))
+    (t (wasm-lower-atom node wanted))))
+
+(defun wasm-lower-body (nodes)
+  "Lower an instruction sequence into a flat list of lowered instructions."
+  (let ((instructions '()))
+    (dolist (node nodes)
+      (setf instructions (append instructions (wasm-lower-instruction node))))
+    instructions))
+
+(defun wasm-lower-instruction (node)
+  "Lower one instruction of a body sequence."
+  (cond
+    ((null node) '())
+    ((not (ir-node-list-p node))
+     (let ((instructions (wasm-lower-atom node)))
+       (if (eq :unit (ast-node-kind node))
+           instructions
+           (append instructions (list (list "drop"))))))
+    (t
+     (let ((head (ir-head node))
+           (kids (ir-children node)))
+       (cond
+         ((null head)
+          (wasm-fail (ir-span node) "an instruction without a head symbol")
+          '())
+         ((string= head "let") (wasm-lower-let node))
+         ((string= head "const") (wasm-lower-binding node "const"))
+         ((string= head "return") (wasm-lower-return node))
+         ((string= head "if") (wasm-lower-if node))
+         ((string= head "block") (wasm-lower-labelled node "block"))
+         ((string= head "loop") (wasm-lower-labelled node "loop"))
+         ((string= head "br") (wasm-lower-br node nil))
+         ((string= head "br-if") (wasm-lower-br-if node))
+         ((string= head "unreachable") (list (list "unreachable")))
+         ((string= head "trap") (list (list "unreachable")))
+         ((string= head "call")
+          (let ((instructions (wasm-lower-call node))
+                (ret (wasm-call-return-type node)))
+            (if (equal ret "unit")
+                instructions
+                (append instructions (list (list "drop"))))))
+         ((string= head "binop")
+          (append (wasm-lower-operator (ir-symbol-name (second kids)) (cddr kids) node)
+                  (list (list "drop"))))
+         ((string= head "unop")
+          (append (wasm-lower-operator (ir-symbol-name (second kids)) (cddr kids) node)
+                  (list (list "drop"))))
+         ((find #\. head)
+          (append (wasm-lower-operator head (rest kids) node)
+                  (list (list "drop"))))
+         ((string= head "global-get")
+          (append (wasm-lower-global-get node) (list (list "drop"))))
+         ((member head '("alloc" "load" "store" "field-get" "field-set" "tag-get"
+                         "region-push" "region-pop")
+                  :test #'string=)
+          (setf *wasm-memory-used* t)
+          (wasm-fail (ir-span node)
+                     (format nil "the ~A instruction and the linear memory it needs" head))
+          '())
+         (t
+          (wasm-fail (ir-span node) (format nil "the instruction ~A" head))
+          '()))))))
+
+(defun wasm-lower-let (node)
+  "Lower a single let binding or a let binding list with a body."
+  (let ((rest (rest (ir-children node))))
+    (cond
+      ((null rest)
+       (wasm-fail (ir-span node) "an empty let form")
+       '())
+      ((ir-node-list-p (first rest))
+       (let ((instructions '())
+             (body (rest rest)))
+         (dolist (binding (ir-children (first rest)))
+           (setf instructions (append instructions (wasm-lower-binding binding nil))))
+         (append instructions (wasm-lower-body body))))
+      (t (wasm-lower-binding node nil)))))
+
+(defun wasm-lower-binding (node default-head)
+  "Lower one binding form into a value and a local.set for its name."
+  (let* ((kids (ir-children node))
+         (rest (cond
+                 (default-head (rest kids))
+                 ((member (ir-head node) '("let" "const") :test #'string=) (rest kids))
+                 (t kids)))
+         (name (ir-symbol-name (first rest)))
+         (entry (and name (assoc name *wasm-local-table* :test #'string=)))
+         (wanted (and (= (length rest) 3) (wasm-type-text (second rest))))
+         (value-node (cond
+                       ((= (length rest) 3) (third rest))
+                       ((= (length rest) 2) (second rest))
+                       (t nil))))
+    (cond
+      ((null name)
+       (wasm-fail (ir-span node) "a binding without a name")
+       '())
+      ((null entry)
+       (wasm-diag "DRG-E4001" (ir-span node)
+                  :expected "a binding declared in (locals ...)"
+                  :found name
+                  :message (format nil "The binding ~A has no WebAssembly local slot." name)
+                  :repair-hint "list every binding in the locals member of the ir-fn")
+       '())
+      ((null value-node)
+       (wasm-fail (ir-span node) "a binding without a value")
+       '())
+      (t
+       (let ((instructions (wasm-lower-atom value-node wanted)))
+         (append instructions (list (list "local.set" (cdr entry)))))))))
+
+(defun wasm-lower-return (node)
+  "Lower (return atom) against the declared return type of the function."
+  (let ((value-node (second (ir-children node))))
+    (cond
+      ((null value-node)
+       (if (equal *wasm-current-return* "unit")
+           (list (list "return"))
+           (progn
+             (wasm-fail (ir-span node) "a return without a value")
+             '())))
+      (t
+       (append (wasm-lower-atom value-node *wasm-current-return*)
+               (list (list "return")))))))
+
+(defun wasm-lower-if (node)
+  "Lower a statement if form into a control block with an empty result."
+  (let* ((kids (ir-children node))
+         (cond-node (second kids))
+         (then-node (third kids))
+         (else-node (fourth kids)))
+    (cond
+      ((null cond-node)
+       (wasm-fail (ir-span node) "an if form without a condition")
+       '())
+      ((null else-node)
+       (wasm-fail (ir-span node) "an if form without an else arm")
+       '())
+      (t
+       (append (wasm-lower-atom cond-node)
+               (list (list "if" :void))
+               (let ((*wasm-labels* (cons nil *wasm-labels*)))
+                 (append (wasm-lower-arm then-node)
+                         (list (list "else"))
+                         (wasm-lower-arm else-node)))
+               (list (list "end")))))))
+
+(defun wasm-lower-arm (node)
+  "Lower a then or else arm of a statement if form."
+  (cond
+    ((null node) '())
+    ((and (ir-node-list-p node)
+          (member (ir-head node) '("then" "else") :test #'string=))
+     (wasm-lower-body (rest (ir-children node))))
+    (t (wasm-lower-body (list node)))))
+
+(defun wasm-lower-labelled (node mnemonic)
+  "Lower (block $label body ...) and (loop $label body ...)."
+  (let* ((kids (ir-children node))
+         (label (ir-symbol-name (second kids)))
+         (body (cddr kids)))
+    (if (null label)
+        (progn
+          (wasm-fail (ir-span node) (format nil "a ~A form without a label" mnemonic))
+          '())
+        (let ((*wasm-labels* (cons label *wasm-labels*)))
+          (append (list (list mnemonic :void))
+                  (wasm-lower-body body)
+                  (list (list "end")))))))
+
+(defun wasm-label-depth (label)
+  "The WebAssembly relative depth of an enclosing label, or nil when it is not in scope."
+  (let ((index 0)
+        (found nil))
+    (dolist (entry *wasm-labels* found)
+      (when (and entry (string= entry label))
+        (return-from wasm-label-depth index))
+      (setf index (1+ index)))
+    found))
+
+(defun wasm-lower-br (node extra)
+  "Lower (br $label) when extra is nil, otherwise a br_if with an extra condition node."
+  (let* ((kids (ir-children node))
+         (label (ir-symbol-name (second kids)))
+         (depth (and label (wasm-label-depth label))))
+    (cond
+      ((null label)
+       (wasm-fail (ir-span node) "a branch without a label")
+       '())
+      ((null depth)
+       (wasm-diag "DRG-E4001" (ir-span node)
+                  :expected "an enclosing block or loop label"
+                  :found label
+                  :message (format nil "The branch label ~A is not in scope in the WebAssembly emitter."
+                                   label)
+                  :repair-hint "branch to a label declared by an enclosing block or loop")
+       '())
+      ((null extra) (list (list "br" depth)))
+      (t
+       (append (wasm-lower-atom extra)
+               (list (list "br_if" depth)))))))
+
+(defun wasm-lower-br-if (node)
+  "Lower (br-if $label cond)."
+  (wasm-lower-br node (third (ir-children node))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Function lowering
+;;; -------------------------------------------------------------------------------------
+
+(defun wasm-type-fail (fn label type-text)
+  "Report the unsupported type of one parameter, local, or return value."
+  (wasm-diag "DRG-E4001" (ir-span (wasm-function-node fn))
+             :expected "a Core IR type the WebAssembly MVP backend can represent"
+             :found type-text
+             :message (format nil "The ~A type ~A of function ~A is not supported by the WebAssembly MVP backend."
+                              label type-text (wasm-function-name fn))
+             :repair-hint "use unit, bool, i32, u32, i64, u64, f32, or f64")
+  nil)
+
+(defun wasm-check-function-types (fn)
+  "Report DRG-E4001 for every parameter, local, or return type outside the MVP subset."
+  (when (null (wasm-function-node fn))
+    (return-from wasm-check-function-types nil))
+  (dolist (binding (wasm-function-params fn))
+    (unless (wasm-supportable-type-p (cdr binding))
+      (wasm-type-fail fn "parameter" (cdr binding))))
+  (dolist (binding (wasm-function-locals fn))
+    (unless (wasm-supportable-type-p (cdr binding))
+      (wasm-type-fail fn "local" (cdr binding))))
+  (unless (wasm-supportable-type-p (wasm-function-return-type fn))
+    (wasm-type-fail fn "return" (wasm-function-return-type fn)))
+  nil)
+
+(defun wasm-lower-function (fn)
+  "Lower the body of one function record into lowered instructions."
+  (let ((*wasm-local-table* (wasm-local-table fn))
+        (*wasm-labels* nil)
+        (*wasm-current-return* (wasm-function-return-type fn)))
+    (setf (wasm-function-instructions fn)
+          (wasm-lower-body (wasm-function-body-nodes fn))))
+  fn)
+
+(defun wasm-collect-exports (members functions)
+  "The export entries (name . function-index) of a module, in declaration order."
+  (let ((result '())
+        (exports-node (ir-member members "exports")))
+    (when exports-node
+      (dolist (entry (rest (ir-children exports-node)))
+        (let* ((name (ir-symbol-name (first (ir-children entry))))
+               (fn (and name (find name functions
+                                   :key #'wasm-function-name :test #'string=))))
+          (cond
+            ((null name)
+             (wasm-fail (ir-span entry) "an export entry without a name"))
+            ((null fn)
+             (wasm-diag "DRG-E4001" (ir-span entry)
+                        :expected "a function declared in this module"
+                        :found name
+                        :message (format nil "Export ~A names no function that the emitter lowered." name)
+                        :repair-hint "export a function declared in (fns ...)"))
+            (t (push (cons name (wasm-function-index fn)) result))))))
+    (nreverse result)))
+
+(defun wasm-compile-module (node &key memory)
+  "Validate and lower one Core IR module node.
+   Returns (values functions exports ok-p diagnostics memory-used)."
+  (let ((*wasm-diagnostics* nil)
+        (*wasm-functions* nil)
+        (*wasm-globals* nil)
+        (*wasm-local-table* nil)
+        (*wasm-labels* nil)
+        (*wasm-current-return* nil)
+        (*wasm-memory-used* (if memory t nil)))
+    (multiple-value-bind (check-ok check-diagnostics) (check-ir-module node)
+      (unless check-ok
+        (return-from wasm-compile-module
+          (values nil nil nil check-diagnostics *wasm-memory-used*))))
+    (let* ((members (if (ir-node-list-p node) (cddr (ir-children node)) '()))
+           (imports-node (ir-member members "imports")))
+      (when (and imports-node (rest (ir-children imports-node)))
+        (wasm-diag "DRG-E4001" (ir-span imports-node)
+                   :expected "a module without import declarations"
+                   :found "one or more import declarations"
+                   :message "Imported functions are not supported by the WebAssembly MVP backend yet."
+                   :repair-hint "remove the imports member or inline the imported function"))
+      (setf *wasm-globals* (wasm-collect-globals members))
+      (let ((functions (wasm-collect-functions members)))
+        (setf *wasm-functions* functions)
+        (let ((index 0))
+          (dolist (fn functions)
+            (setf (wasm-function-index fn) index)
+            (setf index (1+ index))))
+        (dolist (fn functions)
+          (wasm-check-function-types fn)
+          (wasm-lower-function fn))
+        (let ((exports (wasm-collect-exports members functions)))
+          (if *wasm-diagnostics*
+              (values nil nil nil (ir-sort-diagnostics *wasm-diagnostics*) *wasm-memory-used*)
+              (values functions exports t nil *wasm-memory-used*)))))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Binary encoding of lowered instructions
+;;; -------------------------------------------------------------------------------------
+
+(defun wasm-write-operand (buffer mnemonic operand)
+  "Append the immediate of one lowered instruction to buffer."
+  (cond
+    ((string= mnemonic "i32.const") (wasm-append-bytes buffer (encode-s32-leb128 operand)))
+    ((string= mnemonic "i64.const") (wasm-append-bytes buffer (encode-s64-leb128 operand)))
+    ((string= mnemonic "f32.const") (wasm-append-bytes buffer (encode-f32-le (float operand 1.0))))
+    ((string= mnemonic "f64.const") (wasm-append-bytes buffer (encode-f64-le (float operand 1.0d0))))
+    ((member mnemonic '("block" "loop" "if") :test #'string=)
+     (wasm-push-byte buffer (wasm-block-type-byte operand)))
+    ((member mnemonic '("local.get" "local.set" "call" "br" "br_if") :test #'string=)
+     (wasm-append-bytes buffer (encode-u32-leb128 operand)))
+    (t buffer))
+  buffer)
+
+(defun wasm-write-instruction (buffer instruction)
+  "Append the encoded bytes of one lowered instruction to buffer."
+  (let* ((mnemonic (first instruction))
+         (byte (cdr (assoc mnemonic *wasm-opcodes* :test #'string=))))
+    (cond
+      ((null byte)
+       (wasm-fail nil (format nil "the opcode ~A" mnemonic)))
+      (t
+       (wasm-push-byte buffer byte)
+       (wasm-write-operand buffer mnemonic (second instruction))))
+    buffer))
+
+(defun wasm-local-declarations (fn)
+  "The compressed local declaration prefix of one function body."
+  (let ((runs '())
+        (count 0)
+        (current nil))
+    (dolist (binding (wasm-function-locals fn))
+      (let ((type (cdr binding)))
+        (if (equal type current)
+            (setf count (1+ count))
+            (progn
+              (when current (push (cons count current) runs))
+              (setf current type count 1)))))
+    (when current (push (cons count current) runs))
+    (let ((payload (wasm-buffer 8)))
+      (wasm-append-bytes payload (encode-u32-leb128 (length runs)))
+      (dolist (run (nreverse runs))
+        (wasm-append-bytes payload (encode-u32-leb128 (car run)))
+        (wasm-push-byte payload (wasm-value-type (cdr run))))
+      (wasm-finish payload))))
+
+(defun wasm-function-code-bytes (fn)
+  "The code entry body of one function: local declarations, code, and the end opcode."
+  (let ((buffer (wasm-buffer 64)))
+    (wasm-append-bytes buffer (wasm-local-declarations fn))
+    (dolist (instruction (wasm-function-instructions fn))
+      (wasm-write-instruction buffer instruction))
+    (wasm-push-byte buffer #x0B)
+    (wasm-finish buffer)))
+
+;;; -------------------------------------------------------------------------------------
+;;; Section assembly
+;;; -------------------------------------------------------------------------------------
+
+(defun wasm-type-section (types)
+  "The Type section payload of the ordered signature list types."
+  (let ((payload (wasm-buffer 32)))
+    (wasm-append-bytes payload (encode-u32-leb128 (length types)))
+    (dolist (signature types)
+      (wasm-push-byte payload #x60)
+      (let ((params (first signature))
+            (ret (second signature)))
+        (wasm-append-bytes payload (encode-u32-leb128 (length params)))
+        (dolist (param params)
+          (wasm-push-byte payload (wasm-value-type param)))
+        (if (or (null ret) (string= ret "unit"))
+            (wasm-append-bytes payload (encode-u32-leb128 0))
+            (progn
+              (wasm-append-bytes payload (encode-u32-leb128 1))
+              (wasm-push-byte payload (wasm-value-type ret))))))
+    (wasm-finish payload)))
+
+(defun wasm-function-section (type-indices)
+  "The Function section payload: one type index per defined function."
+  (let ((payload (wasm-buffer 16)))
+    (wasm-append-bytes payload (encode-u32-leb128 (length type-indices)))
+    (dolist (index type-indices)
+      (wasm-append-bytes payload (encode-u32-leb128 index)))
+    (wasm-finish payload)))
+
+(defun wasm-memory-section ()
+  "The Memory section payload: one memory of at least one 64 KiB page."
+  (let ((payload (wasm-buffer 8)))
+    (wasm-append-bytes payload (encode-u32-leb128 1))
+    (wasm-push-byte payload #x00)
+    (wasm-append-bytes payload (encode-u32-leb128 1))
+    (wasm-finish payload)))
+
+(defun wasm-export-section (exports)
+  "The Export section payload: the exported functions in declaration order."
+  (let ((payload (wasm-buffer 32)))
+    (wasm-append-bytes payload (encode-u32-leb128 (length exports)))
+    (dolist (entry exports)
+      (wasm-append-bytes payload (encode-name (car entry)))
+      (wasm-push-byte payload #x00)
+      (wasm-append-bytes payload (encode-u32-leb128 (cdr entry))))
+    (wasm-finish payload)))
+
+(defun wasm-code-section (functions)
+  "The Code section payload: one code entry per defined function."
+  (let ((payload (wasm-buffer 128)))
+    (wasm-append-bytes payload (encode-u32-leb128 (length functions)))
+    (dolist (fn functions)
+      (let ((body (wasm-function-code-bytes fn)))
+        (wasm-append-bytes payload (encode-u32-leb128 (length body)))
+        (wasm-append-bytes payload body)))
+    (wasm-finish payload)))
+
+(defun wasm-assemble-module (functions exports memory)
+  "Assemble the complete WebAssembly MVP binary of one lowered module."
+  (let ((out (wasm-buffer 128))
+        (types '())
+        (type-indices '()))
+    (wasm-append-bytes out *wasm-magic*)
+    (wasm-append-bytes out *wasm-version*)
+    (dolist (fn functions)
+      (let* ((key (wasm-function-type fn))
+             (index (position key types :test #'equal)))
+        (unless index
+          (setf index (length types))
+          (setf types (append types (list key))))
+        (push index type-indices)))
+    (setf type-indices (nreverse type-indices))
+    (when types
+      (wasm-append-bytes out (encode-section 1 (wasm-type-section types))))
+    (when functions
+      (wasm-append-bytes out (encode-section 3 (wasm-function-section type-indices))))
+    (when memory
+      (wasm-append-bytes out (encode-section 5 (wasm-memory-section))))
+    (when exports
+      (wasm-append-bytes out (encode-section 7 (wasm-export-section exports))))
+    (when functions
+      (wasm-append-bytes out (encode-section 10 (wasm-code-section functions))))
+    (wasm-finish out)))
+
+;;; -------------------------------------------------------------------------------------
+;;; WebAssembly text rendering
+;;; -------------------------------------------------------------------------------------
+
+(defun wasm-wat-value-type (type-text)
+  "The WebAssembly text of a Core IR scalar type."
+  (let ((byte (wasm-value-type type-text)))
+    (cond
+      ((eql byte #x7E) "i64")
+      ((eql byte #x7D) "f32")
+      ((eql byte #x7C) "f64")
+      (t "i32"))))
+
+(defun wasm-wat-block-result (block)
+  "The result text of a block type keyword, or nil for an empty result."
+  (case block
+    (:i32 "i32")
+    (:i64 "i64")
+    (:f32 "f32")
+    (:f64 "f64")
+    (otherwise nil)))
+
+(defun wasm-wat-float (value)
+  "A deterministic decimal rendering of a float literal."
+  (let ((*read-default-float-format* 'double-float))
+    (format nil "~F" value)))
+
+(defun wasm-wat-id (name)
+  "A WebAssembly text identifier for a Core IR name."
+  (with-output-to-string (stream)
+    (loop for character across name
+          do (write-char (if (or (alphanumericp character)
+                                 (find character "-_.$"))
+                             character
+                             #\_)
+                         stream))))
+
+(defun wasm-wat-local-name (fn index)
+  "The WAT name of a local index, or nil when the index is out of range."
+  (let ((names (append (mapcar #'car (wasm-function-params fn))
+                       (mapcar #'car (wasm-function-locals fn)))))
+    (if (and (integerp index) (>= index 0) (< index (length names)))
+        (nth index names)
+        nil)))
+
+(defun wasm-render-instruction (instruction fn)
+  "Render one lowered instruction as a line of WebAssembly text."
+  (let ((mnemonic (first instruction))
+        (operand (second instruction)))
+    (cond
+      ((member mnemonic '("block" "loop" "if") :test #'string=)
+       (let ((result (wasm-wat-block-result operand)))
+         (if result (format nil "~A (result ~A)" mnemonic result) mnemonic)))
+      ((member mnemonic '("local.get" "local.set") :test #'string=)
+       (let ((name (wasm-wat-local-name fn operand)))
+         (if name
+             (format nil "~A $~A" mnemonic (wasm-wat-id name))
+             (format nil "~A ~D" mnemonic operand))))
+      ((string= mnemonic "call")
+       (let ((callee (nth operand *wasm-functions*)))
+         (if callee
+             (format nil "call $~A" (wasm-wat-id (wasm-function-name callee)))
+             (format nil "call ~D" operand))))
+      ((member mnemonic '("br" "br_if") :test #'string=)
+       (format nil "~A ~D" mnemonic operand))
+      ((member mnemonic '("i32.const" "i64.const") :test #'string=)
+       (format nil "~A ~D" mnemonic operand))
+      ((member mnemonic '("f32.const" "f64.const") :test #'string=)
+       (format nil "~A ~A" mnemonic (wasm-wat-float operand)))
+      (t mnemonic))))
+
+(defun wasm-wat-params (bindings)
+  "The WAT parameter list of one function, naming every parameter."
+  (with-output-to-string (stream)
+    (dolist (binding bindings)
+      (format stream " (param $~A ~A)" (wasm-wat-id (car binding))
+              (wasm-wat-value-type (cdr binding))))))
+
+(defun wasm-wat-param-types (types)
+  "The WAT parameter list of one function type, without names."
+  (if (null types)
+      ""
+      (format nil " (param ~{~A~^ ~})" (mapcar #'wasm-wat-value-type types))))
+
+(defun wasm-wat-result (type-text)
+  "The WAT result of a Core IR return type, or an empty string for unit."
+  (if (or (null type-text) (string= type-text "unit"))
+      ""
+      (format nil " (result ~A)" (wasm-wat-value-type type-text))))
+
+(defun wasm-wat-function (fn type-index)
+  "The WAT lines of one function definition."
+  (let ((lines '()))
+    (push (format nil "  (func $~A (type $t~D)~A~A"
+                  (wasm-wat-id (wasm-function-name fn))
+                  type-index
+                  (wasm-wat-params (wasm-function-params fn))
+                  (wasm-wat-result (wasm-function-return-type fn)))
+          lines)
+    (dolist (binding (wasm-function-locals fn))
+      (push (format nil "    (local $~A ~A)" (wasm-wat-id (car binding))
+                    (wasm-wat-value-type (cdr binding)))
+            lines))
+    (dolist (instruction (wasm-function-instructions fn))
+      (push (format nil "    ~A" (wasm-render-instruction instruction fn)) lines))
+    (push "  )" lines)
+    (nreverse lines)))
+
+(defun wasm-wat-text (functions exports)
+  "The deterministic WebAssembly text of one lowered module."
+  (let ((lines '())
+        (types '()))
+    (dolist (fn functions)
+      (let ((key (wasm-function-type fn)))
+        (unless (member key types :test #'equal)
+          (setf types (append types (list key))))))
+    (push "(module" lines)
+    (let ((index 0))
+      (dolist (type types)
+        (push (format nil "  (type $t~D (func~A~A))"
+                      index
+                      (wasm-wat-param-types (first type))
+                      (wasm-wat-result (second type)))
+              lines)
+        (setf index (1+ index))))
+    (let ((index 0))
+      (dolist (fn functions)
+        (dolist (line (wasm-wat-function fn index))
+          (push line lines))
+        (setf index (1+ index))))
+    (dolist (entry exports)
+      (let ((fn (nth (cdr entry) functions)))
+        (when fn
+          (push (format nil "  (export ~S (func $~A))" (car entry)
+                        (wasm-wat-id (wasm-function-name fn)))
+                lines))))
+    (push ")" lines)
+    (format nil "~{~A~%~}" (nreverse lines))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Public API
+;;; -------------------------------------------------------------------------------------
+
+(defun emit-wasm-module (node &key memory)
+  "Emit the deterministic WebAssembly MVP binary of one validated Core IR module node.
+   Returns (values bytes diagnostics). bytes is nil when any diagnostic was recorded, so
+   a failed emission never yields a partial module. memory requests one 64 KiB page of
+   linear memory in the Memory section."
+  (multiple-value-bind (functions exports ok diagnostics memory-used)
+      (wasm-compile-module node :memory memory)
+    (if (not ok)
+        (values nil diagnostics)
+        (values (wasm-assemble-module functions exports memory-used) nil))))
+
+(defun emit-wat-module (node)
+  "Emit deterministic WebAssembly text for one validated Core IR module node.
+   Returns (values text diagnostics). text is nil when any diagnostic was recorded."
+  (multiple-value-bind (functions exports ok diagnostics)
+      (wasm-compile-module node)
+    (if (not ok)
+        (values nil diagnostics)
+        (let ((*wasm-functions* functions))
+          (values (wasm-wat-text functions exports) nil)))))
+
+(defun emit-wasm-source (source &key (file "<input>"))
+  "Read, validate, and emit WebAssembly MVP bytes for Core IR source text.
+   Returns (values bytes diagnostics)."
+  (multiple-value-bind (nodes reader-diagnostics) (read-source source :file file)
+    (cond
+      (reader-diagnostics (values nil reader-diagnostics))
+      ((/= (length nodes) 1)
+       (values nil
+               (list (make-diagnostic
+                      :severity :error
+                      :code "DRG-E4001"
+                      :stage "backend-wasm"
+                      :expected "exactly one ir-module form"
+                      :found (format nil "~D top level forms" (length nodes))
+                      :message "The WebAssembly MVP backend emits exactly one ir-module per source unit."
+                      :repair-hint "write exactly one ir-module in the source text"))))
+      (t (emit-wasm-module (first nodes))))))
+
+(defun write-wasm-file (bytes path)
+  "Write the wasm byte vector bytes to path as a binary file and return path."
+  (with-open-file (stream path
+                          :direction :output
+                          :element-type '(unsigned-byte 8)
+                          :if-exists :supersede
+                          :if-does-not-exist :create)
+    (let ((n (length bytes)))
+      (loop for i from 0 below n
+            do (write-byte (aref bytes i) stream))))
+  path)
