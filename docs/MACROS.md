@@ -1,13 +1,14 @@
 # Drogen Hygienic Macro Expansion Specification
 
-**Version:** 0.1 (Draft)
-**Status:** Specification (v0.1 draft). Normative text only. The macro expander
-described here is **not implemented yet**; nothing in this document describes shipped
-behaviour. Every stage below is planned or in design.
+**Version:** 0.1
+**Status:** Implemented (v0.1) in `src/expander/expander.lisp` for the subset listed in
+section 9; the remaining rules of this document are still planned. Section 9 is the
+normative record of what the shipped expander actually does.
 **License:** `AGPL-3.0-or-later` (SPDX identifier). This document is an original
 cleanroom work product written for the Drogen project and is distributed under the same
 license as the rest of the repository. See `LICENSE`.
-**Issue:** #6 (Specify deterministic hygienic macro expansion model).
+**Issue:** #6 (Specify deterministic hygienic macro expansion model), implemented for the
+v0.1 subset by issue #24.
 
 ## Abstract
 
@@ -502,7 +503,51 @@ module's trace is stable whether it is compiled alone or as part of a larger bui
 - Partial or incremental expansion exposed as a user-facing mode. The trace of section 5
   gives the same information.
 
-## 9. References
+## 9. Implementation status (v0.1)
+
+The expander of issue #24 lives in `src/expander/expander.lisp` and is covered by
+`tests/expander-tests.lisp`. It implements the v0.1 subset below; everything else in this
+document stays planned.
+
+Implemented:
+
+- Public entry points `expand-module` and `expand-source`. Both return three values: the
+expanded nodes, the expansion trace as a list of `expansion-step` records, and the
+diagnostics of the expansion stage.
+- `expansion-step` with the readers `expansion-step-step-id`, `expansion-step-macro`,
+`expansion-step-invocation-id`, `expansion-step-span`, `expansion-step-before`,
+`expansion-step-after`, and `expansion-step-marks-added`.
+- The default limits of section 1.3, as `*default-max-macro-depth*` (64) and
+`*default-max-macro-steps*` (4096).
+- Declaration form `(def-macro name (param ...) body)`. Declarations are registered in the
+module macro table and stripped from the expanded output.
+- Invocation forms `(name arg ...)`, `(call-macro name arg ...)`, and
+`(expand-macro name arg ...)`. The two explicit forms report `DRG-E2001` for a name with
+no declaration in scope.
+- Expansion order of section 4.1: outer first, strict left to right, before descending
+into generated subforms.
+- Hygiene by deterministic rename. Every identifier written in a template that names a
+binding the template introduces through `(let ...)` is renamed to `name__m INVOCATION`,
+where `INVOCATION` comes from the per module counter of section 3.1. Caller arguments are
+substituted unchanged, so a caller variable of the same name is never captured.
+- Deterministic `(gensym)` built-in of section 3.5, named `gINDEX__m INVOCATION`.
+- Diagnostics `DRG-E2001`, `DRG-E2002`, and `DRG-E2003`, all with stage `"expander"`.
+`DRG-E2002` stops all further expansion of the module.
+- Byte identical output for the same module source: the trace, the expanded AST, and the
+diagnostics of two runs are identical.
+
+Planned, not implemented:
+
+- The `(rule (pattern template) ...)` clause language of section 2.1. A declaration binds
+one body template to one parameter list.
+- Scope sets and the resolution rule of sections 3.2 and 3.3, and the `name@m#N` rendering
+of section 3.4. The shipped expander renames introduced bindings instead of marking every
+identifier, so traces show renamed identifiers, not marked ones.
+- The JSON trace envelope of section 5.1 and its S-expression mirror of section 5.2. The
+trace is exposed as `expansion-step` records.
+- The expansion cache of section 6.2.
+
+## 10. References
 
 - [SPEC.md](SPEC.md): surface syntax, reserved symbols, and the macro namespace.
 - [DIAGNOSTICS.md](DIAGNOSTICS.md): diagnostic envelope, span shape, and the error code
