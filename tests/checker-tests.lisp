@@ -2736,6 +2736,7 @@
     (test-checker-io-primitives)
     (test-checker-function-references)
     (test-checker-externs)
+    (test-checker-host-shims)
     *check-count*))
 
 ;;; -------------------------------------------------------------------------------------
@@ -3274,3 +3275,120 @@
         (format nil "~%    (extern ext-mix (params (a i32)) (ret i32) (effects ffi) (symbol \"c_other\"))")))
     (expect-rejected "a duplicate extern name" diagnostics ok "DRG-E3003")
     (expect-diagnostic-fields "a duplicate extern name" diagnostics)))
+
+;;; -------------------------------------------------------------------------------------
+;;; Capability gated fs and env host shims (issue #75)
+;;; -------------------------------------------------------------------------------------
+
+(defun checker-shim-source (&key (capability "fs") (fn "fs-read-file")
+                                 (params "(p i32) (l i32) (out i32) (cap i32)")
+                                 (ret "i32")
+                                 (call "(fs-read-file p l out cap)")
+                                 (export "(shim (capability fs))"))
+  "One Core IR module that calls one capability gated host shim of issue #75.
+   CAPABILITY is the effect tag of the caller, CALL is the body expression, and EXPORT is
+   the export entry of the caller."
+  (format nil
+          (concatenate 'string
+                       "(ir-module example/shims~%"
+                       "  (version \"0.1\")~%"
+                       "  (imports)~%"
+                       "  (globals)~%"
+                       "  (types)~%"
+                       "  (fns~%"
+                       "    (ir-fn shim~%"
+                       "      (params ~A)~%"
+                       "      (ret ~A)~%"
+                       "      (effects ~A)~%"
+                       "      (locals (r i32))~%"
+                       "      (body (let r i32 ~A) (return r))))~%"
+                       "  (exports ~A))~%")
+          params ret capability call export))
+
+(defun test-checker-host-shims ()
+  ;; Every fs and env shim checks clean with the effect its own capability carries.
+  (expect-clean-source "fs-read-file with fs and alloc"
+                       (checker-shim-source :capability "fs alloc"))
+  (expect-clean-source "fs-write-file with fs and alloc"
+                       (checker-shim-source :capability "fs alloc"
+                                            :call "(fs-write-file p l out cap)"))
+  (expect-clean-source "env-argc with env alone"
+                       (checker-shim-source :capability "env" :params ""
+                                            :call "(env-argc)"
+                                            :export "(shim (capability env))"))
+  (expect-clean-source "env-get-arg with env and alloc"
+                       (checker-shim-source :capability "env alloc" :params "(i i32) (out i32) (cap i32)"
+                                            :call "(env-get-arg i out cap)"
+                                            :export "(shim (capability env))"))
+  (expect-clean-source "env-get-var with env and alloc"
+                       (checker-shim-source :capability "env alloc"
+                                            :call "(env-get-var p l out cap)"
+                                            :export "(shim (capability env))"))
+  ;; The call spelling of every shim checks exactly like the bare one.
+  (expect-clean-source "fs-read-file through a call form"
+                       (checker-shim-source :capability "fs alloc"
+                                            :call "(call fs-read-file p l out cap)"))
+  ;; A caller without the fs effect is DRG-E3004, and the hint names the missing effect.
+  (multiple-value-bind (ok diagnostics)
+      (check-source (checker-shim-source :capability "alloc"))
+    (expect-rejected "an alloc only caller of fs-read-file" diagnostics ok "DRG-E3004")
+    (expect-diagnostic-fields "an alloc only caller of fs-read-file" diagnostics)
+    (expect-true "the fs repair hint names the fs effect"
+                 (some (lambda (diag)
+                         (let ((hint (drogen:diagnostic-repair-hint diag)))
+                           (and (stringp hint) (search "fs" hint))))
+                       diagnostics)))
+  ;; A caller without the env effect is DRG-E3004 as well, and the fs effect does not
+  ;; stand in for it: the two capabilities are independent.
+  (multiple-value-bind (ok diagnostics)
+      (check-source (checker-shim-source :capability "fs alloc"
+                                         :call "(env-get-var p l out cap)"
+                                         :params "(p i32) (l i32) (out i32) (cap i32)"
+                                         :export "(shim (capability fs))"))
+    (expect-rejected "an fs only caller of env-get-var" diagnostics ok "DRG-E3004")
+    (expect-diagnostic-fields "an fs only caller of env-get-var" diagnostics)
+    (expect-true "the env repair hint names the env effect"
+                 (some (lambda (diag)
+                         (let ((hint (drogen:diagnostic-repair-hint diag)))
+                           (and (stringp hint) (search "env" hint))))
+                       diagnostics)))
+  ;; A wrong argument count is DRG-E3002 and a wrong argument type is DRG-E3003.
+  (multiple-value-bind (ok diagnostics)
+      (check-source (checker-shim-source :capability "fs alloc"
+                                         :call "(fs-read-file p l out)"))
+    (expect-rejected "fs-read-file with three arguments" diagnostics ok "DRG-E3002")
+    (expect-diagnostic-fields "fs-read-file with three arguments" diagnostics))
+  (multiple-value-bind (ok diagnostics)
+      (check-source (checker-shim-source :capability "env" :params ""
+                                         :call "(env-argc 1i32)"
+                                         :export "(shim (capability env))"))
+    (expect-rejected "env-argc with one argument" diagnostics ok "DRG-E3002")
+    (expect-diagnostic-fields "env-argc with one argument" diagnostics))
+  (multiple-value-bind (ok diagnostics)
+      (check-source (checker-shim-source :capability "fs alloc"
+                                         :params "(p i64) (l i32) (out i32) (cap i32)"))
+    (expect-rejected "fs-read-file with an i64 path pointer" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "fs-read-file with an i64 path pointer" diagnostics))
+  (multiple-value-bind (ok diagnostics)
+      (check-source (checker-shim-source :capability "env" :params ""
+                                         :ret "i64"
+                                         :call "(env-argc)"
+                                         :export "(shim (capability env))"))
+    (expect-rejected "env-argc bound to an i64 local" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "env-argc bound to an i64 local" diagnostics))
+  ;; The export token of a shim caller follows the capability lattice of CAPABILITIES.md.
+  (multiple-value-bind (ok diagnostics)
+      (check-source (checker-shim-source :capability "fs alloc" :export "(shim)"))
+    (expect-rejected "an fs export without the capability token" diagnostics ok "DRG-E3004")
+    (expect-diagnostic-fields "an fs export without the capability token" diagnostics))
+  (multiple-value-bind (ok diagnostics)
+      (check-source (checker-shim-source :capability "fs alloc"
+                                         :export "(shim (capability io))"))
+    (expect-rejected "an fs export with the io capability token" diagnostics ok "DRG-E3004"))
+  ;; A module function may not shadow a host shim.
+  (multiple-value-bind (ok diagnostics)
+      (check-source
+       (format nil
+               "(ir-module example/shadow-shim~%  (version \"0.1\")~%  (imports)~%  (globals)~%  (types)~%  (fns~%    (ir-fn fs-read-file~%      (params (a i32))~%      (ret i32)~%      (effects pure)~%      (locals)~%      (body (return a))))~%  (exports))~%"))
+    (expect-rejected "a function may not shadow the fs-read-file shim" diagnostics ok
+                     "DRG-E3001")))

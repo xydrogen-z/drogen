@@ -1190,6 +1190,7 @@
     (test-c99-view-primitives)
     (test-c99-function-references)
     (test-c99-externs)
+    (test-c99-host-shims)
     *check-count*))
 
 ;;; -------------------------------------------------------------------------------------
@@ -1514,3 +1515,120 @@
     (expect-equal "c99 extern: plain module diagnostics" 0 (length diagnostics))
     (expect-true "c99 extern: a plain module emits no extern prototype"
                  (not (c99-contains-p "extern int32_t" source)))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Capability gated fs and env host shims (issue #75)
+;;; -------------------------------------------------------------------------------------
+
+(defun c99-host-all-module ()
+  "A module that uses every fs and env host shim of issue #75 in value position."
+  '(ir-module example/host-all
+     (version "0.1")
+     (imports)
+     (globals)
+     (types)
+     (fns
+       (ir-fn shims
+         (params (p i32) (l i32) (out i32) (cap i32))
+         (ret i32)
+         (effects fs env alloc)
+         (locals (a i32) (b i32) (c i32) (d i32) (e i32))
+         (body
+           (let a i32 (fs-read-file p l out cap))
+           (let b i32 (fs-write-file p l out cap))
+           (let c i32 (env-argc))
+           (let d i32 (env-get-arg p out cap))
+           (let e i32 (env-get-var p l out cap))
+           (return a))))
+     (exports (shims (capability fs)))))
+
+(defun test-c99-host-shims ()
+  (multiple-value-bind (source diagnostics) (c99-emit (c99-host-all-module))
+    (expect-equal "c99 host shims: no diagnostics" 0 (length diagnostics))
+    (expect-true "c99 host shims: fs-read-file reaches drg_fs_read_file"
+                 (c99-contains-p "drg_v_a = drg_fs_read_file(drg_v_p, drg_v_l, drg_v_out, drg_v_cap);"
+                                 source))
+    (expect-true "c99 host shims: fs-write-file reaches drg_fs_write_file"
+                 (c99-contains-p "drg_v_b = drg_fs_write_file(drg_v_p, drg_v_l, drg_v_out, drg_v_cap);"
+                                 source))
+    (expect-true "c99 host shims: env-argc reaches drg_env_argc"
+                 (c99-contains-p "drg_v_c = drg_env_argc();" source))
+    (expect-true "c99 host shims: env-get-arg reaches drg_env_get_arg"
+                 (c99-contains-p "drg_v_d = drg_env_get_arg(drg_v_p, drg_v_out, drg_v_cap);"
+                                 source))
+    (expect-true "c99 host shims: env-get-var reaches drg_env_get_var"
+                 (c99-contains-p "drg_v_e = drg_env_get_var(drg_v_p, drg_v_l, drg_v_out, drg_v_cap);"
+                                 source))
+    (expect-true "c99 host shims: the unit includes the runtime header"
+                 (c99-contains-p "#include \"drogen_rt.h\"" source))
+    (multiple-value-bind (again again-diagnostics) (c99-emit (c99-host-all-module))
+      (expect-equal "c99 host shims: second run diagnostics" 0
+                    (length again-diagnostics))
+      (expect-true "c99 host shims: byte identical across runs"
+                   (string= source again))))
+  ;; The call spelling reaches the same helpers.
+  (multiple-value-bind (source diagnostics)
+      (c99-emit
+       '(ir-module example/host-call
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn count
+              (params (n i32))
+              (ret i32)
+              (effects env)
+              (locals (r i32))
+              (body
+                (let r i32 (call env-argc))
+                (return r))))
+          (exports (count (capability env)))))
+    (expect-equal "c99 host shims call: no diagnostics" 0 (length diagnostics))
+    (expect-true "c99 host shims call: env-argc reaches drg_env_argc"
+                 (c99-contains-p "drg_v_r = drg_env_argc();" source)))
+  ;; A statement position discards the i32 result with a void cast.
+  (multiple-value-bind (source diagnostics)
+      (c99-emit
+       '(ir-module example/host-statement
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn write
+              (params (p i32) (l i32) (d i32) (n i32))
+              (ret i32)
+              (effects fs alloc)
+              (locals)
+              (body
+                (fs-write-file p l d n)
+                (return p))))
+          (exports (write (capability fs)))))
+    (expect-equal "c99 host statement: no diagnostics" 0 (length diagnostics))
+    (expect-true "c99 host statement: discards the result with a void cast"
+                 (c99-contains-p
+                  "(void)(drg_fs_write_file(drg_v_p, drg_v_l, drg_v_d, drg_v_n));"
+                  source)))
+  ;; A pure module never names a host helper, so its bytes are unchanged by issue #75.
+  (multiple-value-bind (source diagnostics)
+      (c99-emit
+       '(ir-module example/pure-host-free
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn add
+              (params (a i32) (b i32))
+              (ret i32)
+              (effects pure)
+              (locals)
+              (body
+                (return (binop i32.add a b)))))
+          (exports (add))))
+    (expect-equal "c99 pure module: no diagnostics" 0 (length diagnostics))
+    (expect-true "c99 pure module: names no fs helper"
+                 (not (c99-contains-p "drg_fs_" source)))
+    (expect-true "c99 pure module: names no env helper"
+                 (not (c99-contains-p "drg_env_" source)))))

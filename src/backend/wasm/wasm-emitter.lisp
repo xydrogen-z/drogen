@@ -464,9 +464,11 @@
   "True when the module being emitted calls any capability gated io primitive of issue #74.")
 
 (defvar *wasm-io-imports* nil
-  "The *ir-io-builtins* entries the module being emitted uses, in table order. The order
-  is canonical, so the Import section and the function import indices of every module are
-  deterministic and two modules using the same io primitives emit them in the same order.")
+  "The *ir-capability-builtins* entries the module being emitted uses, in table order. The
+  order is canonical, so the Import section and the function import indices of every module
+  are deterministic and two modules using the same capability primitives emit them in the
+  same order. A module that uses no capability primitive keeps the empty list, so it emits
+  no Import section at all.")
 
 (defvar *wasm-io-import-indexes* nil
   "An alist of Core IR io primitive name to its WebAssembly function import index. A used
@@ -601,11 +603,23 @@
   "The single Core IR parameter type of one *ir-io-builtins* entry."
   (cdr (first (second entry))))
 
+(defparameter *wasm-host-memory-builtins*
+  '("fs-read-file" "fs-write-file" "env-get-arg" "env-get-var")
+  "The fs and env host shims of issue #75 that read or write a byte buffer in linear
+   memory, so the host keeps a reference to the memory of the module. env-argc is absent
+   from this list because it carries no pointer and touches no buffer.")
+
 (defun wasm-io-export-memory-p (io-imports)
   "True when the module uses print-str, whose host import reads the bytes of a str from
-  linear memory, so the module exports its memory as the name memory for the host."
+  linear memory, or any fs or env buffer shim of issue #75, whose host import reads or
+  writes a byte buffer there, so the module exports its memory as the name memory for the
+  host."
   (and io-imports
-       (not (null (find "print-str" io-imports :key #'first :test #'string=)))
+       (not (null (find-if (lambda (entry)
+                             (or (string= (first entry) "print-str")
+                                 (member (first entry) *wasm-host-memory-builtins*
+                                         :test #'string=)))
+                           io-imports)))
        t))
 
 (defparameter *wasm-memory-offset* 0
@@ -741,15 +755,16 @@
     (t nil)))
 
 (defun wasm-module-io-imports (node)
-  "The *ir-io-builtins* entries the module node actually references, in table order.
-   A module that never calls an io primitive gets the empty list, so it emits no Import
-   section and keeps its defined function indices starting at zero."
+  "The *ir-capability-builtins* entries the module node actually references, in table order.
+   A module that never calls a capability primitive gets the empty list, so it emits no
+   Import section and keeps its defined function indices starting at zero, which is why a
+   module that uses neither io, fs, nor env stays byte identical to the module it was."
   (let* ((members (if (ir-node-list-p node) (cddr (ir-children node)) '()))
          (fns-node (ir-member members "fns")))
     (if fns-node
         (remove-if-not (lambda (entry)
                          (wasm-node-references-io-p fns-node (first entry)))
-                       *ir-io-builtins*)
+                       *ir-capability-builtins*)
         '())))
 
 (defun wasm-module-uses-io-p (node)
@@ -1141,6 +1156,7 @@
       ((string= head "fn-ref") (wasm-lower-fn-ref node))
       ((string= head "call-indirect") (wasm-lower-call-indirect node))
       ((ir-io-builtin-p head) (wasm-lower-io-call head (rest kids)))
+      ((wasm-host-builtin-p head) (wasm-lower-host-call head (rest kids)))
       ((wasm-memory-builtin-p head) (wasm-lower-memory-primitive head (rest kids)))
       ((string= head "field-get") (wasm-lower-field-access node :load))
       ((string= head "struct-size") (wasm-lower-struct-size node))
@@ -1937,6 +1953,7 @@
        (wasm-fail (ir-span node) "a call without a callee name")
        '())
       ((ir-io-builtin-p name) (wasm-lower-io-call name args))
+      ((wasm-host-builtin-p name) (wasm-lower-host-call name args))
       ((wasm-memory-builtin-p name) (wasm-lower-memory-primitive name args))
       ((wasm-arena-builtin-p name) (wasm-lower-arena-primitive name args node))
       ((wasm-extern-import-index-of name)
@@ -1963,6 +1980,7 @@
          (callee (and name (wasm-find-function name))))
     (cond
       ((ir-io-builtin-p name) "unit")
+      ((wasm-host-builtin-p name) (third (ir-host-builtin-entry name)))
       ((wasm-arena-builtin-p name) (wasm-arena-builtin-return-type name))
       ((wasm-memory-builtin-p name)
        (let ((spec (ir-memory-op-spec name)))
@@ -2148,6 +2166,10 @@
                 instructions
                 (append instructions (list (list "drop"))))))
          ((ir-io-builtin-p head) (wasm-lower-io-call head (rest kids)))
+         ((wasm-host-builtin-p head)
+          ;; The fs and env host shims return an i32 byte count, which a statement position
+          ;; discards with drop, exactly like any other value producing instruction.
+          (append (wasm-lower-host-call head (rest kids)) (list (list "drop"))))
          ((wasm-memory-builtin-p head)
           (let ((instructions (wasm-lower-memory-primitive head (rest kids))))
             (if (wasm-memory-builtin-store-p head)
@@ -2773,6 +2795,11 @@
             (setf *wasm-arena-used* (wasm-module-uses-arena-p node))
             (when (or *wasm-arena-used* *wasm-data-blob*)
               (setf *wasm-memory-used* t))
+            ;; An fs or env buffer shim hands the host a byte range of the linear memory, so
+            ;; the module needs the Memory section and the memory export even when it
+            ;; allocates nothing itself.
+            (when (wasm-io-export-memory-p *wasm-io-imports*)
+              (setf *wasm-memory-used* t))
             (setf *wasm-globals* (wasm-collect-globals members
                                                       (if *wasm-arena-used* 1 0)))
             (setf *wasm-types* (wasm-collect-types members))
@@ -2906,9 +2933,33 @@
     (wasm-finish payload)))
 
 (defun wasm-io-signature (entry)
-  "The Type section signature key of one *ir-io-builtins* entry: its WebAssembly
-   parameter types and the unit return type."
-  (list (wasm-io-entry-wasm-params entry) "unit"))
+  "The Type section signature key of one capability gated import entry: its WebAssembly
+   parameter types and its return type, which is unit for every io primitive of issue #74
+   and i32 for every fs or env host shim of issue #75."
+  (list (wasm-io-entry-wasm-params entry) (third entry)))
+
+(defun wasm-host-builtin-p (name)
+  "True when name is one of the capability gated fs or env host shims of issue #75."
+  (ir-host-builtin-p name))
+
+(defun wasm-lower-host-call (name args)
+  "Lower a call to one capability gated fs or env host shim of issue #75 from its
+   arguments. Every argument is one i32 word, so the lowered form is the arguments followed
+   by a call of the import index the used import table assigned the shim. The shim returns
+   an i32 byte count or -1, which the value position keeps and the statement position drops."
+  (let ((entry (ir-host-builtin-entry name))
+        (index (wasm-io-import-index-of name)))
+    (cond
+      ((or (null entry) (null index))
+       (wasm-fail nil (format nil "the host primitive ~A without an import index" name))
+       '())
+      (t
+       (when (member name *wasm-host-memory-builtins* :test #'string=)
+         (setf *wasm-memory-used* t))
+       (let ((instructions '()))
+         (dolist (arg args)
+           (setf instructions (append instructions (wasm-lower-atom arg "i32"))))
+         (append instructions (list (list "call" index))))))))
 
 (defun wasm-import-section (io-imports extern-imports types)
   "The Import section payload: one function import per used io primitive of issue #74 and
@@ -3238,16 +3289,19 @@
     (nreverse lines)))
 
 (defun wasm-wat-io-import (entry)
-  "The WAT line of one env import of an io primitive of issue #74."
+  "The WAT line of one env import of a capability gated io primitive of issue #74 or of an
+   fs or env host shim of issue #75. Every io primitive returns unit and so declares no
+   result, while every fs and env shim declares its i32 byte count result."
   (let ((field (wasm-io-entry-field entry)))
-    (format nil "  (import ~S ~S (func $~A~A))"
+    (format nil "  (import ~S ~S (func $~A~A~A))"
             *wasm-io-import-module*
             field
             (wasm-wat-id field)
             (if (wasm-io-entry-wasm-params entry)
                 (format nil " (param ~{~A~^ ~})"
                         (mapcar #'wasm-wat-value-type (wasm-io-entry-wasm-params entry)))
-                ""))))
+                "")
+            (wasm-wat-result (third entry)))))
 
 (defun wasm-wat-extern-import (record)
   "The WAT line of one env import of a referenced extern declaration of issue #76."

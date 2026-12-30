@@ -18,7 +18,8 @@ never rely on inference.
 ```
 
 - Exports may be empty: `(exports)`. `(imports)` is required and always empty in v0.1.
-- Effects: `! (pure)`, `! (io)`, `! (alloc)`, `! (panic)`; a set is `! (io panic)`.
+- Effects: `! (pure)`, `! (io)`, `! (alloc)`, `! (panic)`, `! (ffi)`, `! (fs)`, `! (env)`; a set
+  is `! (io panic)`.
 - Types: `i32 i64 u32 u64 f32 f64 bool unit`, plus `(opt T)` and `(res T E)` whose payloads
   are one of those scalar types.
 - Literals always carry a type: `42i32`, `0i64`, `1.5f64`, `#t`, `#f`, `#unit`; a bare `42`
@@ -165,6 +166,23 @@ Every io primitive needs `! (io)`. The surface spells `print-str`, `print-i64`,
          (body (print-i32 n) (return #unit))))
   (exports (shout (capability io))))
 ```
+
+The five `fs` and `env` host shims of [CAPABILITIES.md](CAPABILITIES.md) are spellable in
+surface and Core IR. Every one returns the i32 byte count it transferred, or `-1i32` when
+the host operation failed or the resource does not exist, and a buffer argument is one
+`(offset, capacity)` pair of i32 word offsets into the linear memory the caller allocated:
+
+```lisp
+(fs-read-file path-ptr path-len out-ptr out-cap)     ;; -> i32 ! (fs alloc)
+(fs-write-file path-ptr path-len data-ptr data-len)  ;; -> i32 ! (fs alloc)
+(env-argc)                                          ;; -> i32 ! (env)
+(env-get-arg index out-ptr out-cap)                 ;; -> i32 ! (env alloc)
+(env-get-var name-ptr name-len out-ptr out-cap)     ;; -> i32 ! (env alloc)
+```
+
+A caller that does not declare `fs` or `env` is rejected with `DRG-E3004`, and an export of
+such a function carries `(capability fs)` or `(capability env)`. See
+`examples/fs_env_demo.drg`.
 
 ## 6. Common Agent Pitfalls
 

@@ -18,6 +18,14 @@
 #ifndef DROGEN_RT_H
 #define DROGEN_RT_H
 
+/* The fs and env shims of issue #75 reach the host through fopen and getenv, which the
+ * Microsoft CRT marks deprecated in favour of its own non portable *_s variants. Defining
+ * this macro before the first system header keeps the portable spelling clean there, while
+ * a strict ISO C99 compiler elsewhere needs nothing at all. */
+#if defined(_MSC_VER) && !defined(_CRT_SECURE_NO_WARNINGS)
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+
 #include <stdint.h>
 #include <inttypes.h>
 #include <stddef.h>
@@ -316,6 +324,149 @@ DRG_MAYBE_UNUSED static inline void drg_print_f64(double v) {
 
 DRG_MAYBE_UNUSED static inline void drg_proc_exit(int32_t code) {
   exit((int)code);
+}
+
+/* ---------------------------------------------------------------------------------------
+ * Capability gated fs and env host shims (issue #75)
+ *
+ * The five shims of docs/CAPABILITIES.md are the C99 side of the host boundary of issue
+ * #75. Every shim returns the number of bytes it transferred, or -1 when the operation
+ * failed or the resource does not exist, so a caller can react instead of trapping. A
+ * buffer argument of the generated unit is one (offset, length) pair of word offsets into
+ * the linear memory of the module, and every shim bounds checks its range against
+ * drg_mem_bytes() before it reads or writes a single byte: an out of range pair is -1 and
+ * never a trap, because the shim is the boundary where the host has to stay defensive.
+ *
+ *   drg_fs_read_file(p, l, out, cap)   the file at the l bytes at p, at most cap bytes
+ *   drg_fs_write_file(p, l, d, n)      the n bytes at d, written to the file at p
+ *   drg_env_argc()                     the number of host arguments
+ *   drg_env_get_arg(i, out, cap)       the i-th host argument, at most cap bytes
+ *   drg_env_get_var(p, l, out, cap)    the value of the variable named at p, at most cap
+ *
+ * The host argument vector is empty until the embedding program hands one over with
+ * drg_set_argv(argc, argv), so a unit that is never given arguments reports argc 0 and
+ * every env-get-arg of it returns -1. The path and variable name of a shim are copied
+ * into a fixed host buffer of DRG_HOST_PATH_MAX bytes, so a name is never read past the
+ * end of the linear memory it lives in.
+ * ------------------------------------------------------------------------------------- */
+
+#define DRG_HOST_PATH_MAX 4096
+
+DRG_MAYBE_UNUSED static int drg_host_argc = 0;
+DRG_MAYBE_UNUSED static char **drg_host_argv = NULL;
+
+DRG_MAYBE_UNUSED static inline void drg_set_argv(int argc, char **argv) {
+  drg_host_argc = argc;
+  drg_host_argv = argv;
+}
+
+/* Copy the len bytes of linear memory at ptr into the host buffer out as a NUL terminated
+ * string. Returns 1 on success and 0 when the range leaves the memory or does not fit. */
+DRG_MAYBE_UNUSED static inline int drg_host_path_buffer(int32_t ptr, int32_t len, char *out,
+                                                       size_t cap) {
+  if (ptr < 0 || len < 0) {
+    return 0;
+  }
+  if ((size_t)len + 1u > cap) {
+    return 0;
+  }
+  if ((size_t)ptr + (size_t)len > drg_mem_bytes()) {
+    return 0;
+  }
+  if (len > 0) {
+    memcpy(out, &drg_mem[(size_t)ptr], (size_t)len);
+  }
+  out[(size_t)len] = '\0';
+  return 1;
+}
+
+/* True when the out_ptr and out_cap pair names a byte range inside the linear memory. */
+DRG_MAYBE_UNUSED static inline int drg_host_out_buffer(int32_t ptr, int32_t cap) {
+  return !(ptr < 0 || cap < 0 || (size_t)ptr + (size_t)cap > drg_mem_bytes());
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_fs_read_file(int32_t path_ptr, int32_t path_len,
+                                                        int32_t out_ptr, int32_t out_cap) {
+  char path[DRG_HOST_PATH_MAX];
+  FILE *handle;
+  size_t got;
+  if (!drg_host_path_buffer(path_ptr, path_len, path, sizeof path)) {
+    return -1;
+  }
+  if (!drg_host_out_buffer(out_ptr, out_cap)) {
+    return -1;
+  }
+  handle = fopen(path, "rb");
+  if (handle == NULL) {
+    return -1;
+  }
+  got = fread(&drg_mem[(size_t)out_ptr], 1u, (size_t)out_cap, handle);
+  fclose(handle);
+  return (int32_t)got;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_fs_write_file(int32_t path_ptr, int32_t path_len,
+                                                         int32_t data_ptr, int32_t data_len) {
+  char path[DRG_HOST_PATH_MAX];
+  FILE *handle;
+  size_t put;
+  if (!drg_host_path_buffer(path_ptr, path_len, path, sizeof path)) {
+    return -1;
+  }
+  if (data_ptr < 0 || data_len < 0 ||
+      (size_t)data_ptr + (size_t)data_len > drg_mem_bytes()) {
+    return -1;
+  }
+  handle = fopen(path, "wb");
+  if (handle == NULL) {
+    return -1;
+  }
+  put = 0u;
+  if (data_len > 0) {
+    put = fwrite(&drg_mem[(size_t)data_ptr], 1u, (size_t)data_len, handle);
+  }
+  if (fclose(handle) != 0) {
+    return -1;
+  }
+  return (int32_t)put;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_env_argc(void) {
+  return (int32_t)drg_host_argc;
+}
+
+/* Copy min(strlen(value), cap) bytes of one host string into the linear memory at out_ptr.
+ * Returns the number of bytes copied, or -1 when the range is outside the memory. */
+DRG_MAYBE_UNUSED static inline int32_t drg_host_store_string(const char *value, int32_t out_ptr,
+                                                            int32_t out_cap) {
+  size_t len;
+  size_t n;
+  if (value == NULL || !drg_host_out_buffer(out_ptr, out_cap)) {
+    return -1;
+  }
+  len = strlen(value);
+  n = len < (size_t)out_cap ? len : (size_t)out_cap;
+  if (n > 0u) {
+    memcpy(&drg_mem[(size_t)out_ptr], value, n);
+  }
+  return (int32_t)n;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_env_get_arg(int32_t index, int32_t out_ptr,
+                                                       int32_t out_cap) {
+  if (index < 0 || index >= drg_host_argc || drg_host_argv == NULL) {
+    return -1;
+  }
+  return drg_host_store_string(drg_host_argv[index], out_ptr, out_cap);
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_env_get_var(int32_t name_ptr, int32_t name_len,
+                                                        int32_t out_ptr, int32_t out_cap) {
+  char name[DRG_HOST_PATH_MAX];
+  if (!drg_host_path_buffer(name_ptr, name_len, name, sizeof name)) {
+    return -1;
+  }
+  return drg_host_store_string(getenv(name), out_ptr, out_cap);
 }
 
 /* ---------------------------------------------------------------------------------------
