@@ -424,6 +424,38 @@ Conversion semantics that every backend MUST match:
   It traps when the operand is NaN or when the truncated value does not fit the destination
   type, and it therefore carries the `panic` effect.
 
+#### 4.5.2 IEEE-754 Floating-Point Edge Policy
+
+`f32` and `f64` are IEEE 754 binary32 and binary64, and both backends MUST implement them
+with round-to-nearest-even arithmetic, with fast-math disabled and with no reliance on
+`long double` (`docs/ABI.md` section 2). The IEEE-754 edge rules below are normative for
+every float opcode of the section 4.5 operator table.
+
+- NaN propagation and comparison: any arithmetic operation with a NaN operand produces a
+  NaN. Every ordered comparison (`lt`, `le`, `gt`, `ge`) with a NaN operand is `#f`,
+  `eq` with a NaN operand is `#f`, and `ne` with a NaN operand is `#t`, so `NaN != NaN`
+  holds and `(f64.ne x x)` is the canonical is-NaN test. The canonical quiet NaN (sign bit
+  `0`, all exponent bits `1`, payload `1000...0`) is the cross-backend target for any NaN
+  produced by an operation, so NaN results can be compared byte for byte between backends;
+  comparisons and is-NaN helpers depend only on NaN-hood and never on the payload.
+- Signed zero: `+0.0 == -0.0` is `#t` and no ordered comparison distinguishes the two
+  zeros. `neg` flips the sign bit, so `neg(+0.0)` is `-0.0` and `neg(-0.0)` is `+0.0`;
+  `abs` clears the sign bit, so `abs(-0.0)` is `+0.0`. Exact zero sums follow IEEE-754
+  round-to-nearest-even: `(-0.0) + (-0.0)` is `-0.0` and `(-0.0) + (+0.0)` is `+0.0`.
+- Infinities: `Inf` is greater than every finite value and `-Inf` is smaller. `Inf` plus a
+  finite value is `Inf`, `Inf + (-Inf)` and `Inf - Inf` are NaN, `1.0 / 0.0` is `Inf`,
+  `1.0 / -0.0` is `-Inf`, and `1.0 / Inf` is `0.0`. Because the v0.1 checker treats every
+  `div` opcode as carrying the `panic` effect, a `pure` function cannot use float
+  division today even though IEEE-754 float division by zero yields an infinity.
+- Float to integer truncation: a truncating conversion truncates toward zero and traps when
+  the operand is NaN or when the truncated value does not fit the destination type (issue
+  #86). It therefore carries the `panic` effect of section 4.5.1 on both backends.
+- Planned follow-up opcodes: `sqrt`, `floor`, `ceil`, `trunc`, and `copysign` are not
+  opcodes of the v0.1 Core IR operator table and MUST be rejected as unknown opcodes. They
+  have no Core IR spelling, no backend mnemonic, and no helper until a later issue specifies
+  them and covers them by conformance tests; no module, including `stdlib/math.drg`, may
+  invent a spelling for them in v0.1.
+
 ## 5. Formal EBNF Grammar (v0.1)
 
 Tokens are the categories of Section 2. `Digit`, `Lower` are ASCII classes. `{ x }` is repetition
