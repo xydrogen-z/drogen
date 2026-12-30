@@ -386,6 +386,44 @@
     ((string= op "xor") (format nil "((((~A) != 0) != ((~A) != 0)))" left right))
     (t (c99-comparison-text op left right))))
 
+(defparameter *c99-conversion-templates*
+  '(("i32.to-i64-s" . "((int64_t)(~A))")
+    ("i32.to-i64-u" . "((int64_t)(uint64_t)(uint32_t)(~A))")
+    ("u32.to-u64" . "((uint64_t)(uint32_t)(~A))")
+    ("i64.to-i32-wrap" . "((int32_t)((uint32_t)(uint64_t)(~A)))")
+    ("u64.to-u32-wrap" . "((uint32_t)(uint64_t)(~A))")
+    ("i32.to-u32" . "((uint32_t)(~A))")
+    ("u32.to-i32" . "((int32_t)(~A))")
+    ("i64.to-u64" . "((uint64_t)(~A))")
+    ("u64.to-i64" . "((int64_t)(~A))")
+    ("i32.to-f32-s" . "((float)(int32_t)(~A))")
+    ("u32.to-f32-u" . "((float)(uint32_t)(~A))")
+    ("i32.to-f64-s" . "((double)(int32_t)(~A))")
+    ("u32.to-f64-u" . "((double)(uint32_t)(~A))")
+    ("i64.to-f32-s" . "((float)(int64_t)(~A))")
+    ("u64.to-f32-u" . "((float)(uint64_t)(~A))")
+    ("i64.to-f64-s" . "((double)(int64_t)(~A))")
+    ("u64.to-f64-u" . "((double)(uint64_t)(~A))")
+    ("f32.to-f64" . "((double)(~A))")
+    ("f64.to-f32" . "((float)(~A))")
+    ("f32.to-i32-trunc-s" . "drg_f32_to_i32_trunc_s((~A))")
+    ("f32.to-u32-trunc-u" . "drg_f32_to_u32_trunc_u((~A))")
+    ("f32.to-i64-trunc-s" . "drg_f32_to_i64_trunc_s((~A))")
+    ("f32.to-u64-trunc-u" . "drg_f32_to_u64_trunc_u((~A))")
+    ("f64.to-i32-trunc-s" . "drg_f64_to_i32_trunc_s((~A))")
+    ("f64.to-u32-trunc-u" . "drg_f64_to_u32_trunc_u((~A))")
+    ("f64.to-i64-trunc-s" . "drg_f64_to_i64_trunc_s((~A))")
+    ("f64.to-u64-trunc-u" . "drg_f64_to_u64_trunc_u((~A))"))
+  "The C99 expression template of every explicit numeric conversion, keyed by Core IR
+   opcode. Every widening or narrowing conversion is a chain of explicit casts, so the
+   emitted text never relies on an implicit conversion. Every trapping truncation calls a
+   bounds checked runtime helper.")
+
+(defun c99-conversion-text (opcode value)
+  "C99 expression text for one explicit numeric conversion applied to value, or nil."
+  (let ((template (cdr (assoc opcode *c99-conversion-templates* :test #'string=))))
+    (and template (format nil template value))))
+
 (defun c99-unary-expression (opcode argument-node node)
   "C99 expression text for one typed unary operation."
   (multiple-value-bind (prefix op) (ir-opcode-parts opcode)
@@ -393,6 +431,11 @@
       ((or (null prefix) (null op))
        (c99-fail (ir-span node) (format nil "the operator ~A" opcode))
        "0")
+      ((ir-conversion-spec opcode)
+       (or (c99-conversion-text opcode (c99-expression argument-node))
+           (progn
+             (c99-fail (ir-span node) (format nil "the conversion ~A" opcode))
+             "0")))
       (t
        (let ((value (c99-expression argument-node)))
          (or (cond

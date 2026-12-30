@@ -182,6 +182,27 @@ jobs:
             --eval '(drogen:main (list "build" "examples/bitwise_ops.drg" "--target" "c" "-o" "/tmp/bitwise_ops.c"))'
           gcc -std=c99 -Wall -Wextra -Werror -Iinclude -c /tmp/bitwise_ops.c -o /tmp/bitwise_ops.o
           rm -f /tmp/bitwise_ops.o
+      - name: Compile the surface casts example
+        run: |
+          set -euo pipefail
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "check" "examples/casts.drg"))'
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "build" "examples/casts.drg" "--target" "wasm" "-o" "/tmp/casts.wasm"))'
+          node -e 'const fs=require("fs"); const b=fs.readFileSync(process.argv[1]); try { new WebAssembly.Module(b); console.log("Valid WASM:", process.argv[1], b.length, "bytes"); } catch (e) { console.error("Invalid WASM:", process.argv[1], e.message); process.exit(1); }' /tmp/casts.wasm
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "build" "examples/casts.drg" "--target" "c" "-o" "/tmp/casts.c"))'
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -c /tmp/casts.c -o /tmp/casts.o
+          rm -f /tmp/casts.o
       - name: Execute the emitted loops Wasm module
         run: |
           set -euo pipefail
@@ -218,6 +239,15 @@ jobs:
           set -euo pipefail
           gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_UNIT='"/tmp/bitwise_ops.c"' tests/conformance/run_bitwise_ops_c99.c -o /tmp/run_bitwise_ops_c99
           /tmp/run_bitwise_ops_c99
+      - name: Execute the emitted casts Wasm module
+        run: |
+          set -euo pipefail
+          node tests/conformance/run_casts_wasm.mjs /tmp
+      - name: Execute the emitted casts C99 unit
+        run: |
+          set -euo pipefail
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_UNIT='"/tmp/casts.c"' tests/conformance/run_casts_c99.c -o /tmp/run_casts_c99
+          /tmp/run_casts_c99
       - name: Build and smoke-test the standalone drogen binary
         run: |
           set -euo pipefail
@@ -248,7 +278,8 @@ jobs:
           rm -f /tmp/loops.wasm /tmp/loops.c
           rm -f /tmp/float_math.wasm /tmp/float_math.c
           rm -f /tmp/bitwise_ops.wasm /tmp/bitwise_ops.c
+          rm -f /tmp/casts.wasm /tmp/casts.c /tmp/casts.o
           rm -f /tmp/run_pos_add /tmp/run_pos_branch /tmp/run_pos_call
           rm -f /tmp/run_math_utils_c99 /tmp/run_loops_c99 /tmp/run_float_math_c99
-          rm -f /tmp/run_bitwise_ops_c99
+          rm -f /tmp/run_bitwise_ops_c99 /tmp/run_casts_c99
           rm -f /tmp/drogen /tmp/loops_bin.wasm

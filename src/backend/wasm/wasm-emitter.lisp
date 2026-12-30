@@ -308,7 +308,29 @@
     ("f64.add" . #xA0)
     ("f64.sub" . #xA1)
     ("f64.mul" . #xA2)
-    ("f64.div" . #xA3))
+    ("f64.div" . #xA3)
+    ;; explicit numeric conversions (issue #86)
+    ("i32.wrap_i64" . #xA7)
+    ("i32.trunc_f32_s" . #xA8)
+    ("i32.trunc_f32_u" . #xA9)
+    ("i32.trunc_f64_s" . #xAA)
+    ("i32.trunc_f64_u" . #xAB)
+    ("i64.extend_i32_s" . #xAC)
+    ("i64.extend_i32_u" . #xAD)
+    ("i64.trunc_f32_s" . #xAE)
+    ("i64.trunc_f32_u" . #xAF)
+    ("i64.trunc_f64_s" . #xB0)
+    ("i64.trunc_f64_u" . #xB1)
+    ("f32.convert_i32_s" . #xB2)
+    ("f32.convert_i32_u" . #xB3)
+    ("f32.convert_i64_s" . #xB4)
+    ("f32.convert_i64_u" . #xB5)
+    ("f32.demote_f64" . #xB6)
+    ("f64.convert_i32_s" . #xB7)
+    ("f64.convert_i32_u" . #xB8)
+    ("f64.convert_i64_s" . #xB9)
+    ("f64.convert_i64_u" . #xBA)
+    ("f64.promote_f32" . #xBB))
   "The WebAssembly MVP opcodes this backend can emit, keyed by text mnemonic.")
 
 (defun wasm-value-type (type-text)
@@ -524,8 +546,21 @@
        ((equal op "not") "eqz")
        (t nil)))))
 
+(defun wasm-conversion-mnemonic (opcode)
+  "The WebAssembly mnemonic of one explicit numeric conversion, or nil.
+
+   The mnemonic comes from the single conversion table in the checker, so the emitted
+   instruction and the checked type always agree. A :noop entry means the conversion is a
+   same width reinterpretation that pushes no instruction of its own."
+  (let ((entry (and (stringp opcode)
+                    (assoc opcode *ir-conversion-ops* :test #'string=))))
+    (and entry (fifth entry))))
+
 (defun wasm-opcode-mnemonic (opcode kind)
   "The WebAssembly mnemonic of a Drogen typed opcode, or nil when unsupported."
+  (let ((conversion (wasm-conversion-mnemonic opcode)))
+    (when conversion
+      (return-from wasm-opcode-mnemonic conversion)))
   (multiple-value-bind (prefix op) (ir-opcode-parts opcode)
     (cond
       ((or (null prefix) (null op)) nil)
@@ -744,7 +779,11 @@
              (wanted (subseq opcode 0 (or (position #\. opcode) 0))))
          (dolist (arg args)
            (setf instructions (append instructions (wasm-lower-atom arg wanted))))
-         (append instructions (list (list mnemonic))))))))
+         ;; A :noop conversion is a same width reinterpretation: the operand is already on
+         ;; the stack, so no opcode byte is emitted at all.
+         (if (eq mnemonic :noop)
+             instructions
+             (append instructions (list (list mnemonic)))))))))
 
 (defun wasm-lower-io-print (args)
   "Lower a call to the capability gated print-i32 shim from its argument nodes.

@@ -400,7 +400,17 @@ reinterpretation.
 | Float arithmetic | `f32.add`, `f32.sub`, `f32.mul`, `f32.div`, `f64.add`, `f64.sub`, `f64.mul`, `f64.div` |
 | Float comparison | `f32.eq`, `f32.ne`, `f32.lt`, `f32.le`, `f32.gt`, `f32.ge`, and the `f64` equivalents; result type `bool` |
 | Unary | `i32.eqz`, `i32.clz`, `i32.ctz`, `i64.eqz`, `f32.neg`, `f32.abs`, `f64.neg`, `f64.abs`, `bool.not` |
-| Conversion | `i32.wrap-i64`, `i64.extend-i32-s`, `i64.extend-i32-u`, `f32.convert-i32-s`, `f64.convert-i32-s`, `i32.trunc-f64-s`, and their siblings. Every conversion is explicit and total: a conversion that can trap MUST be guarded by an explicit check and carries the `panic` effect when it does. |
+| Conversion | `i32.to-i64-s`, `i32.to-i64-u`, `u32.to-u64`, `i64.to-i32-wrap`, `u64.to-u32-wrap`, `i32.to-u32`, `u32.to-i32`, `i64.to-u64`, `u64.to-i64`, `i32.to-f32-s`, `u32.to-f32-u`, `i32.to-f64-s`, `u32.to-f64-u`, `i64.to-f32-s`, `u64.to-f32-u`, `i64.to-f64-s`, `u64.to-f64-u`, `f32.to-f64`, `f64.to-f32`, `f32.to-i32-trunc-s`, `f32.to-u32-trunc-u`, `f32.to-i64-trunc-s`, `f32.to-u64-trunc-u`, `f64.to-i32-trunc-s`, `f64.to-u32-trunc-u`, `f64.to-i64-trunc-s`, `f64.to-u64-trunc-u` |
+
+Every conversion is explicit and unary. The opcode is spelled `(source).to-(destination)`,
+so the prefix names the type its single operand MUST have and the rest of the name names
+the result type. There is no implicit coercion between numeric types.
+
+The eight `-trunc-` opcodes truncate a float toward zero and trap when the truncated value
+does not fit the destination type, so each of them reports the `panic` effect. Every other
+conversion, including every widening, wrapping, and reinterpretation opcode, is total and
+reports no effect. A same width reinterpretation such as `i32.to-u32` reinterprets the bit
+pattern and is the identity in WebAssembly, so the WebAssembly backend emits no byte for it.
 
 Dividing or taking a remainder by zero is a checked failure. A function that contains a
 `div`, `rem`, or trapping conversion MUST declare the `panic` effect (section 5.2).

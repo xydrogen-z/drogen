@@ -513,6 +513,141 @@
                (equalp (drogen::encode-f64-le 1.0d0) (vector 0 0 0 0 0 0 240 63))))
 
 ;;; -------------------------------------------------------------------------------------
+;;; Explicit numeric conversions (issue #86)
+;;; -------------------------------------------------------------------------------------
+
+(defun wasm-contains-byte-p (bytes value)
+  "True when the byte vector bytes contains the byte value."
+  (loop for byte across bytes thereis (= byte value)))
+
+(defun wasm-cast-module ()
+  "A module with one function per conversion shape of the conversion table."
+  '(ir-module example/casts-wasm
+     (version "0.1")
+     (imports)
+     (globals)
+     (types)
+     (fns
+       (ir-fn widen-s
+         (params (x i32))
+         (ret i64)
+         (effects pure)
+         (locals)
+         (body (return (i32.to-i64-s x))))
+       (ir-fn widen-u
+         (params (x u32))
+         (ret u64)
+         (effects pure)
+         (locals)
+         (body (return (u32.to-u64 x))))
+       (ir-fn wrap
+         (params (x i64))
+         (ret i32)
+         (effects pure)
+         (locals)
+         (body (return (i64.to-i32-wrap x))))
+       (ir-fn to-f64
+         (params (x i64))
+         (ret f64)
+         (effects pure)
+         (locals)
+         (body (return (i64.to-f64-s x))))
+       (ir-fn trunc
+         (params (x f64))
+         (ret i32)
+         (effects panic)
+         (locals)
+         (body (return (f64.to-i32-trunc-s x))))
+       (ir-fn promote
+         (params (x f32))
+         (ret f64)
+         (effects pure)
+         (locals)
+         (body (return (f32.to-f64 x))))
+       (ir-fn demote
+         (params (x f64))
+         (ret f32)
+         (effects pure)
+         (locals)
+         (body (return (f64.to-f32 x)))))
+     (exports)))
+
+(defun wasm-identity-module ()
+  "The identity on a u32, used as the reference for a same width reinterpretation."
+  '(ir-module example/noop-cast
+     (version "0.1")
+     (imports)
+     (globals)
+     (types)
+     (fns
+       (ir-fn same
+         (params (x u32))
+         (ret u32)
+         (effects pure)
+         (locals)
+         (body (return x))))
+     (exports)))
+
+(defun wasm-noop-cast-module ()
+  "The same function written with an explicit i32 to u32 reinterpretation."
+  '(ir-module example/noop-cast
+     (version "0.1")
+     (imports)
+     (globals)
+     (types)
+     (fns
+       (ir-fn same
+         (params (x i32))
+         (ret u32)
+         (effects pure)
+         (locals)
+         (body (return (i32.to-u32 x)))))
+     (exports)))
+
+(defun test-wasm-numeric-conversions ()
+  (let ((form (wasm-cast-module)))
+    (multiple-value-bind (bytes diagnostics) (wasm-emit form)
+      (expect-equal "wasm casts: no diagnostics" 0 (length diagnostics))
+      (expect-true "wasm casts: starts with the wasm magic and version 1" (wasm-magic-p bytes))
+      (multiple-value-bind (sections ok) (wasm-sections bytes)
+        (expect-true "wasm casts: section lengths sum to the module length" ok))
+      (expect-true "wasm casts: emits i64.extend_i32_s"
+                   (wasm-contains-byte-p bytes #xAC))
+      (expect-true "wasm casts: emits i64.extend_i32_u"
+                   (wasm-contains-byte-p bytes #xAD))
+      (expect-true "wasm casts: emits i32.wrap_i64"
+                   (wasm-contains-byte-p bytes #xA7))
+      (expect-true "wasm casts: emits f64.convert_i64_s"
+                   (wasm-contains-byte-p bytes #xB9))
+      (expect-true "wasm casts: emits i32.trunc_f64_s"
+                   (wasm-contains-byte-p bytes #xAA))
+      (expect-true "wasm casts: emits f64.promote_f32"
+                   (wasm-contains-byte-p bytes #xBB))
+      (expect-true "wasm casts: emits f32.demote_f64"
+                   (wasm-contains-byte-p bytes #xB6))
+      (multiple-value-bind (again again-diagnostics) (wasm-emit form)
+        (expect-equal "wasm casts: second run diagnostics" 0 (length again-diagnostics))
+        (expect-true "wasm casts: byte identical across runs" (equalp bytes again)))))
+  (multiple-value-bind (text diagnostics) (drogen:emit-wat-module (ast (wasm-cast-module)))
+    (expect-equal "wasm casts wat: no diagnostics" 0 (length diagnostics))
+    (expect-true "wasm casts wat: names i64.extend_i32_s"
+                 (and (search "i64.extend_i32_s" text) t))
+    (expect-true "wasm casts wat: names i32.trunc_f64_s"
+                 (and (search "i32.trunc_f64_s" text) t))
+    (expect-true "wasm casts wat: names f64.promote_f32"
+                 (and (search "f64.promote_f32" text) t))
+    (expect-true "wasm casts wat: names f32.demote_f64"
+                 (and (search "f32.demote_f64" text) t)))
+  ;; A same width reinterpretation is the identity in WebAssembly, so a module that
+  ;; spells it out and one that does not are byte for byte the same module.
+  (multiple-value-bind (cast-bytes cast-diagnostics) (wasm-emit (wasm-noop-cast-module))
+    (expect-equal "wasm noop cast: no diagnostics" 0 (length cast-diagnostics))
+    (multiple-value-bind (plain-bytes plain-diagnostics) (wasm-emit (wasm-identity-module))
+      (expect-equal "wasm noop cast: identity module diagnostics" 0 (length plain-diagnostics))
+      (expect-true "wasm noop cast: same width reinterpretation emits no byte"
+                   (equalp cast-bytes plain-bytes)))))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Entry point
 ;;; -------------------------------------------------------------------------------------
 
@@ -531,4 +666,5 @@
     (test-wasm-memory-primitives)
     (test-wasm-pure-module-has-no-memory)
     (test-wasm-leb128-encoders)
+    (test-wasm-numeric-conversions)
     *check-count*))

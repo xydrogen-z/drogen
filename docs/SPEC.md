@@ -393,6 +393,37 @@ The operator table is normative for both the Core IR of `docs/CORE_IR.md` and th
 language, so a surface program and a hand written Core IR module that use the same operator
 name lower to the same behaviour.
 
+#### 4.5.1 Explicit numeric conversions
+
+There is no implicit coercion anywhere in the language. Every change of numeric
+representation is written with one of the unary conversion operators below. The opcode is
+spelled `(source).to-(destination)`, so the prefix of the opcode is always the type of its
+single operand.
+
+| Conversion opcode | From | To | Effect |
+| --- | --- | --- | --- |
+| `i32.to-i64-s`, `i32.to-i64-u` | `i32` | `i64` | none, sign extending or zero extending |
+| `u32.to-u64` | `u32` | `u64` | none |
+| `i64.to-i32-wrap`, `u64.to-u32-wrap` | `i64`, `u64` | `i32`, `u32` | none, keeps the low 32 bits |
+| `i32.to-u32`, `u32.to-i32`, `i64.to-u64`, `u64.to-i64` | same width | same width | none, reinterprets the bit pattern |
+| `i32.to-f32-s`, `u32.to-f32-u`, `i32.to-f64-s`, `u32.to-f64-u` | `i32`, `u32` | `f32`, `f64` | none |
+| `i64.to-f32-s`, `u64.to-f32-u`, `i64.to-f64-s`, `u64.to-f64-u` | `i64`, `u64` | `f32`, `f64` | none |
+| `f32.to-f64`, `f64.to-f32` | `f32`, `f64` | `f64`, `f32` | none |
+| `f32.to-i32-trunc-s`, `f32.to-u32-trunc-u`, `f32.to-i64-trunc-s`, `f32.to-u64-trunc-u` | `f32` | `i32`, `u32`, `i64`, `u64` | `panic`, traps when the truncated value does not fit |
+| `f64.to-i32-trunc-s`, `f64.to-u32-trunc-u`, `f64.to-i64-trunc-s`, `f64.to-u64-trunc-u` | `f64` | `i32`, `u32`, `i64`, `u64` | `panic`, traps when the truncated value does not fit |
+
+Conversion semantics that every backend MUST match:
+
+- A conversion always takes exactly one operand, and that operand MUST have the source type
+  of the opcode. Any other type is a static error.
+- An integer widening or wrapping conversion never traps and never saturates. A wrapping
+  conversion keeps the low bits of the two's complement representation, so
+  `i64.to-i32-wrap(4294967338)` is `42`.
+- A conversion to a float rounds to nearest even, as WebAssembly does.
+- A float to integer truncation truncates toward zero, so `f64.to-i32-trunc-s(-3.9)` is `-3`.
+  It traps when the operand is NaN or when the truncated value does not fit the destination
+  type, and it therefore carries the `panic` effect.
+
 ## 5. Formal EBNF Grammar (v0.1)
 
 Tokens are the categories of Section 2. `Digit`, `Lower` are ASCII classes. `{ x }` is repetition

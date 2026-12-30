@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <math.h>
 
 #if defined(__GNUC__) || defined(__clang__)
 #define DRG_MAYBE_UNUSED __attribute__((unused))
@@ -218,6 +219,73 @@ DRG_MAYBE_UNUSED static inline int64_t drg_i64_shr_s(int64_t a, int64_t b) {
     return (int64_t)((u >> s) | (~UINT64_C(0) << (64u - s)));
   }
   return (int64_t)(u >> s);
+}
+
+/* ---------------------------------------------------------------------------------------
+ * Explicit numeric conversions (issue #86)
+ *
+ * A widening or narrowing integer conversion and every integer to float conversion are
+ * plain C casts in the emitted expression, so they need no helper here. The eight float
+ * to integer truncations can trap, because the truncated value may not fit the result
+ * type, so each one is a bounds checked helper that reports through drg_trap and then
+ * truncates toward zero exactly once. isnan comes from math.h and is a compiler builtin
+ * on every supported target, so no math library is needed at link time.
+ * ------------------------------------------------------------------------------------- */
+
+DRG_MAYBE_UNUSED static inline int32_t drg_f32_to_i32_trunc_s(float x) {
+  if (isnan(x) || x < -2147483648.0f || x >= 2147483648.0f) {
+    drg_trap("f32.to-i32-trunc-s: value out of range");
+  }
+  return (int32_t)x;
+}
+
+DRG_MAYBE_UNUSED static inline uint32_t drg_f32_to_u32_trunc_u(float x) {
+  if (isnan(x) || x <= -1.0f || x >= 4294967296.0f) {
+    drg_trap("f32.to-u32-trunc-u: value out of range");
+  }
+  return (uint32_t)x;
+}
+
+DRG_MAYBE_UNUSED static inline int64_t drg_f32_to_i64_trunc_s(float x) {
+  if (isnan(x) || x < -9223372036854775808.0f || x >= 9223372036854775808.0f) {
+    drg_trap("f32.to-i64-trunc-s: value out of range");
+  }
+  return (int64_t)x;
+}
+
+DRG_MAYBE_UNUSED static inline uint64_t drg_f32_to_u64_trunc_u(float x) {
+  if (isnan(x) || x <= -1.0f || x >= 18446744073709551616.0f) {
+    drg_trap("f32.to-u64-trunc-u: value out of range");
+  }
+  return (uint64_t)x;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_f64_to_i32_trunc_s(double x) {
+  if (isnan(x) || x <= -2147483649.0 || x >= 2147483648.0) {
+    drg_trap("f64.to-i32-trunc-s: value out of range");
+  }
+  return (int32_t)x;
+}
+
+DRG_MAYBE_UNUSED static inline uint32_t drg_f64_to_u32_trunc_u(double x) {
+  if (isnan(x) || x <= -1.0 || x >= 4294967296.0) {
+    drg_trap("f64.to-u32-trunc-u: value out of range");
+  }
+  return (uint32_t)x;
+}
+
+DRG_MAYBE_UNUSED static inline int64_t drg_f64_to_i64_trunc_s(double x) {
+  if (isnan(x) || x < -9223372036854775808.0 || x >= 9223372036854775808.0) {
+    drg_trap("f64.to-i64-trunc-s: value out of range");
+  }
+  return (int64_t)x;
+}
+
+DRG_MAYBE_UNUSED static inline uint64_t drg_f64_to_u64_trunc_u(double x) {
+  if (isnan(x) || x <= -1.0 || x >= 18446744073709551616.0) {
+    drg_trap("f64.to-u64-trunc-u: value out of range");
+  }
+  return (uint64_t)x;
 }
 
 /* ---------------------------------------------------------------------------------------

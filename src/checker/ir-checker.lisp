@@ -127,6 +127,55 @@
 (defparameter *ir-float-unary-ops* '("neg" "abs"))
 (defparameter *ir-bool-unary-ops* '("not"))
 
+(defparameter *ir-conversion-ops*
+  '(;; signed and unsigned integer widening and wrapping
+    ("i32.to-i64-s" "i32" "i64" nil "i64.extend_i32_s")
+    ("i32.to-i64-u" "i32" "i64" nil "i64.extend_i32_u")
+    ("u32.to-u64" "u32" "u64" nil "i64.extend_i32_u")
+    ("i64.to-i32-wrap" "i64" "i32" nil "i32.wrap_i64")
+    ("u64.to-u32-wrap" "u64" "u32" nil "i32.wrap_i64")
+    ;; same width signedness reinterpretations, which emit no WebAssembly byte at all
+    ("i32.to-u32" "i32" "u32" nil :noop)
+    ("u32.to-i32" "u32" "i32" nil :noop)
+    ("i64.to-u64" "i64" "u64" nil :noop)
+    ("u64.to-i64" "u64" "i64" nil :noop)
+    ;; integer to float
+    ("i32.to-f32-s" "i32" "f32" nil "f32.convert_i32_s")
+    ("u32.to-f32-u" "u32" "f32" nil "f32.convert_i32_u")
+    ("i32.to-f64-s" "i32" "f64" nil "f64.convert_i32_s")
+    ("u32.to-f64-u" "u32" "f64" nil "f64.convert_i32_u")
+    ("i64.to-f32-s" "i64" "f32" nil "f32.convert_i64_s")
+    ("u64.to-f32-u" "u64" "f32" nil "f32.convert_i64_u")
+    ("i64.to-f64-s" "i64" "f64" nil "f64.convert_i64_s")
+    ("u64.to-f64-u" "u64" "f64" nil "f64.convert_i64_u")
+    ;; float width conversions
+    ("f32.to-f64" "f32" "f64" nil "f64.promote_f32")
+    ("f64.to-f32" "f64" "f32" nil "f32.demote_f64")
+    ;; trapping float to integer truncations
+    ("f32.to-i32-trunc-s" "f32" "i32" t "i32.trunc_f32_s")
+    ("f32.to-u32-trunc-u" "f32" "u32" t "i32.trunc_f32_u")
+    ("f32.to-i64-trunc-s" "f32" "i64" t "i64.trunc_f32_s")
+    ("f32.to-u64-trunc-u" "f32" "u64" t "i64.trunc_f32_u")
+    ("f64.to-i32-trunc-s" "f64" "i32" t "i32.trunc_f64_s")
+    ("f64.to-u32-trunc-u" "f64" "u32" t "i32.trunc_f64_u")
+    ("f64.to-i64-trunc-s" "f64" "i64" t "i64.trunc_f64_s")
+    ("f64.to-u64-trunc-u" "f64" "u64" t "i64.trunc_f64_u"))
+  "The single normative table of explicit numeric conversions.
+
+   Each entry is (opcode source-type result-type traps-p wasm-mnemonic). The opcode is
+   spelled (source).(destination) so the prefix of the opcode always names the type of its
+   single operand. traps-p is true only for the float to integer truncations, which report
+   the panic effect and therefore require a function that declares it. A wasm-mnemonic of
+   :noop means the conversion is a same width signedness reinterpretation that the
+   WebAssembly backend emits as no bytes at all.")
+
+(defun ir-conversion-spec (opcode)
+  "The (values source result traps-p) of a conversion opcode, or nil when it is not one."
+  (let ((entry (and (stringp opcode)
+                    (assoc opcode *ir-conversion-ops* :test #'string=))))
+    (when entry
+      (values (second entry) (third entry) (fourth entry)))))
+
 (defun ir-size-text (node)
   "Render an array length node, or nil when it is not a length."
   (cond
@@ -1231,9 +1280,12 @@
 
 (defun ir-check-opcode-form (opcode args node scope labels sig)
   "Accept a bare typed opcode used as an instruction head: (i32.add a b)."
-  (if (= (length args) 1)
-      (ir-check-unop opcode args node scope labels sig)
-      (ir-check-binop opcode args node scope labels sig)))
+  (cond
+    ((ir-conversion-spec opcode)
+     (ir-check-unop opcode args node scope labels sig))
+    ((= (length args) 1)
+     (ir-check-unop opcode args node scope labels sig))
+    (t (ir-check-binop opcode args node scope labels sig))))
 
 (defun ir-check-opcode-head (opcode node)
   "Report an unknown or malformed typed opcode and return nil."
@@ -1285,9 +1337,39 @@
            (ir-require-effect "panic" (ir-span node) sig (format nil "The operator ~A" opcode)))
          (if (ir-comparison-op-p op) "bool" prefix))))))
 
+(defun ir-check-conversion (opcode args node scope sig)
+  "Check an explicit numeric conversion. Returns the result type or nil.
+
+   A conversion takes exactly one operand of its source type, and a truncating
+   conversion requires the panic effect."
+  (multiple-value-bind (source result traps-p) (ir-conversion-spec opcode)
+    (cond
+      ((/= (length args) 1)
+       (ir-diag "DRG-E3002" (ir-span node)
+                :expected "1 operand"
+                :found (format nil "~D operands" (length args))
+                :message (format nil "The conversion ~A requires exactly one operand." opcode)
+                :repair-hint "supply exactly one operand")
+       nil)
+      (t
+       (let ((type (ir-atom-type (first args) scope sig)))
+         (when (and type (not (string= type source)))
+           (ir-diag "DRG-E3003" (ir-span (first args))
+                    :expected source
+                    :found type
+                    :message (format nil "The operand of ~A has type ~A where ~A is required."
+                                     opcode type source)
+                    :repair-hint (format nil "use a ~A operand or an explicit conversion" source)))
+         (when traps-p
+           (ir-require-effect "panic" (ir-span node) sig
+                              (format nil "The conversion ~A" opcode)))
+         result)))))
+
 (defun ir-check-unop (opcode args node scope labels sig)
   "Check a unary operator. Returns the result type or nil."
   (declare (ignore labels))
+  (when (ir-conversion-spec opcode)
+    (return-from ir-check-unop (ir-check-conversion opcode args node scope sig)))
   (multiple-value-bind (prefix op) (ir-opcode-parts opcode)
     (cond
       ((or (null prefix)
