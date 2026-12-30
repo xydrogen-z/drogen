@@ -5,6 +5,7 @@
   :serial t
   :components ((:file "src/package")
                (:file "src/diagnostics")
+               (:file "src/diagnostics-format")
                (:file "src/reader/ast")
                (:file "src/reader/reader")
                (:file "src/printer/printer")
@@ -20,6 +21,7 @@
                (:file "tests/checker-tests")
                (:file "tests/wasm-backend-tests")
                (:file "tests/conformance-tests")
+               (:file "tests/diagnostics-format-tests")
                (:file "tests/suite"))
   :perform (test-op (o s)
              (uiop:symbol-call :drogen/tests :run)))

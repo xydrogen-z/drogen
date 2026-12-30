@@ -31,6 +31,7 @@ every machine.
 | Language specification v0.1 | none (documents) | Planned | #3 |
 | Structured diagnostic schema | none (documents) | Planned | #4 |
 | Structured diagnostics runtime | `src/diagnostics.lisp` | Implemented (v0.1) | #5 |
+| Structured diagnostic serialization | `src/diagnostics-format.lisp` | Implemented (v0.1) | #23 |
 | Canonical reader | `src/reader/` | Implemented (v0.1) | #5 |
 | Canonical printer | `src/printer/` | Implemented (v0.1) | #5 |
 | Hygienic macro expander | `src/expander/` | Planned | #6 |
@@ -41,13 +42,16 @@ every machine.
 | End-to-end conformance test harness | `tests/conformance/` | Implemented (v0.1) | #11 |
 
 Implemented today: the ASDF scaffold (`src/package.lisp`, `tests/package.lisp`, `tests/suite.lisp`),
-the structured diagnostics runtime (`src/diagnostics.lisp`), the canonical reader
-(`src/reader/ast.lisp`, `src/reader/reader.lisp`), the canonical printer
+the structured diagnostics runtime (`src/diagnostics.lisp`), the canonical diagnostic
+serializers for the v0.1 JSON envelope and its S-expression mirror
+(`src/diagnostics-format.lisp`, specified in [DIAGNOSTICS.md](DIAGNOSTICS.md)), the
+canonical reader (`src/reader/ast.lisp`, `src/reader/reader.lisp`), the canonical printer
 (`src/printer/printer.lisp`), the Core IR validator and type/effect checker
 (`src/checker/ir-checker.lisp`), and the WebAssembly MVP backend emitter
 (`src/backend/wasm/wasm-emitter.lisp`, described in [BACKEND_WASM.md](BACKEND_WASM.md)) with
 their tests in `tests/reader-printer-tests.lisp`, `tests/checker-tests.lisp`, and
-`tests/wasm-backend-tests.lisp`. The end-to-end conformance harness of #11 lives in
+`tests/wasm-backend-tests.lisp`; the diagnostic serializers are covered by
+`tests/diagnostics-format-tests.lisp`. The end-to-end conformance harness of #11 lives in
 `tests/conformance-tests.lisp` and drives the fixtures under `tests/conformance/fixtures/`
 through the public pipeline. The expander, the IR builder, and the native backend are
 still planned. The WebAssembly backend implements the MVP subset of
