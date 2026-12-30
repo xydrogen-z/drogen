@@ -934,6 +934,7 @@
 
 (defun ir-check-let-block (node bindings body scope labels sig)
   "Check (let ((name type expr) ...) body ...) with a binding list."
+  (declare (ignore node))
   (let ((current scope)
         (type "unit"))
     (dolist (binding (ir-children bindings))
@@ -1216,6 +1217,7 @@
 
 (defun ir-check-binop (opcode args node scope labels sig)
   "Check a binary operator. Returns the result type or nil."
+  (declare (ignore labels))
   (multiple-value-bind (prefix op) (ir-opcode-parts opcode)
     (progn
       (cond
@@ -1255,6 +1257,7 @@
 
 (defun ir-check-unop (opcode args node scope labels sig)
   "Check a unary operator. Returns the result type or nil."
+  (declare (ignore labels))
   (multiple-value-bind (prefix op) (ir-opcode-parts opcode)
     (cond
       ((or (null prefix)
@@ -1343,7 +1346,7 @@
 
 (defun ir-check-load (node scope labels sig)
   "Check (load type (align n) (offset n) pointer) and return the accessed type."
-  (declare (ignore labels sig))
+  (declare (ignore labels))
   (let* ((kids (ir-children node))
          (type-node (second kids))
          (pointer (car (last kids)))
@@ -1360,7 +1363,7 @@
 
 (defun ir-check-store (node scope labels sig)
   "Check (store type (align n) (offset n) pointer value)."
-  (declare (ignore labels sig))
+  (declare (ignore labels))
   (let* ((kids (ir-children node))
          (type-node (second kids))
          (count (length kids))
@@ -1422,11 +1425,12 @@
     (and field (ir-field-lookup type-node field))))
 
 (defun ir-check-field-get (node scope labels sig)
-  (declare (ignore labels sig))
+  (declare (ignore labels))
   (or (ir-check-field-access node scope sig) "unit"))
 
 (defun ir-check-field-set (node scope labels sig)
   "Check (field-set pointer type field value)."
+  (declare (ignore labels))
   (let* ((declared (ir-check-field-access node scope sig))
          (value (nth 4 (ir-children node)))
          (value-type (and value (ir-atom-type value scope sig))))
