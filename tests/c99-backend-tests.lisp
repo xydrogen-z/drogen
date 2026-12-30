@@ -286,6 +286,61 @@
                  (c99-contains-p "#include \"drogen_rt.h\"" source))))
 
 ;;; -------------------------------------------------------------------------------------
+;;; loop and recur (issue #46)
+;;; -------------------------------------------------------------------------------------
+
+(defun c99-loop-module ()
+  "A module whose only function counts down with the Core IR loop and recur of #46."
+  '(ir-module example/sum
+     (version "0.1")
+     (imports)
+     (globals)
+     (types)
+     (fns
+       (ir-fn sum-to
+         (params (n i32))
+         (ret i32)
+         (effects pure)
+         (locals (acc i32) (i i32) (%t0 bool) (%t1 i32) (%t2 i32))
+         (body
+           (loop ((acc i32 (:int "i32" 0)) (i i32 n))
+             (let %t0 bool (binop i32.lt (:int "i32" 0) i))
+             (if %t0
+               (then
+                 (let %t1 i32 (binop i32.add acc i))
+                 (let %t2 i32 (binop i32.sub i (:int "i32" 1)))
+                 (recur %t1 %t2))
+               (else (return acc)))))))
+     (exports (sum-to))))
+
+(defun test-c99-loop-recur ()
+  (multiple-value-bind (source diagnostics) (c99-emit (c99-loop-module))
+    (expect-equal "c99 loop: no diagnostics" 0 (length diagnostics))
+    (expect-true "c99 loop: emits a translation unit" (and (stringp source) (> (length source) 0)))
+    (expect-true "c99 loop: initializes the loop variables before the loop"
+                 (and (c99-contains-p "drg_v_acc = ((int32_t)0);" source)
+                      (c99-contains-p "drg_v_i = drg_v_n;" source)))
+    (expect-true "c99 loop: opens an unconditional for loop"
+                 (c99-contains-p "for (;;) {" source))
+    (expect-true "c99 loop: breaks out of the loop after the body"
+                 (c99-contains-p "break;" source))
+    (expect-true "c99 recur: evaluates the next values into temporaries before assigning"
+                 (and (c99-contains-p "int32_t _drg_next_0 = drg_v__x0025t1;" source)
+                      (c99-contains-p "int32_t _drg_next_1 = drg_v__x0025t2;" source)))
+    (expect-true "c99 recur: assigns every loop variable in order"
+                 (and (c99-contains-p "drg_v_acc = _drg_next_0;" source)
+                      (c99-contains-p "drg_v_i = _drg_next_1;" source)))
+    (expect-true "c99 recur: continues the enclosing loop"
+                 (c99-contains-p "continue;" source)))
+  (multiple-value-bind (first-source first-diags) (c99-emit (c99-loop-module))
+    (declare (ignore first-diags))
+    (multiple-value-bind (second-source second-diags) (c99-emit (c99-loop-module))
+      (expect-equal "c99 loop: emitting twice reports no diagnostics"
+                    0 (length second-diags))
+      (expect-equal "c99 loop: emitting twice yields identical text"
+                    first-source second-source))))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Entry point
 ;;; -------------------------------------------------------------------------------------
 
@@ -298,5 +353,6 @@
     (test-c99-params-not-redeclared)
     (test-c99-io-print-i32)
     (test-c99-rejects-invalid-ir)
+    (test-c99-loop-recur)
     (test-c99-source-api)
     *check-count*))

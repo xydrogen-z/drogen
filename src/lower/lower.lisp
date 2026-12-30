@@ -26,6 +26,7 @@
 ;;;   calls (f a1 ... aN)
 ;;;   (let [(x T e) ...] body)
 ;;;   the two armed conditional (if c t e)
+;;;   (loop [(var T init) ...] body) with (recur e1 ...) inside body (issue #46)
 ;;;
 ;;; Every other surface construct is rejected with the structured diagnostic DRG-E4001 at
 ;;; stage "lower". The pass never repairs a declaration silently, never infers a type that
@@ -48,6 +49,10 @@
 (defvar *lower-fn-table* nil
   "An alist of surface function name to its (params ret effects) signature record.")
 
+(defvar *lower-loop-bindings* nil
+  "The Core IR types of the loop variables of the innermost enclosing surface loop, or
+  nil when the form being lowered is not inside a loop body.")
+
 (defparameter *lower-scalar-types*
   '("unit" "bool" "i32" "i64" "u32" "u64" "f32" "f64" "str" "bytes")
   "The Core IR scalar type names the v0.1 lowering subset understands.")
@@ -63,7 +68,7 @@
   "The typed opcode operations whose Core IR result type is bool.")
 
 (defparameter *lower-unsupported-expression-heads*
-  '("match" "loop" "recur" "do" "try")
+  '("match" "do" "try")
   "Surface expression heads that are outside the v0.1 lowering subset.")
 
 ;;; -------------------------------------------------------------------------------------
@@ -221,6 +226,20 @@
           (values '() nil nil))
          ((string= head "let") (lower-let node env wanted))
          ((string= head "if") (lower-if node env wanted))
+         ((string= head "loop")
+          (lower-diag node
+                      :expected "a loop in tail position"
+                      :found "a loop used as a value"
+                      :message "A surface loop has no value of its own, so it must be in tail position."
+                      :repair-hint "make the loop the body of the function, or move it out of the expression")
+          (values '() nil nil))
+         ((string= head "recur")
+          (lower-diag node
+                      :expected "a recur in the tail position of a loop body"
+                      :found "a recur used as a value"
+                      :message "A surface recur jumps back to the loop header, so it has no value and must be in tail position."
+                      :repair-hint "write the recur as an arm of the conditional that ends the loop body")
+          (values '() nil nil))
          ((member head *lower-unsupported-expression-heads* :test #'string=)
           (lower-diag node
                       :expected "a surface expression inside the v0.1 lowering subset"
@@ -420,14 +439,192 @@
   (and (node-list-p node)
        (equal "if" (node-symbol-name (first (node-children node))))))
 
+(defun lower-loop-form-p (node)
+  "True when node is a surface (loop ...) form."
+  (and (node-list-p node)
+       (equal "loop" (node-symbol-name (first (node-children node))))))
+
+(defun lower-recur-form-p (node)
+  "True when node is a surface (recur ...) form."
+  (and (node-list-p node)
+       (equal "recur" (node-symbol-name (first (node-children node))))))
+
+(defun lower-loop-local-name (name env)
+  "A local slot name for the loop variable name that cannot collide with a parameter, an
+   earlier local, or an earlier loop variable of the same function."
+  (let ((base (or name "v")))
+    (if (and name
+             (null (assoc name env :test #'string=))
+             (null (assoc name *lower-locals* :test #'string=)))
+        base
+        (loop for index from 0
+              for candidate = (format nil "~A%loop~D" base index)
+              unless (or (assoc candidate env :test #'string=)
+                         (assoc candidate *lower-locals* :test #'string=))
+                return candidate))))
+
+(defun lower-loop-clause (clause env)
+  "Lower one surface loop binding (name type init).
+   Returns (values instructions name type atom), with name nil when the binding was
+   rejected and a diagnostic recorded."
+  (let* ((parts (node-children clause))
+         (name (node-symbol-name (first parts)))
+         (declared (lower-type-name (second parts)))
+         (value-node (and (= (length parts) 3) (third parts))))
+    (cond
+      ((null name)
+       (lower-diag clause
+                   :expected "a loop binding (name type init)"
+                   :found (lower-describe clause)
+                   :message "A loop binding must start with a name symbol."
+                   :repair-hint "write each loop binding as (name type init)")
+       nil)
+      ((null value-node)
+       (lower-diag clause
+                   :expected "a loop binding (name type init)"
+                   :found (lower-describe clause)
+                   :message "A loop binding requires a type and an initializer."
+                   :repair-hint "write each loop binding as (name type init)")
+       nil)
+      (t
+       (multiple-value-bind (value-instructions atom type)
+           (lower-expr value-node env declared)
+         (let ((type-name (or declared type)))
+           (if (or (null type-name) (null atom))
+               (progn
+                 (when (null type-name)
+                   (lower-diag clause
+                               :expected "a loop binding with a v0.1 scalar type"
+                               :found (lower-describe (second parts))
+                               :message "The type of this loop binding cannot be determined."
+                               :repair-hint "annotate the binding with a scalar type such as i32"))
+                 nil)
+               (values value-instructions name type-name atom))))))))
+
+(defun lower-loop-header-node (bindings source)
+  "The Core IR loop header node holding the lowered BINDINGS of one loop."
+  (lower-form
+   (mapcar (lambda (binding)
+             (lower-form (list (lower-sym (first binding) source)
+                               (lower-sym (second binding) source)
+                               (third binding))
+                         source))
+           bindings)
+   source))
+
+(defun lower-tail-loop (node env)
+  "Lower one surface (loop [(name type init) ...] body) in tail position.
+   The initializers are flattened left to right into temporaries, the loop variables
+   become declared locals of the function, and the body is lowered in tail position so
+   its (recur ...) forms target this loop header."
+  (let* ((kids (node-children node))
+         (bindings-node (second kids))
+         (body (cddr kids)))
+    (cond
+      ((or (null bindings-node) (not (node-list-p bindings-node)))
+       (lower-diag node
+                   :expected "(loop [(name type init) ...] body)"
+                   :found (lower-describe bindings-node)
+                   :message "A surface loop requires a binding list."
+                   :repair-hint "write (loop [(i i32 0i32)] body)")
+       '())
+      ((null (node-children bindings-node))
+       (lower-diag bindings-node
+                   :expected "at least one loop binding"
+                   :found "an empty loop header"
+                   :message "A surface loop requires at least one loop variable."
+                   :repair-hint "write (loop [(i i32 0i32)] body)")
+       '())
+      ((null body)
+       (lower-diag node
+                   :expected "a loop body expression"
+                   :found "no body"
+                   :message "A surface loop requires a body expression."
+                   :repair-hint "write (loop [(i i32 0i32)] body)")
+       '())
+      ((rest body)
+       (lower-diag (second body)
+                   :expected "a single loop body expression"
+                   :found "more than one body form"
+                   :message "A surface loop takes exactly one body expression."
+                   :repair-hint "wrap the loop body in a let or an if")
+       '())
+      (t
+       (let ((instructions '())
+             (loop-bindings '())
+             (ok t))
+         (dolist (clause (node-children bindings-node))
+           (multiple-value-bind (init-instructions name type atom)
+               (lower-loop-clause clause env)
+             (if (null name)
+                 (setf ok nil)
+                 (let ((local (lower-loop-local-name name env)))
+                   (setf instructions (append instructions init-instructions))
+                   (push (cons local type) *lower-locals*)
+                   (push (list local type atom) loop-bindings)))))
+         (if (not ok)
+             instructions
+             (let* ((loop-bindings (nreverse loop-bindings))
+                    (body-env (append (mapcar (lambda (binding)
+                                                (cons (first binding) (second binding)))
+                                              loop-bindings)
+                                      env))
+                    (*lower-loop-bindings* (mapcar #'second loop-bindings))
+                    (body-instructions (lower-tail (first body) body-env)))
+               (append instructions
+                       (list (lower-form
+                              (cons (lower-sym "loop" node)
+                                    (cons (lower-loop-header-node loop-bindings node)
+                                          body-instructions))
+                              node))))))))))
+
+(defun lower-tail-recur (node env)
+  "Lower one surface (recur expr ...) in tail position into the Core IR recur.
+   Every argument is flattened left to right so the values of the next iteration are
+   computed before any loop variable is assigned."
+  (let* ((children (node-children node))
+         (args (rest children))
+         (arity (length *lower-loop-bindings*)))
+    (cond
+      ((null *lower-loop-bindings*)
+       (lower-diag node
+                   :expected "an enclosing loop"
+                   :found "a recur outside any loop"
+                   :message "A surface recur must appear inside the body of a loop."
+                   :repair-hint "move the recur into a loop body")
+       '())
+      ((/= (length args) arity)
+       (lower-diag node
+                   :expected (format nil "~D recur arguments" arity)
+                   :found (format nil "~D arguments" (length args))
+                   :message (format nil "This recur supplies ~D arguments but the enclosing loop declares ~D variables."
+                                    (length args) arity)
+                   :repair-hint (format nil "pass exactly ~D arguments to recur" arity))
+       '())
+      (t
+       (let ((instructions '())
+             (atoms '()))
+         (dolist (arg args)
+           (multiple-value-bind (arg-instructions arg-atom) (lower-expr arg env)
+             (setf instructions (append instructions arg-instructions))
+             (push arg-atom atoms)))
+         (if (some #'null atoms)
+             instructions
+             (append instructions
+                     (list (lower-form (cons (lower-sym "recur" node) (nreverse atoms))
+                                       node)))))))))
+
 (defun lower-tail (node env)
   "Lower one surface expression in tail position into terminating Core IR instructions."
-  (if (lower-if-form-p node)
-      (lower-tail-if node env)
-      (multiple-value-bind (instructions atom) (lower-expr node env)
-        (if (null atom)
-            instructions
-            (append instructions (list (lower-return-form atom node)))))))
+  (cond
+    ((lower-if-form-p node) (lower-tail-if node env))
+    ((lower-loop-form-p node) (lower-tail-loop node env))
+    ((lower-recur-form-p node) (lower-tail-recur node env))
+    (t
+     (multiple-value-bind (instructions atom) (lower-expr node env)
+       (if (null atom)
+           instructions
+           (append instructions (list (lower-return-form atom node))))))))
 
 (defun lower-tail-if (node env)
   "Lower a surface if whose arms both return, so the if itself terminates the function."
@@ -663,6 +860,7 @@
   (destructuring-bind (name params ret effects body node) record
     (let ((*lower-locals* nil)
           (*lower-temp-index* 0)
+          (*lower-loop-bindings* nil)
           (env (mapcar (lambda (param) (cons (first param) (second param))) params)))
       (let ((instructions (lower-tail body env)))
         (lower-form
@@ -815,7 +1013,8 @@
   (let ((*lower-diagnostics* nil)
         (*lower-locals* nil)
         (*lower-temp-index* 0)
-        (*lower-fn-table* nil))
+        (*lower-fn-table* nil)
+        (*lower-loop-bindings* nil))
     (multiple-value-bind (expanded trace expander-diagnostics) (expand-module nodes)
       (declare (ignore trace))
       (if expander-diagnostics

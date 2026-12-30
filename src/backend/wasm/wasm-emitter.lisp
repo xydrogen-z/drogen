@@ -364,7 +364,13 @@
   "An alist of local name to WebAssembly local index for the function being emitted.")
 
 (defvar *wasm-labels* nil
-  "The stack of enclosing block and loop labels, innermost first.")
+  "The stack of enclosing Wasm control frames of the function being emitted, innermost
+  first. Each entry is a label name string for a named block or loop, the keyword :loop
+  for a loop with recur, or nil for an if without a name.")
+
+(defvar *wasm-loop-context* nil
+  "The stack of enclosing (loop [(var T init) ...] ...) headers of the function being
+  emitted, innermost first. Each entry is the ((name . type) ...) alist of one header.")
 
 (defvar *wasm-current-return* nil
   "The declared return type of the function being emitted.")
@@ -847,7 +853,11 @@
          ((string= head "return") (wasm-lower-return node))
          ((string= head "if") (wasm-lower-if node))
          ((string= head "block") (wasm-lower-labelled node "block"))
-         ((string= head "loop") (wasm-lower-labelled node "loop"))
+         ((string= head "loop")
+          (if (wasm-loop-header-p node)
+              (wasm-lower-recur-loop node)
+              (wasm-lower-labelled node "loop")))
+         ((string= head "recur") (wasm-lower-recur node))
          ((string= head "br") (wasm-lower-br node nil))
          ((string= head "br-if") (wasm-lower-br-if node))
          ((string= head "unreachable") (list (list "unreachable")))
@@ -992,10 +1002,120 @@
   (let ((index 0)
         (found nil))
     (dolist (entry *wasm-labels* found)
-      (when (and entry (string= entry label))
+      (when (and (stringp entry) (string= entry label))
         (return-from wasm-label-depth index))
       (setf index (1+ index)))
     found))
+
+(defun wasm-loop-depth ()
+  "The WebAssembly relative depth of the innermost enclosing loop with recur, or nil."
+  (let ((index 0)
+        (found nil))
+    (dolist (entry *wasm-labels* found)
+      (when (eq :loop entry)
+        (return-from wasm-loop-depth index))
+      (setf index (1+ index)))
+    found))
+
+(defun wasm-loop-header-p (node)
+  "True when node is the binding list of a (loop [(var T init) ...] body ...) form."
+  (ir-node-list-p (second (ir-children node))))
+
+(defun wasm-loop-bindings (node)
+  "The ((name . type) . init-node) entries of a loop header, in declaration order."
+  (let ((result '()))
+    (dolist (entry (ir-children node))
+      (let* ((kids (ir-children entry))
+             (name (ir-symbol-name (first kids)))
+             (type-node (second kids))
+             (type (and type-node (wasm-type-text type-node)))
+             (init (third kids)))
+        (when (and name type init)
+          (push (list name type init) result))))
+    (nreverse result)))
+
+(defun wasm-lower-recur-loop (node)
+  "Lower (loop [(var T init) ...] body ...) into a structured WebAssembly loop.
+   Every loop variable is initialized before the loop is entered, and the body is lowered
+   inside a :loop frame so a recur can branch back to the loop header at any depth."
+  (let* ((kids (ir-children node))
+         (bindings-node (second kids))
+         (body (cddr kids))
+         (bindings (wasm-loop-bindings bindings-node))
+         (instructions '())
+         (ok t))
+    (dolist (binding bindings)
+      (let* ((name (first binding))
+             (type (second binding))
+             (init (third binding))
+             (entry (assoc name *wasm-local-table* :test #'string=)))
+        (cond
+          ((null entry)
+           (wasm-diag "DRG-E4001" (ir-span node)
+                      :expected "a loop variable declared in (locals ...)"
+                      :found name
+                      :message (format nil "The loop variable ~A has no WebAssembly local slot." name)
+                      :repair-hint "list every loop variable in the locals member of the ir-fn")
+           (setf ok nil))
+          (t
+           (setf instructions
+                 (append instructions
+                         (wasm-lower-atom init type)
+                         (list (list "local.set" (cdr entry)))))))))
+    (cond
+      ((null bindings)
+       (wasm-fail (ir-span node) "a loop without bindings")
+       '())
+      ((not ok) '())
+      (t
+       (append instructions
+               (list (list "loop" :void))
+               (let ((*wasm-labels* (cons :loop *wasm-labels*))
+                     (*wasm-loop-context* (cons (mapcar (lambda (binding)
+                                                         (cons (first binding) (second binding)))
+                                                       bindings)
+                                                *wasm-loop-context*)))
+                 (wasm-lower-body body))
+               (list (list "end")))))))
+
+(defun wasm-lower-recur (node)
+  "Lower (recur atom ...) into the assignments and the branch back to the loop header.
+   All the new values are pushed on the operand stack first and only then stored, so the
+   simultaneous update of the loop variables never clobbers a value still to be read."
+  (let* ((args (rest (ir-children node)))
+         (depth (wasm-loop-depth))
+         (bindings (first *wasm-loop-context*))
+         (entries (mapcar (lambda (binding)
+                            (assoc (car binding) *wasm-local-table* :test #'string=))
+                          bindings)))
+    (cond
+      ((or (null *wasm-loop-context*) (null depth))
+       (wasm-diag "DRG-E4001" (ir-span node)
+                  :expected "an enclosing loop with recur bindings"
+                  :found "a recur outside any loop"
+                  :message "The recur instruction is not inside a loop that the WebAssembly emitter lowered."
+                  :repair-hint "place the recur inside the body of a loop")
+       '())
+      ((some #'null entries)
+       (wasm-diag "DRG-E4001" (ir-span node)
+                  :expected "a loop variable declared in (locals ...)"
+                  :found "a loop variable without a local slot"
+                  :message "A loop variable of the target loop has no WebAssembly local slot."
+                  :repair-hint "list every loop variable in the locals member of the ir-fn")
+       '())
+      ((/= (length args) (length bindings))
+       (wasm-fail (ir-span node)
+                  (format nil "a recur with ~D arguments for a loop of ~D variables"
+                          (length args) (length bindings)))
+       '())
+      (t
+       (let ((instructions '()))
+         (dolist (arg args)
+           (setf instructions (append instructions (wasm-lower-atom arg))))
+         (append instructions
+                 (mapcar (lambda (entry) (list "local.set" (cdr entry)))
+                         (reverse entries))
+                 (list (list "br" depth))))))))
 
 (defun wasm-lower-br (node extra)
   "Lower (br $label) when extra is nil, otherwise a br_if with an extra condition node."
@@ -1070,6 +1190,7 @@
   "Lower the body of one function record into lowered instructions."
   (let ((*wasm-local-table* (wasm-local-table fn))
         (*wasm-labels* nil)
+        (*wasm-loop-context* nil)
         (*wasm-current-return* (wasm-function-return-type fn)))
     (setf (wasm-function-instructions fn)
           (wasm-guard-fallthrough
@@ -1106,6 +1227,7 @@
         (*wasm-globals* nil)
         (*wasm-local-table* nil)
         (*wasm-labels* nil)
+        (*wasm-loop-context* nil)
         (*wasm-current-return* nil)
         (*wasm-memory-used* (if memory t nil))
         (*wasm-io-import-p* nil))

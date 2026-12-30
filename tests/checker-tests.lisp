@@ -492,6 +492,93 @@
                       (member "DRG-E3001" (checker-codes (second first-run)) :test #'string=)))))
 
 ;;; -------------------------------------------------------------------------------------
+;;; loop and recur
+;;; -------------------------------------------------------------------------------------
+
+(defun checker-loop-module (body-spec)
+  "A one function module whose loop header is BODY-SPEC: a list of loop body forms."
+  `(ir-module example/sum
+     (version "0.1")
+     (imports)
+     (globals)
+     (types)
+     (fns
+       (ir-fn sum-to
+         (params (n i32))
+         (ret i32)
+         (effects pure)
+         (locals (acc i32) (i i32) (t0 bool) (t1 i32) (t2 i32))
+         (body
+           (loop ((acc i32 (:int "i32" 0)) (i i32 n))
+             ,@body-spec)
+           (return acc))))
+     (exports)))
+
+(defun test-checker-loop-recur ()
+  (expect-clean
+   "a loop with a recur in a conditional arm"
+   (checker-loop-module
+    '((let t0 bool (binop i32.lt (:int "i32" 0) i))
+      (if t0
+        (then
+          (let t1 i32 (binop i32.add acc i))
+          (let t2 i32 (binop i32.sub i (:int "i32" 1)))
+          (recur t1 t2))
+        (else (return acc))))))
+  (let ((*test-offset* 0))
+    (multiple-value-bind (ok diagnostics)
+        (drogen:check-ir-module
+         (ast '(ir-module example/stray
+                (version "0.1")
+                (imports)
+                (globals)
+                (types)
+                (fns
+                  (ir-fn stray
+                    (params (n i32))
+                    (ret i32)
+                    (effects pure)
+                    (locals)
+                    (body (recur n) (return n))))
+                (exports))))
+      (expect-rejected "a recur outside any loop" diagnostics ok "DRG-E3006")
+      (expect-diagnostic-fields "a recur outside any loop" diagnostics)))
+  (let ((*test-offset* 0))
+    (multiple-value-bind (ok diagnostics)
+        (drogen:check-ir-module
+         (ast (checker-loop-module '((recur acc)))))
+      (expect-rejected "a recur with too few arguments" diagnostics ok "DRG-E3002")
+      (expect-diagnostic-fields "a recur with too few arguments" diagnostics)))
+  (let ((*test-offset* 0))
+    (multiple-value-bind (ok diagnostics)
+        (drogen:check-ir-module
+         (ast (checker-loop-module '((recur acc (:bool #t))))))
+      (expect-rejected "a recur argument of the wrong type" diagnostics ok "DRG-E3003")
+      (expect-diagnostic-fields "a recur argument of the wrong type" diagnostics)))
+  (let ((*test-offset* 0))
+    (multiple-value-bind (ok diagnostics)
+        (drogen:check-ir-module
+         (ast '(ir-module example/bind
+                (version "0.1")
+                (imports)
+                (globals)
+                (types)
+                (fns
+                  (ir-fn bad
+                    (params (n i32))
+                    (ret i32)
+                    (effects pure)
+                    (locals (acc i32))
+                    (body
+                      (loop ((acc i32 (:bool #t)))
+                        (return n)))))
+                (exports))))
+      (expect-rejected "a loop variable initialized with the wrong type"
+                       diagnostics ok "DRG-E3003")
+      (expect-diagnostic-fields "a loop variable initialized with the wrong type"
+                                diagnostics))))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Entry point
 ;;; -------------------------------------------------------------------------------------
 
@@ -514,5 +601,6 @@
     (test-checker-print-i32-effect)
     (test-checker-undeclared-alloc-effect)
     (test-checker-invalid-branch-label)
+    (test-checker-loop-recur)
     (test-checker-diagnostic-order)
     *check-count*))

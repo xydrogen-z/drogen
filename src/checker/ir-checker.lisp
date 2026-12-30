@@ -13,7 +13,7 @@
 ;;;   DRG-E3002  arity mismatch
 ;;;   DRG-E3003  type mismatch or malformed form
 ;;;   DRG-E3004  undeclared effect or malformed effect set
-;;;   DRG-E3006  invalid branch label
+;;;   DRG-E3006  invalid branch label, including a recur outside any loop
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Checker state
@@ -24,6 +24,11 @@
 
 (defvar *ir-module-env* nil
   "Registries for the module that is currently being checked.")
+
+(defvar *ir-loop-context* nil
+  "The stack of enclosing loop binding type lists, innermost first. Each entry is either
+  the ordered list of Core IR types of one loop header or the keyword :error when the
+  header of that loop could not be parsed.")
 
 (defstruct ir-signature
   (name "" :type string)
@@ -729,7 +734,8 @@
           (ir-module-env-globals *ir-module-env*)))
 
 (defun ir-check-fn-body (sig)
-  (ir-check-sequence (ir-signature-body sig) (ir-fn-scope sig) nil sig))
+  (let ((*ir-loop-context* nil))
+    (ir-check-sequence (ir-signature-body sig) (ir-fn-scope sig) nil sig)))
 
 (defparameter *ir-module-member-heads*
   '("version" "imports" "globals" "types" "fns" "exports"))
@@ -865,7 +871,8 @@
        (ir-require-effect "panic" (ir-span node) sig "trap")
        (values "unit" scope))
       ((string= head "block") (values (ir-check-labelled node scope labels sig "block") scope))
-      ((string= head "loop") (values (ir-check-labelled node scope labels sig "loop") scope))
+      ((string= head "loop") (values (ir-check-loop node scope labels sig) scope))
+      ((string= head "recur") (values (ir-check-recur node scope labels sig) scope))
       ((string= head "load") (values (ir-check-load node scope labels sig) scope))
       ((string= head "store") (ir-check-store node scope labels sig) (values "unit" scope))
       ((string= head "field-get") (values (ir-check-field-get node scope labels sig) scope))
@@ -1515,6 +1522,129 @@
       (t (ir-check-sequence body scope (cons label labels) sig)))))
 
 ;;; -------------------------------------------------------------------------------------
+;;; loop and recur
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; A (loop $label body ...) is the labelled Wasm loop of section 4.9 of docs/CORE_IR.md.
+;;; A (loop [(var T init) ...] body ...) is the checked loop of issue #46: every binding
+;;; declares its own type, and a (recur expr ...) inside body jumps back to the loop
+;;; header after assigning the new values to the loop variables simultaneously.
+
+(defun ir-loop-header-p (node)
+  "True when node is the binding list of a (loop [(var T init) ...] body ...) form."
+  (and node (ast-node-p node) (ir-node-list-p node)))
+
+(defun ir-parse-loop-bindings (node scope labels sig)
+  "Parse the loop header binding list of node into an ordered (name . type) alist.
+   Returns (values bindings ok-p); ok-p is nil when any entry was rejected."
+  (let ((result '())
+        (seen '())
+        (ok t))
+    (dolist (entry (ir-children node))
+      (let* ((kids (ir-children entry))
+             (name (ir-symbol-name (first kids)))
+             (type-node (second kids))
+             (init-node (third kids))
+             (type (and type-node (ir-type-text type-node)))
+             (init-type (and init-node (ir-expr-type init-node scope labels sig))))
+        (cond
+          ((or (null name) (null type-node) (null init-node))
+           (ir-diag "DRG-E3003" (ir-span entry)
+                    :expected "a loop binding (name type init)"
+                    :found (ir-describe entry)
+                    :message "A loop binding must be a list of a name, a type, and an initializer."
+                    :repair-hint "write each loop binding as (name type init)")
+           (setf ok nil))
+          ((member name seen :test #'string=)
+           (ir-diag "DRG-E3001" (ir-span entry)
+                    :expected "a distinct loop variable name"
+                    :found name
+                    :message (format nil "The loop variable ~A is declared twice." name)
+                    :repair-hint "rename or remove the duplicate loop binding")
+           (setf ok nil))
+          ((null type)
+           (ir-type-fail type-node (format nil "The type of loop variable ~A" name))
+           (setf ok nil))
+          (t
+           (when (and init-type (not (string= init-type type)))
+             (ir-diag "DRG-E3003" (ir-span init-node)
+                      :expected type
+                      :found init-type
+                      :message (format nil "Loop variable ~A declares type ~A but is initialized with a ~A value."
+                                       name type init-type)
+                      :repair-hint (format nil "initialize ~A with a ~A value" name type))
+             (setf ok nil))
+           (push name seen)
+           (push (cons name type) result)))))
+    (values (nreverse result) ok)))
+
+(defun ir-check-recur-loop (node scope labels sig)
+  "Check (loop [(var T init) ...] body ...) and return its type text."
+  (let* ((kids (ir-children node))
+         (bindings-node (second kids))
+         (body (cddr kids)))
+    (multiple-value-bind (bindings ok) (ir-parse-loop-bindings bindings-node scope labels sig)
+      (when (null body)
+        (ir-diag "DRG-E3003" (ir-span node)
+                 :expected "a loop body"
+                 :found "no body"
+                 :message "A loop form requires a body."
+                 :repair-hint "write (loop [(x i32 0i32)] body)"))
+      (when (null (ir-children bindings-node))
+        (ir-diag "DRG-E3003" (ir-span bindings-node)
+                 :expected "at least one loop binding"
+                 :found "an empty loop header"
+                 :message "A loop form requires at least one loop variable."
+                 :repair-hint "write (loop [(x i32 0i32)] body)"))
+      (let ((*ir-loop-context* (cons (if ok (mapcar #'cdr bindings) :error)
+                                     *ir-loop-context*)))
+        (ir-check-sequence body (append bindings scope) labels sig))
+      "unit")))
+
+(defun ir-check-loop (node scope labels sig)
+  "Check any (loop ...) form: a labelled loop or a loop with recur bindings."
+  (if (ir-loop-header-p (second (ir-children node)))
+      (ir-check-recur-loop node scope labels sig)
+      (ir-check-labelled node scope labels sig "loop")))
+
+(defun ir-check-recur (node scope labels sig)
+  "Check (recur expr ...) against the innermost enclosing loop header.
+   A recur transfers control unconditionally, so it reports the declared return type of
+   the enclosing function, exactly as an explicit return does. That way an arm holding a
+   recur agrees with an arm holding the returned value."
+  (let* ((args (rest (ir-children node)))
+         (context (first *ir-loop-context*)))
+    (cond
+      ((null *ir-loop-context*)
+       (ir-diag "DRG-E3006" (ir-span node)
+                :expected "an enclosing loop"
+                :found "a recur outside any loop"
+                :message "A recur instruction must appear inside the body of a loop."
+                :repair-hint "move the recur into a loop body, or bind the loop variables with let")
+       nil)
+      ((eq :error context) nil)
+      ((/= (length args) (length context))
+       (ir-diag "DRG-E3002" (ir-span node)
+                :expected (format nil "~D recur arguments" (length context))
+                :found (format nil "~D arguments" (length args))
+                :message (format nil "A recur instruction inside this loop supplies ~D arguments but the loop declares ~D variables."
+                                 (length args) (length context))
+                :repair-hint (format nil "pass exactly ~D arguments to recur" (length context)))
+       nil)
+      (t
+       (loop for arg in args
+             for expected in context
+             do (let ((actual (ir-expr-type arg scope labels sig)))
+                  (when (and actual (not (string= actual expected)))
+                    (ir-diag "DRG-E3003" (ir-span arg)
+                             :expected expected
+                             :found actual
+                             :message (format nil "A recur argument has type ~A where ~A is required."
+                                              actual expected)
+                             :repair-hint (format nil "pass a ~A argument to recur" expected)))))
+       (ir-signature-ret sig)))))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Public API
 ;;; -------------------------------------------------------------------------------------
 
@@ -1551,7 +1681,8 @@
 (defun check-ir-module (node)
   "Validate one Core IR module node. Returns (values ok-p diagnostics)."
   (let ((*ir-diagnostics* nil)
-        (*ir-module-env* (make-ir-module-env)))
+        (*ir-module-env* (make-ir-module-env))
+        (*ir-loop-context* nil))
     (ir-check-module node)
     (let ((diagnostics (ir-sort-diagnostics *ir-diagnostics*)))
       (values (not (ir-error-p diagnostics)) diagnostics))))
