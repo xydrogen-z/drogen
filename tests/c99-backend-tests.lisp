@@ -1120,6 +1120,7 @@
     (test-c99-numeric-conversions)
     (test-c99-memory-widths)
     (test-c99-arena-primitives)
+    (test-c99-globals)
     (test-c99-struct-field-access)
     (test-c99-array-access)
     (test-c99-enum-access)
@@ -1262,3 +1263,79 @@
                  (not (c99-contains-p "drg_print_f64" source)))
     (expect-true "c99 io pure: no proc-exit hook"
                  (not (c99-contains-p "drg_proc_exit" source)))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Module level constants and globals (issue #89)
+;;; -------------------------------------------------------------------------------------
+
+(defun c99-globals-module ()
+  "A module with an immutable constant, a mutable global, and one write of it."
+  '(ir-module example/c99-globals
+     (version "0.1")
+     (imports)
+     (globals
+       (global limit i32 (init i32 42))
+       (global counter i32 (init i32 0) (mut)))
+     (types)
+     (fns
+       (ir-fn bump
+         (params (n i32))
+         (ret i32)
+         (effects alloc)
+         (locals (t0 i32) (t1 i32))
+         (body
+           (let t0 i32 (global-get limit))
+           (let t1 i32 (binop i32.add t0 n))
+           (global-set counter t1)
+           (return t1))))
+     (exports (bump))))
+
+(defun test-c99-globals ()
+  (multiple-value-bind (source diagnostics) (c99-emit (c99-globals-module))
+    (expect-equal "c99 globals: no diagnostics" 0 (length diagnostics))
+    (expect-true "c99 globals: emits a translation unit"
+                 (and (stringp source) (> (length source) 0)))
+    (expect-true "c99 globals: the immutable def-const is a static const variable"
+                 (c99-contains-p
+                  "DRG_MAYBE_UNUSED static const int32_t drg_g_limit = ((int32_t)42);"
+                  source))
+    (expect-true "c99 globals: the mutable def-global is a plain static variable"
+                 (c99-contains-p
+                  "DRG_MAYBE_UNUSED static int32_t drg_g_counter = ((int32_t)0);"
+                  source))
+    (expect-true "c99 globals: reading a global names the emitted variable"
+                 (c99-contains-p "drg_v_t0 = drg_g_limit;" source))
+    (expect-true "c99 globals: writing a global assigns the emitted variable"
+                 (c99-contains-p "drg_g_counter = drg_v_t1;" source))
+    (expect-true "c99 globals: the declarations precede the function definitions"
+                 (< (or (search "drg_g_limit" source) 0)
+                    (or (search "drg_fn_bump" source) 0)))
+    (multiple-value-bind (again again-diagnostics) (c99-emit (c99-globals-module))
+      (expect-equal "c99 globals: second run diagnostics" 0 (length again-diagnostics))
+      (expect-true "c99 globals: byte identical across runs" (string= source again))))
+  ;; A module without any global emits no global declaration block.
+  (multiple-value-bind (source diagnostics) (c99-emit (c99-add-module))
+    (expect-equal "c99 globals free: no diagnostics" 0 (length diagnostics))
+    (expect-true "c99 globals free: no module level variable is emitted"
+                 (not (c99-contains-p "drg_g_" source))))
+  ;; A write to an immutable global is refused by the checker before any C99 is emitted.
+  (multiple-value-bind (source diagnostics)
+      (c99-emit
+       '(ir-module example/c99-globals-const
+          (version "0.1")
+          (imports)
+          (globals (global limit i32 (init i32 42)))
+          (types)
+          (fns
+            (ir-fn write
+              (params (n i32))
+              (ret unit)
+              (effects alloc)
+              (locals)
+              (body
+                (global-set limit n)
+                (return (:unit)))))
+          (exports)))
+    (expect-true "c99 globals: a write to an immutable global emits no unit" (null source))
+    (expect-true "c99 globals: a write to an immutable global reports DRG-E3003"
+                 (member "DRG-E3003" (c99-codes diagnostics) :test #'string=))))

@@ -838,19 +838,41 @@
    takes a slot, and the slots of the remaining bindings stay monotonically indexed."
   (remove-if (lambda (binding) (equal (cdr binding) "unit")) bindings))
 
-(defun wasm-collect-globals (members)
-  "An alist of global name to its initializer node."
+(defstruct wasm-global
+  "One module level WebAssembly global of issue #89: its Core IR name, its Core IR type,
+   whether the (mut) marker makes it writable, its initializer literal node, and the
+   global index its global.get and global.set instructions carry."
+  (name "" :type string)
+  (type "i32" :type string)
+  (mutable nil)
+  (value nil)
+  (index 0))
+
+(defun wasm-collect-globals (members &optional (start-index 0))
+  "An alist of global name to its wasm-global record, in declaration order.
+   START-INDEX is the first global index the module globals take, which is zero for a
+   module that emits no arena bump pointer and one for a module that does, so the arena
+   global of issue #66 stays at index zero and every arena instruction keeps naming it."
   (let ((result '())
+        (index start-index)
         (globals-node (ir-member members "globals")))
     (when globals-node
       (dolist (entry (rest (ir-children globals-node)))
         (let* ((kids (ir-children entry))
                (name (ir-symbol-name (second kids)))
+               (type (and (third kids) (ir-type-text (third kids))))
                (init-node (fourth kids))
                (init-kids (ir-children init-node))
-               (value (third init-kids)))
+               (value (third init-kids))
+               (mutable (and (fifth kids) t)))
           (when (and name value)
-            (push (cons name value) result)))))
+            (push (cons name (make-wasm-global :name name
+                                               :type (or type "i32")
+                                               :mutable mutable
+                                               :value value
+                                               :index index))
+                  result)
+            (setf index (1+ index))))))
     (nreverse result)))
 
 (defun wasm-collect-types (members)
@@ -1035,6 +1057,7 @@
        (wasm-lower-view-primitive node))
       ((string= head "const") (wasm-lower-const node))
       ((string= head "global-get") (wasm-lower-global-get node))
+      ((string= head "global-set") (wasm-lower-global-set node))
       ((string= head "if") (wasm-lower-if-value node wanted))
       ((find #\. head) (wasm-lower-operator head (rest kids) node))
       (t
@@ -1720,7 +1743,8 @@
        '()))))
 
 (defun wasm-lower-global-get (node)
-  "Lower (global-get Name) to the initializer of the named global."
+  "Lower (global-get Name) to the global.get of the global index the Global section of
+   issue #89 gave the named global."
   (let* ((name (ir-symbol-name (second (ir-children node))))
          (entry (and name (assoc name *wasm-globals* :test #'string=))))
     (cond
@@ -1732,7 +1756,36 @@
                                    (or name "nothing"))
                   :repair-hint "declare the global in (globals ...)")
        '())
-      (t (wasm-lower-atom (cdr entry))))))
+      (t (list (list "global.get" (wasm-global-index (cdr entry))))))))
+
+(defun wasm-lower-global-set (node)
+  "Lower (global-set Name value) to a global.set of the named global.
+   The value is lowered first so it stays on the stack for the store, and the checker has
+   already refused any write to an immutable global."
+  (let* ((kids (ir-children node))
+         (name (ir-symbol-name (second kids)))
+         (value (third kids))
+         (entry (and name (assoc name *wasm-globals* :test #'string=))))
+    (cond
+      ((null entry)
+       (wasm-diag "DRG-E4001" (ir-span node)
+                  :expected "a declared global"
+                  :found (or name "nothing")
+                  :message (format nil "Global ~A is not available to the WebAssembly emitter."
+                                   (or name "nothing"))
+                  :repair-hint "declare the global in (globals ...)")
+       '())
+      ((not (wasm-global-mutable (cdr entry)))
+       (wasm-diag "DRG-E4001" (ir-span node)
+                  :expected "a mutable global"
+                  :found (wasm-global-name (cdr entry))
+                  :message (format nil "Global ~A is immutable, so the WebAssembly backend cannot write it."
+                                   (wasm-global-name (cdr entry)))
+                  :repair-hint "declare the global with the (mut) marker")
+       '())
+      (t
+       (append (wasm-lower-atom value (wasm-global-type (cdr entry)))
+               (list (list "global.set" (wasm-global-index (cdr entry)))))))))
 
 (defun wasm-lower-if-value (node wanted)
   "Lower an if form used as a value. Both arms produce one value of type wanted."
@@ -1839,6 +1892,7 @@
                   (list (list "drop"))))
          ((string= head "global-get")
           (append (wasm-lower-global-get node) (list (list "drop"))))
+         ((string= head "global-set") (wasm-lower-global-set node))
          ((string= head "field-get")
           (append (wasm-lower-field-access node :load) (list (list "drop"))))
          ((string= head "field-set")
@@ -2330,25 +2384,39 @@
       (setf index (1+ index)))
     (nreverse helpers)))
 
-(defun wasm-global-section ()
-  "The Global section payload: one mutable i32 global holding the arena bump pointer,
-   initialized to the null sentinel base of docs/ABI.md."
-  (let ((payload (wasm-buffer 8)))
-    (wasm-append-bytes payload (encode-u32-leb128 1))
-    (wasm-push-byte payload (wasm-value-type "i32"))
-    (wasm-push-byte payload #x01)
-    (wasm-push-byte payload (cdr (assoc "i32.const" *wasm-opcodes* :test #'string=)))
-    (wasm-append-bytes payload (encode-s32-leb128 *wasm-heap-base*))
-    (wasm-push-byte payload (cdr (assoc "end" *wasm-opcodes* :test #'string=)))
+(defun wasm-global-section (arena-p globals)
+  "The Global section payload of issue #89.
+   When ARENA-P is true the first entry is the mutable i32 global holding the arena bump
+   pointer of issue #66, initialized to the null sentinel base of docs/ABI.md, so its
+   index stays zero and every arena instruction keeps naming it. The module level globals
+   follow in declaration order: an immutable def-const is a mut=0 entry whose initializer
+   is its literal, and a mutable def-global is a mut=1 one."
+  (let ((payload (wasm-buffer 16))
+        (count (length globals)))
+    (wasm-append-bytes payload (encode-u32-leb128 (+ count (if arena-p 1 0))))
+    (when arena-p
+      (wasm-push-byte payload (wasm-value-type "i32"))
+      (wasm-push-byte payload #x01)
+      (wasm-push-byte payload (cdr (assoc "i32.const" *wasm-opcodes* :test #'string=)))
+      (wasm-append-bytes payload (encode-s32-leb128 *wasm-heap-base*))
+      (wasm-push-byte payload (cdr (assoc "end" *wasm-opcodes* :test #'string=))))
+    (dolist (entry globals)
+      (let ((type (wasm-global-type entry)))
+        (wasm-push-byte payload (wasm-value-type type))
+        (wasm-push-byte payload (if (wasm-global-mutable entry) #x01 #x00))
+        (dolist (instruction (wasm-lower-atom (wasm-global-value entry) type))
+          (wasm-write-instruction payload instruction))
+        (wasm-push-byte payload (cdr (assoc "end" *wasm-opcodes* :test #'string=)))))
     (wasm-finish payload)))
 
 (defun wasm-compile-module (node &key memory)
   "Validate and lower one Core IR module node.
    Returns (values functions exports ok-p diagnostics memory-used io-import arena-used
-   data-blob). arena-used is true when the module calls an arena primitive of issue #66,
-   so the Memory and Global sections of the bump allocator have to be written; data-blob
-   is the static data blob of issue #67 placed at byte offset 8, or nil when the module
-   has no literals. A module that never touches linear memory keeps its bytes unchanged."
+   data-blob globals). arena-used is true when the module calls an arena primitive of
+   issue #66, so the Memory and Global sections of the bump allocator have to be written;
+   data-blob is the static data blob of issue #67 placed at byte offset 8, or nil when the
+   module has no literals; globals are the wasm-global records of issue #89 in index
+   order. A module that never touches linear memory keeps its bytes unchanged."
   (let ((*wasm-diagnostics* nil)
         (*wasm-functions* nil)
         (*wasm-globals* nil)
@@ -2395,7 +2463,8 @@
             (setf *wasm-arena-used* (wasm-module-uses-arena-p node))
             (when (or *wasm-arena-used* *wasm-data-blob*)
               (setf *wasm-memory-used* t))
-            (setf *wasm-globals* (wasm-collect-globals members))
+            (setf *wasm-globals* (wasm-collect-globals members
+                                                      (if *wasm-arena-used* 1 0)))
             (setf *wasm-types* (wasm-collect-types members))
             (setf *wasm-arrays* (wasm-collect-arrays members))
             (setf *wasm-enums* (wasm-collect-enums members))
@@ -2419,9 +2488,10 @@
                 (if *wasm-diagnostics*
                     (values nil nil nil (ir-sort-diagnostics *wasm-diagnostics*)
                             *wasm-memory-used* *wasm-io-imports* *wasm-arena-used*
-                            *wasm-data-blob*)
+                            *wasm-data-blob* nil)
                     (values all exports t nil *wasm-memory-used* *wasm-io-imports*
-                            *wasm-arena-used* *wasm-data-blob*))))))))))
+                            *wasm-arena-used* *wasm-data-blob*
+                            (mapcar #'cdr *wasm-globals*)))))))))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Binary encoding of lowered instructions
@@ -2594,7 +2664,7 @@
         (wasm-append-bytes payload body)))
     (wasm-finish payload)))
 
-(defun wasm-assemble-module (functions exports memory io-imports &optional arena data)
+(defun wasm-assemble-module (functions exports memory io-imports &optional arena data globals)
   "Assemble the complete WebAssembly MVP binary of one lowered module.
    io-imports is the list of used *ir-io-builtins* entries of issue #74. When it is not
    empty the module adds Import section 2 and puts the signature of every used import first
@@ -2602,7 +2672,8 @@
    defined function index shifts by the number of imports. When it is nil no Import section
    is written and defined function indices start at zero. arena is true when the module
    calls an arena primitive of issue #66, which adds the mutable bump pointer global of
-   Global section 6 between the Memory and Export sections."
+   Global section 6 between the Memory and Export sections. globals are the module level
+   globals of issue #89, which share that section after the bump pointer."
   (let ((out (wasm-buffer 128))
         (types (mapcar #'wasm-io-signature io-imports))
         (type-indices '())
@@ -2625,9 +2696,9 @@
       (wasm-append-bytes out (encode-section 3 (wasm-function-section type-indices))))
     (when memory
       (wasm-append-bytes out (encode-section 5 (wasm-memory-section))))
-    (when arena
+    (when (or arena globals)
       (let ((*wasm-heap-base* (if data (+ 8 (length data)) 8)))
-        (wasm-append-bytes out (encode-section 6 (wasm-global-section)))))
+        (wasm-append-bytes out (encode-section 6 (wasm-global-section arena globals)))))
     (when (or exports memory-export)
       (wasm-append-bytes out
                          (encode-section 7 (wasm-export-section exports memory-export))))
@@ -2650,6 +2721,27 @@
       ((eql byte #x7C) "f64")
       (t "i32"))))
 
+(defun wasm-wat-const-keyword (type-text)
+  "The WebAssembly text const opcode of one Core IR scalar type."
+  (cond
+    ((member type-text '("i64" "u64") :test #'string=) "i64.const")
+    ((string= type-text "f32") "f32.const")
+    ((string= type-text "f64") "f64.const")
+    (t "i32.const")))
+
+(defun wasm-wat-global-value (entry)
+  "The WebAssembly text of the initializer literal of the wasm-global ENTRY."
+  (let ((node (wasm-global-value entry)))
+    (cond
+      ((null node) "0")
+      ((eq :bool (ast-node-kind node)) (if (ast-node-value node) "1" "0"))
+      ((eq :int (ast-node-kind node))
+       (format nil "~D" (getf (ast-node-value node) :value)))
+      ((eq :float (ast-node-kind node))
+       (let ((raw (getf (ast-node-value node) :raw)))
+         (or raw "0")))
+      (t "0"))))
+
 (defun wasm-wat-block-result (block)
   "The result text of a block type keyword, or nil for an empty result."
   (case block
@@ -2663,6 +2755,16 @@
   "A deterministic decimal rendering of a float literal."
   (let ((*read-default-float-format* 'double-float))
     (format nil "~F" value)))
+
+(defun wasm-wat-global-name (index)
+  "The WAT name of the global at INDEX, or nil when no global takes that index.
+   The arena bump pointer keeps index zero, and the module level globals follow it in
+   declaration order."
+  (if (= index *wasm-arena-global-index*)
+      (and *wasm-arena-used* *wasm-arena-global-name*)
+      (let* ((entry (find index *wasm-globals* :key (lambda (pair)
+                                                      (wasm-global-index (cdr pair))))))
+        (and entry (wasm-global-name (cdr entry))))))
 
 (defun wasm-wat-id (name)
   "A WebAssembly text identifier for a Core IR name."
@@ -2709,9 +2811,10 @@
       ((member mnemonic '("br" "br_if") :test #'string=)
        (format nil "~A ~D" mnemonic operand))
       ((member mnemonic '("global.get" "global.set") :test #'string=)
-       (if (= operand *wasm-arena-global-index*)
-           (format nil "~A $~A" mnemonic (wasm-wat-id *wasm-arena-global-name*))
-           (format nil "~A ~D" mnemonic operand)))
+       (let ((name (wasm-wat-global-name operand)))
+         (if name
+             (format nil "~A $~A" mnemonic (wasm-wat-id name))
+             (format nil "~A ~D" mnemonic operand))))
       ((member mnemonic '("i32.const" "i64.const") :test #'string=)
        (format nil "~A ~D" mnemonic operand))
       ((member mnemonic '("f32.const" "f64.const") :test #'string=)
@@ -2767,7 +2870,7 @@
                         (mapcar #'wasm-wat-value-type (wasm-io-entry-wasm-params entry)))
                 ""))))
 
-(defun wasm-wat-text (functions exports io-imports memory &optional arena data)
+(defun wasm-wat-text (functions exports io-imports memory &optional arena data globals)
   "The deterministic WebAssembly text of one lowered module.
    io-imports is the list of used io primitives of issue #74: each one declares an env
    import, and the defined function type and call indices of the module then follow the
@@ -2801,6 +2904,14 @@
                     (wasm-wat-id *wasm-arena-global-name*)
                     *wasm-heap-base*)
             lines))
+    (dolist (entry globals)
+      (push (format nil "  (global $~A (~A~A) (~A ~A))"
+                    (wasm-wat-id (wasm-global-name entry))
+                    (if (wasm-global-mutable entry) "mut " "")
+                    (wasm-wat-value-type (wasm-global-type entry))
+                    (wasm-wat-const-keyword (wasm-global-type entry))
+                    (wasm-wat-global-value entry))
+            lines))
     (dolist (fn functions)
       (let ((type-index (position (wasm-function-type fn) types :test #'equal)))
         (dolist (line (wasm-wat-function fn type-index))
@@ -2827,28 +2938,31 @@
    a failed emission never yields a partial module. memory requests one 64 KiB page of
    linear memory in the Memory section."
   (multiple-value-bind (functions exports ok diagnostics memory-used io-import arena-used
-                        data-blob)
+                        data-blob globals)
       (wasm-compile-module node :memory memory)
     (if (not ok)
         (values nil diagnostics)
         (values (wasm-assemble-module functions exports memory-used io-import arena-used
-                                       data-blob)
+                                       data-blob globals)
                 nil))))
 
 (defun emit-wat-module (node)
   "Emit deterministic WebAssembly text for one validated Core IR module node.
    Returns (values text diagnostics). text is nil when any diagnostic was recorded."
   (multiple-value-bind (functions exports ok diagnostics memory-used io-import arena-used
-                        data-blob)
+                        data-blob globals)
       (wasm-compile-module node)
     (if (not ok)
         (values nil diagnostics)
         (let ((*wasm-functions* functions)
               (*wasm-io-imports* io-import)
               (*wasm-io-import-p* (and io-import t))
+              (*wasm-arena-used* arena-used)
+              (*wasm-globals* (mapcar (lambda (entry) (cons (wasm-global-name entry) entry))
+                                      globals))
               (*wasm-heap-base* (if data-blob (+ 8 (length data-blob)) 8)))
           (values (wasm-wat-text functions exports io-import memory-used arena-used
-                                  data-blob)
+                                  data-blob globals)
                   nil)))))
 
 (defun emit-wasm-source (source &key (file "<input>"))

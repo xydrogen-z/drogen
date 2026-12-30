@@ -1,0 +1,81 @@
+;; globals_demo.drg: module level constants and explicitly effected globals (issue #89).
+;;
+;; This is the dogfood example of issue #89. It pairs the two module level bindings with
+;; the two ways a function reaches them:
+;;
+;;   (def-const name T value)   an immutable module constant, read with a bare symbol
+;;   (def-global name T value)  a mutable module global, written with (global-set name v)
+;;
+;; Both lower to one (global Name T (init T literal)) entry of the Core IR (globals ...)
+;; member, and reading one is the explicit (let %tN T (global-get Name)) instruction that
+;; reports no effect, so a pure function may read a constant. Writing one is
+;; (global-set Name value), which requires the alloc effect, so the checker refuses a
+;; write inside a pure function with DRG-E3004 and refuses a write to an immutable
+;; def-const with DRG-E3003.
+;;
+;; The two backends pin one behaviour:
+;;   - the Wasm Global section 6 of issue #89 lists every def-const as a mut=0 global and
+;;     every def-global as a mut=1 one, and the arena bump pointer of issue #66 keeps
+;;     global index 0 so alloc-bytes, arena-mark, and arena-reset stay unaffected;
+;;   - the C99 backend emits static const drg_g_<name> for a def-const and static
+;;     drg_g_<name> for a def-global.
+;;
+;; arena-and-const allocates from the arena and reads a module constant in the same
+;; function, so the conformance harnesses also prove that the arena global and the module
+;; globals coexist in one Global section.
+;;
+;; Compile it straight from the command line:
+;;   drogen check examples/globals_demo.drg
+;;   drogen build examples/globals_demo.drg --target wasm -o globals_demo.wasm
+;;   drogen build examples/globals_demo.drg --target c -o globals_demo.c
+;;
+;; tests/conformance/run_globals_demo_wasm.mjs and
+;; tests/conformance/run_globals_demo_c99.c execute both emitted artifacts and assert the
+;; same results.
+
+(module drogen-example/globals-demo
+  (version "0.1")
+  (exports limit-value big-value ratio-value flag-value wide-value
+           counter-value counter-add arena-and-const)
+  (imports)
+
+  ;; Immutable module constants, one per scalar type the backends carry in a global.
+  (def-const limit-const i32 42i32)
+  (def-const big-const i64 9000000000i64)
+  (def-const ratio-const f64 1.5f64)
+  (def-const flag-const bool #t)
+  (def-const wide-const u32 7u32)
+
+  ;; One mutable module global. Its initial value is zero, and only a function that
+  ;; declares the alloc effect may write it.
+  (def-global counter i32 0i32)
+
+  ;; Every one of the five scalar constants is read by a pure function: reading a global
+  ;; reports no effect, so no effect marker is needed.
+  (def-fn limit-value ((base i32)) -> i32 ! (pure) (i32.add base limit-const))
+  (def-fn big-value ((base i64)) -> i64 ! (pure) (i64.add base big-const))
+  (def-fn ratio-value ((base f64)) -> f64 ! (pure) (f64.add base ratio-const))
+  (def-fn flag-value ((base bool)) -> bool ! (pure) (bool.and base flag-const))
+  (def-fn wide-value ((base u32)) -> u32 ! (pure) (u32.add base wide-const))
+
+  ;; Reading the mutable global is pure as well.
+  (def-fn counter-value ((base i32)) -> i32 ! (pure) (i32.add base counter))
+
+  ;; Writing the mutable global needs the alloc effect. The binding of the write is unit,
+  ;; so the global-set is the unit binding that sequences it before the read.
+  (def-fn counter-add ((n i32)) -> i32 ! (alloc)
+    (let [(old i32 counter)
+          (ignored unit (global-set counter (i32.add old n)))]
+      counter))
+
+  ;; The arena global of issue #66 and the module globals share one Global section. This
+  ;; function allocates one eight byte cell, stores a module constant plus n into it,
+  ;; reads it back, resets the arena to the mark it took, and returns the loaded value
+  ;; plus the distance between the old and the reset mark, which is zero.
+  (def-fn arena-and-const ((n i32)) -> i32 ! (alloc)
+    (let [(mark i32 (arena-mark))
+          (block i32 (alloc-bytes 8i32))]
+      (let [(ignored unit (mem-store-i32 block (i32.add limit-const n)))
+            (loaded i32 (mem-load-i32 block))
+            (ignored2 unit (arena-reset mark))]
+        (i32.add loaded (i32.sub mark (arena-mark)))))))

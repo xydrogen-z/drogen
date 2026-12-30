@@ -263,8 +263,9 @@ The following MUST NOT exist and MUST each produce a lexical or parse error:
 The following symbols are reserved and MUST NOT be defined by a module, used as a parameter name, or
 used as a module name:
 
-- Top-level heads: `module`, `version`, `exports`, `imports`, `def-type`, `def-const`, `def-fn`.
-- Expression heads: `let`, `if`, `match`, `loop`, `recur`, `do`, `try`.
+- Top-level heads: `module`, `version`, `exports`, `imports`, `def-type`, `def-const`,
+  `def-global`, `def-fn`.
+- Expression heads: `let`, `if`, `match`, `loop`, `recur`, `do`, `try`, `global-set`.
 - Type heads: `fn`, `tuple`, `struct`, `enum`, `slice`, `array`, `opt`, `res`.
 - Primitive type names: `unit`, `bool`, `i32`, `i64`, `u32`, `u64`, `f32`, `f64`, `str`, `bytes`.
 - Macro head namespace: `macro` and `mac`. The `macro` form itself is not part of v0.1 and is
@@ -296,6 +297,7 @@ Because these symbols are reserved, every form is unambiguously classified by it
 
     (def-type Name type)
     (def-const name type expr)
+    (def-global name type expr)
     (def-fn name ((p1 T1) (p2 T2)) -> R ! (eff ...) body)
 
 - `def-type` binds a name in the type namespace. A `def-type` body is either a `primitive` or a
@@ -303,6 +305,15 @@ Because these symbols are reserved, every form is unambiguously classified by it
 - `def-const` binds a value of the declared type. The initializer MUST be type-correct and its
   effects MUST be empty, except `pure`. A `def-const` whose initializer has `io`, `ffi`, `alloc`,
   or `panic` is an error (`DRG-EFF-003`).
+- `def-global` binds a mutable module-level global of the declared type, with the same
+  initializer rules as a `def-const`, so the initializer MUST be a constant literal of that
+  type. A `def-const` and a `def-global` share one module-level namespace: two declarations
+  with the same name are an error, and so is a name already bound by a `def-fn`. Reading
+  either binding is a plain symbol reference with no effect, so a `pure` function may read
+  one. Writing a `def-global` is the explicit form `(global-set name value)`: its type is
+  `unit` and it requires the `alloc` effect. A write to a `def-const` is an error, because
+  the binding is immutable, and a write whose value has another type than the declared
+  one is an error as well.
 - `def-fn` binds a function. Parameter names MUST be distinct. The parameter list MUST be a single
   parenthesized list of `(name type)` pairs. The return type and the effect set are mandatory.
 - The body of a `def-fn` is a single expression. There is no implicit `do`, no implicit `let`, and
@@ -325,10 +336,12 @@ Every expression has exactly one type. The table below is normative.
 | `(do e1 ... en)` | At least one subexpression. `e1 .. e(n-1)` MUST have type `unit`, so that sequencing is always explicit. The type is the type of `en`. The effect set is the union of the effect sets of every subexpression. |
 | `(try e (x T) (er E) body)` | `e` MUST have type `(res T E)`. `x` is bound to `T` and `er` to `E` inside `body`. On `res/err`, the error is propagated to the enclosing function, which MUST have return type `(res R E)` with the identical `E`. Otherwise the enclosing function MUST NOT use `try` (`DRG-TYPE-031`). The type of the form is the type of `body`. |
 | `(f a1 ... an)` | A call. `f` MUST be a symbol naming a `def-fn`, an imported function, or a `let`/parameter binding of function type. Arguments MUST be evaluated left to right. Effects of the call are the declared effects of `f`. |
+| `(global-set name value)` | `name` MUST be a `def-global` of this module and `value` MUST have the declared type. The type of the form is `unit` and its effect set is `alloc`. A write to a `def-const` is an error, because a constant is immutable. |
 
 Additional rules:
 
-- No implicit globals of any kind exist.
+- The only module-level bindings are the explicit `def-const` and `def-global`
+  declarations of section 4.3. There are no implicit globals of any kind.
 - No implicit return exists. A `def-fn` body MUST be an expression of the declared return type; a
   body consisting only of side-effecting statements is an error (`DRG-TYPE-021`).
 - A `let` binding MUST NOT be self-referential.
@@ -470,10 +483,11 @@ matched against whole tokens, not character prefixes.
     imports         = "(" "imports" { import } ")" ;
     import          = "(" symbol string ")" ;
 
-    decl            = def-type | def-const | def-fn ;
+    decl            = def-type | def-const | def-global | def-fn ;
 
     def-type        = "(" "def-type" symbol type ")" ;
     def-const       = "(" "def-const" symbol type expr ")" ;
+    def-global      = "(" "def-global" symbol type expr ")" ;
     def-fn          = "(" "def-fn" symbol params "->" type effects expr ")" ;
     params          = "(" { param } ")" ;
     param           = "(" symbol type ")" ;

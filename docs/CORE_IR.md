@@ -138,16 +138,32 @@ function name colliding with one of them MUST be rejected with `DRG-E3001`.
 
 ### 2.2 Globals
 
-A global is an immutable module-level constant:
+A global is a module-level constant, and an optional trailing `(mut)` marker makes it a
+mutable module-level global:
 
 ```
 (global Limit i32 (init i32 42i32))
+(global counter i32 (init i32 0i32) (mut))
 ```
 
-The form is `(global Name T (init ...))`. The initializer MUST be a literal or a `binop`
-or `unop` over literals, so it is evaluable at module construction time. A global
-initializer MUST NOT read a mutable location, perform I/O, or call a function. Reading a
-global is the explicit instruction `(let %t (global-get Name))` and reports no effect.
+The form is `(global Name T (init ...))` or `(global Name T (init ...) (mut))`. The
+initializer MUST be a literal or a `binop` or `unop` over literals, so it is evaluable at
+module construction time. A global initializer MUST NOT read a mutable location, perform
+I/O, or call a function. A `Name` MUST be unique among the globals of the module, and a
+declared type that disagrees with the initializer is `DRG-E3003`.
+
+Reading a global is the explicit instruction `(let %t (global-get Name))` and reports no
+effect, whether the global is mutable or not. Writing one is the explicit instruction
+`(global-set Name value)`, which has type `unit`, requires the `alloc` effect, and:
+
+- names a global that has the `(mut)` marker; a write to a global without the marker is
+  `DRG-E3003` and the message names it as an immutable constant;
+- names a declared global; an undeclared name is `DRG-E3001`;
+- carries a value of exactly the declared type; a value of another type is `DRG-E3003`.
+
+The surface spelling of the two declarations is `(def-const name T value)` and
+`(def-global name T value)` of `docs/SPEC.md` section 4.3, which lower to the two forms
+above.
 
 ### 2.3 Imports and capability tokens
 
@@ -659,6 +675,7 @@ the nesting without building a control flow graph first.
 | --- | --- | --- |
 | `let`, `const` | one temporary | none |
 | `global-get` | one temporary | none |
+| `global-set` | none | `alloc` |
 | `binop`, `unop` | one temporary | none, except trapping `div`, `rem`, and trapping conversions which report `panic` |
 | `call`, `call-indirect` | one temporary | the declared effect set of the callee |
 | `load`, `store` | `load` binds one, `store` none | none |

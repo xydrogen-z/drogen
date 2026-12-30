@@ -30,8 +30,16 @@
 (defvar *c99-functions* nil
   "The c99-function records of the module that is currently being emitted.")
 
+(defstruct c99-global
+  "One module level C99 global of issue #89: its Core IR name, its Core IR type, whether
+   the (mut) marker makes it writable, and its initializer literal node."
+  (name "" :type string)
+  (type "i32" :type string)
+  (mutable nil)
+  (value nil))
+
 (defvar *c99-globals* nil
-  "An alist of global name to its initializer node for the module being emitted.")
+  "An alist of global name to its c99-global record for the module being emitted.")
 
 (defvar *c99-types* nil
   "An alist of struct type name to its ((field-name . field-type) ...) field alist for the
@@ -276,6 +284,7 @@
       ((c99-arena-builtin-p head) (c99-arena-expression head (rest kids) node))
       ((string= head "const") (c99-const-expression node))
       ((string= head "global-get") (c99-global-expression node))
+      ((string= head "global-set") (c99-global-set-expression node))
       ((string= head "if") (c99-if-expression node))
       ((find #\. head) (c99-operator-expression head (rest kids) node))
       (t
@@ -316,8 +325,13 @@
           (c99-fail (ir-span node) "a malformed const form")
           "0"))))
 
-(defun c99-global-expression (node)
-  "C99 expression text for (global-get Name): its declared initializer."
+(defun c99-global-id (name)
+  "The C99 identifier of the module level global called name."
+  (format nil "drg_g_~A" (c99-safe-name name)))
+
+(defun c99-global-record (node)
+  "The c99-global record the global named by instruction NODE refers to, or nil after a
+   DRG-E4001 diagnostic at stage backend-native."
   (let* ((name (ir-symbol-name (second (ir-children node))))
          (entry (and name (assoc name *c99-globals* :test #'string=))))
     (cond
@@ -328,8 +342,37 @@
                  :message (format nil "Global ~A is not available to the C99 emitter."
                                   (or name "nothing"))
                  :repair-hint "declare the global in (globals ...)")
+       nil)
+      (t (cdr entry)))))
+
+(defun c99-global-expression (node)
+  "C99 expression text for (global-get Name): the module level variable of the global."
+  (let ((entry (c99-global-record node)))
+    (if entry
+        (c99-global-id (c99-global-name entry))
+        "0")))
+
+(defun c99-global-set-expression (node)
+  "C99 expression text for (global-set Name value): the assignment to the module level
+   variable of the mutable global."
+  (let ((entry (c99-global-record node)))
+    (cond
+      ((null entry) "0")
+      ((not (c99-global-mutable entry))
+       (c99-diag "DRG-E4001" (ir-span node)
+                 :expected "a mutable global"
+                 :found (c99-global-name entry)
+                 :message (format nil "Global ~A is immutable, so the C99 backend cannot write it."
+                                  (c99-global-name entry))
+                 :repair-hint "declare the global with the (mut) marker")
        "0")
-      (t (c99-expression (cdr entry))))))
+      (t
+       ;; The assignment is not wrapped in parentheses: a global-set has type unit, so it
+       ;; is either a statement of its own or the initializer of a unit binding, and the
+       ;; statement path appends the semicolon directly.
+       (format nil "~A = ~A"
+               (c99-global-id (c99-global-name entry))
+               (c99-expression (third (ir-children node))))))))
 
 (defparameter *c99-comparison-ops*
   '(("eq" . "==") ("ne" . "!=")
@@ -1215,6 +1258,8 @@
             (list (c99-io-statement-line head (rest kids) node level)))
            ((c99-memory-builtin-p head)
             (c99-memory-statement-lines head (rest kids) node level))
+           ((string= head "global-set")
+            (list (format nil "~A~A;" indent (c99-global-set-expression node))))
            ((string= head "field-set")
             (list (format nil "~A~A;" indent (c99-field-access-expression node :store))))
            ((string= head "field-get")
@@ -1460,18 +1505,26 @@
     (nreverse result)))
 
 (defun c99-collect-globals (members)
-  "An alist of global name to its initializer node."
+  "An alist of global name to its c99-global record, in declaration order.
+   An immutable def-const of issue #89 is emitted as a static const variable and a mutable
+   def-global carries the (mut) marker that turns its declaration into a plain static."
   (let ((result '())
         (globals-node (ir-member members "globals")))
     (when globals-node
       (dolist (entry (rest (ir-children globals-node)))
         (let* ((kids (ir-children entry))
                (name (ir-symbol-name (second kids)))
+               (type (and (third kids) (ir-type-text (third kids))))
                (init-node (fourth kids))
                (init-kids (ir-children init-node))
-               (value (third init-kids)))
+               (value (third init-kids))
+               (mutable (and (fifth kids) t)))
           (when (and name value)
-            (push (cons name value) result)))))
+            (push (cons name (make-c99-global :name name
+                                              :type (or type "i32")
+                                              :mutable mutable
+                                              :value value))
+                  result)))))
     (nreverse result)))
 
 (defun c99-collect-types (members)
@@ -1720,7 +1773,24 @@
     (push "}" lines)
     (nreverse lines)))
 
-(defun c99-module-text (functions data-blob)
+(defun c99-global-lines (globals)
+  "The C99 declarations of the module level globals of issue #89.
+   An immutable def-const is a static const variable and a mutable def-global is a plain
+   static one, so the only code that can write a mutable global is the global-set the
+   checker gated on the alloc effect. DRG_MAYBE_UNUSED keeps a module that declares a
+   constant it never reads clean under -Wall -Wextra -Werror."
+  (let ((lines '()))
+    (push "/* Module level constants and globals of issue #89. */" lines)
+    (dolist (entry globals)
+      (push (format nil "DRG_MAYBE_UNUSED static ~A~A ~A = ~A;"
+                    (if (c99-global-mutable entry) "" "const ")
+                    (c99-type-name (c99-global-type entry))
+                    (c99-global-id (c99-global-name entry))
+                    (c99-expression (c99-global-value entry)))
+            lines))
+    (nreverse lines)))
+
+(defun c99-module-text (functions data-blob globals)
   "The deterministic C99 translation unit of one lowered module."
   (let ((lines '()))
     (push "/* Generated by Drogen v0.1 (cleanroom C99 backend) */" lines)
@@ -1729,6 +1799,10 @@
     (push "" lines)
     (when data-blob
       (dolist (line (c99-data-lines data-blob))
+        (push line lines))
+      (push "" lines))
+    (when globals
+      (dolist (line (c99-global-lines globals))
         (push line lines))
       (push "" lines))
     (push "/* Forward declarations of every function of the module. */" lines)
@@ -1788,7 +1862,9 @@
         (setf (c99-function-lines fn) (c99-function-body-lines fn)))
       (if *c99-diagnostics*
           (values nil (ir-sort-diagnostics *c99-diagnostics*))
-          (values (c99-module-text functions *c99-data-blob*) nil)))))
+          (values (c99-module-text functions *c99-data-blob*
+                                    (mapcar #'cdr *c99-globals*))
+                  nil)))))
 
 (defun emit-c99-source (source &key (file "<input>"))
   "Read, validate, and emit C99 source for Core IR source text.

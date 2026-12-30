@@ -215,7 +215,7 @@
                  "  (version \"0.1\")"
                  "  (exports limit)"
                  "  (imports)"
-                 "  (def-const limit-value i32 42i32)"
+                 "  (def-type point i32)"
                  "  (def-fn limit ((x i32)) -> i32 ! (pure) x))")))
     (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
       (expect-true "lower: an unsupported member returns no Core IR" (null ir))
@@ -641,6 +641,7 @@
     (lt-check-opt-res-try)
     (lt-check-view-primitives)
     (lt-check-io-primitives)
+    (lt-check-globals)
     (when (zerop *check-count*)
       (error "lowering checks produced no checks"))
     *check-count*))
@@ -708,3 +709,91 @@
       (declare (ignore ir))
       (expect-true "lower io: wrong arity is reported"
                    (not (null diags))))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Module level constants and globals (issue #89)
+;;; -------------------------------------------------------------------------------------
+
+(defun lt-globals-source (&optional (globals "(def-const limit i32 42i32)")
+                                    (body "(i32.add x limit)"))
+  "A one function surface module of issue #89 that declares GLOBALS and returns BODY."
+  (lt-source
+   "(module example/globals"
+   "  (version \"0.1\")"
+   "  (exports pick)"
+   "  (imports)"
+   (format nil "  ~A" globals)
+   "  (def-fn pick ((x i32)) -> i32 ! (pure)"
+   (format nil "    ~A))" body)))
+
+(defun lt-check-globals ()
+  ;; A def-const lowers to one (global ...) entry of the Core IR (globals ...) member, and
+  ;; the bare symbol reference becomes the explicit (let %tN i32 (global-get limit)) that
+  ;; reports no effect.
+  (let ((source (lt-globals-source)))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower const: no diagnostics" 0 (length diags))
+      (expect-true "lower const: produces Core IR" (not (null ir)))
+      (let ((text (drogen:print-node ir)))
+        (expect-true "lower const: the global entry carries the constant initializer"
+                     (and (search "(globals (global limit i32 (init i32 42i32)))" text) t))
+        (expect-true "lower const: the symbol reference lowers to a global-get"
+                     (and (search "(global-get limit)" text) t)))
+      (lt-expect-backends "lower const" ir)))
+  ;; A def-global lowers to the same entry with the trailing (mut) marker, and a bare
+  ;; global-set becomes the Core IR instruction of that name.
+  (let ((source (lt-source
+                 "(module example/globals"
+                 "  (version \"0.1\")"
+                 "  (exports bump)"
+                 "  (imports)"
+                 "  (def-global counter i32 0i32)"
+                 "  (def-fn bump ((n i32)) -> i32 ! (alloc)"
+                 "    (let [(old i32 counter)"
+                 "          (ignored unit (global-set counter (i32.add old n)))]"
+                 "      counter)))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower global: no diagnostics" 0 (length diags))
+      (expect-true "lower global: produces Core IR" (not (null ir)))
+      (let ((text (drogen:print-node ir)))
+        (expect-true "lower global: the global entry carries the (mut) marker"
+                     (and (search "(globals (global counter i32 (init i32 0i32) (mut)))" text) t))
+        (expect-true "lower global: the write lowers to a global-set"
+                     (and (search "(global-set counter" text) t)))
+      (lt-expect-backends "lower global" ir)))
+  ;; Every rejection of issue #89 is a structured diagnostic at stage lower.
+  (dolist (case (list (list "a non-constant initializer"
+                            (lt-globals-source "(def-const limit i32 x)")
+                            "DRG-E3003")
+                      (list "an initializer of the wrong type"
+                            (lt-globals-source "(def-const limit i32 42i64)")
+                            "DRG-E3003")
+                      (list "an unknown declared type"
+                            (lt-globals-source "(def-const limit word 42i32)")
+                            "DRG-E3003")
+                      (list "a declaration with too few operands"
+                            (lt-globals-source "(def-const limit i32)")
+                            "DRG-E3002")
+                      (list "a name already bound by def-fn"
+                            (lt-globals-source "(def-const pick i32 42i32)")
+                            "DRG-E3003")
+                      (list "two globals sharing one name"
+                            (lt-globals-source
+                             "(def-const limit i32 42i32) (def-const limit i32 7i32)")
+                            "DRG-E3003")
+                      (list "a write to an immutable constant"
+                            (lt-globals-source "(def-const limit i32 42i32)"
+                                               "(let [(ignored unit (global-set limit x))] x)")
+                            "DRG-E3003")
+                      (list "a global-set of an undeclared global"
+                            (lt-globals-source "(def-const limit i32 42i32)"
+                                               "(let [(ignored unit (global-set missing x))] x)")
+                            "DRG-E3003")))
+    (destructuring-bind (label source code) case
+      (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+        (expect-true (format nil "lower globals: ~A returns no Core IR" label) (null ir))
+        (expect-true (format nil "lower globals: ~A reports ~A" label code)
+                     (has-code-p diags code))
+        (expect-true (format nil "lower globals: ~A reports stage lower" label)
+                     (every (lambda (diag) (equal "lower" (drogen:diagnostic-stage diag)))
+                            diags))))))
