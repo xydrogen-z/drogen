@@ -35,16 +35,17 @@ every machine.
 | Canonical printer | `src/printer/` | Implemented (v0.1) | #5 |
 | Hygienic macro expander | `src/expander/` | Planned | #6 |
 | Typed Core IR | `src/ir/` | Planned | #7 |
-| IR validator and type/effect checker | `src/checker/` | Planned | #8 |
+| IR validator and type/effect checker | `src/checker/` | Implemented (v0.1) | #8 |
 | WebAssembly MVP backend emitter | `src/backend/wasm/` | Planned | #9 |
 | Native backend strategy | `src/backend/native/` | Planned | #10 |
 | End-to-end conformance test harness | `tests/` | Planned | #11 |
 
 Implemented today: the ASDF scaffold (`src/package.lisp`, `tests/package.lisp`, `tests/suite.lisp`),
 the structured diagnostics runtime (`src/diagnostics.lisp`), the canonical reader
-(`src/reader/ast.lisp`, `src/reader/reader.lisp`), and the canonical printer
-(`src/printer/printer.lisp`) with their tests in `tests/reader-printer-tests.lisp`. The expander, the
-Typed Core IR, the checker, and both backends are still planned.
+(`src/reader/ast.lisp`, `src/reader/reader.lisp`), the canonical printer
+(`src/printer/printer.lisp`), and the Core IR validator and type/effect checker
+(`src/checker/ir-checker.lisp`) with their tests in `tests/reader-printer-tests.lisp` and
+`tests/checker-tests.lisp`. The expander, the IR builder, and both backends are still planned.
 
 ## Design constraints
 

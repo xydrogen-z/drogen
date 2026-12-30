@@ -1,0 +1,1503 @@
+;;;; SPDX-License-Identifier: AGPL-3.0-or-later
+
+(in-package #:drogen)
+
+;;; Core IR validator and static type and effect checker (issue #8).
+;;;
+;;; The checker consumes the canonical AST that read-source produces for the Core IR
+;;; surface of docs/CORE_IR.md. It never re-parses text and never signals: every problem
+;;; becomes a structured diagnostic at stage "checker" with a stable code taken from
+;;; docs/DIAGNOSTICS.md section 4.3.
+;;;
+;;;   DRG-E3001  unbound symbol
+;;;   DRG-E3002  arity mismatch
+;;;   DRG-E3003  type mismatch or malformed form
+;;;   DRG-E3004  undeclared effect or malformed effect set
+;;;   DRG-E3006  invalid branch label
+
+;;; -------------------------------------------------------------------------------------
+;;; Checker state
+;;; -------------------------------------------------------------------------------------
+
+(defvar *ir-diagnostics* nil
+  "Diagnostics collected by the current check-ir-module run.")
+
+(defvar *ir-module-env* nil
+  "Registries for the module that is currently being checked.")
+
+(defstruct ir-signature
+  (name "" :type string)
+  (params '())
+  (ret "unit" :type string)
+  (effects '())
+  (locals '())
+  (body '())
+  (import-p nil)
+  (node nil))
+
+(defstruct ir-module-env
+  (fns '())
+  (globals '())
+  (types '())
+  (fields '()))
+
+;;; -------------------------------------------------------------------------------------
+;;; AST helpers
+;;; -------------------------------------------------------------------------------------
+
+(defun ir-symbol-name (node)
+  "The name of node when it is a symbol node, otherwise nil."
+  (and node
+       (ast-node-p node)
+       (eq :symbol (ast-node-kind node))
+       (ast-node-value node)))
+
+(defun ir-node-list-p (node)
+  "True when node is a parenthesized or bracketed list node."
+  (and node
+       (ast-node-p node)
+       (or (eq :list (ast-node-kind node))
+           (eq :bracket-list (ast-node-kind node)))))
+
+(defun ir-children (node)
+  (if (ir-node-list-p node) (ast-node-value node) nil))
+
+(defun ir-head (node)
+  (let ((kids (ir-children node)))
+    (and kids (ir-symbol-name (first kids)))))
+
+(defun ir-span (node)
+  (if (and node (ast-node-p node)) (ast-node-span node) nil))
+
+(defun ir-describe (node)
+  "A short deterministic description of node for diagnostic found fields."
+  (cond
+    ((null node) "nothing")
+    ((not (ast-node-p node)) (princ-to-string node))
+    ((ir-symbol-name node) (format nil "symbol ~A" (ir-symbol-name node)))
+    ((ir-node-list-p node)
+     (format nil "list headed by ~A" (or (ir-head node) "a non symbol")))
+    (t (format nil "~(~A~) literal" (ast-node-kind node)))))
+
+(defun ir-member (members head)
+  "The first member of members whose head symbol is head, or nil."
+  (find-if (lambda (member) (equal head (ir-head member))) members))
+
+(defun ir-diag (code span &key expected found message repair-hint)
+  (push (make-diagnostic :severity :error
+                         :code code
+                         :stage "checker"
+                         :span span
+                         :expected expected
+                         :found found
+                         :message (or message "")
+                         :repair-hint repair-hint)
+        *ir-diagnostics*)
+  nil)
+
+;;; -------------------------------------------------------------------------------------
+;;; Core IR types
+;;; -------------------------------------------------------------------------------------
+
+(defparameter *ir-scalar-types*
+  '("unit" "bool" "i32" "i64" "u32" "u64" "f32" "f64" "str" "bytes"))
+
+(defparameter *ir-effect-tags*
+  '("pure" "alloc" "io" "ffi" "panic"))
+
+(defparameter *ir-integer-prefixes* '("i32" "i64" "u32" "u64"))
+(defparameter *ir-float-prefixes* '("f32" "f64"))
+
+(defparameter *ir-integer-binary-ops*
+  '("add" "sub" "mul" "div" "rem" "div-s" "div-u" "rem-s" "rem-u"
+    "and" "or" "xor" "shl" "shr" "shr-s" "shr-u"
+    "eq" "ne" "lt" "gt" "le" "ge"
+    "lt-s" "le-s" "gt-s" "ge-s" "lt-u" "le-u" "gt-u" "ge-u"))
+
+(defparameter *ir-float-binary-ops*
+  '("add" "sub" "mul" "div" "eq" "ne" "lt" "gt" "le" "ge"))
+
+(defparameter *ir-bool-binary-ops* '("and" "or" "xor" "eq" "ne"))
+(defparameter *ir-integer-unary-ops* '("eqz" "clz" "ctz"))
+(defparameter *ir-float-unary-ops* '("neg" "abs"))
+(defparameter *ir-bool-unary-ops* '("not"))
+
+(defun ir-size-text (node)
+  "Render an array length node, or nil when it is not a length."
+  (cond
+    ((and node (ast-node-p node) (eq :int (ast-node-kind node)))
+     (format nil "~D" (getf (ast-node-value node) :value)))
+    ((ir-symbol-name node) (ir-symbol-name node))
+    (t nil)))
+
+(defun ir-labelled-type (head entries)
+  "Render a struct or enum entry list as canonical type text."
+  (let ((parts '()))
+    (dolist (entry entries)
+      (let* ((pair (ir-children entry))
+             (label (ir-symbol-name (first pair)))
+             (payload (second pair)))
+        (cond
+          ((null label) (return-from ir-labelled-type nil))
+          ((null payload) (push (format nil "(~A)" label) parts))
+          (t
+           (let ((text (ir-canonical-type payload)))
+             (unless text (return-from ir-labelled-type nil))
+             (push (format nil "(~A ~A)" label text) parts))))))
+    (format nil "(~A~{ ~A~})" head (nreverse parts))))
+
+(defun ir-compound-type (node)
+  "Render a compound type node as canonical type text, or nil when invalid."
+  (let* ((kids (ir-children node))
+         (head (ir-head node))
+         (n (length kids)))
+    (cond
+      ((and head (member head '("ptr" "slice" "opt") :test #'string=))
+       (let ((inner (and (= n 2) (ir-canonical-type (second kids)))))
+         (and inner (format nil "(~A ~A)" head inner))))
+      ((and head (string= head "array"))
+       (let ((inner (and (= n 3) (ir-canonical-type (second kids))))
+             (size (ir-size-text (third kids))))
+         (and inner size (format nil "(array ~A ~A)" inner size))))
+      ((and head (string= head "res"))
+       (let ((ok (and (= n 3) (ir-canonical-type (second kids)) (ir-canonical-type (third kids)))))
+         (and ok (format nil "(res ~A ~A)" (ir-canonical-type (second kids))
+                         (ir-canonical-type (third kids))))))
+      ((and head (string= head "tuple"))
+       (let ((parts (mapcar #'ir-canonical-type (rest kids))))
+         (and (every #'identity parts)
+              (format nil "(tuple~{ ~A~})" parts))))
+      ((and head (member head '("struct" "enum") :test #'string=))
+       (ir-labelled-type head (rest kids)))
+      (t nil))))
+
+(defun ir-canonical-type (node)
+  "Render a type node to canonical text, or nil when it is not a concrete type."
+  (cond
+    ((ir-symbol-name node)
+     (let ((name (ir-symbol-name node)))
+       (and (member name *ir-scalar-types* :test #'string=) name)))
+    ((ir-node-list-p node) (ir-compound-type node))
+    (t nil)))
+
+(defun ir-type-text (node)
+  "Canonical text for a type node, resolving declared type names as well."
+  (or (ir-canonical-type node)
+      (let ((name (ir-symbol-name node)))
+        (and name
+             *ir-module-env*
+             (let ((entry (assoc name (ir-module-env-types *ir-module-env*) :test #'string=)))
+               (and entry (cdr entry)))))))
+
+(defun ir-type-fail (node context)
+  "Report an invalid type node and return nil."
+  (ir-diag "DRG-E3003" (ir-span node)
+           :expected "a Core IR type"
+           :found (ir-describe node)
+           :message (format nil "~A is not a valid v0.1 Core IR type." context)
+           :repair-hint "use unit, bool, i32, i64, u32, u64, f32, f64, str, bytes, or a ptr, slice, array, struct, or enum type")
+  nil)
+
+(defun ir-resolve-type (node context)
+  "Type text for node, reporting a diagnostic when the type is invalid."
+  (or (ir-type-text node) (ir-type-fail node context)))
+
+;;; -------------------------------------------------------------------------------------
+;;; Effect sets
+;;; -------------------------------------------------------------------------------------
+
+(defun ir-parse-effects (node)
+  "Return the non pure effect tags of an (effects ...) member as a list of strings."
+  (let ((names '()))
+    (dolist (tag (rest (ir-children node)))
+      (let ((name (ir-symbol-name tag)))
+        (cond
+          ((null name)
+           (ir-diag "DRG-E3004" (ir-span tag)
+                    :expected "an effect tag"
+                    :found (ir-describe tag)
+                    :message "An effect set entry must be a bare effect tag."
+                    :repair-hint "write one of pure, alloc, io, ffi, panic"))
+          ((not (member name *ir-effect-tags* :test #'string=))
+           (ir-diag "DRG-E3004" (ir-span tag)
+                    :expected *ir-effect-tags*
+                    :found name
+                    :message (format nil "Unknown effect tag ~A." name)
+                    :repair-hint "write one of pure, alloc, io, ffi, panic"))
+          ((member name names :test #'string=)
+           (ir-diag "DRG-E3004" (ir-span tag)
+                    :expected "a distinct effect tag"
+                    :found name
+                    :message (format nil "Effect tag ~A is declared twice." name)
+                    :repair-hint "remove the duplicate effect tag"))
+          (t (push name names)))))
+    (setf names (nreverse names))
+    (cond
+      ((null names)
+       (ir-diag "DRG-E3004" (ir-span node)
+                :expected "at least one effect tag"
+                :found "an empty effect set"
+                :message "An effect set must contain at least one tag."
+                :repair-hint "write (effects pure) for a function with no effects")
+       nil)
+      ((and (member "pure" names :test #'string=) (> (length names) 1))
+       (ir-diag "DRG-E3004" (ir-span node)
+                :expected '("pure")
+                :found names
+                :message "The pure effect cannot be combined with another effect tag."
+                :repair-hint "remove pure or remove the other effect tags")
+       nil)
+      (t (remove-if (lambda (name) (string= name "pure")) names)))))
+
+(defun ir-require-effect (tag span sig context)
+  "Report DRG-E3004 when the enclosing function does not declare tag."
+  (let ((declared (ir-signature-effects sig)))
+    (unless (member tag declared :test #'string=)
+      (ir-diag "DRG-E3004" span
+               :expected (list tag)
+               :found declared
+               :message (format nil "~A requires the ~A effect, which ~A does not declare."
+                                context tag (ir-signature-name sig))
+               :repair-hint (format nil "declare the ~A effect on ~A" tag (ir-signature-name sig))))
+    nil))
+
+;;; -------------------------------------------------------------------------------------
+;;; Atoms, literals, and opcodes
+;;; -------------------------------------------------------------------------------------
+
+(defun ir-literal-type (node)
+  "The Core IR type of a literal node, or nil when node is not a literal."
+  (case (ast-node-kind node)
+    (:int (getf (ast-node-value node) :type))
+    (:float (getf (ast-node-value node) :type))
+    (:bool "bool")
+    (:unit "unit")
+    (:string "str")
+    (:bytes "bytes")
+    (otherwise nil)))
+
+(defun ir-atom-type (node scope sig)
+  "The type of an atom node. Reports DRG-E3001 for an unbound symbol."
+  (declare (ignore sig))
+  (cond
+    ((null node) nil)
+    ((ir-symbol-name node)
+     (let* ((name (ir-symbol-name node))
+            (entry (assoc name scope :test #'string=)))
+       (if entry
+           (cdr entry)
+           (progn
+             (ir-diag "DRG-E3001" (ir-span node)
+                      :expected "a parameter, local, temporary, or global in scope"
+                      :found name
+                      :message (format nil "Symbol ~A has no binding in scope." name)
+                      :repair-hint (format nil "declare ~A as a parameter, a local, or a global" name))
+             nil))))
+    ((ir-node-list-p node)
+     (ir-diag "DRG-E3003" (ir-span node)
+              :expected "an atom"
+              :found (ir-describe node)
+              :message "An operand must be an atom, not a compound expression."
+              :repair-hint "bind the expression to a temporary first")
+     nil)
+    (t
+     (let ((type (ir-literal-type node)))
+       (unless type
+         (ir-diag "DRG-E3003" (ir-span node)
+                  :expected "an atom"
+                  :found (ir-describe node)
+                  :message "Node is not a Core IR atom."
+                  :repair-hint "use a literal, a parameter, a local, or a temporary"))
+       type))))
+
+(defun ir-expr-type (node scope labels sig)
+  "The type of node when it may be an atom or an instruction."
+  (cond
+    ((null node) nil)
+    ((ir-node-list-p node) (nth-value 0 (ir-check-instruction node scope labels sig)))
+    (t (ir-atom-type node scope sig))))
+
+(defun ir-opcode-parts (name)
+  "Split a typed opcode such as i32.add into its type prefix and operation name."
+  (let ((dot (and (stringp name) (position #\. name))))
+    (if (null dot)
+        (values nil nil)
+        (values (subseq name 0 dot) (subseq name (1+ dot))))))
+
+(defun ir-comparison-op-p (op)
+  (and (stringp op)
+       (or (member op '("eq" "ne" "lt" "gt" "le" "ge")
+                   :test #'string=)
+           (member op '("lt-s" "le-s" "gt-s" "ge-s" "lt-u" "le-u" "gt-u" "ge-u")
+                   :test #'string=))))
+
+(defun ir-trapping-op-p (op)
+  (and (stringp op)
+       (>= (length op) 3)
+       (or (string= "div" (subseq op 0 3))
+           (string= "rem" (subseq op 0 3)))))
+
+(defun ir-binary-op-valid-p (prefix op)
+  (cond
+    ((member prefix *ir-integer-prefixes* :test #'string=)
+     (member op *ir-integer-binary-ops* :test #'string=))
+    ((member prefix *ir-float-prefixes* :test #'string=)
+     (member op *ir-float-binary-ops* :test #'string=))
+    ((string= prefix "bool")
+     (member op *ir-bool-binary-ops* :test #'string=))
+    (t nil)))
+
+(defun ir-unary-op-valid-p (prefix op)
+  (cond
+    ((member prefix *ir-integer-prefixes* :test #'string=)
+     (member op *ir-integer-unary-ops* :test #'string=))
+    ((member prefix *ir-float-prefixes* :test #'string=)
+     (member op *ir-float-unary-ops* :test #'string=))
+    ((string= prefix "bool")
+     (member op *ir-bool-unary-ops* :test #'string=))
+     (t nil)))
+
+;;; -------------------------------------------------------------------------------------
+;;; Signature and registry lookup
+;;; -------------------------------------------------------------------------------------
+
+(defun ir-fn-lookup (name)
+  (cdr (assoc name (ir-module-env-fns *ir-module-env*) :test #'string=)))
+
+(defun ir-signature-param-types (sig)
+  (mapcar #'cdr (ir-signature-params sig)))
+
+(defun ir-register-fn (sig)
+  (push (cons (ir-signature-name sig) sig) (ir-module-env-fns *ir-module-env*))
+  sig)
+
+(defun ir-parse-bindings (node kind)
+  "Parse a (params ...) or (locals ...) member into an alist of name and type text."
+  (let ((result '())
+        (seen '()))
+    (dolist (entry (rest (ir-children node)))
+      (let* ((kids (ir-children entry))
+             (name (ir-symbol-name (first kids)))
+             (type-node (second kids))
+             (type (and type-node (ir-type-text type-node))))
+        (cond
+          ((or (null name) (null type-node))
+           (ir-diag "DRG-E3003" (ir-span entry)
+                    :expected (format nil "a ~A entry (name type)" kind)
+                    :found (ir-describe entry)
+                    :message (format nil "A ~A entry must be a list of a name and a type." kind)
+                    :repair-hint (format nil "write each ~A as (name type)" kind)))
+          ((member name seen :test #'string=)
+           (ir-diag "DRG-E3001" (ir-span entry)
+                    :expected "a distinct name"
+                    :found name
+                    :message (format nil "The ~A name ~A is declared twice." kind name)
+                    :repair-hint "rename or remove the duplicate entry"))
+          ((null type)
+           (ir-type-fail type-node (format nil "The ~A type of ~A" kind name)))
+          (t
+           (push name seen)
+           (push (cons name type) result)))))
+    (nreverse result)))
+
+(defun ir-parse-ret (node)
+  "Parse a (ret T) member into a type text."
+  (let* ((kids (ir-children node))
+         (type-node (second kids)))
+    (cond
+      ((null type-node)
+       (ir-diag "DRG-E3003" (ir-span node)
+                :expected "(ret type)"
+                :found (ir-describe node)
+                :message "A ret member must name exactly one type."
+                :repair-hint "write (ret type), for example (ret i32)")
+       "unit")
+      (t (or (ir-resolve-type type-node "The return type") "unit")))))
+
+(defun ir-parse-fn (node)
+  "Parse one (ir-fn ...) declaration, register its signature, and return it."
+  (let* ((kids (ir-children node))
+         (name (ir-symbol-name (second kids)))
+         (members (cddr kids))
+         (params-node (ir-member members "params"))
+         (ret-node (ir-member members "ret"))
+         (effects-node (ir-member members "effects"))
+         (locals-node (ir-member members "locals"))
+         (body-node (ir-member members "body")))
+    (cond
+      ((null name)
+       (ir-diag "DRG-E3003" (ir-span node)
+                :expected "a function name symbol"
+                :found (ir-describe (second kids))
+                :message "An ir-fn declaration must start with a function name."
+                :repair-hint "write (ir-fn name (params ...) (ret type) (effects ...) (locals ...) (body ...))")
+       nil)
+      ((ir-fn-lookup name)
+       (ir-diag "DRG-E3001" (ir-span (second kids))
+                :expected "a unique function name"
+                :found name
+                :message (format nil "The function name ~A is already declared in this module." name)
+                :repair-hint "rename the function or remove the duplicate declaration")
+       nil)
+      ((or (null params-node) (null ret-node) (null effects-node)
+           (null locals-node) (null body-node))
+       (ir-diag "DRG-E3003" (ir-span node)
+                :expected "(params ...) (ret type) (effects ...) (locals ...) (body ...)"
+                :found (ir-describe node)
+                :message (format nil "Function ~A is missing a required member." name)
+                :repair-hint "write params, ret, effects, locals, and body on every ir-fn")
+       nil)
+      (t
+       (let* ((params (ir-parse-bindings params-node "parameter"))
+              (locals (ir-parse-bindings locals-node "local"))
+              (ret (ir-parse-ret ret-node))
+              (effects (ir-parse-effects effects-node))
+              (body (rest (ir-children body-node))))
+         (when (null body)
+           (ir-diag "DRG-E3003" (ir-span body-node)
+                    :expected "at least one instruction"
+                    :found "an empty body"
+                    :message (format nil "Function ~A has an empty body." name)
+                    :repair-hint "end the body with a terminator such as (return value)"))
+         (dolist (local locals)
+           (when (assoc (car local) params :test #'string=)
+             (ir-diag "DRG-E3001" (ir-span node)
+                      :expected "a distinct name"
+                      :found (car local)
+                      :message (format nil "The local ~A repeats a parameter name of ~A."
+                                       (car local) name)
+                      :repair-hint "remove the local entry or rename the parameter")))
+         (ir-register-fn (make-ir-signature :name name
+                                            :params params
+                                            :ret ret
+                                            :effects effects
+                                            :locals locals
+                                            :body body
+                                            :node node)))))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Module members
+;;; -------------------------------------------------------------------------------------
+
+(defun ir-parse-import (node)
+  "Parse one (import ...) declaration and register it as a callable signature."
+  (let* ((kids (ir-children node))
+         (name (ir-symbol-name (second kids)))
+         (members (cddr kids))
+         (params-node (ir-member members "params"))
+         (ret-node (ir-member members "ret"))
+         (effects-node (ir-member members "effects"))
+         (capability-node (ir-member members "capability")))
+    (cond
+      ((null name)
+       (ir-diag "DRG-E3003" (ir-span node)
+                :expected "an import name symbol"
+                :found (ir-describe (second kids))
+                :message "An import declaration must start with a name."
+                :repair-hint "write (import name (params ...) (ret type) (effects ...) (capability ...))")
+       nil)
+      ((ir-fn-lookup name)
+       (ir-diag "DRG-E3001" (ir-span (second kids))
+                :expected "a unique import name"
+                :found name
+                :message (format nil "The import name ~A is already declared in this module." name)
+                :repair-hint "rename the import or remove the duplicate declaration")
+       nil)
+      ((or (null params-node) (null ret-node) (null effects-node))
+       (ir-diag "DRG-E3003" (ir-span node)
+                :expected "(params ...) (ret type) (effects ...) (capability ...)"
+                :found (ir-describe node)
+                :message (format nil "Import ~A is missing a required member." name)
+                :repair-hint "write params, ret, effects, and capability on every import")
+       nil)
+      (t
+       (let* ((params (ir-parse-bindings params-node "parameter"))
+              (ret (ir-parse-ret ret-node))
+              (effects (ir-parse-effects effects-node))
+              (capability (ir-symbol-name (second (ir-children capability-node)))))
+         (cond
+           ((and (member "io" effects :test #'string=) (not (equal capability "io")))
+            (ir-diag "DRG-E3004" (ir-span node)
+                     :expected '("io")
+                     :found (or capability "nothing")
+                     :message (format nil "Import ~A declares the io effect without the io capability." name)
+                     :repair-hint "write (capability io) on the import"))
+           ((and (member "ffi" effects :test #'string=) (not (equal capability "ffi")))
+            (ir-diag "DRG-E3004" (ir-span node)
+                     :expected '("ffi")
+                     :found (or capability "nothing")
+                     :message (format nil "Import ~A declares the ffi effect without the ffi capability." name)
+                     :repair-hint "write (capability ffi) on the import"))
+           ((and (not (member "io" effects :test #'string=))
+                 (not (member "ffi" effects :test #'string=))
+                 (not (equal capability "none")))
+            (ir-diag "DRG-E3004" (ir-span node)
+                     :expected '("none")
+                     :found (or capability "nothing")
+                     :message (format nil "Import ~A declares no boundary effect but claims a capability." name)
+                     :repair-hint "write (capability none) on the import")))
+         (ir-register-fn (make-ir-signature :name name
+                                            :params params
+                                            :ret ret
+                                            :effects effects
+                                            :import-p t
+                                            :node node)))))))
+
+(defun ir-collect-global (node)
+  "Parse one (global Name T (init ...)) declaration and register it."
+  (let* ((kids (ir-children node))
+         (name-node (second kids))
+         (name (ir-symbol-name name-node))
+         (type-node (third kids))
+         (init-node (fourth kids))
+         (type (and type-node (ir-type-text type-node))))
+    (cond
+      ((null name)
+       (ir-diag "DRG-E3003" (ir-span node)
+                :expected "a global name symbol"
+                :found (ir-describe name-node)
+                :message "A global declaration must start with a name."
+                :repair-hint "write (global Name type (init type literal))"))
+      ((null type)
+       (ir-type-fail type-node (format nil "The type of global ~A" name)))
+      (t
+       (when init-node
+         (let* ((init-kids (ir-children init-node))
+                (init-type-node (second init-kids))
+                (value-node (third init-kids))
+                (init-type (and init-type-node (ir-type-text init-type-node)))
+                (value-type (and value-node (ir-literal-type value-node))))
+           (cond
+             ((and init-type (not (string= init-type type)))
+              (ir-diag "DRG-E3003" (ir-span init-node)
+                       :expected type
+                       :found init-type
+                       :message (format nil "The initializer of global ~A has type ~A where ~A is declared."
+                                        name init-type type)
+                       :repair-hint (format nil "initialize the global with a ~A literal" type)))
+             ((and value-type (not (string= value-type type)))
+              (ir-diag "DRG-E3003" (ir-span value-node)
+                       :expected type
+                       :found value-type
+                       :message (format nil "The initializer value of global ~A has type ~A where ~A is declared."
+                                        name value-type type)
+                       :repair-hint (format nil "use a ~A literal" type))))))
+       (push (cons name type) (ir-module-env-globals *ir-module-env*))))))
+
+(defun ir-type-fields (type-node)
+  "The label and type alist of a struct or enum type node."
+  (let ((head (ir-head type-node))
+        (fields '()))
+    (when (and head (member head '("struct" "enum") :test #'string=))
+      (dolist (entry (rest (ir-children type-node)))
+        (let* ((pair (ir-children entry))
+               (label (ir-symbol-name (first pair)))
+               (payload (second pair)))
+          (when label
+            (push (cons label (or (and payload (ir-type-text payload)) "unit")) fields)))))
+    (nreverse fields)))
+
+(defun ir-collect-type (node)
+  "Parse one (ir-type name type (layout ...)) declaration and register it."
+  (let* ((kids (ir-children node))
+         (name-node (second kids))
+         (name (ir-symbol-name name-node))
+         (type-node (third kids))
+         (type (and type-node (ir-canonical-type type-node))))
+    (cond
+      ((null name)
+       (ir-diag "DRG-E3003" (ir-span node)
+                :expected "a type name symbol"
+                :found (ir-describe name-node)
+                :message "An ir-type declaration must start with a name."
+                :repair-hint "write (ir-type name (struct ...) (layout ...))"))
+      ((null type)
+       (ir-type-fail type-node (format nil "The definition of type ~A" name)))
+      (t
+       (push (cons name type) (ir-module-env-types *ir-module-env*))
+       (push (cons name (ir-type-fields type-node)) (ir-module-env-fields *ir-module-env*))))))
+
+(defun ir-check-export (node)
+  "Check one (name) or (name (capability tag)) export entry."
+  (let* ((kids (ir-children node))
+         (name (ir-symbol-name (first kids)))
+         (capability-entry (second kids))
+         (capability (ir-symbol-name (second (ir-children capability-entry))))
+         (sig (and name (ir-fn-lookup name))))
+    (cond
+      ((null name)
+       (ir-diag "DRG-E3001" (ir-span node)
+                :expected "an exported function name"
+                :found (ir-describe node)
+                :message "An export entry must name a declared function."
+                :repair-hint "write (exported-name) or (exported-name (capability io))"))
+      ((null sig)
+       (ir-diag "DRG-E3001" (ir-span node)
+                :expected "a declared function"
+                :found name
+                :message (format nil "Export ~A names no function declared in this module." name)
+                :repair-hint "export a name declared in (fns ...)"))
+      ((and (member "io" (ir-signature-effects sig) :test #'string=)
+            (not (equal capability "io")))
+       (ir-diag "DRG-E3004" (ir-span node)
+                :expected '("io")
+                :found (or capability "nothing")
+                :message (format nil "Export ~A requires the io capability token." name)
+                :repair-hint (format nil "write (~A (capability io)) in the exports member" name)))
+      ((and (member "ffi" (ir-signature-effects sig) :test #'string=)
+            (not (equal capability "ffi")))
+       (ir-diag "DRG-E3004" (ir-span node)
+                :expected '("ffi")
+                :found (or capability "nothing")
+                :message (format nil "Export ~A requires the ffi capability token." name)
+                :repair-hint (format nil "write (~A (capability ffi)) in the exports member" name)))
+      ((and (not (member "io" (ir-signature-effects sig) :test #'string=))
+            (not (member "ffi" (ir-signature-effects sig) :test #'string=))
+            capability)
+       (ir-diag "DRG-E3004" (ir-span node)
+                :expected "no capability token"
+                :found capability
+                :message (format nil "Export ~A claims a capability that its function does not declare." name)
+                :repair-hint (format nil "write (~A) in the exports member" name))))
+    nil))
+
+(defun ir-check-version (node)
+  "Check that a (version \"0.1\") member carries the recognized version string."
+  (let* ((kids (ir-children node))
+         (version-node (second kids))
+         (text (and version-node
+                    (ast-node-p version-node)
+                    (eq :string (ast-node-kind version-node))
+                    (ast-node-value version-node))))
+    (unless (equal text "0.1")
+      (ir-diag "DRG-E3001" (ir-span version-node)
+               :expected "0.1"
+               :found (or text (ir-describe version-node))
+               :message "The Core IR version must be the recognized string 0.1."
+               :repair-hint "write (version \"0.1\")"))
+    nil))
+
+;;; -------------------------------------------------------------------------------------
+;;; Module walk
+;;; -------------------------------------------------------------------------------------
+
+(defun ir-fn-scope (sig)
+  "The binding alist visible inside sig: parameters, locals, and globals."
+  (append (ir-signature-locals sig)
+          (ir-signature-params sig)
+          (ir-module-env-globals *ir-module-env*)))
+
+(defun ir-check-fn-body (sig)
+  (ir-check-sequence (ir-signature-body sig) (ir-fn-scope sig) nil sig))
+
+(defparameter *ir-module-member-heads*
+  '("version" "imports" "globals" "types" "fns" "exports"))
+
+(defun ir-check-member (member)
+  "Dispatch one module member. Returns the two values of the member walk."
+  (let ((head (ir-head member)))
+    (cond
+      ((null head)
+       (ir-diag "DRG-E3003" (ir-span member)
+                :expected "a module member"
+                :found (ir-describe member)
+                :message "A module member must be a list with a member head."
+                :repair-hint "use one of version, imports, globals, types, fns, exports")
+       nil)
+      ((string= head "version") (ir-check-version member) nil)
+      ((string= head "imports")
+       (dolist (entry (rest (ir-children member))) (ir-parse-import entry))
+       nil)
+      ((string= head "globals")
+       (dolist (entry (rest (ir-children member))) (ir-collect-global entry))
+       nil)
+      ((string= head "types")
+       (dolist (entry (rest (ir-children member))) (ir-collect-type entry))
+       nil)
+      ((string= head "fns")
+       (dolist (entry (rest (ir-children member))) (ir-parse-fn entry))
+       nil)
+      ((string= head "exports")
+       (dolist (entry (rest (ir-children member))) (ir-check-export entry))
+       nil)
+      (t
+       (ir-diag "DRG-E3003" (ir-span member)
+                :expected *ir-module-member-heads*
+                :found head
+                :message (format nil "Unknown module member ~A." head)
+                :repair-hint "use a module member defined by docs/CORE_IR.md")
+       nil))))
+
+(defun ir-check-module-members (members)
+  "Walk the module members: register every signature first, then check the bodies."
+  (let ((version-seen nil)
+        (fn-names '()))
+    (dolist (member members)
+      (when (equal "version" (ir-head member))
+        (setf version-seen t))
+      (ir-check-member member)
+      (when (equal "fns" (ir-head member))
+        (dolist (entry (rest (ir-children member)))
+          (let ((name (ir-symbol-name (second (ir-children entry)))))
+            (when name (push name fn-names))))))
+    (unless version-seen
+      (ir-diag "DRG-E3001" nil
+               :expected '("version")
+               :found "no version member"
+               :message "An ir-module must declare (version \"0.1\")."
+               :repair-hint "add (version \"0.1\") to the module"))
+    (dolist (name (remove-duplicates (nreverse fn-names) :test #'string= :from-end t))
+      (let ((sig (ir-fn-lookup name)))
+        (when (and sig (not (ir-signature-import-p sig)))
+          (ir-check-fn-body sig))))
+    nil))
+
+(defun ir-check-module (node)
+  "Validate one ir-module AST node. Returns true when no error was recorded."
+  (let ((kids (ir-children node)))
+    (cond
+      ((not (equal "ir-module" (ir-head node)))
+       (ir-diag "DRG-E3003" (ir-span node)
+                :expected "an ir-module form"
+                :found (ir-describe node)
+                :message "The top level Core IR form must be an ir-module declaration."
+                :repair-hint "wrap the module in (ir-module name (version \"0.1\") (fns ...))")
+       nil)
+      ((null (ir-symbol-name (second kids)))
+       (ir-diag "DRG-E3003" (ir-span node)
+                :expected "a module name symbol"
+                :found (ir-describe (second kids))
+                :message "ir-module requires a module name."
+                :repair-hint "name the module with a symbol such as example/core")
+       nil)
+      (t (ir-check-module-members (cddr kids))))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Instruction sequences
+;;; -------------------------------------------------------------------------------------
+
+(defun ir-check-sequence (nodes scope labels sig)
+  "Check an instruction sequence in order and return the type of its last form."
+  (let ((current scope)
+        (type "unit"))
+    (dolist (node nodes type)
+      (multiple-value-setq (type current) (ir-check-instruction node current labels sig)))))
+
+(defun ir-check-instruction (node scope labels sig)
+  "Check one instruction. Returns the type of the form and the scope it leaves behind."
+  (cond
+    ((null node) (values nil scope))
+    ((not (ir-node-list-p node)) (values (ir-atom-type node scope sig) scope))
+    (t (ir-check-list-instruction node scope labels sig))))
+
+(defun ir-check-list-instruction (node scope labels sig)
+  (let ((head (ir-head node))
+        (kids (ir-children node)))
+    (cond
+      ((null head)
+       (ir-diag "DRG-E3003" (ir-span node)
+                :expected "a named Core IR instruction"
+                :found (ir-describe node)
+                :message "An instruction must start with a symbol."
+                :repair-hint "start the form with an instruction name such as let or return")
+       (values nil scope))
+      ((string= head "let") (ir-check-let node scope labels sig))
+      ((string= head "const") (ir-check-const node scope labels sig))
+      ((string= head "return") (values (ir-check-return node scope labels sig) scope))
+      ((string= head "if") (values (ir-check-if node scope labels sig) scope))
+      ((string= head "call") (values (ir-check-call node scope labels sig) scope))
+      ((string= head "binop")
+       (values (ir-check-binop (ir-symbol-name (second kids)) (cddr kids) node scope labels sig)
+               scope))
+      ((string= head "unop")
+       (values (ir-check-unop (ir-symbol-name (second kids)) (cddr kids) node scope labels sig)
+               scope))
+      ((string= head "alloc") (values (ir-check-alloc node scope labels sig) scope))
+      ((string= head "global-get") (values (ir-check-global-get node) scope))
+      ((string= head "br") (ir-check-br node labels) (values "unit" scope))
+      ((string= head "br-if") (ir-check-br-if node scope labels sig) (values "unit" scope))
+      ((string= head "unreachable")
+       (ir-require-effect "panic" (ir-span node) sig "unreachable")
+       (values "unit" scope))
+      ((string= head "trap")
+       (ir-require-effect "panic" (ir-span node) sig "trap")
+       (values "unit" scope))
+      ((string= head "block") (values (ir-check-labelled node scope labels sig "block") scope))
+      ((string= head "loop") (values (ir-check-labelled node scope labels sig "loop") scope))
+      ((string= head "load") (values (ir-check-load node scope labels sig) scope))
+      ((string= head "store") (ir-check-store node scope labels sig) (values "unit" scope))
+      ((string= head "field-get") (values (ir-check-field-get node scope labels sig) scope))
+      ((string= head "field-set") (ir-check-field-set node scope labels sig) (values "unit" scope))
+      ((string= head "tag-get") (values "i32" scope))
+      ((string= head "region-push")
+       (ir-require-effect "alloc" (ir-span node) sig "region-push")
+       (values "unit" scope))
+      ((string= head "region-pop")
+       (ir-require-effect "alloc" (ir-span node) sig "region-pop")
+       (values "unit" scope))
+      ((find #\. head)
+       (values (ir-check-opcode-form head (rest kids) node scope labels sig) scope))
+      (t
+       (ir-diag "DRG-E3003" (ir-span node)
+                :expected "a Core IR instruction"
+                :found head
+                :message (format nil "Unknown instruction ~A." head)
+                :repair-hint "use an instruction named in docs/CORE_IR.md")
+       (values nil scope)))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Binding instructions
+;;; -------------------------------------------------------------------------------------
+
+(defun ir-bind-checked (name type value-node scope labels sig)
+  "Bind name to type after checking that value-node has the declared type."
+  (let ((value-type (ir-expr-type value-node scope labels sig)))
+    (when (and type value-type (not (string= value-type type)))
+      (ir-diag "DRG-E3003" (ir-span value-node)
+               :expected type
+               :found value-type
+               :message (format nil "Binding ~A declares type ~A but is initialized with a ~A value."
+                                name type value-type)
+               :repair-hint (format nil "supply a ~A value or declare ~A as ~A"
+                                    type name value-type)))
+    (values type (cons (cons name type) scope))))
+
+(defun ir-check-simple-let (node rest scope labels sig)
+  "Check (let name type expr) and (let name expr) binding instructions."
+  (let ((name (ir-symbol-name (first rest))))
+    (cond
+      ((null name)
+       (ir-diag "DRG-E3003" (ir-span node)
+                :expected "(let name type expr)"
+                :found (ir-describe (first rest))
+                :message "A let binding must start with a name symbol."
+                :repair-hint "write (let name type expr)")
+       (values nil scope))
+      ((= (length rest) 3)
+       (let ((type (ir-resolve-type (second rest) (format nil "The type of binding ~A" name))))
+         (ir-bind-checked name type (third rest) scope labels sig)))
+      ((= (length rest) 2)
+       (let* ((value-node (second rest))
+              (value-type (ir-expr-type value-node scope labels sig)))
+         (if value-type
+             (values value-type (cons (cons name value-type) scope))
+             (values nil scope))))
+      (t
+       (ir-diag "DRG-E3003" (ir-span node)
+                :expected "(let name type expr)"
+                :found (ir-describe node)
+                :message "A let binding has the wrong number of entries."
+                :repair-hint "write (let name type expr)")
+       (values nil scope)))))
+
+(defun ir-check-let-block (node bindings body scope labels sig)
+  "Check (let ((name type expr) ...) body ...) with a binding list."
+  (let ((current scope)
+        (type "unit"))
+    (dolist (binding (ir-children bindings))
+      (let* ((kids (ir-children binding))
+             (name (ir-symbol-name (first kids)))
+             (declared (and (second kids) (ir-type-text (second kids))))
+             (value-node (if (= (length kids) 3) (third kids) (second kids)))
+             (value-type (if value-node (ir-expr-type value-node current labels sig) nil)))
+        (cond
+          ((null name)
+           (ir-diag "DRG-E3003" (ir-span binding)
+                    :expected "a binding (name type expr)"
+                    :found (ir-describe binding)
+                    :message "A let binding must start with a name symbol."
+                    :repair-hint "write each binding as (name type expr)"))
+          ((= (length kids) 3)
+           (cond
+             ((null declared)
+              (ir-type-fail (second kids) (format nil "The type of binding ~A" name)))
+             (t
+              (when (and value-type (not (string= value-type declared)))
+                (ir-diag "DRG-E3003" (ir-span value-node)
+                         :expected declared
+                         :found value-type
+                         :message (format nil "Binding ~A declares type ~A but is initialized with a ~A value."
+                                          name declared value-type)
+                         :repair-hint (format nil "supply a ~A value" declared)))
+              (setf current (cons (cons name declared) current)))))
+          ((= (length kids) 2)
+           (when value-type
+             (setf current (cons (cons name value-type) current))))
+          (t
+           (ir-diag "DRG-E3003" (ir-span binding)
+                    :expected "a binding (name type expr)"
+                    :found (ir-describe binding)
+                    :message "A let binding has the wrong number of entries."
+                    :repair-hint "write each binding as (name type expr)")))))
+    (dolist (form body)
+      (multiple-value-setq (type current) (ir-check-instruction form current labels sig)))
+    (values type current)))
+
+(defun ir-check-let (node scope labels sig)
+  "Check any let form: a single binding or a binding list followed by a body."
+  (let ((rest (rest (ir-children node))))
+    (cond
+      ((null rest)
+       (ir-diag "DRG-E3003" (ir-span node)
+                :expected "(let name type expr)"
+                :found "an empty let"
+                :message "A let form needs at least one binding."
+                :repair-hint "write (let name type expr)")
+       (values nil scope))
+      ((ir-node-list-p (first rest))
+       (ir-check-let-block node (first rest) (rest rest) scope labels sig))
+      (t (ir-check-simple-let node rest scope labels sig)))))
+
+(defun ir-check-const (node scope labels sig)
+  "Check (const name type value) and (const type value)."
+  (let ((rest (rest (ir-children node))))
+    (cond
+      ((= (length rest) 3)
+       (let ((name (ir-symbol-name (first rest))))
+         (if name
+             (let ((type (ir-resolve-type (second rest)
+                                          (format nil "The type of constant ~A" name))))
+               (ir-bind-checked name type (third rest) scope labels sig))
+             (progn
+               (ir-diag "DRG-E3003" (ir-span node)
+                        :expected "(const name type value)"
+                        :found (ir-describe (first rest))
+                        :message "A const binding must start with a name symbol."
+                        :repair-hint "write (const name type value)")
+               (values nil scope)))))
+      ((= (length rest) 2)
+       (let ((type (ir-resolve-type (first rest) "The type of a constant literal"))
+             (value-type (ir-atom-type (second rest) scope sig)))
+         (when (and type value-type (not (string= type value-type)))
+           (ir-diag "DRG-E3003" (ir-span (second rest))
+                    :expected type
+                    :found value-type
+                    :message (format nil "Constant declares type ~A but holds a ~A literal."
+                                     type value-type)
+                    :repair-hint (format nil "write a ~A literal" type)))
+         (values type scope)))
+      (t
+       (ir-diag "DRG-E3003" (ir-span node)
+                :expected "(const type value)"
+                :found (ir-describe node)
+                :message "A const instruction has the wrong number of entries."
+                :repair-hint "write (const name type value)")
+       (values nil scope)))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Return and conditionals
+;;; -------------------------------------------------------------------------------------
+
+(defun ir-check-return (node scope labels sig)
+  "Check (return value) against the declared return type of sig."
+  (let* ((value-node (second (ir-children node)))
+         (ret (ir-signature-ret sig))
+         (value-type (and value-node (ir-expr-type value-node scope labels sig))))
+    (cond
+      ((null value-node)
+       (ir-diag "DRG-E3003" (ir-span node)
+                :expected ret
+                :found "no value"
+                :message (format nil "Function ~A must return a value of type ~A."
+                                 (ir-signature-name sig) ret)
+                :repair-hint (format nil "write (return value) with a ~A value" ret))
+       ret)
+      ((and value-type (not (string= value-type ret)))
+       (ir-diag "DRG-E3003" (ir-span node)
+                :expected ret
+                :found value-type
+                :message (format nil "Function ~A returns ~A but the returned value has type ~A."
+                                 (ir-signature-name sig) ret value-type)
+                :repair-hint (format nil "return a value of type ~A" ret))
+       ret)
+      (t ret))))
+
+(defun ir-check-arm (node label scope labels sig)
+  "The type of a then or else arm, wrapped in (then ...) or (else ...) or bare."
+  (cond
+    ((null node) nil)
+    ((and (ir-node-list-p node) (equal label (ir-head node)))
+     (ir-check-sequence (rest (ir-children node)) scope labels sig))
+    ((ir-node-list-p node) (nth-value 0 (ir-check-instruction node scope labels sig)))
+    (t (ir-atom-type node scope sig))))
+
+(defun ir-check-if (node scope labels sig)
+  "Check (if cond then else) and return the type shared by both arms."
+  (let* ((kids (ir-children node))
+         (cond-node (second kids))
+         (then-node (third kids))
+         (else-node (fourth kids))
+         (cond-type (and cond-node (ir-atom-type cond-node scope sig))))
+    (when (and cond-type (not (string= cond-type "bool")))
+      (ir-diag "DRG-E3003" (ir-span cond-node)
+               :expected "bool"
+               :found cond-type
+               :message (format nil "An if condition has type ~A where bool is required." cond-type)
+               :repair-hint "use a bool condition"))
+    (when (null cond-node)
+      (ir-diag "DRG-E3003" (ir-span node)
+               :expected "(if cond (then ...) (else ...))"
+               :found (ir-describe node)
+               :message "An if form requires a condition."
+               :repair-hint "write (if cond (then ...) (else ...))"))
+    (let ((then-type (ir-check-arm then-node "then" scope labels sig))
+          (else-type (ir-check-arm else-node "else" scope labels sig)))
+      (cond
+        ((null else-node)
+         (ir-diag "DRG-E3003" (ir-span node)
+                  :expected "(else ...)"
+                  :found "no else arm"
+                  :message "An if form must carry exactly one else arm."
+                  :repair-hint "write (if cond (then ...) (else ...))")
+         then-type)
+        ((and then-type else-type (not (string= then-type else-type)))
+         (ir-diag "DRG-E3003" (ir-span node)
+                  :expected then-type
+                  :found else-type
+                  :message (format nil "The if arms disagree: the then arm has type ~A and the else arm has type ~A."
+                                   then-type else-type)
+                  :repair-hint (format nil "make both arms produce a ~A value" then-type))
+         then-type)
+        (t (or then-type else-type))))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Calls
+;;; -------------------------------------------------------------------------------------
+
+(defun ir-check-call-effects (name callee span sig)
+  "Report every effect of callee that sig does not declare."
+  (let ((declared (ir-signature-effects sig)))
+    (dolist (tag (ir-signature-effects callee))
+      (unless (member tag declared :test #'string=)
+        (ir-diag "DRG-E3004" span
+                 :expected (list tag)
+                 :found declared
+                 :message (format nil "Call to ~A requires effect ~A, which ~A does not declare."
+                                  name tag (ir-signature-name sig))
+                 :repair-hint (format nil "declare the ~A effect on ~A" tag (ir-signature-name sig))))))
+  nil)
+
+(defun ir-check-call-arguments (name args param-types node scope labels sig)
+  "Check the argument count and the argument types of a call."
+  (cond
+    ((/= (length args) (length param-types))
+     (ir-diag "DRG-E3002" (ir-span node)
+              :expected (format nil "~D arguments" (length param-types))
+              :found (format nil "~D arguments" (length args))
+              :message (format nil "Call to ~A supplies ~D arguments but the callee declares ~D parameters."
+                               name (length args) (length param-types))
+              :repair-hint (format nil "pass exactly ~D arguments to ~A" (length param-types) name)))
+    (t
+     (loop for arg in args
+           for expected in param-types
+           do (let ((actual (ir-expr-type arg scope labels sig)))
+                (when (and actual (not (string= actual expected)))
+                  (ir-diag "DRG-E3003" (ir-span arg)
+                           :expected expected
+                           :found actual
+                           :message (format nil "Argument to ~A has type ~A where ~A is required."
+                                            name actual expected)
+                           :repair-hint (format nil "pass a ~A argument to ~A" expected name)))))))
+  nil)
+
+(defun ir-check-call (node scope labels sig)
+  "Check (call name arg ...) and return the declared return type of the callee."
+  (let* ((kids (ir-children node))
+         (target-node (second kids))
+         (name (ir-symbol-name target-node))
+         (args (cddr kids)))
+    (cond
+      ((null name)
+       (ir-diag "DRG-E3003" (ir-span target-node)
+                :expected "a callee name"
+                :found (ir-describe target-node)
+                :message "A call requires a callee name."
+                :repair-hint "write (call name arg ...)")
+       nil)
+      (t
+       (let ((callee (ir-fn-lookup name)))
+         (if (null callee)
+             (progn
+               (ir-diag "DRG-E3001" (ir-span target-node)
+                        :expected "a declared function or import"
+                        :found name
+                        :message (format nil "Call target ~A is not declared in this module." name)
+                        :repair-hint (format nil "declare a function named ~A in (fns ...) or (imports ...)"
+                                             name))
+               nil)
+             (progn
+               (ir-check-call-arguments name args (ir-signature-param-types callee)
+                                        node scope labels sig)
+               (ir-check-call-effects name callee (ir-span node) sig)
+               (ir-signature-ret callee))))))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Typed operators
+;;; -------------------------------------------------------------------------------------
+
+(defun ir-check-opcode-form (opcode args node scope labels sig)
+  "Accept a bare typed opcode used as an instruction head: (i32.add a b)."
+  (if (= (length args) 1)
+      (ir-check-unop opcode args node scope labels sig)
+      (ir-check-binop opcode args node scope labels sig)))
+
+(defun ir-check-opcode-head (opcode node)
+  "Report an unknown or malformed typed opcode and return nil."
+  (ir-diag "DRG-E3003" (ir-span node)
+           :expected "a typed opcode such as i32.add"
+           :found (or opcode "nothing")
+           :message (format nil "The operator ~A is not a v0.1 typed opcode."
+                            (or opcode "in this position"))
+           :repair-hint "name the operator type.opname with a v0.1 type prefix")
+  nil)
+
+(defun ir-check-binop (opcode args node scope labels sig)
+  "Check a binary operator. Returns the result type or nil."
+  (multiple-value-bind (prefix op) (ir-opcode-parts opcode)
+    (progn
+      (cond
+        ((null prefix) (ir-check-opcode-head opcode node))
+        ((not (or (member prefix *ir-integer-prefixes* :test #'string=)
+                  (member prefix *ir-float-prefixes* :test #'string=)
+                  (string= prefix "bool")))
+         (ir-check-opcode-head opcode node))
+        ((not (ir-binary-op-valid-p prefix op))
+         (ir-diag "DRG-E3003" (ir-span node)
+                  :expected "a binary opcode of the operand type"
+                  :found (or opcode "nothing")
+                  :message (format nil "The operator ~A is not a binary operator of type ~A."
+                                   (or opcode "in this position") prefix)
+                  :repair-hint "use an operator such as add, mul, eq, or lt for the operand type")
+         nil)
+        ((/= (length args) 2)
+         (ir-diag "DRG-E3002" (ir-span node)
+                  :expected "2 operands"
+                  :found (format nil "~D operands" (length args))
+                  :message (format nil "The operator ~A requires exactly two operands." opcode)
+                  :repair-hint "supply exactly two operands")
+         nil)
+        (t
+         (dolist (arg args)
+           (let ((type (ir-atom-type arg scope sig)))
+             (when (and type (not (string= type prefix)))
+               (ir-diag "DRG-E3003" (ir-span arg)
+                        :expected prefix
+                        :found type
+                        :message (format nil "An operand of ~A has type ~A where ~A is required."
+                                         opcode type prefix)
+                        :repair-hint (format nil "use a ~A operand or an explicit conversion" prefix)))))
+         (when (ir-trapping-op-p op)
+           (ir-require-effect "panic" (ir-span node) sig (format nil "The operator ~A" opcode)))
+         (if (ir-comparison-op-p op) "bool" prefix))))))
+
+(defun ir-check-unop (opcode args node scope labels sig)
+  "Check a unary operator. Returns the result type or nil."
+  (multiple-value-bind (prefix op) (ir-opcode-parts opcode)
+    (cond
+      ((or (null prefix)
+           (not (or (member prefix *ir-integer-prefixes* :test #'string=)
+                    (member prefix *ir-float-prefixes* :test #'string=)
+                    (string= prefix "bool"))))
+       (ir-check-opcode-head opcode node))
+      ((not (ir-unary-op-valid-p prefix op))
+       (ir-diag "DRG-E3003" (ir-span node)
+                :expected "a unary opcode of the operand type"
+                :found (or opcode "nothing")
+                :message (format nil "The operator ~A is not a unary operator of type ~A."
+                                 (or opcode "in this position") prefix)
+                :repair-hint "use a unary operator such as eqz, neg, abs, or not")
+       nil)
+      ((/= (length args) 1)
+       (ir-diag "DRG-E3002" (ir-span node)
+                :expected "1 operand"
+                :found (format nil "~D operands" (length args))
+                :message (format nil "The operator ~A requires exactly one operand." opcode)
+                :repair-hint "supply exactly one operand")
+       nil)
+      (t
+       (let* ((arg (first args))
+              (type (ir-atom-type arg scope sig)))
+         (when (and type (not (string= type prefix)))
+           (ir-diag "DRG-E3003" (ir-span arg)
+                    :expected prefix
+                    :found type
+                    :message (format nil "The operand of ~A has type ~A where ~A is required."
+                                     opcode type prefix)
+                    :repair-hint (format nil "use a ~A operand or an explicit conversion" prefix)))
+         (cond
+           ((string= op "eqz") "bool")
+           (t prefix)))))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Allocation and memory
+;;; -------------------------------------------------------------------------------------
+
+(defun ir-check-alloc (node scope labels sig)
+  "Check (alloc type (align n)). Returns the i32 pointer type."
+  (declare (ignore scope labels))
+  (let* ((kids (ir-children node))
+         (type-node (second kids)))
+    (ir-require-effect "alloc" (ir-span node) sig "alloc")
+    (cond
+      ((null type-node)
+       (ir-diag "DRG-E3003" (ir-span node)
+                :expected "(alloc type (align n))"
+                :found (ir-describe node)
+                :message "An alloc instruction must name the allocated type."
+                :repair-hint "write (alloc type (align n))"))
+      ((null (ir-type-text type-node))
+       (ir-diag "DRG-E3001" (ir-span type-node)
+                :expected "a declared type"
+                :found (ir-describe type-node)
+                :message (format nil "The allocated type ~A is not declared in this module."
+                                 (or (ir-symbol-name type-node) "in this position"))
+                :repair-hint "declare the type in (types ...) or use a scalar type")))
+    "i32"))
+
+(defun ir-check-global-get (node)
+  "Check (global-get Name) and return the declared type of the global."
+  (let* ((name-node (second (ir-children node)))
+         (name (ir-symbol-name name-node))
+         (entry (and name
+                     (assoc name (ir-module-env-globals *ir-module-env*) :test #'string=))))
+    (cond
+      ((null name)
+       (ir-diag "DRG-E3003" (ir-span node)
+                :expected "(global-get Name)"
+                :found (ir-describe node)
+                :message "A global-get instruction must name a global."
+                :repair-hint "write (global-get Name)")
+       nil)
+      ((null entry)
+       (ir-diag "DRG-E3001" (ir-span name-node)
+                :expected "a declared global"
+                :found name
+                :message (format nil "Global ~A is not declared in this module." name)
+                :repair-hint (format nil "declare (global ~A type (init type literal)) in (globals ...)"
+                                     name))
+       nil)
+      (t (cdr entry)))))
+
+(defun ir-check-load (node scope labels sig)
+  "Check (load type (align n) (offset n) pointer) and return the accessed type."
+  (declare (ignore labels sig))
+  (let* ((kids (ir-children node))
+         (type-node (second kids))
+         (pointer (car (last kids)))
+         (type (and type-node (ir-type-text type-node)))
+         (pointer-type (ir-atom-type pointer scope sig)))
+    (unless type (ir-type-fail type-node "The accessed type of a load"))
+    (when (and pointer-type (not (string= pointer-type "i32")))
+      (ir-diag "DRG-E3003" (ir-span pointer)
+               :expected "i32"
+               :found pointer-type
+               :message "A load pointer must have type i32."
+               :repair-hint "pass an i32 pointer"))
+    (or type "unit")))
+
+(defun ir-check-store (node scope labels sig)
+  "Check (store type (align n) (offset n) pointer value)."
+  (declare (ignore labels sig))
+  (let* ((kids (ir-children node))
+         (type-node (second kids))
+         (count (length kids))
+         (pointer (and (> count 1) (nth (- count 2) kids)))
+         (value (car (last kids)))
+         (type (and type-node (ir-type-text type-node)))
+         (pointer-type (and pointer (ir-atom-type pointer scope sig)))
+         (value-type (and value (ir-atom-type value scope sig))))
+    (unless type (ir-type-fail type-node "The accessed type of a store"))
+    (when (and pointer-type (not (string= pointer-type "i32")))
+      (ir-diag "DRG-E3003" (ir-span pointer)
+               :expected "i32"
+               :found pointer-type
+               :message "A store pointer must have type i32."
+               :repair-hint "pass an i32 pointer"))
+    (when (and type value-type (not (string= type value-type)))
+      (ir-diag "DRG-E3003" (ir-span value)
+               :expected type
+               :found value-type
+               :message (format nil "A store of type ~A receives a ~A value." type value-type)
+               :repair-hint (format nil "store a ~A value" type)))
+    nil))
+
+(defun ir-field-lookup (type-node field)
+  "The declared type of field in the owning type, or nil when it is unknown."
+  (let* ((name (ir-symbol-name type-node))
+         (entry (and name
+                     (assoc name (ir-module-env-fields *ir-module-env*) :test #'string=)))
+         (inline (and (null entry) (ir-type-fields type-node))))
+    (cdr (assoc field (or (and entry (cdr entry)) inline) :test #'string=))))
+
+(defun ir-check-field-access (node scope sig)
+  "Validate the pointer and the field label shared by field-get and field-set."
+  (let* ((kids (ir-children node))
+         (pointer (second kids))
+         (type-node (third kids))
+         (field-node (fourth kids))
+         (pointer-type (and pointer (ir-atom-type pointer scope sig)))
+         (field (ir-symbol-name field-node)))
+    (when (and pointer-type (not (string= pointer-type "i32")))
+      (ir-diag "DRG-E3003" (ir-span pointer)
+               :expected "i32"
+               :found pointer-type
+               :message (format nil "A ~A pointer must have type i32." (ir-head node))
+               :repair-hint "pass an i32 pointer"))
+    (when (null field)
+      (ir-diag "DRG-E3001" (ir-span field-node)
+               :expected "a field label"
+               :found (ir-describe field-node)
+               :message (format nil "A ~A instruction requires a field label." (ir-head node))
+               :repair-hint "name the field declared by the owning type"))
+    (when (and field (null (ir-field-lookup type-node field)))
+      (ir-diag "DRG-E3001" (ir-span field-node)
+               :expected "a declared field label"
+               :found field
+               :message (format nil "The type ~A declares no field named ~A."
+                                (or (ir-symbol-name type-node) "in this position") field)
+               :repair-hint "declare the field in the owning type"))
+    (and field (ir-field-lookup type-node field))))
+
+(defun ir-check-field-get (node scope labels sig)
+  (declare (ignore labels sig))
+  (or (ir-check-field-access node scope sig) "unit"))
+
+(defun ir-check-field-set (node scope labels sig)
+  "Check (field-set pointer type field value)."
+  (let* ((declared (ir-check-field-access node scope sig))
+         (value (nth 4 (ir-children node)))
+         (value-type (and value (ir-atom-type value scope sig))))
+    (when (and declared value-type (not (string= declared value-type)))
+      (ir-diag "DRG-E3003" (ir-span value)
+               :expected declared
+               :found value-type
+               :message (format nil "The stored value has type ~A where the field type is ~A."
+                                value-type declared)
+               :repair-hint (format nil "store a ~A value" declared)))
+    nil))
+
+;;; -------------------------------------------------------------------------------------
+;;; Structured control flow
+;;; -------------------------------------------------------------------------------------
+
+(defun ir-check-br (node labels)
+  "Check that the label of (br label) is an enclosing block or loop label."
+  (let* ((label-node (second (ir-children node)))
+         (label (ir-symbol-name label-node)))
+    (cond
+      ((null label)
+       (ir-diag "DRG-E3006" (ir-span node)
+                :expected "a branch label"
+                :found (ir-describe label-node)
+                :message "A branch instruction must name a label."
+                :repair-hint "write (br $label) naming an enclosing block or loop")
+       nil)
+      ((member label labels :test #'string=) t)
+      (t
+       (ir-diag "DRG-E3006" (ir-span label-node)
+                :expected (if labels labels '("an enclosing block or loop label"))
+                :found label
+                :message (format nil "The branch label ~A is not an enclosing block or loop label."
+                                 label)
+                :repair-hint "branch to a label declared by an enclosing block or loop")
+       nil))))
+
+(defun ir-check-br-if (node scope labels sig)
+  "Check (br-if label cond). The condition must have type bool."
+  (ir-check-br node labels)
+  (let* ((kids (ir-children node))
+         (cond-node (third kids))
+         (cond-type (and cond-node (ir-atom-type cond-node scope sig))))
+    (cond
+      ((null cond-node)
+       (ir-diag "DRG-E3002" (ir-span node)
+                :expected "a label and a bool condition"
+                :found "one operand"
+                :message "A br-if instruction requires a label and a condition."
+                :repair-hint "write (br-if $label cond)"))
+      ((and cond-type (not (string= cond-type "bool")))
+       (ir-diag "DRG-E3003" (ir-span cond-node)
+                :expected "bool"
+                :found cond-type
+                :message (format nil "A br-if condition has type ~A where bool is required."
+                                 cond-type)
+                :repair-hint "use a bool condition")))
+    nil))
+
+(defun ir-check-labelled (node scope labels sig kind)
+  "Check a (block label ...) or (loop label ...) form and return the body type."
+  (let* ((kids (ir-children node))
+         (label-node (second kids))
+         (label (ir-symbol-name label-node))
+         (body (cddr kids)))
+    (cond
+      ((null label)
+       (ir-diag "DRG-E3006" (ir-span node)
+                :expected (format nil "a ~A label" kind)
+                :found (ir-describe label-node)
+                :message (format nil "A ~A form must name its label." kind)
+                :repair-hint (format nil "write (~A $label instr ...)" kind))
+       nil)
+      ((member label labels :test #'string=)
+       (ir-diag "DRG-E3006" (ir-span label-node)
+                :expected "a distinct label"
+                :found label
+                :message (format nil "The label ~A is already declared in this function." label)
+                :repair-hint "rename the label")
+       nil)
+      (t (ir-check-sequence body scope (cons label labels) sig)))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Public API
+;;; -------------------------------------------------------------------------------------
+
+(defun ir-span-file (span)
+  (if span (source-span-file span) ""))
+
+(defun ir-span-start (span)
+  (if span (source-span-byte-start span) 0))
+
+(defun ir-span-end (span)
+  (if span (source-span-byte-end span) 0))
+
+(defun ir-diagnostic-less-p (left right)
+  "The deterministic diagnostic order of docs/DIAGNOSTICS.md section 1.2."
+  (let* ((left-span (diagnostic-span left))
+         (right-span (diagnostic-span right))
+         (left-file (ir-span-file left-span))
+         (right-file (ir-span-file right-span)))
+    (cond
+      ((not (string= left-file right-file)) (string< left-file right-file))
+      ((/= (ir-span-start left-span) (ir-span-start right-span))
+       (< (ir-span-start left-span) (ir-span-start right-span)))
+      ((/= (ir-span-end left-span) (ir-span-end right-span))
+       (< (ir-span-end left-span) (ir-span-end right-span)))
+      (t (string< (diagnostic-code left) (diagnostic-code right))))))
+
+(defun ir-sort-diagnostics (diagnostics)
+  "Sort diagnostics by file, byte start, byte end, and code, keeping ties in order."
+  (stable-sort (copy-list diagnostics) #'ir-diagnostic-less-p))
+
+(defun ir-error-p (diagnostics)
+  (not (null (find-if (lambda (diag) (eq :error (diagnostic-severity diag))) diagnostics))))
+
+(defun check-ir-module (node)
+  "Validate one Core IR module node. Returns (values ok-p diagnostics)."
+  (let ((*ir-diagnostics* nil)
+        (*ir-module-env* (make-ir-module-env)))
+    (ir-check-module node)
+    (let ((diagnostics (ir-sort-diagnostics *ir-diagnostics*)))
+      (values (not (ir-error-p diagnostics)) diagnostics))))
+
+(defun check-ir-source (source &key (file "<input>"))
+  "Read and validate Core IR source text. Returns (values ok-p diagnostics)."
+  (multiple-value-bind (nodes reader-diagnostics) (read-source source :file file)
+    (if reader-diagnostics
+        (values nil reader-diagnostics)
+        (let ((diagnostics '())
+              (ok t))
+          (dolist (node nodes)
+            (multiple-value-bind (node-ok node-diagnostics) (check-ir-module node)
+              (unless node-ok (setf ok nil))
+              (setf diagnostics (append diagnostics node-diagnostics))))
+          (values ok (ir-sort-diagnostics diagnostics))))))

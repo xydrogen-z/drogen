@@ -34,7 +34,10 @@
            #:read-source-bytes
            ;; Printer
            #:print-node
-           #:print-program))
+           #:print-program
+           ;; Core IR checker
+           #:check-ir-module
+           #:check-ir-source))
 
 (in-package #:drogen)
 

@@ -7,7 +7,8 @@
                (:file "src/diagnostics")
                (:file "src/reader/ast")
                (:file "src/reader/reader")
-               (:file "src/printer/printer"))
+               (:file "src/printer/printer")
+               (:file "src/checker/ir-checker"))
   :in-order-to ((test-op (test-op "drogen/tests"))))
 
 (asdf:defsystem "drogen/tests"
@@ -15,6 +16,7 @@
   :serial t
   :components ((:file "tests/package")
                (:file "tests/reader-printer-tests")
+               (:file "tests/checker-tests")
                (:file "tests/suite"))
   :perform (test-op (o s)
              (uiop:symbol-call :drogen/tests :run)))
