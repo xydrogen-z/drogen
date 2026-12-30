@@ -1,0 +1,479 @@
+# Drogen Deterministic Memory Layout and ABI Specification v0.1
+
+| Field | Value |
+| --- | --- |
+| Status | Specification (v0.1 draft) |
+| Version | 0.1 |
+| License | `AGPL-3.0-or-later` |
+| Provenance | Cleanroom, original work. No third-party source, compiler tables, or emitter tables. |
+| Issue | #68 (Specify deterministic memory layout and ABI) |
+| Implementation state | Partially implemented. The scalar carriers, the `print-i32` hook, the two 64 KiB linear memory primitives, the C99 identifier escaping, and the `drg_trap` path exist today. Every aggregate, view, fat pointer, multi-module import, and arena rule named below is planned. |
+| Depends on | `docs/CORE_IR.md` (v0.1 draft), `docs/BACKEND_WASM.md` (v0.1), `docs/BACKEND_NATIVE.md` (v0.1 draft) |
+
+This document is the normative application binary interface of Drogen. It fixes how every
+Core IR type is represented in linear memory and in a machine word, how a value crosses a
+function boundary, how a name is spelled in emitted code, and how a trap is reported. The
+layout algorithm of `docs/CORE_IR.md` section 3.3 is the single source of truth for
+aggregate offsets; this document states the byte level consequences that both backends MUST
+agree on.
+
+The key words MUST, MUST NOT, SHOULD, and MAY are normative and carry the meaning given in
+`docs/CORE_IR.md`.
+
+## 0. Implemented Behavior and Planned Target ABI
+
+The distinction below is exhaustive. A construct is either implemented in the v0.1 subset
+of both backends and covered by the test suite, or it is planned and refused.
+
+### 0.1 Implemented v0.1 behavior
+
+| Feature | WebAssembly backend | C99 backend | Reference |
+| --- | --- | --- | --- |
+| Scalar carriers of section 2 | Implemented (v0.1) | Implemented (v0.1) | `docs/BACKEND_WASM.md` section 2.1, `docs/BACKEND_NATIVE.md` section 0 |
+| `print-i32` hook of section 7.1 | Implemented (v0.1) | Implemented (v0.1) | `docs/BACKEND_WASM.md` section 2.4, `docs/BACKEND_NATIVE.md` section 0 |
+| 64 KiB page, `mem-load-i32`, `mem-store-i32` | Implemented (v0.1) | Implemented (v0.1) | `docs/BACKEND_WASM.md` section 2.5, `include/drogen_rt.h` |
+| C99 identifier escaping of section 6.1 | Not applicable, Wasm names are exported verbatim | Implemented (v0.1) | `docs/BACKEND_NATIVE.md` section 0 |
+| Trap reporting of section 6.6 | Implemented (v0.1) | Implemented (v0.1) | `docs/BACKEND_WASM.md` section 2.2, `include/drogen_rt.h` |
+| `unit` return convention | Implemented (v0.1) | Implemented (v0.1) | section 6.4 |
+
+### 0.2 Planned target ABI
+
+| Feature | State | Refusal today |
+| --- | --- | --- |
+| Aggregates: `struct`, `tuple`, `array`, `enum`, `opt`, `res` | Planned (sections 4 and 5) | `DRG-E4001` |
+| Views: `str`, `bytes`, `slice<T>` | Planned (section 5) | `DRG-E4001` |
+| Fat pointer passing and aggregate passing rules | Planned (section 6.5) | `DRG-E4001` |
+| Multi-module imports and export naming convention | Planned (section 6.3) | `DRG-E4001` |
+| Arena and region allocation, static data region | Planned (sections 3.3 and 4) | `DRG-E4001` |
+| Capability namespaces beyond `io` | Planned (section 7.2) | `DRG-E4001` |
+| `i8` and `u8` byte lanes | Planned (section 2) | `DRG-E4001` |
+
+### 0.3 Normative rule
+
+A construct listed in section 0.2 MUST NOT be described as implemented anywhere in this
+repository until a lowering pass exists and is covered by tests. Both backends refuse every
+planned type with `DRG-E4001` at stage `backend-wasm` or `backend-native` until the
+corresponding issue lands. Where the two backends disagree about a layout, a calling
+convention detail, or a trap, the backend that disagrees with this document is defective.
+
+## 1. Design Invariants
+
+1. **Little-endian byte order on linear memory.** Every multi-byte scalar, every aggregate
+   field, and every fat pointer field is stored least significant byte first. WebAssembly
+   load and store instructions are little-endian by definition. The emitted C99 never
+   depends on host endianness: it transfers bytes through `memcpy` and reads them back on
+   the same host, so the byte range it produces is the one described here.
+2. **Deterministic padding, always zero.** Padding exists only where the layout algorithm
+   of section 4 places it. A value written into linear memory MUST leave every padding byte
+   of its own layout as zero, so two equal values produce identical byte ranges and a byte
+   comparison of two values of the same type is a valid equality test.
+3. **Explicit alignment.** Every type has exactly one natural alignment, computed from the
+   type alone. Every access states its alignment, which MUST be a power of two no greater
+   than the natural alignment of the accessed type. Alignment is never chosen by a host
+   compiler, never inferred from a host pointer value, and never a packing attribute.
+4. **No implicit coercions.** A value crosses a type boundary only through an instruction
+   the Core IR names. No widening, narrowing, sign change, or aggregate reinterpretation
+   happens because a carrier happened to fit. Signed and unsigned integers share a carrier
+   but never share an opcode.
+5. **No reliance on host struct packing.** The emitter MUST NOT depend on the layout of any
+   aggregate type declared by a C compiler. Every aggregate is an explicit byte range in
+   linear memory, addressed by the offsets this document fixes, and the generated C file
+   declares no aggregate type of its own.
+6. **No reliance on host undefined behaviour.** Signed wrapping arithmetic goes through the
+   unsigned carriers of `include/drogen_rt.h`, division is guarded, unaligned access goes
+   through `memcpy`, and no generated line depends on strict aliasing, character signedness,
+   bit-field order, or `long double`.
+
+## 2. Scalar Types
+
+| Core IR type | Size (bytes) | Natural alignment | Wasm carrier | Wasm value byte | C99 carrier | Canonical values | State |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `unit` | 0 | 1 | none | empty block result | `void` | no value | Implemented (v0.1) |
+| `bool` | 4 | 4 | `i32` | `#x7F` | `int32_t` | `0` or `1` only | Implemented (v0.1) |
+| `i8` | 1 | 1 | `i32`, sign extended at access | `#x7F` | `int8_t` | two's complement byte | Planned |
+| `u8` | 1 | 1 | `i32`, zero extended at access | `#x7F` | `uint8_t` | unsigned byte | Planned |
+| `i32` | 4 | 4 | `i32` | `#x7F` | `int32_t` | `0` | Implemented (v0.1) |
+| `u32` | 4 | 4 | `i32` | `#x7F` | `uint32_t` | `0` | Implemented (v0.1) |
+| `i64` | 8 | 8 | `i64` | `#x7E` | `int64_t` | `0` | Implemented (v0.1) |
+| `u64` | 8 | 8 | `i64` | `#x7E` | `uint64_t` | `0` | Implemented (v0.1) |
+| `f32` | 4 | 4 | `f32` | `#x7D` | `float` | `+0.0` | Implemented (v0.1) |
+| `f64` | 8 | 8 | `f64` | `#x7C` | `double` | `+0.0` | Implemented (v0.1) |
+
+Rules:
+
+- `unit` has zero width. It is never stored in linear memory, it carries no argument, and it
+  has no return carrier (section 6.4).
+- `bool` is materialized as `0` or `1` only. Every comparison and every `bool.not` produces
+  exactly one of those two values. A byte range that is read as a `bool` and holds anything
+  other than `0` or `1` is invalid; the planned checker treats it as a trap.
+- `i8` and `u8` are planned byte lanes. In WebAssembly they are carried as `i32` with sign
+  or zero extension applied at the access boundary, and in C99 as `int8_t` and `uint8_t`.
+  Until they land, both backends refuse them.
+- Signed integers wrap in two's complement, matching the WebAssembly integer semantics. The
+  C99 backend reaches that behaviour through the `drg_i32_*` and `drg_i64_*` helpers of
+  `include/drogen_rt.h`, which compute on the matching unsigned carrier and convert the bit
+  pattern back. Signedness lives in the opcode, never in the carrier.
+- Division and remainder by zero, and the most negative value divided by minus one, are
+  traps on both backends (section 6.6).
+- `f32` and `f64` are IEEE 754 binary32 and binary64. The generated C99 MUST NOT enable
+  fast-math and MUST NOT use `long double`; a float literal that cannot be decoded on the
+  host is encoded as the matching infinity, deterministically.
+
+## 3. Linear Memory Layout
+
+### 3.1 The single page
+
+Linear memory is one contiguous byte array of 64 KiB. `include/drogen_rt.h` declares
+`DRG_MEM_SIZE 65536u` and the buffer `drg_mem`, and the WebAssembly emitter writes a Memory
+section with a minimum of one page, which is the same 65536 bytes. A module that never
+touches linear memory declares no memory at all, so a pure module stays byte identical to
+its earlier emission.
+
+### 3.2 Reserved address 0 guard
+
+Byte offset `0` is the null sentinel. It MUST NOT be the base address of any object, and a
+pointer value of `0` means "no object" rather than "the first object".
+
+The guard is a convention in v0.1, not an enforced check: the two implemented primitives
+bounds check the four bytes against the page and therefore accept address `0` today.
+Reserving bytes `0..7` is part of the planned region map below.
+
+### 3.3 Region map (planned)
+
+| Range | Region | Contents |
+| --- | --- | --- |
+| `0x0000` - `0x0003` | null guard | reserved, never allocated and never the target of a legal access |
+| `0x0004` - `0x0007` | alignment pad | keeps the first allocatable address 8-byte aligned |
+| `0x0008` - `0xBFFF` | static data | globals, string and bytes literals, module level `(region name (size N) (align A))` arenas |
+| `0xC000` - `0xFFFF` | call arena | bump region stack for `region-push`, `region-pop`, and `alloc` |
+
+The bump region rule is the one of `docs/CORE_IR.md` section 3.5: an `alloc` returns the
+current bump position of its region aligned up to the alignment of the allocated type and
+advances the position by `align-up(size-of(T), align-of(T))`. Allocation order is
+instruction order, so the offsets are deterministic. `drg_arena_alloc` in
+`include/drogen_rt.h` is the implemented bump primitive, alignment 8, trapping with
+`arena: out of memory` when a request does not fit.
+
+Scalars and views live as stack locals of the function and are zero-initialized unless a
+`let` overwrites them. They are not part of the linear memory map; a view that escapes into
+memory borrows a region, never the stack.
+
+### 3.4 Out of bounds rule
+
+An access is out of bounds when the bytes it needs do not lie wholly inside the page.
+
+| Backend | Behaviour |
+| --- | --- |
+| WebAssembly | the load or store instruction traps, and the host receives `RuntimeError: memory access out of bounds`. Addresses are unsigned, so a negative `i32` is a large offset and also traps. |
+| C99 | the helper compares `addr < 0` and `(size_t)addr + 4 > DRG_MEM_SIZE` and calls `drg_trap("mem-load-i32 OOB")` or `drg_trap("mem-store-i32 OOB")`, which writes one line to standard error and calls `abort()`. |
+
+The C99 path never reads or writes the byte outside the page, so an out of bounds access is
+always a deterministic trap and never undefined behaviour. Aggregates and arrays add one
+more check of their own: the bound `0 <= idx < N` of the declared type, trapping when it
+does not hold.
+
+### 3.5 Access alignment
+
+`mem-store-i32` and `mem-load-i32` emit `i32.store` and `i32.load` with alignment exponent
+`2`, that is four bytes, and static offset `0`. In C99 the transfer goes through `memcpy`
+in both directions, so the emitted unit never performs an unaligned access and never
+violates strict aliasing, and an unaligned address is accepted rather than trapping. The
+planned typed `load` and `store` instructions carry their alignment explicitly and MUST NOT
+exceed the natural alignment of the accessed type; a violation is `DRG-E4002`.
+
+## 4. Aggregate Layouts (Planned)
+
+Every aggregate of this section is a byte range inside linear memory. The algorithm is the
+one of `docs/CORE_IR.md` section 3.3 and is restated here in the terms the backends need.
+All aggregates round sizes and offsets with `align-up(n, a) = (n + a - 1) / a * a`, and the
+alignment cap of a field is `MAX_ALIGN = 8`.
+
+### 4.1 `struct`
+
+Fields are laid out in declaration order. The compiler MUST NOT reorder, pack, or overlap
+fields, and there is no packing attribute.
+
+1. Start with `offset = 0` and `align = 1`.
+2. For each field with type `T`: let `a = min(align-of(T), MAX_ALIGN)`, set
+   `offset = align-up(offset, a)`, record that offset for the field, then set
+   `offset = offset + size-of(T)` and `align = max(align, a)`.
+3. The struct alignment is `align` and its total size is `align-up(offset, align)`, so the
+   trailing padding is part of the type.
+
+Worked example, `(struct (a i8) (b i32) (c f64) (d bool))`:
+
+| Field | Type | Field alignment | Size | Offset | Padding before |
+| --- | --- | --- | --- | --- | --- |
+| `a` | `i8` | 1 | 1 | 0 | 0 |
+| `b` | `i32` | 4 | 4 | 4 | 3 bytes at 1..3 |
+| `c` | `f64` | 8 | 8 | 8 | 0 |
+| `d` | `bool` | 4 | 4 | 16 | 0 |
+
+The struct alignment is `max(1, 4, 8, 4) = 8`, the last field ends at byte `20`, the total
+size is `align-up(20, 8) = 24`, and the trailing padding is the 4 bytes at offsets
+`20..23`. Every one of the 10 padding bytes in the example MUST be zero when a value of this
+type is written into memory.
+
+A `tuple` is a `struct` with unnamed positional fields in the same order, so the same rules
+apply. The worked layout of `docs/CORE_IR.md` section 3.3, `point` with two `i32` fields at
+offsets `0` and `4`, size 8 and alignment 4, is reproduced exactly.
+
+### 4.2 `array` `[T; N]`
+
+An array is `N` contiguous elements of type `T` with stride
+`stride = align-up(size-of(T), align-of(T))` and total size `N * stride`, alignment
+`align-of(T)`. Because `size-of(T)` is itself aligned up to `align-of(T)` by the rules of
+this section, the stride of a well formed type equals its size; the stride is stated
+separately so that a backend cannot mistakenly use a packed size.
+
+Element `i` is at byte offset `i * stride` from the array base. Every access checks
+`0 <= i < N` and traps when it does not hold, before any address arithmetic reaches
+memory. Examples: `(array i32 4)` has stride 4, size 16, alignment 4; `(array bool 3)` has
+stride 4, size 12, alignment 4.
+
+### 4.3 `enum` (tagged union)
+
+An enum with variants carrying at most one payload is:
+
+1. Byte offset `0`: an `i32` discriminant tag, little-endian, equal to the zero-based variant
+   index in declaration order, so the first declared variant has tag `0`.
+2. Byte offset `align-up(4, max_align)`, where `max_align` is the maximum alignment over all
+   variant payload types and never less than 4: the payload area, sized like a struct of the
+   payload types, that is `max` over the payload sizes rounded up to `max_align`.
+3. Total size `align-up(payload_offset + payload_size, max_align)`, and the enum alignment is
+   `max_align`.
+
+Worked example, `(enum (small i32) (big f64) (none))`:
+
+| Variant | Tag | Payload type | Payload size | Payload alignment |
+| --- | --- | --- | --- | --- |
+| `small` | 0 | `i32` | 4 | 4 |
+| `big` | 1 | `f64` | 8 | 8 |
+| `none` | 2 | none | 0 | 1 |
+
+The tag occupies offsets `0..3`, `max_align` is 8, so the payload area starts at offset 8,
+is 8 bytes long, and the total size is 16 with alignment 8. The four bytes at offsets `4..7`
+are padding and MUST be zero. The `shape` example of `docs/CORE_IR.md` section 3.3, an enum
+of two `i32` payloads and one empty variant, has tag `0`, payload offset 4, size 8 and
+alignment 4, which the rule above reproduces.
+
+Writing a variant writes the tag, the payload, and zeros for the remaining payload and
+padding bytes of the enum, so the whole byte range of the value is deterministic. Reading a
+variant whose tag is outside the declared range is a trap.
+
+### 4.4 `opt<T>` and `res<T, E>`
+
+Both are tagged unions laid out by the rule of section 4.3 exactly, with no special case:
+
+| Type | Tag `0` | Tag `1` | Payload alignment | Size example |
+| --- | --- | --- | --- | --- |
+| `(opt T)` | `none`, no payload | `some`, payload of type `T` | `max(4, align-of(T))` | `(opt i32)` is 8 bytes, alignment 4; `(opt i64)` is 16 bytes, alignment 8 |
+| `(res T E)` | `ok`, payload of type `T` | `err`, payload of type `E` | `max(4, align-of(T), align-of(E))` | `(res i32 i32)` is 8 bytes, alignment 4 |
+
+A `none` or an `ok` whose payload is not the widest payload of the union leaves the unused
+payload bytes zero, by the same rule as section 4.3.
+
+## 5. Fat Pointers: `str`, `bytes`, `slice<T>` (Planned)
+
+The three view types share one canonical carrier, the fat pointer, a pair of 32-bit words.
+Its layout is the view layout of `docs/CORE_IR.md` section 3.2 and is now fixed byte by
+byte:
+
+| Offset | Field | Type | Meaning |
+| --- | --- | --- | --- |
+| 0 | `ptr` | `u32` | byte offset of the first element in linear memory |
+| 4 | `len` | `u32` | byte count for `str` and `bytes`, element count for `slice<T>` |
+
+Size 8, natural alignment 4, little-endian words. Invariants:
+
+- `str` MUST point to a valid UTF-8 byte sequence of exactly `len` bytes. A producer that
+  cannot guarantee UTF-8 MUST trap; a consumer MAY assume it. No terminator is implied and
+  no access extends past `len` bytes, so a trailing zero byte is data and not a terminator.
+- `bytes` is an uninterpreted immutable byte sequence, and `slice<T>` is an immutable
+  sequence of elements of the laid out type `T`. A `slice<T>` length is an element count,
+  so its byte extent is `len * stride` by the stride rule of section 4.2.
+- A view is immutable by default. Writing through a view is not expressible in v0.1 Core
+  IR, and a mutable buffer type is out of scope.
+- When `len` is `0`, `ptr` MAY be the null sentinel `0`. When `len` is greater than `0`,
+  `ptr` MUST be non-zero and the byte range `[ptr, ptr + extent)` MUST lie inside the region
+  that owns the data. Both conditions are checked at the access and trap when violated.
+- A view borrows memory and carries no lifetime in v0.1, so a view MUST NOT outlive the
+  region it points into (`docs/CORE_IR.md` section 3.5).
+
+Passing rules:
+
+| Boundary | Rule |
+| --- | --- |
+| WebAssembly | the pair is passed as two `i32` parameters in order `ptr`, `len`. Until multi-value returns are used, a returned view is written by the callee into a caller-provided buffer and the caller reads the same two words from it. A backend that later returns the pair as a two-value block result MUST return `ptr` first and `len` second, so the byte layout never changes. |
+| C99 | the pair is passed as two separate `uint32_t` parameters, `ptr` then `len`, never as a struct, so no host struct layout is depended on. When a single value is required, the carrier is `typedef struct { uint32_t ptr; uint32_t len; } drg_fat_ptr;`, whose layout is exactly the table above and is only ever transferred with `memcpy`. |
+
+## 6. Function Calling Convention and Name Mangling
+
+### 6.1 C99 identifier escaping (implemented)
+
+A Core IR name is mapped to a C identifier by a fixed table. The mapping is a pure function
+of the bytes of the name, so two compilations of the same module produce the same symbol.
+
+| Source character | Emitted characters |
+| --- | --- |
+| `a`-`z`, `A`-`Z` | the character in lower case |
+| `0`-`9` | the digit |
+| any other character (hyphen, dot, slash, percent, question mark, exclamation mark, and every other non alphanumeric byte) | `_x` followed by the four hexadecimal digits of the character code point |
+
+Every identifier is prefixed by its declaration kind, so no escaped name can spell a C
+keyword or collide with a runtime helper:
+
+| Declaration | Prefix | Example |
+| --- | --- | --- |
+| Function | `drg_fn_` | `hi!` becomes `drg_fn_hi_x0021` |
+| Parameter | `drg_v_` | `x!` becomes `drg_v_x_x0021` |
+| Local and loop variable | `drg_v_` | a loop variable `var1` becomes `drg_v_var1` |
+| Global constant | `drg_v_` | `Limit` becomes `drg_v_limit` |
+| Per-`recur` temporary | `_drg_next_` plus the argument index | `_drg_next_0`, block scoped to the `recur` site |
+
+### 6.2 C99 runtime helpers (`include/drogen_rt.h`)
+
+Every helper is `static inline` and carries `DRG_MAYBE_UNUSED`, so several generated units
+can be compiled in one link step without duplicate symbols and `-Wall -Wextra -Werror`
+never fails on an unused helper.
+
+| Helper | Signature | Purpose |
+| --- | --- | --- |
+| `drg_trap` | `void drg_trap(const char *msg)` | write one line to standard error, then `abort()` |
+| `drg_mem_store_i32` | `void drg_mem_store_i32(int32_t addr, int32_t val)` | bounds checked 4-byte store through `memcpy` |
+| `drg_mem_load_i32` | `int32_t drg_mem_load_i32(int32_t addr)` | bounds checked 4-byte load through `memcpy` |
+| `drg_io_print_i32` | `void drg_io_print_i32(int32_t v)` | the `io` hook of section 7.1 |
+| `drg_i32_add`, `drg_i32_sub`, `drg_i32_mul` | `int32_t(int32_t, int32_t)` | wrapping two's complement arithmetic |
+| `drg_i32_div_s`, `drg_i32_div_u` | `int32_t(int32_t, int32_t)` | guarded division through the unsigned carrier |
+| `drg_i64_add`, `drg_i64_sub`, `drg_i64_mul`, `drg_i64_div_s`, `drg_i64_div_u` | `int64_t(int64_t, int64_t)` | the `i64` equivalents |
+| `drg_arena_alloc` | `void *drg_arena_alloc(drg_arena *arena, size_t size)` | bump allocation at `DRG_ARENA_ALIGNMENT` 8 |
+
+The header also defines `DRG_MEM_SIZE` (`65536u`), the buffer `drg_mem`, the type
+`drg_arena` with the fields `buf`, `cap`, and `off`, and `DRG_ARENA_ALIGNMENT` (`8u`).
+
+### 6.3 WebAssembly export and import naming
+
+- An exported function keeps its declared Core IR name verbatim, in the declaration order of
+  the `(exports ...)` member, and takes the index computed by `docs/BACKEND_WASM.md`
+  section 3. Exports are never escaped or lower-cased.
+- The one import of v0.1 is module `env`, field `print_i32`, signature `(i32) -> ()`.
+- Planned host capability imports keep the module `env` and use the field spelling
+  `<capability>_<name>`, which is already satisfied by `print_i32` under the `io` capability.
+- Planned cross module imports use module `drogen` and field `<module-path>/<fn>`, spelled
+  with the canonical Core IR characters, so two imports from different modules never
+  collide.
+
+### 6.4 Parameter order and the `unit` return
+
+Parameters are passed strictly in declaration order, left to right, and no backend reorders
+or packs them. `unit` carries no value: in WebAssembly the block result is empty, in C99
+the function returns `void`, and a `unit` value is never pushed on the operand stack or
+materialized in memory. A comparison is carried at its operand width and produces the `i32`
+value `0` or `1`, which is how `bool` travels.
+
+### 6.5 Passing and returning aggregates (planned)
+
+The two implemented primitives of section 3 exchange nothing but `i32` words. Everything in
+this subsection is planned and follows `docs/BACKEND_NATIVE.md` section 3.1 and 5.1:
+
+- A scalar value crosses a boundary in the carrier type of section 2.
+- A fat pointer crosses as the two words `ptr`, `len` of section 5.
+- An aggregate crosses as an `i32` linear memory offset, never as a C struct. The callee
+  reads its fields at the offsets of section 4.
+- Aggregate and view **returns** use the sret rule: the caller supplies the destination
+  address as the first `i32` parameter, the callee writes the value into that byte range,
+  and the call returns `unit`. A backend that later gains a multi-value or struct-return
+  form MUST produce the same bytes at the same offsets, so the two conventions are
+  interchangeable on the wire.
+
+### 6.6 Trap semantics
+
+A trap is fatal, deterministic, and observable. It never unwinds, never returns, and never
+leaves a partial value behind.
+
+| Backend | Mechanism |
+| --- | --- |
+| WebAssembly | the `unreachable` instruction for `unreachable`, `trap`, and every guarded failure. The host observes a trap, for example `RuntimeError: unreachable`. |
+| C99 | `drg_trap(msg)` writes `drogen trap: <msg>` to standard error and calls `abort()`. |
+
+The message text of a C99 trap is diagnostic output and is not a stable interface. The
+guarded failures of this version are division or remainder by zero, the most negative value
+divided by minus one, a linear memory access outside the page, an array index outside
+`0 <= idx < N`, an invalid enum tag, and arena exhaustion. Exit codes of a native host are
+proposed in `docs/BACKEND_NATIVE.md` section 5.4 and are not part of this ABI.
+
+## 7. Host Capability Import/Export ABI
+
+### 7.1 The v0.1 hook: `print-i32`
+
+| Property | Value |
+| --- | --- |
+| Capability | `io` |
+| Core IR spellings | `(print-i32 v)` and `(call print-i32 v)` |
+| Signature | one `i32` argument, returns `unit` |
+| WebAssembly | import module `env`, field `print_i32`, type `(i32) -> ()`, function index 0 |
+| C99 | `drg_io_print_i32(int32_t v)` of `include/drogen_rt.h` |
+| Checker codes | `DRG-E3004` for a `pure` caller, `DRG-E3002` for a wrong argument count, `DRG-E3003` for an argument that is not an `i32` |
+
+The hook is emitted only when the module declares the `io` effect and the export carries
+`(capability io)`. A module that does not use the hook writes no Import section and no io
+call, so its bytes are unchanged. The set of hooks a unit touches can therefore be
+enumerated by scanning the generated output: the Import section of the `.wasm`, or the
+`drg_io_*` names in the generated C.
+
+### 7.2 Planned capability namespaces
+
+| Namespace | Planned names | Notes |
+| --- | --- | --- |
+| `io` | `print_i32` (implemented), `io_read`, `io_write` | the general form is the `drg_host` callback table of `docs/BACKEND_NATIVE.md` section 5.3 |
+| `fs` | `fs_open`, `fs_read`, `fs_write`, `fs_close` | file access, each hook named and separately grantable |
+| `env` | `env_args_count`, `env_args_get` | process arguments and environment reads |
+| `alloc` | none | `alloc` is not a boundary crossing effect: it is satisfied by the arena of section 3.3 and reaches no host callback |
+
+Every planned hook names its buffers as `(ptr: i32, len: i32)` pairs matching the fat pointer
+layout of section 5, so a host and a guest never disagree about the words they exchange.
+
+### 7.3 Versioned ABI stability rules
+
+1. The module and field name of a shipped import is stable. It is never reused for a
+different signature.
+2. An incompatible signature change ships as a new field name with a version suffix
+   (`print_i32_v2`) rather than as a silent edit of the shipped name.
+3. Removing a shipped hook bumps the version of this document.
+4. Every hook is explicitly listed in section 7, so a permission surface can be enumerated
+   from the document alone, and from the generated output by scanning.
+5. A capability namespace that is not granted receives no hook, and a stray call to a hook
+   that was not granted fails deterministically instead of reaching the operating system.
+
+## 8. ABI Conformance Checklist
+
+These are concrete verification items for future issues. Each one is satisfied when a test
+asserts it on both backends, or on the single backend the item names.
+
+| Id | Verification item | How it is checked | Suggested issue |
+| --- | --- | --- | --- |
+| ABI-1 | The struct layout of section 4.1 reproduces the worked example byte for byte: offsets `0`, `4`, `8`, `16`, size `24`, alignment `8`. | compare the computed layout against a byte probe written and read back through linear memory | #61 |
+| ABI-2 | An array uses stride `align-up(size-of(T), align-of(T))` and traps when `idx` is negative or `>= N`. | one in-range element access succeeds and both out-of-range cases trap | #62 |
+| ABI-3 | An enum writes its tag as a little-endian `i32` in declaration order from `0`, with the payload at `align-up(4, max_align)` and an invalid tag trapping on read. | byte probe of the tag and payload offsets plus one out-of-range tag case | #63 |
+| ABI-4 | `opt<T>` encodes `0 = none` and `1 = some(T)`, and `res<T, E>` encodes `0 = ok(T)` and `1 = err(E)`, with the sizes listed in section 4.4. | byte probe of both tags and the total size for `(opt i32)`, `(opt i64)`, and `(res i32 i32)` | #64 |
+| ABI-5 | A fat pointer is the pair `(ptr: u32, len: u32)` at offsets `0` and `4`, size `8`, alignment `4`, matching `drg_fat_ptr`, and `len == 0` with `ptr == 0` is accepted while `len > 0` with `ptr == 0` traps. | construct and read back the pair, then exercise both null cases | #65 |
+| ABI-6 | Every padding byte of a written aggregate reads back as zero, so two equal values have identical byte ranges. | fill the arena with a non-zero pattern, write a value, and assert that all padding bytes are zero | #66 |
+| ABI-7 | The C99 escaping table of section 6.1 is a total function that never emits a C keyword, applies the `drg_fn_` and `drg_v_` prefixes, and is stable across runs. | table driven test over a name corpus including hyphens, dots, slashes, question marks, exclamation marks, and digits | #67 |
+| ABI-8 | Export names are emitted verbatim in declaration order on both backends, the sole v0.1 import is `env.print_i32 : (i32) -> ()`, and the C99 symbol for the same function is `drg_fn_` plus its escaped name. | compare the Export section, the Import section, and the generated C symbol for one module | #69 |
+| ABI-9 | The arena bump sequence is deterministic: the same allocation sequence yields the same offsets in the same order, aligned to `DRG_ARENA_ALIGNMENT` 8, and exhaustion traps. | allocate a fixed sequence twice and compare the returned offsets | #74 |
+| ABI-10 | Trap parity: the same guarded failure, fed the same input, traps on both backends, and the failure never continues past the trapping instruction. | run the operand and interpreter pair over the trap table of section 6.6 | #75 |
+| ABI-11 | Every scalar of section 2 has the stated size and alignment and the stated canonical zero value, including `bool` limited to `0` and `1`. | compile time assertions on the C99 carriers and value probes on both backends | #76 |
+| ABI-12 | The set of capability hooks present in a generated artefact equals the set the module declares, so scanning the output enumerates the permission surface. | scan the Import section and the generated C hook names for a module with and without the `io` capability | #98 |
+
+Until every item that depends on a planned feature is satisfied, section 0.2 remains the
+refusal contract: the feature is refused with `DRG-E4001` and is never described as
+implemented.
+
+## 9. Related Documents
+
+- [CORE_IR.md](CORE_IR.md)
+- [BACKEND_WASM.md](BACKEND_WASM.md)
+- [BACKEND_NATIVE.md](BACKEND_NATIVE.md)
+- [ARCHITECTURE.md](ARCHITECTURE.md)
+- [DIAGNOSTICS.md](DIAGNOSTICS.md)
+- [CLEANROOM.md](CLEANROOM.md)
