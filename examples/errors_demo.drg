@@ -1,0 +1,223 @@
+;; errors_demo.drg: opt, res, and explicit try error propagation (issue #64).
+;;
+;; This is the dogfood example of issue #64. An (opt T) value and a (res T E) value are the
+;; tagged unions of docs/ABI.md section 4.3 whose discriminants are fixed by declaration
+;; order:
+;;
+;;   (opt T)    tag 0 none (no payload),   tag 1 some (a T payload)
+;;   (res T E)  tag 0 err  (an E payload), tag 1 ok   (a T payload)
+;;
+;; The four constructors allocate one value, write its tag at offset 0, and write the
+;; payload at the deterministic payload offset:
+;;
+;;   (opt/none T)        -> (opt T)   ! (alloc)
+;;   (opt/some T val)    -> (opt T)   ! (alloc)
+;;   (res/ok T E val)    -> (res T E) ! (alloc)
+;;   (res/err T E val)   -> (res T E) ! (alloc)
+;;
+;; Deconstruction is the exhaustive (match ptr (opt T) ...) and (match ptr (res T E) ...)
+;; of issue #63, so a match that misses the none arm, the some arm, the err arm, or the ok
+;; arm is rejected with DRG-E3005. The six enum instructions of issue #63 also accept an
+;; (opt T) or a (res T E) type node in place of a declared enum name.
+;;
+;; (try expr (x T) (er E) body ...) is explicit propagation: expr is evaluated once, the
+;; failing variant (none of an opt, err of a res) returns expr unchanged out of the
+;; enclosing function, and otherwise the payload is bound to x (and the error to er) and
+;; the body runs. There is no exception and no hidden control flow: the enclosing function
+;; must itself return the matching (opt R) or (res R E), and anything else is DRG-E3003.
+;;
+;; Every export returns one i32 so a harness can read it without decoding memory: a score
+;; function reads a value through a match, reporting 1000 + payload for a res err arm,
+;; 100 + payload for a res ok arm, -1 for an opt none arm, and the payload for an opt some
+;; arm.
+;;
+;; tests/conformance/run_errors_demo_wasm.mjs and tests/conformance/run_errors_demo_c99.c
+;; execute both emitted artifacts and assert the same results for every case.
+;;
+;; Compile it straight from the command line:
+;;   drogen check examples/errors_demo.drg
+;;   drogen build examples/errors_demo.drg --target wasm -o errors_demo.wasm
+;;   drogen build examples/errors_demo.drg --target c -o errors_demo.c
+
+(ir-module errors-demo
+  (version "0.1")
+  (imports)
+  (globals)
+  (types)
+  (fns
+    ;; Divide a by b, reporting the error 7 as ((res i32 i32) err 7) when b is zero and
+    ;; the quotient as ((res i32 i32) ok q) otherwise.
+    (ir-fn safe-div
+      (params (a i32) (b i32))
+      (ret (res i32 i32))
+      (effects alloc panic)
+      (locals (z bool) (q i32))
+      (body
+        (let z bool (i32.eq b 0i32))
+        (if z
+          (then (return (res/err i32 i32 7i32)))
+          (else
+            (let q i32 (i32.div-s a b))
+            (return (res/ok i32 i32 q))))))
+    ;; Propagate the error of safe-div with try and add one to the quotient. A zero
+    ;; divisor therefore returns ((res i32 i32) err 7) instead of a quotient, and the
+    ;; enclosing function returns the matching (res i32 i32).
+    (ir-fn div-plus-one
+      (params (a i32) (b i32))
+      (ret (res i32 i32))
+      (effects alloc panic)
+      (locals (q i32) (v i32) (r (res i32 i32)))
+      (body
+        (try (call safe-div a b) (q i32) (er i32)
+          (let v i32 (i32.add q 1i32))
+          (let r (res i32 i32) (res/ok i32 i32 v))
+          (return r))))
+    ;; Two propagations in one function: the error of the first try returns at once, and
+    ;; the second try is only reached when the first one succeeded.
+    (ir-fn div-chain
+      (params (a i32) (b i32))
+      (ret (res i32 i32))
+      (effects alloc panic)
+      (locals (q i32) (q2 i32) (v i32) (r (res i32 i32)))
+      (body
+        (try (call safe-div a b) (q i32) (er i32)
+          (try (call safe-div q b) (q2 i32) (er2 i32)
+            (let v i32 (i32.add q2 100i32))
+            (let r (res i32 i32) (res/ok i32 i32 v))
+            (return r)))))
+    ;; The (res i32 i32) value of safe-div read with a match: the err arm reports
+    ;; 1000 + e and the ok arm reports 100 + v.
+    (ir-fn div-score
+      (params (a i32) (b i32))
+      (ret i32)
+      (effects alloc panic)
+      (locals (p (res i32 i32)) (r i32) (v i32) (e i32))
+      (body
+        (let p (res i32 i32) (call safe-div a b))
+        (match p (res i32 i32)
+          (err e (let r i32 (i32.add e 1000i32)))
+          (ok v (let r i32 (i32.add v 100i32))))
+        (return r)))
+    ;; The same score over the propagated value of div-plus-one.
+    (ir-fn div-plus-one-score
+      (params (a i32) (b i32))
+      (ret i32)
+      (effects alloc panic)
+      (locals (p (res i32 i32)) (r i32) (v i32) (e i32))
+      (body
+        (let p (res i32 i32) (call div-plus-one a b))
+        (match p (res i32 i32)
+          (err e (let r i32 (i32.add e 1000i32)))
+          (ok v (let r i32 (i32.add v 100i32))))
+        (return r)))
+    ;; The same score over the twice propagated value of div-chain.
+    (ir-fn div-chain-score
+      (params (a i32) (b i32))
+      (ret i32)
+      (effects alloc panic)
+      (locals (p (res i32 i32)) (r i32) (v i32) (e i32))
+      (body
+        (let p (res i32 i32) (call div-chain a b))
+        (match p (res i32 i32)
+          (err e (let r i32 (i32.add e 1000i32)))
+          (ok v (let r i32 (i32.add v 100i32))))
+        (return r)))
+    ;; An (opt i32) value: ((opt i32) some n) when n is even and ((opt i32) none) when it
+    ;; is odd.
+    (ir-fn maybe-half
+      (params (n i32))
+      (ret (opt i32))
+      (effects alloc panic)
+      (locals (m i32) (z bool))
+      (body
+        (let m i32 (i32.rem-s n 2i32))
+        (let z bool (i32.eq m 0i32))
+        (if z
+          (then (return (opt/some i32 n)))
+          (else (return (opt/none i32))))))
+    ;; Propagate the absent value with try. An odd argument yields ((opt i32) none) out of
+    ;; half-or-zero, and an even one yields ((opt i32) some (n / 2)).
+    (ir-fn half-or-zero
+      (params (n i32))
+      (ret (opt i32))
+      (effects alloc panic)
+      (locals (v i32) (h i32) (o (opt i32)))
+      (body
+        (try (call maybe-half n) (v i32) (er unit)
+          (let h i32 (i32.div-s v 2i32))
+          (let o (opt i32) (opt/some i32 h))
+          (return o))))
+    ;; The (opt i32) value of maybe-half read with a match: the none arm reports -1 and
+    ;; the some arm reports the payload itself.
+    (ir-fn opt-score
+      (params (n i32))
+      (ret i32)
+      (effects alloc panic)
+      (locals (p (opt i32)) (r i32) (v i32))
+      (body
+        (let p (opt i32) (call maybe-half n))
+        (match p (opt i32)
+          (none _ (let r i32 -1i32))
+          (some v (let r i32 v)))
+        (return r)))
+    ;; The same score over the propagated value of half-or-zero, which is the halved
+    ;; argument for an even n and none for an odd one.
+    (ir-fn half-or-zero-score
+      (params (n i32))
+      (ret i32)
+      (effects alloc panic)
+      (locals (p (opt i32)) (r i32) (v i32))
+      (body
+        (let p (opt i32) (call half-or-zero n))
+        (match p (opt i32)
+          (none _ (let r i32 -1i32))
+          (some v (let r i32 v)))
+        (return r)))
+    ;; The discriminant of the two opt variants and of the two res variants, read with the
+    ;; enum-tag instruction of issue #63 through an (opt T) and a (res T E) type node:
+    ;; none is 0, some is 1, err is 0, and ok is 1. The four tags are packed into one
+    ;; number as none + 2 * some + 4 * err + 8 * ok, which is 2 + 8 = 10.
+    (ir-fn variant-tags
+      (params)
+      (ret i32)
+      (effects pure)
+      (locals (n i32) (s i32) (e i32) (o i32) (a i32) (b i32) (c i32)
+              (t1 i32) (t2 i32) (r i32))
+      (body
+        (let n i32 (enum-tag (opt i32) none))
+        (let s i32 (enum-tag (opt i32) some))
+        (let e i32 (enum-tag (res i32 i32) err))
+        (let o i32 (enum-tag (res i32 i32) ok))
+        (let a i32 (i32.mul s 2i32))
+        (let b i32 (i32.mul e 4i32))
+        (let c i32 (i32.mul o 8i32))
+        (let t1 i32 (i32.add n a))
+        (let t2 i32 (i32.add t1 b))
+        (let r i32 (i32.add t2 c))
+        (return r)))
+    ;; The byte size of an (opt i32) and of a (res i32 i64) value, read with enum-size: the
+    ;; opt is a four byte tag plus a four byte payload area, so 8 bytes, and the res has an
+    ;; eight byte payload area at offset 8, so 16 bytes. Their sum is 24.
+    (ir-fn variant-sizes
+      (params)
+      (ret i32)
+      (effects pure)
+      (locals (a i32) (b i32) (r i32))
+      (body
+        (let a i32 (enum-size (opt i32)))
+        (let b i32 (enum-size (res i32 i64)))
+        (let r i32 (i32.add a b))
+        (return r)))
+    ;; Build an ((opt i32) some 42) value and read its payload back with enum-payload
+    ;; through the (opt i32) type node: 42.
+    (ir-fn some-payload
+      (params)
+      (ret i32)
+      (effects alloc)
+      (locals (p (opt i32)) (v i32))
+      (body
+        (let p (opt i32) (opt/some i32 42i32))
+        (let v i32 (enum-payload p (opt i32) some))
+        (return v))))
+  (exports (div-score) (div-plus-one-score) (div-chain-score) (opt-score)
+           (half-or-zero-score) (variant-tags) (variant-sizes) (some-payload)))

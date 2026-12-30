@@ -30,6 +30,8 @@
 ;;;   (let [(x T e) ...] body)
 ;;;   the two armed conditional (if c t e)
 ;;;   (loop [(var T init) ...] body) with (recur e1 ...) inside body (issue #46)
+;;;   the (opt T) and (res T E) types, the opt/none, opt/some, res/ok, and res/err
+;;;   constructors, and the explicit (try e (x T) (er E) body) propagation (issue #64)
 ;;;
 ;;; Every other surface construct is rejected with the structured diagnostic DRG-E4001 at
 ;;; stage "lower". The pass never repairs a declaration silently, never infers a type that
@@ -86,7 +88,7 @@
   "The typed opcode operations whose Core IR result type is bool.")
 
 (defparameter *lower-unsupported-expression-heads*
-  '("do" "try")
+  '("do")
   "Surface expression heads that are outside the v0.1 lowering subset.")
 
 (defparameter *lower-memory-primitives*
@@ -193,11 +195,23 @@
 ;;; -------------------------------------------------------------------------------------
 
 (defun lower-type-name (node)
-  "The scalar type text of a surface type node, or nil when node is not one."
+  "The Core IR type text of a surface type node, or nil when node is not one.
+   A scalar type name is one of *lower-scalar-types*. An (opt T) and a (res T E) node of
+   issue #64 are the tagged union types of docs/ABI.md section 4.3, and their payload
+   types are the same v0.1 scalar types."
   (let ((name (node-symbol-name node)))
-    (if (and name (member name *lower-scalar-types* :test #'string=))
-        name
-        nil)))
+    (cond
+      ((and name (member name *lower-scalar-types* :test #'string=)) name)
+      ((and (node-list-p node)
+            (equal "opt" (node-symbol-name (first (node-children node)))))
+       (let ((payload (lower-type-name (second (node-children node)))))
+         (and payload (format nil "(opt ~A)" payload))))
+      ((and (node-list-p node)
+            (equal "res" (node-symbol-name (first (node-children node)))))
+       (let ((ok (lower-type-name (second (node-children node))))
+             (err (lower-type-name (third (node-children node)))))
+         (and ok err (format nil "(res ~A ~A)" ok err))))
+      (t nil))))
 
 (defun lower-operator-parts (opcode)
   "Split a typed opcode such as i32.add into its type prefix and operation name."
@@ -318,6 +332,8 @@
          ((string= head "enum-is") (lower-enum-access-expr node env :is))
          ((string= head "enum-payload") (lower-enum-access-expr node env :payload))
          ((string= head "match") (lower-match-expr node env wanted))
+         ((lower-opt-res-constructor-p head) (lower-opt-or-res-constructor node env))
+         ((string= head "try") (lower-try-expr node env))
          ((lower-operator-name-p head) (lower-operator node env))
          (t (lower-call node env)))))))
 
@@ -1013,6 +1029,185 @@
                                           (cons (lower-sym type-name node)
                                                 (nreverse arm-nodes))))
                               node))))))))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Optional and result values (issue #64)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; A surface (opt T) value and a surface (res T E) value lower onto the tagged union of
+;;; docs/ABI.md section 4.3 through the four Core IR constructors of issue #64:
+;;;
+;;;   (opt/none T)      -> (let %t (opt T)   (opt/none T))
+;;;   (opt/some T v)    -> (let %t (opt T)   (opt/some T v))
+;;;   (res/ok T E v)    -> (let %t (res T E) (res/ok T E v))
+;;;   (res/err T E v)   -> (let %t (res T E) (res/err T E v))
+;;;
+;;; and a surface (try e (x T) (er E) body) lowers onto one Core IR try form whose failing
+;;; variant returns the value the enclosing function was handed:
+;;;
+;;;   (try %e (x T) (er E) <body> (let %r R %body))
+;;;
+;;; The two bindings x and er are declared as function locals, exactly like a let binding,
+;;; and the value the body produces is bound to one fresh temporary by the last instruction
+;;; of the try body, so the rest of the function reads an ordinary atom.
+
+(defparameter *lower-opt-res-constructors*
+  '("opt/none" "opt/some" "res/ok" "res/err")
+  "The four surface constructors of issue #64.")
+
+(defun lower-opt-res-constructor-p (name)
+  "True when NAME is one of the four surface opt or res constructors of issue #64."
+  (and (stringp name)
+       (not (null (member name *lower-opt-res-constructors* :test #'string=)))))
+
+(defun lower-opt-res-constructor-form (node head ok err)
+  "The Core IR constructor form of one surface constructor without its payload value."
+  (cond
+    ((string= head "opt/none")
+     (list (lower-sym "opt/none" node) (lower-sym ok node)))
+    ((string= head "opt/some")
+     (list (lower-sym "opt/some" node) (lower-sym ok node)))
+    ((string= head "res/ok")
+     (list (lower-sym "res/ok" node) (lower-sym ok node) (lower-sym err node)))
+    (t (list (lower-sym "res/err" node) (lower-sym ok node) (lower-sym err node)))))
+
+(defun lower-opt-or-res-constructor (node env)
+  "Lower one surface opt or res constructor into ANF.
+   Returns (values instructions atom type) where TYPE is the canonical (opt T) or
+   (res T E) text of the value the constructor builds."
+  (let* ((kids (node-children node))
+         (head (node-symbol-name (first kids)))
+         (res-p (member head '("res/ok" "res/err") :test #'string=))
+         (ok-node (second kids))
+         (err-node (and res-p (third kids)))
+         (value-node (cond
+                       ((string= head "opt/none") nil)
+                       ((string= head "opt/some") (third kids))
+                       (t (fourth kids))))
+         (ok (lower-type-name ok-node))
+         (err (and res-p (lower-type-name err-node))))
+    (cond
+      ((or (null ok) (and res-p (null err)))
+       (lower-diag node
+                   :expected "a scalar payload type"
+                   :found (lower-describe (if (null ok) ok-node err-node))
+                   :message "The payload type of an optional or result value must be a v0.1 scalar type."
+                   :repair-hint "use one of unit, bool, i32, i64, u32, u64, f32, f64")
+       (values '() nil nil))
+      (t
+       (let* ((type (if res-p
+                        (format nil "(res ~A ~A)" ok err)
+                        (format nil "(opt ~A)" ok)))
+              (temp (lower-fresh-temp type node))
+              (form (lower-opt-res-constructor-form node head ok err))
+              (expected (cond
+                          ((string= head "opt/some") ok)
+                          ((string= head "res/ok") ok)
+                          ((string= head "res/err") err)
+                          (t nil))))
+         (multiple-value-bind (value-instructions value-atom value-type)
+             (if value-node (lower-expr value-node env) (values '() nil nil))
+           (cond
+             ((and value-node (null value-atom))
+              (values '() nil nil))
+             ((and expected value-type (not (string= expected value-type)))
+              (lower-diag value-node
+                          :expected expected
+                          :found value-type
+                          :message (format nil "The payload of ~A has type ~A where ~A is required."
+                                           head value-type expected)
+                          :repair-hint (format nil "supply a ~A payload value" expected))
+              (values '() nil nil))
+             (t
+              (let ((instruction (lower-form
+                                  (list (lower-sym "let" node)
+                                        temp
+                                        (lower-sym type node)
+                                        (lower-form (if value-atom
+                                                        (append form (list value-atom))
+                                                        form)
+                                                    node))
+                                  node)))
+                (values (append value-instructions (list instruction)) temp type))))))))))
+
+(defun lower-try-clause (node clause label)
+  "The (values name type) of one (name Type) binding of a surface try form."
+  (let* ((parts (and (node-list-p clause) (node-children clause)))
+         (name (and parts (node-symbol-name (first parts))))
+         (type (and parts (lower-type-name (second parts)))))
+    (cond
+      ((and name type) (values name type))
+      (t
+       (lower-diag (or clause node)
+                   :expected (format nil "a try ~A binding (name Type)" label)
+                   :found (lower-describe clause)
+                   :message (format nil "The ~A binding of a surface try must name a variable and a scalar type." label)
+                   :repair-hint (format nil "write (~A ~A)" (or name "value") (or type "i32")))
+       (values nil nil)))))
+
+(defun lower-try-expr (node env)
+  "Lower (try e (x T) (er E) body) into the explicit Core IR try form of issue #64.
+   Returns (values instructions atom type). The operand is lowered once into an atom, the
+   two bindings become function locals, and the value the body produces is bound to one
+   fresh temporary by the last instruction of the try body, so the rest of the function
+   reads it through an ordinary atom."
+  (let* ((kids (node-children node))
+         (expr-node (second kids))
+         (ok-clause (third kids))
+         (err-clause (fourth kids))
+         (body (fifth kids))
+         (extra (cddddr (cdr kids))))
+    (cond
+      ((or (null expr-node) (null ok-clause) (null err-clause) (null body) extra)
+       (lower-diag node
+                   :expected "(try e (x T) (er E) body)"
+                   :found (lower-describe node)
+                   :message "A surface try form takes an operand, two bindings, and one body expression."
+                   :repair-hint "write (try value (x i32) (er i32) body)")
+       (values '() nil nil))
+      (t
+       (multiple-value-bind (expr-instructions expr-atom expr-type)
+           (lower-expr expr-node env)
+         (declare (ignore expr-type))
+         (multiple-value-bind (ok-name ok-type) (lower-try-clause node ok-clause "ok")
+           (multiple-value-bind (err-name err-type) (lower-try-clause node err-clause "error")
+             (cond
+               ((or (null expr-atom) (null ok-name) (null err-name))
+                (values '() nil nil))
+               (t
+                (push (cons ok-name ok-type) *lower-locals*)
+                (push (cons err-name err-type) *lower-locals*)
+                (let ((inner-env (cons (cons ok-name ok-type)
+                                       (cons (cons err-name err-type) env))))
+                  (multiple-value-bind (body-instructions body-atom body-type)
+                      (lower-expr body inner-env)
+                    (cond
+                      ((or (null body-atom) (null body-type))
+                       (values '() nil nil))
+                      (t
+                       (let* ((result-temp (lower-fresh-temp body-type node))
+                              (bound (lower-bind (node-symbol-name result-temp)
+                                                 body-type
+                                                 body-atom
+                                                 node)))
+                         (values
+                          (append
+                           expr-instructions
+                           (list
+                            (lower-form
+                             (append
+                              (list (lower-sym "try" node)
+                                    expr-atom
+                                    (lower-form (list (lower-sym ok-name node)
+                                                      (lower-sym ok-type node))
+                                                node)
+                                    (lower-form (list (lower-sym err-name node)
+                                                      (lower-sym err-type node))
+                                                node))
+                              body-instructions
+                              (list bound))
+                             node)))
+                          result-temp body-type)))))))))))))))
 
 (defun lower-match-form-p (node)
   "True when node is a surface (match ...) form."

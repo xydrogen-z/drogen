@@ -564,6 +564,58 @@ a struct or an array reaches, so neither backend needs a new opcode or runtime h
 
 The byte level consequences are specified in [ABI.md](ABI.md) section 4.3.
 
+#### 4.5.4 Optional and result types, and explicit propagation (issue #64)
+
+An `(opt T)` type and a `(res T E)` type are the tagged unions of
+[ABI.md](ABI.md) section 4.4. Their variants are fixed, and so are their discriminants:
+
+| Type | Tag `0` | Tag `1` |
+| --- | --- | --- |
+| `(opt T)` | `none`, no payload | `some`, payload of type `T` |
+| `(res T E)` | `err`, payload of type `E` | `ok`, payload of type `T` |
+
+A payload type `T` or `E` MUST be a scalar type of `docs/ABI.md` section 2, so the payload
+area always has a deterministic size, and the type name MAY be written inline wherever a
+type is expected. The six enum instructions of section 4.5.3 accept an `(opt T)` or a
+`(res T E)` type node in place of a declared enum type name, so `(enum-size (opt i32))` is
+`8` and `(enum-tag (res i32 i32) ok)` is `1`.
+
+| Instruction | Result | Effect | Notes |
+| --- | --- | --- | --- |
+| `(opt/none T)` | `(opt T)` | `alloc` | Allocates one value and writes the `none` tag. |
+| `(opt/some T val)` | `(opt T)` | `alloc` | `val` MUST have type `T`. |
+| `(res/err T E val)` | `(res T E)` | `alloc` | `val` MUST have type `E`. |
+| `(res/ok T E val)` | `(res T E)` | `alloc` | `val` MUST have type `T`. |
+| `(try expr (x T) (er E) body ...)` | the type of `body` | `alloc` | Explicit propagation. |
+
+A constructor allocates one value and hands back its `i32` address, so it composes with
+every atom position a pointer already occupies. A value whose payload is `unit` writes the
+tag alone.
+
+Deconstruction is the exhaustive `(match ptr (opt T) (none _ body ...) (some v body ...))`
+and `(match ptr (res T E) (err e body ...) (ok v body ...))` of section 4.5.3, so a match
+that misses the `none`, `some`, `err`, or `ok` arm is the very same `DRG-E3005`.
+
+`(try expr (x T) (er E) body ...)` evaluates `expr` exactly once. When its tag is the
+failing discriminant `0` of the enclosing function return type the whole value is returned
+out of the enclosing function unchanged, and otherwise the payload of the carrying variant
+is bound to `x`, the error to `er`, and the instruction sequence `body ...` runs. The rule
+is checked statically:
+
+1. `expr` MUST evaluate to an `(opt T)` or a `(res T E)` value.
+2. The enclosing function MUST return an `(opt R)` or a `(res R E')` of the same kind, and
+   for a `res` the error type `E'` MUST be identical to `E`.
+3. The `x` binding MUST declare the payload type `T`, and the `er` binding MUST declare the
+   error type `E`, which is `unit` for an `opt`.
+
+A try lowers to one tag load, one comparison against `0`, and one early return of the `i32`
+address the caller handed in, so no exception, no unwinding, and no opaque control flow
+exists in either backend. Every rejection is `DRG-E3003` with a repair hint that names the
+enclosing return type the form needs, and a caller that does not declare `alloc` is
+`DRG-E3004`. The surface language writes the same feature as `(opt T)`, `(res T E)`,
+`(opt/none T)`, `(opt/some T v)`, `(res/ok T E v)`, `(res/err T E v)`, and
+`(try e (x T) (er E) body)`, which lower onto exactly these instructions.
+
 ### 4.6 Structured control flow and terminators
 
 Control flow is structured and matches WebAssembly block semantics, so a backend can copy

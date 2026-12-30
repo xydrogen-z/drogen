@@ -353,6 +353,10 @@
     ((or (string= type-text "i64") (string= type-text "u64")) #x7E)
     ((string= type-text "f32") #x7D)
     ((string= type-text "f64") #x7C)
+    ;; An (opt T) value and a (res T E) value are tagged unions carried by an i32 pointer
+    ;; to linear memory, exactly like an enum value of issue #63, so their WebAssembly
+    ;; value type is i32 and the payload bytes live behind that address.
+    ((not (null (nth-value 0 (ir-opt-res-parts type-text)))) #x7F)
     (t nil)))
 
 (defun wasm-supportable-type-p (type-text)
@@ -412,6 +416,22 @@
 (defvar *wasm-current-return* nil
   "The declared return type of the function being emitted.")
 
+(defvar *wasm-temp-count* 0
+  "The number of i32 temporaries the function being emitted has claimed so far.
+  A constructor of issue #64 and a try form of issue #64 need a scratch local to hold the
+  address of the tagged union they build or propagate, so the function grows a trailing
+  run of i32 locals that no source binding can name.")
+
+(defvar *wasm-temp-base* 0
+  "The local index of the first temporary of the function being emitted, which is one
+  past its last declared parameter or local slot.")
+
+(defun wasm-fresh-temp ()
+  "The local index of one fresh i32 temporary of the function being emitted."
+  (let ((index (+ *wasm-temp-base* *wasm-temp-count*)))
+    (setf *wasm-temp-count* (1+ *wasm-temp-count*))
+    index))
+
 (defvar *wasm-memory-used* nil
   "True when the module being emitted requires a linear memory.")
 
@@ -440,6 +460,16 @@
 (defvar *wasm-enums* nil
   "An alist of enum type name to its ((variant . payload-type) ...) alist for the module
   being emitted.")
+
+(defparameter *wasm-opt-res-constructors* '("opt/none" "opt/some" "res/ok" "res/err")
+  "The four opt and res constructor instructions of issue #64. Every one of them allocates
+  one tagged union, so a module that mentions one of them needs the internal alloc-bytes
+  helper of issue #66 even when it never calls alloc-bytes by name.")
+
+(defun wasm-opt-res-constructor-p (name)
+  "True when NAME is one of the four opt or res constructors of issue #64."
+  (and (stringp name)
+       (not (null (member name *wasm-opt-res-constructors* :test #'string=)))))
 
 (defparameter *wasm-io-import-module* "env"
   "The WebAssembly import module name of the capability gated io shim.")
@@ -544,10 +574,17 @@
          (fns-node (ir-member members "fns")))
     (and fns-node (wasm-node-references-name-p fns-node name) t)))
 
+(defun wasm-module-uses-allocator-p (node)
+  "True when the module node needs the internal alloc-bytes helper of issue #66.
+   That holds when a function calls alloc-bytes by name and when a function builds an opt
+   or a res value of issue #64, because a constructor allocates one tagged union."
+  (or (wasm-module-calls-p node *wasm-arena-alloc-name*)
+      (some (lambda (name) (wasm-module-calls-p node name)) *wasm-opt-res-constructors*)))
+
 (defun wasm-module-uses-arena-p (node)
   "True when the module node calls any arena primitive, so the module needs the Memory
    and Global sections of issue #66 as well as the arena helpers."
-  (or (wasm-module-calls-p node *wasm-arena-alloc-name*)
+  (or (wasm-module-uses-allocator-p node)
       (wasm-module-calls-p node *wasm-arena-mark-name*)
       (wasm-module-calls-p node *wasm-arena-reset-name*)))
 
@@ -700,6 +737,7 @@
   (return-type "unit" :type string)
   (body-nodes '())
   (instructions '())
+  (temp-count 0 :type integer)
   (index 0))
 
 (defun wasm-function-type (fn)
@@ -930,6 +968,7 @@
        (wasm-lower-enum-const node head))
       ((string= head "enum-is") (wasm-lower-enum-access node :is))
       ((string= head "enum-payload") (wasm-lower-enum-access node :payload))
+      ((wasm-opt-res-constructor-p head) (wasm-lower-opt-res-constructor node))
       ((wasm-arena-builtin-p head) (wasm-lower-arena-primitive head (rest kids) node))
       ((string= head "const") (wasm-lower-const node))
       ((string= head "global-get") (wasm-lower-global-get node))
@@ -1279,6 +1318,145 @@
            (append instructions
                    (make-list depth :initial-element (list "end")))))))))
 
+;;; -------------------------------------------------------------------------------------
+;;; Optional and result lowering (issue #64)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; An (opt T) value and a (res T E) value are the tagged unions of docs/ABI.md section 4.3,
+;;; so every instruction of issue #64 reaches the same mem-load and mem-store opcodes the
+;;; enum lowering above reaches. A constructor asks the internal alloc-bytes helper of
+;;; issue #66 for one eight byte aligned value, writes the tag at offset 0, writes the
+;;; payload at the deterministic payload offset, and leaves the address on the stack. A try
+;;; form reads the tag once and returns the value the enclosing function was handed when
+;;; the tag names the failing variant, so no exception and no opaque control flow exists.
+
+(defun wasm-opt-res-constructor-variant (head)
+  "The variant name an opt or res constructor HEAD builds, or nil."
+  (cond
+    ((string= head "opt/none") *ir-opt-none-variant*)
+    ((string= head "opt/some") *ir-opt-some-variant*)
+    ((string= head "res/ok") *ir-res-ok-variant*)
+    ((string= head "res/err") *ir-res-err-variant*)
+    (t nil)))
+
+(defun wasm-opt-res-constructor-type (node)
+  "The canonical type text of the value an opt or res constructor NODE builds, or nil."
+  (let ((head (ir-head node))
+        (kids (ir-children node)))
+    (cond
+      ((member head '("opt/none" "opt/some") :test #'string=)
+       (let ((payload (wasm-type-text (second kids))))
+         (and payload (format nil "(opt ~A)" payload))))
+      ((member head '("res/ok" "res/err") :test #'string=)
+       (let ((ok (wasm-type-text (second kids)))
+             (err (wasm-type-text (third kids))))
+         (and ok err (format nil "(res ~A ~A)" ok err))))
+      (t nil))))
+
+(defun wasm-opt-res-constructor-value (node)
+  "The payload value node of one opt or res constructor NODE, or nil when it carries none."
+  (let ((head (ir-head node))
+        (kids (ir-children node)))
+    (cond
+      ((string= head "opt/some") (third kids))
+      ((member head '("res/ok" "res/err") :test #'string=) (fourth kids))
+      (t nil))))
+
+(defun wasm-lower-opt-res-constructor (node)
+  "Lower one opt or res constructor to a fresh tagged union value.
+   The result is one i32 address, so the constructor composes with every atom position a
+   pointer already occupies, and the payload bytes live exactly where enum-payload of
+   issue #63 reads them."
+  (let* ((head (ir-head node))
+         (type-text (wasm-opt-res-constructor-type node))
+         (value-node (wasm-opt-res-constructor-value node)))
+    (multiple-value-bind (entries offset total align)
+        (and type-text (ir-enum-info type-text *wasm-enums*))
+      (declare (ignore align))
+      (let* ((variant (wasm-opt-res-constructor-variant head))
+             (entry (and entries (find variant entries :key #'first :test #'string=))))
+        (cond
+          ((null entry)
+           (wasm-fail (ir-span node) (format nil "an opt or res constructor ~A" head))
+           '())
+          ((null *wasm-arena-alloc-index*)
+           (wasm-fail (ir-span node) "the internal alloc-bytes helper")
+           '())
+          (t
+           (setf *wasm-memory-used* t)
+           (let* ((temp (wasm-fresh-temp))
+                  (instructions
+                    (append
+                     (list (list "i32.const" total))
+                     (list (list "call" *wasm-arena-alloc-index*))
+                     (list (list "local.set" temp))
+                     (list (list "local.get" temp)
+                           (list "i32.const" 0)
+                           (list "i32.add")
+                           (list "i32.const" (second entry))
+                           (wasm-memory-transfer "i32" :store))))) 
+             (unless (string= (third entry) "unit")
+               (setf instructions
+                     (append instructions
+                             (list (list "local.get" temp)
+                                   (list "i32.const" offset)
+                                   (list "i32.add"))
+                             (wasm-lower-atom value-node (third entry))
+                             (list (wasm-memory-transfer (third entry) :store)))))
+             (append instructions (list (list "local.get" temp))))))))))
+
+(defun wasm-lower-try (node)
+  "Lower (try expr (x T) (er E) body ...) into an early return of the failing variant.
+   The operand is evaluated once into a scratch local, its tag at offset 0 is compared
+   with the discriminant of the failing variant of the enclosing return type, and the
+   address itself is returned when the comparison holds. Otherwise the payload of the
+   remaining variant is loaded into the local the binding names and the body runs."
+  (let* ((kids (ir-children node))
+         (expr (second kids))
+         (ok-binding (third kids))
+         (bind-node (first (ir-children ok-binding)))
+         (bind (ir-symbol-name bind-node))
+         (body (nthcdr 4 kids))
+         (return-type *wasm-current-return*))
+    (multiple-value-bind (entries offset total align)
+        (and return-type (ir-enum-info return-type *wasm-enums*))
+      (declare (ignore total align))
+      (cond
+        ((null entries)
+         (wasm-fail (ir-span node)
+                    "a try inside a function that returns an opt or a res value")
+         '())
+        (t
+         (setf *wasm-memory-used* t)
+         (let* ((fail-tag (second (first entries)))
+                (hit (second entries))
+                (temp (wasm-fresh-temp))
+                (instructions
+                  (append
+                   (wasm-lower-atom expr return-type)
+                   (list (list "local.set" temp))
+                   (list (list "local.get" temp)
+                         (list "i32.const" 0)
+                         (list "i32.add")
+                         (wasm-memory-transfer "i32" :load)
+                         (list "i32.const" fail-tag)
+                         (list "i32.eq"))
+                   (list (list "if" :void))
+                   (list (list "local.get" temp))
+                   (list (list "return"))
+                   (list (list "end"))))) 
+           (when (and hit bind (not (string= bind "_")) (not (string= (third hit) "unit")))
+             (let ((slot (cdr (assoc bind *wasm-local-table* :test #'string=))))
+               (when slot
+                 (setf instructions
+                       (append instructions
+                               (list (list "local.get" temp)
+                                     (list "i32.const" offset)
+                                     (list "i32.add"))
+                               (list (wasm-memory-transfer (third hit) :load))
+                               (list (list "local.set" slot)))))))
+           (append instructions (wasm-lower-body body))))))))
+
 (defun wasm-arena-builtin-return-type (name)
   "The Core IR return type of one arena primitive of issue #66."
   (cond
@@ -1504,6 +1682,10 @@
           (wasm-lower-enum-access node :set))
          ((string= head "match")
           (wasm-lower-match node))
+         ((wasm-opt-res-constructor-p head)
+          (append (wasm-lower-opt-res-constructor node) (list (list "drop"))))
+         ((string= head "try")
+          (wasm-lower-try node))
          ((member head '("alloc" "load" "store" "tag-get"
                          "region-push" "region-pop")
                   :test #'string=)
@@ -1826,15 +2008,21 @@
     (t (append instructions (list (list "unreachable"))))))
 
 (defun wasm-lower-function (fn)
-  "Lower the body of one function record into lowered instructions."
+  "Lower the body of one function record into lowered instructions.
+   The scratch temporaries a constructor or a try form claims are counted while the body is
+   lowered and recorded on the function record, so the local declaration prefix of the
+   emitted body declares them after every named slot."
   (let ((*wasm-local-table* (wasm-local-table fn))
         (*wasm-labels* nil)
         (*wasm-loop-context* nil)
+        (*wasm-temp-count* 0)
+        (*wasm-temp-base* (length (wasm-local-table fn)))
         (*wasm-current-return* (wasm-function-return-type fn)))
     (setf (wasm-function-instructions fn)
           (wasm-guard-fallthrough
            (wasm-lower-body (wasm-function-body-nodes fn))
-           (wasm-function-return-type fn))))
+           (wasm-function-return-type fn)))
+    (setf (wasm-function-temp-count fn) *wasm-temp-count*))
   fn)
 
 (defun wasm-collect-exports (members functions)
@@ -1926,7 +2114,7 @@
    user function. The helpers are returned in a fixed order, alloc-bytes then arena-reset,
    so the emitted bytes are deterministic, and each helper is only created when the module
    actually calls its primitive."
-  (let ((alloc-p (wasm-module-calls-p node *wasm-arena-alloc-name*))
+  (let ((alloc-p (wasm-module-uses-allocator-p node))
         (reset-p (wasm-module-calls-p node *wasm-arena-reset-name*))
         (index start-index)
         (helpers '()))
@@ -2083,6 +2271,9 @@
               (when current (push (cons count current) runs))
               (setf current type count 1)))))
     (when current (push (cons count current) runs))
+    ;; The scratch temporaries of issue #64 follow every named slot as one run of i32.
+    (when (plusp (wasm-function-temp-count fn))
+      (push (cons (wasm-function-temp-count fn) "i32") runs))
     (let ((payload (wasm-buffer 8)))
       (wasm-append-bytes payload (encode-u32-leb128 (length runs)))
       (dolist (run (nreverse runs))

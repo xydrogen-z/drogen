@@ -2,9 +2,13 @@
 
 Compact reference for AI agents that write or repair Drogen source. **Scope:** only what this
 tree implements today: the v0.1 surface language, the v0.1 Core IR, and the CLI. Everything
-else in `docs/SPEC.md` (`match`, `do`, `try`, aggregates, views, fat pointers, arenas,
-multi-module imports, `ffi`) is planned and rejected with `DRG-E4001`. Determinism and explicit
-types and effects are invariants: never rely on inference.
+else in `docs/SPEC.md` (`do`, views, fat pointers, multi-module imports, `ffi`) is planned
+and rejected with `DRG-E4001`. Determinism and explicit types and effects are invariants:
+never rely on inference.
+
+`struct`, `array`, `enum` with an exhaustive `match`, and `(opt T)` / `(res T E)` with the
+`opt/none`, `opt/some`, `res/ok`, `res/err` constructors and an explicit
+`(try e (x T) (er E) body)` propagation are implemented and accepted.
 
 ## 1. Grammar and Surface Cheat-Sheet
 
@@ -15,7 +19,8 @@ types and effects are invariants: never rely on inference.
 
 - Exports may be empty: `(exports)`. `(imports)` is required and always empty in v0.1.
 - Effects: `! (pure)`, `! (io)`, `! (alloc)`, `! (panic)`; a set is `! (io panic)`.
-- Types: `i32 i64 u32 u64 f32 f64 bool unit`.
+- Types: `i32 i64 u32 u64 f32 f64 bool unit`, plus `(opt T)` and `(res T E)` whose payloads
+  are one of those scalar types.
 - Literals always carry a type: `42i32`, `0i64`, `1.5f64`, `#t`, `#f`, `#unit`; a bare `42`
   is `DRG-E1005`.
 - `(let [(x i32 expr) (y bool expr)] body)`; every binding names its type.
@@ -70,10 +75,13 @@ Exit codes: `0` success, `1` diagnostics, `2` invalid usage. The JSON envelope i
 | `DRG-E3003` | Type mismatch or malformed form. | Match the required type; add a cast. |
 | `DRG-E3004` | A used effect is not declared. | Add `! (panic)`, `! (alloc)`, or `! (io)`. |
 | `DRG-E3006` | Bad label, or `recur` outside a loop. | Move `recur` into a `loop` body. |
-| `DRG-E4001` | Node outside the implemented subset. | Drop `match`/`do`/`try`; use v0.1 forms. |
+| `DRG-E4001` | Node outside the implemented subset. | Drop `do` and the other planned forms; use the implemented subset. |
 
-`DRG-E0000` is the unspecified default. `DRG-E3005`, `DRG-E4002`, `DRG-E4003` are reserved and
-never emitted today.
+`DRG-E0000` is the unspecified default. `DRG-E4002` and `DRG-E4003` are reserved and never
+emitted today.
+
+`DRG-E3005` is the non-exhaustive `match` of `docs/CORE_IR.md` section 4.5.3: it names the
+missing `enum`, `opt`, or `res` variant in the message and in the repair hint.
 
 ## 5. Minimal Valid Patterns
 

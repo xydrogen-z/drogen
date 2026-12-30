@@ -228,11 +228,17 @@
       (t nil))))
 
 (defun ir-canonical-type (node)
-  "Render a type node to canonical text, or nil when it is not a concrete type."
+  "Render a type node to canonical text, or nil when it is not a concrete type.
+   The surface lowerer of issue #64 quotes an (opt T) or a (res T E) type as one symbol
+   whose name is already the canonical text of the type, so a symbol that names one is
+   accepted exactly like the compound node it was lowered from."
   (cond
     ((ir-symbol-name node)
      (let ((name (ir-symbol-name node)))
-       (and (member name *ir-scalar-types* :test #'string=) name)))
+       (cond
+         ((member name *ir-scalar-types* :test #'string=) name)
+         ((not (null (nth-value 0 (ir-opt-res-parts name)))) name)
+         (t nil))))
     ((ir-node-list-p node) (ir-compound-type node))
     (t nil)))
 
@@ -257,6 +263,15 @@
 (defun ir-resolve-type (node context)
   "Type text for node, reporting a diagnostic when the type is invalid."
   (or (ir-type-text node) (ir-type-fail node context)))
+
+(defun ir-pointer-type-p (type-text)
+  "True when TYPE-TEXT is a type whose value is an i32 pointer into linear memory.
+   An (opt T) and a (res T E) value live in a tagged union, exactly like an enum value of
+   issue #63, so the memory instructions of issue #63 accept an opt or a res type in place
+   of a bare i32 pointer."
+  (and (stringp type-text)
+       (or (string= type-text "i32")
+           (not (null (nth-value 0 (ir-opt-res-parts type-text)))))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Effect sets
@@ -1208,8 +1223,14 @@
       (name
        (let ((table (or enums-table
                         (and *ir-module-env* (ir-module-env-enums *ir-module-env*)))))
-         (cdr (and table (assoc name table :test #'string=)))))
-      ((ir-node-list-p type-node) (ir-enum-variants type-node))
+         (or (cdr (and table (assoc name table :test #'string=)))
+             ;; An (opt T) or a (res T E) type text names the tagged union of issue #64, so
+             ;; the enum instructions of issue #63 accept one wherever a declared enum name
+             ;; is accepted.
+             (ir-opt-res-variants name))))
+      ((ir-node-list-p type-node)
+       (or (ir-enum-variants type-node)
+           (ir-opt-res-node-variants type-node)))
       (t nil))))
 
 (defun ir-enum-layout (variants)
@@ -1544,6 +1565,10 @@
        (values (ir-check-enum-payload node scope labels sig) scope))
       ((string= head "match")
        (values (ir-check-match node scope labels sig) scope))
+      ((member head '("opt/none" "opt/some" "res/ok" "res/err") :test #'string=)
+       (values (ir-check-opt-res-constructor node scope labels sig) scope))
+      ((string= head "try")
+       (values (ir-check-try node scope labels sig) scope))
       ((string= head "tag-get") (values "i32" scope))
       ((string= head "region-push")
        (ir-require-effect "alloc" (ir-span node) sig "region-push")
@@ -2382,7 +2407,7 @@
          (value (fifth kids))
          (pointer-type (and pointer (ir-atom-type pointer scope sig))))
     (ir-require-effect "alloc" (ir-span node) sig head)
-    (when (and pointer-type (not (string= pointer-type "i32")))
+    (when (and pointer-type (not (ir-pointer-type-p pointer-type)))
       (ir-diag "DRG-E3003" (ir-span pointer)
                :expected "i32"
                :found pointer-type
@@ -2582,7 +2607,7 @@
        nil)
       (t
        (ir-require-effect "alloc" (ir-span node) sig "match")
-       (when (and pointer-type (not (string= pointer-type "i32")))
+       (when (and pointer-type (not (ir-pointer-type-p pointer-type)))
          (ir-diag "DRG-E3003" (ir-span pointer)
                   :expected "i32"
                   :found pointer-type
@@ -2624,6 +2649,326 @@
                                   :repair-hint (format nil "make every arm produce a ~A value" type))))))))
                (ir-check-match-coverage node names type-node)
                type)))))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Optional and result types (issue #64)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; An (opt T) value is the tagged union of docs/ABI.md section 4.3 with exactly two
+;;; variants, named in declaration order so that the discriminants are fixed:
+;;;
+;;;   tag 0  none   no payload
+;;;   tag 1  some   a T payload
+;;;
+;;; and a (res T E) value is the tagged union whose variants are
+;;;
+;;;   tag 0  err    an E payload
+;;;   tag 1  ok     a T payload
+;;;
+;;; Both are therefore the same tagged union layout the enum types of issue #63 use, with
+;;; the same i32 tag at offset 0, the same deterministic payload offset, and the same
+;;; total size, so neither backend needs a new opcode or a new runtime helper. The payload
+;;; type of a variant MUST be a scalar type of docs/ABI.md section 2.
+;;;
+;;; The four constructors allocate one value and write its tag and payload:
+;;;
+;;;   (opt/none T)            -> (opt T)     ! (alloc)
+;;;   (opt/some T val)        -> (opt T)     ! (alloc)
+;;;   (res/ok T E val)        -> (res T E)   ! (alloc)
+;;;   (res/err T E val)       -> (res T E)   ! (alloc)
+;;;
+;;; Deconstruction is the exhaustive (match ptr (opt T) (none _ b ...) (some v b ...)) of
+;;; issue #63, whose exhaustiveness check reports the very same DRG-E3005, and the six
+;;; enum instructions accept an (opt T) or a (res T E) type node in place of a declared
+;;; enum name.
+;;;
+;;; (try expr (x T) (er E) body ...) propagates the failing variant of expr to the
+;;; enclosing function: on none or err the enclosing function returns expr unchanged, and
+;;; on some or ok the payload is bound to x and the body runs. Its type is the type of the
+;;; body, never an inferred one.
+
+(defparameter *ir-opt-none-variant* "none"
+  "The name of the absent variant of an (opt T) value; its discriminant is 0.")
+
+(defparameter *ir-opt-some-variant* "some"
+  "The name of the present variant of an (opt T) value; its discriminant is 1.")
+
+(defparameter *ir-res-err-variant* "err"
+  "The name of the failure variant of a (res T E) value; its discriminant is 0.")
+
+(defparameter *ir-res-ok-variant* "ok"
+  "The name of the success variant of a (res T E) value; its discriminant is 1.")
+
+(defun ir-canonical-type-parts (text)
+  "The top level type texts of the canonical type text TEXT, or nil when it is not one.
+   The scan is parenthesis aware, so \"(res (opt i32) i32)\" yields the three texts the
+   res type is made of and never splits inside a nested compound type."
+  (when (and (stringp text) (plusp (length text)))
+    (let ((parts '())
+          (start nil)
+          (depth 0))
+      (loop for index from 0 below (length text)
+            for character = (char text index)
+            do (cond
+                 ((char= character #\()
+                  (when (and (zerop depth) (null start)) (setf start index))
+                  (setf depth (1+ depth)))
+                 ((char= character #\))
+                  (when (plusp depth) (setf depth (1- depth))))
+                 ((and (char= character #\Space) (zerop depth))
+                  (when start (push (subseq text start index) parts))
+                  (setf start nil))
+                 ((null start) (setf start index))))
+      (when start (push (subseq text start) parts))
+      (nreverse parts))))
+
+(defun ir-opt-res-parts (type-text)
+  "The (values kind payload error) of the canonical type text of an opt or res type.
+   KIND is :opt or :res, PAYLOAD is the T text, and ERROR is the E text of a res type and
+   nil for an opt type. Returns nil when TYPE-TEXT is not an opt or a res type."
+  (when (and (stringp type-text)
+             (> (length type-text) 1)
+             (char= (char type-text 0) #\()
+             (char= (char type-text (1- (length type-text))) #\)))
+    (let* ((parts (ir-canonical-type-parts (subseq type-text 1 (1- (length type-text)))))
+           (head (first parts)))
+      (cond
+        ((and head (string= head "opt") (= (length parts) 2))
+         (values :opt (second parts) nil))
+        ((and head (string= head "res") (= (length parts) 3))
+         (values :res (second parts) (third parts)))
+        (t nil)))))
+
+(defun ir-opt-res-variants (type-text)
+  "The ((variant-name . payload-type) ...) alist of an (opt T) or (res T E) type text.
+   The variants are listed in discriminant order, so the first entry of an opt is the
+   absent none variant with tag 0 and the first entry of a res is the err variant with
+   tag 0."
+  (multiple-value-bind (kind payload error) (ir-opt-res-parts type-text)
+    (cond
+      ((eq kind :opt)
+       (list (cons *ir-opt-none-variant* "unit")
+             (cons *ir-opt-some-variant* payload)))
+      ((eq kind :res)
+       (list (cons *ir-res-err-variant* error)
+             (cons *ir-res-ok-variant* payload)))
+      (t nil))))
+
+(defun ir-opt-res-node-variants (node)
+  "The variant alist of an (opt T) or (res T E) type node, or nil.
+   A match instruction names its scrutinee type as one node, so an opt or a res type node
+   is accepted wherever a declared enum type name is."
+  (let ((head (ir-head node)))
+    (when (and head (member head '("opt" "res") :test #'string=))
+      (ir-opt-res-variants (ir-canonical-type node)))))
+
+(defun ir-payload-layout-p (type-text)
+  "True when TYPE-TEXT names a type with a scalar layout in linear memory."
+  (not (null (nth-value 0 (ir-scalar-size-align type-text)))))
+
+(defun ir-opt-res-payload-node (node context)
+  "The Core IR type text of one payload type node, or nil after a DRG-E3003 report."
+  (let ((text (ir-resolve-type node context)))
+    (cond
+      ((null text) nil)
+      ((not (ir-payload-layout-p text))
+       (ir-diag "DRG-E3003" (ir-span node)
+                :expected "a scalar payload type"
+                :found text
+                :message (format nil "~A has no scalar layout in linear memory." text)
+                :repair-hint "use unit, bool, i32, i64, u32, u64, f32, or f64 as a payload type")
+       nil)
+      (t text))))
+
+(defun ir-opt-res-value-check (node value-node expected scope labels sig)
+  "Check that the stored VALUE-NODE of a constructor has type EXPECTED."
+  (let ((value-type (and value-node (ir-expr-type value-node scope labels sig))))
+    (when (and value-type expected (not (string= value-type expected)))
+      (ir-diag "DRG-E3003" (ir-span (or value-node node))
+               :expected expected
+               :found value-type
+               :message (format nil "The payload of ~A has type ~A where ~A is required."
+                                (ir-head node) value-type expected)
+               :repair-hint (format nil "supply a ~A payload value" expected))))
+  nil)
+
+(defun ir-check-opt-constructor (node scope labels sig)
+  "Check (opt/none T) or (opt/some T val) and return the text of the (opt T) type.
+   Both constructors allocate the tagged union of docs/ABI.md section 4.3, so both require
+   the alloc effect."
+  (let* ((kids (ir-children node))
+         (head (ir-head node))
+         (some-p (string= head "opt/some"))
+         (expected-count (if some-p 3 2)))
+    (ir-require-effect "alloc" (ir-span node) sig head)
+    (cond
+      ((/= (length kids) expected-count)
+       (ir-diag "DRG-E3002" (ir-span node)
+                :expected (if some-p "(opt/some T val)" "(opt/none T)")
+                :found (format nil "~D operands" (1- (length kids)))
+                :message (format nil "An ~A constructor takes a payload type~A."
+                                 head (if some-p " and one value" ""))
+                :repair-hint (if some-p "write (opt/some i32 value)" "write (opt/none i32)"))
+       nil)
+      (t
+       (let ((payload (ir-opt-res-payload-node (second kids)
+                                               (format nil "The payload type of ~A" head))))
+         (when (and payload some-p)
+           (ir-opt-res-value-check node (third kids) payload scope labels sig))
+         (if payload (format nil "(opt ~A)" payload) nil))))))
+
+(defun ir-check-res-constructor (node scope labels sig)
+  "Check (res/ok T E val) or (res/err T E val) and return the text of the (res T E) type."
+  (let* ((kids (ir-children node))
+         (head (ir-head node))
+         (ok-p (string= head "res/ok")))
+    (ir-require-effect "alloc" (ir-span node) sig head)
+    (cond
+      ((/= (length kids) 4)
+       (ir-diag "DRG-E3002" (ir-span node)
+                :expected "(res/ok T E val)"
+                :found (format nil "~D operands" (1- (length kids)))
+                :message (format nil "A ~A constructor takes the ok type, the error type, and one value."
+                                 head)
+                :repair-hint "write (res/ok i32 i32 value)")
+       nil)
+      (t
+       (let ((ok-type (ir-opt-res-payload-node (second kids)
+                                              (format nil "The ok type of ~A" head)))
+             (err-type (ir-opt-res-payload-node (third kids)
+                                               (format nil "The error type of ~A" head))))
+         (when (and ok-type err-type)
+           (ir-opt-res-value-check node (fourth kids) (if ok-p ok-type err-type)
+                                   scope labels sig))
+         (if (and ok-type err-type)
+             (format nil "(res ~A ~A)" ok-type err-type)
+             nil))))))
+
+(defun ir-check-opt-res-constructor (node scope labels sig)
+  "Check one opt or res constructor and return the Core IR type text it produces."
+  (let ((head (ir-head node)))
+    (if (member head '("opt/none" "opt/some") :test #'string=)
+        (ir-check-opt-constructor node scope labels sig)
+        (ir-check-res-constructor node scope labels sig))))
+
+(defun ir-check-try-binding (node binding label expected-type)
+  "Check one (name Type) binding of a try form and return (values name type-text).
+   EXPECTED-TYPE is the payload or the error type the operand of the try carries."
+  (let* ((kids (ir-children binding))
+         (name (and (ir-node-list-p binding) (ir-symbol-name (first kids))))
+         (type-node (second kids))
+         (type-text (and type-node (ir-type-text type-node))))
+    (cond
+      ((null name)
+       (ir-diag "DRG-E3003" (ir-span (or binding node))
+                :expected (format nil "~A binding (name Type)" label)
+                :found (ir-describe binding)
+                :message (format nil "A try ~A binding must start with a name symbol." label)
+                :repair-hint (format nil "write (~A value-type) as the ~A binding" label label))
+       (values nil nil))
+      ((null type-text)
+       (ir-diag "DRG-E3003" (ir-span (or type-node binding))
+                :expected "a Core IR type"
+                :found (ir-describe type-node)
+                :message (format nil "The ~A binding of a try form states no valid type." label)
+                :repair-hint (format nil "write (~A ~A)" name (or expected-type "unit")))
+       (values nil nil))
+      ((and expected-type (not (string= type-text expected-type)))
+       (ir-diag "DRG-E3003" (ir-span (or type-node binding))
+                :expected expected-type
+                :found type-text
+                :message (format nil "The ~A binding of the try declares ~A where the operand carries ~A."
+                                 label type-text expected-type)
+                :repair-hint (format nil "write (~A ~A)" name expected-type))
+       (values nil nil))
+        (t (values name type-text)))))
+
+(defun ir-check-try (node scope labels sig)
+  "Check (try expr (x T) (er E) body ...) and return the type of its body.
+   EXPR must evaluate to an (opt T) or a (res T E) value and the enclosing function must
+   return a value of the same kind whose error type matches, so the failing variant can be
+   propagated unchanged. Every rejection is a DRG-E3003 that names the repair."
+  (let* ((kids (ir-children node))
+         (expr (second kids))
+         (ok-binding (third kids))
+         (err-binding (fourth kids))
+         (body (nthcdr 4 kids)))
+    (cond
+      ((< (length kids) 5)
+       (ir-diag "DRG-E3002" (ir-span node)
+                :expected "(try expr (x T) (er E) body ...)"
+                :found (format nil "~D operands" (1- (length kids)))
+                :message "A try form takes an operand, an ok binding, an error binding, and a body."
+                :repair-hint "write (try value (x i32) (er i32) body)")
+       nil)
+      (t
+       ;; A try reads the discriminant at offset 0 of the value it propagates, so it
+       ;; reaches linear memory exactly like a match does and requires the alloc effect.
+       (ir-require-effect "alloc" (ir-span node) sig "try")
+       (let ((expr-type (and expr (ir-expr-type expr scope labels sig))))
+         (if (null expr-type)
+             nil
+             (multiple-value-bind (kind payload error) (ir-opt-res-parts expr-type)
+               (cond
+                 ((null kind)
+                  (ir-diag "DRG-E3003" (ir-span (or expr node))
+                           :expected "an (opt T) or a (res T E) value"
+                           :found expr-type
+                           :message (format nil "A try operand must be an (opt T) or a (res T E) value, not ~A."
+                                            expr-type)
+                           :repair-hint "wrap the value in a (res/ok T E value) or an (opt/some T value) constructor")
+                  nil)
+                 (t (ir-check-try-body node sig kind payload error ok-binding err-binding
+                                      body scope labels expr-type))))))))))
+
+(defun ir-check-try-body (node sig kind payload error ok-binding err-binding body scope labels expr-type)
+  "Check the bindings and the body of one try form whose operand has type EXPR-TYPE."
+  (let* ((ret (ir-signature-ret sig)))
+    (multiple-value-bind (ret-kind ret-payload ret-error) (ir-opt-res-parts ret)
+      (declare (ignore ret-payload))
+      (let* ((expected-error (if (eq kind :res) error "unit"))
+             (enclosing-ok (cond
+                             ((null ret-kind) nil)
+                             ((not (eq ret-kind kind)) nil)
+                             ((and (eq kind :res) (not (string= (or ret-error "") error))) nil)
+                             (t t))))
+        (cond
+          ((null ret-kind)
+           (ir-diag "DRG-E3003" (ir-span (or (first (ir-children node)) node))
+                    :expected (format nil "an enclosing function that returns ~A"
+                                      (if (eq kind :opt) "(opt R)" "(res R E)"))
+                    :found ret
+                    :message (format nil "A try form is only allowed inside a function whose return type is an ~A value, and ~A returns ~A."
+                                     (if (eq kind :opt) "opt" "res")
+                                     (ir-signature-name sig) ret)
+                    :repair-hint (format nil "return ~A from ~A, or remove the try form"
+                                         (if (eq kind :opt) "(opt R)" (format nil "(res R ~A)" error))
+                                         (ir-signature-name sig)))
+           nil)
+          ((not enclosing-ok)
+           (ir-diag "DRG-E3003" (ir-span (or (first (ir-children node)) node))
+                    :expected (if (eq kind :opt)
+                                  "an enclosing function that returns (opt R)"
+                                  (format nil "an enclosing function that returns (res R ~A)" error))
+                    :found ret
+                    :message (format nil "The try propagates ~A but ~A returns ~A, whose error type differs."
+                                     expr-type (ir-signature-name sig) ret)
+                    :repair-hint (if (eq kind :opt)
+                                     "return an (opt R) value from the enclosing function, or remove the try"
+                                     (format nil "return a (res R ~A) value from the enclosing function, or remove the try"
+                                             error)))
+           nil)
+          (t
+           (multiple-value-bind (ok-name ok-type)
+               (ir-check-try-binding node ok-binding "ok" payload)
+             (declare (ignore ok-type))
+             (multiple-value-bind (err-name err-type)
+                 (ir-check-try-binding node err-binding "error" expected-error)
+               (declare (ignore err-type))
+               (let ((body-scope (append (when ok-name (list (cons ok-name payload)))
+                                         (when err-name (list (cons err-name expected-error)))
+                                         scope)))
+                 (ir-check-sequence body body-scope labels sig))))))))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Structured control flow

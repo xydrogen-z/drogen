@@ -1031,6 +1031,75 @@
                    (not (null diagnostics))))))
 
 ;;; -------------------------------------------------------------------------------------
+;;; Optional, result, and try (issue #64)
+;;; -------------------------------------------------------------------------------------
+
+(defun c99-opt-res-module ()
+  "A module that builds an opt and a res value and propagates a failure with try."
+  '(ir-module example/c99-opt-res
+     (version "0.1")
+     (imports)
+     (globals)
+     (types)
+     (fns
+       (ir-fn maybe
+         (params (n i32))
+         (ret (opt i32))
+         (effects alloc)
+         (locals (p (opt i32)))
+         (body
+           (let p (opt i32) (opt/some i32 n))
+           (return p)))
+       (ir-fn use
+         (params (n i32))
+         (ret (opt i32))
+         (effects alloc)
+         (locals (q i32) (p (opt i32)) (r i32))
+         (body
+           (try (call maybe n) (q i32) (er unit)
+             (let r i32 (i32.add q (:int "i32" 1)))
+             (let p (opt i32) (opt/some i32 r))
+             (return p)))))
+     (exports (use))))
+
+(defun test-c99-opt-res-try ()
+  (multiple-value-bind (source diagnostics) (c99-emit (c99-opt-res-module))
+    (expect-equal "c99 opt/res: no diagnostics" 0 (length diagnostics))
+    (expect-true "c99 opt/res: emits C source" (and (stringp source) t))
+    ;; An (opt i32) is the four byte tag plus the four byte payload area, so the
+    ;; constructor is the drg_tagged_make_i32 helper with size 8, some tag 1, and payload
+    ;; offset 4.
+    (expect-true "c99 opt/res: the some constructor is the tagged make helper"
+                 (c99-contains-p "drg_tagged_make_i32(8, 1, 4, drg_v_n)" source))
+    ;; A try evaluates its operand once into a scratch temporary, compares the tag at
+    ;; offset 0 with the none discriminant 0, and returns the address when it holds.
+    (expect-true "c99 opt/res: the try evaluates its operand once"
+                 (c99-contains-p "int32_t _drg_tmp_0 = drg_fn_maybe(drg_v_n);" source))
+    (expect-true "c99 opt/res: the try compares the tag with the none discriminant"
+                 (c99-contains-p
+                  "if (drg_mem_load_i32(drg_i32_add(_drg_tmp_0, 0)) == 0) {"
+                  source))
+    (expect-true "c99 opt/res: the try returns the propagated value"
+                 (c99-contains-p "return _drg_tmp_0;" source))
+    ;; The bind of the carrying variant loads the payload at the payload offset 4.
+    (expect-true "c99 opt/res: the some bind loads the payload at offset 4"
+                 (c99-contains-p
+                  "drg_v_q = drg_mem_load_i32(drg_i32_add(_drg_tmp_0, 4));"
+                  source))
+    ;; The output is deterministic.
+    (multiple-value-bind (again again-diagnostics) (c99-emit (c99-opt-res-module))
+      (expect-equal "c99 opt/res: second run diagnostics" 0 (length again-diagnostics))
+      (expect-true "c99 opt/res: byte identical across runs" (string= source again))))
+  ;; A function that returns an (opt T) value is emitted with the int32_t address type,
+  ;; because the value is the tagged union a constructor allocates.
+  (multiple-value-bind (source diagnostics) (c99-emit (c99-opt-res-module))
+    (declare (ignore diagnostics))
+    (expect-true "c99 opt/res: an (opt i32) return type is an int32_t address"
+                 (c99-contains-p
+                  "DRG_MAYBE_UNUSED static int32_t drg_fn_maybe(int32_t drg_v_n)"
+                  source))))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Entry point
 ;;; -------------------------------------------------------------------------------------
 
@@ -1053,4 +1122,5 @@
     (test-c99-struct-field-access)
     (test-c99-array-access)
     (test-c99-enum-access)
+    (test-c99-opt-res-try)
     *check-count*))

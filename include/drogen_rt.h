@@ -470,6 +470,65 @@ DRG_MAYBE_UNUSED static inline void drg_arena_reset(int32_t mark) {
   drg_heap_ptr = (uint32_t)mark;
 }
 
+/* -------------------------------------------------------------------------------------
+ * Tagged union constructors (issue #64)
+ *
+ * An (opt T) value and a (res T E) value are the tagged unions of docs/ABI.md section 4.3:
+ * an i32 discriminant at offset 0 and a payload at the deterministic payload offset. The
+ * four constructors of issue #64 allocate one value from the same bump arena, write the
+ * tag, write the payload when the variant carries one, and hand the address back. They are
+ * pure memory writes with no hidden control flow, so a failing variant is propagated by an
+ * ordinary early return that the emitted body states explicitly.
+ * ------------------------------------------------------------------------------------- */
+
+DRG_MAYBE_UNUSED static inline int32_t drg_tagged_make_unit(int32_t size, int32_t tag) {
+  int32_t address = drg_arena_alloc_bytes(size);
+  drg_mem_store_i32(drg_i32_add(address, 0), tag);
+  return address;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_tagged_make_i32(int32_t size, int32_t tag,
+                                                           int32_t offset, int32_t value) {
+  int32_t address = drg_tagged_make_unit(size, tag);
+  drg_mem_store_i32(drg_i32_add(address, offset), value);
+  return address;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_tagged_make_u32(int32_t size, int32_t tag,
+                                                           int32_t offset, uint32_t value) {
+  int32_t address = drg_tagged_make_unit(size, tag);
+  drg_mem_store_u32(drg_i32_add(address, offset), value);
+  return address;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_tagged_make_i64(int32_t size, int32_t tag,
+                                                           int32_t offset, int64_t value) {
+  int32_t address = drg_tagged_make_unit(size, tag);
+  drg_mem_store_i64(drg_i32_add(address, offset), value);
+  return address;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_tagged_make_u64(int32_t size, int32_t tag,
+                                                           int32_t offset, uint64_t value) {
+  int32_t address = drg_tagged_make_unit(size, tag);
+  drg_mem_store_u64(drg_i32_add(address, offset), value);
+  return address;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_tagged_make_f32(int32_t size, int32_t tag,
+                                                           int32_t offset, float value) {
+  int32_t address = drg_tagged_make_unit(size, tag);
+  drg_mem_store_f32(drg_i32_add(address, offset), value);
+  return address;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_tagged_make_f64(int32_t size, int32_t tag,
+                                                           int32_t offset, double value) {
+  int32_t address = drg_tagged_make_unit(size, tag);
+  drg_mem_store_f64(drg_i32_add(address, offset), value);
+  return address;
+}
+
 DRG_MAYBE_UNUSED static inline void *drg_arena_alloc(drg_arena *arena, size_t size) {
   size_t mask = (size_t)(DRG_ARENA_ALIGNMENT - 1u);
   size_t aligned;

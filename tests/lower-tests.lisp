@@ -526,6 +526,104 @@
 ;;; Entry point
 ;;; -------------------------------------------------------------------------------------
 
+
+;;; -------------------------------------------------------------------------------------
+;;; Optional, result, and try (issue #64)
+;;; -------------------------------------------------------------------------------------
+
+(defun lt-check-opt-res-try ()
+  ;; A surface (opt T) value built with opt/none and opt/some lowers onto the Core IR
+  ;; constructors of issue #64, and the module is accepted by the checker and by both
+  ;; backends.
+  (let ((form '(module example/opt-build
+                 (version "0.1")
+                 (exports maybe)
+                 (imports)
+                 (def-fn maybe ((n i32)) -> (opt i32) ! (alloc panic)
+                   (if (i32.eq (i32.rem-s n (:int "i32" 2)) (:int "i32" 0))
+                       (opt/some i32 n)
+                       (opt/none i32))))))
+    (multiple-value-bind (ir diags) (lt-lower-ast form)
+      (expect-equal "lower opt constructors: no diagnostics" 0 (length diags))
+      (expect-true "lower opt constructors: the module lowers to Core IR" (and ir t))
+      (when ir
+        (lt-expect-backends "lower opt constructors" ir)
+        (expect-true "lower opt constructors: the Core IR carries opt/some"
+                     (and (search "opt/some" (drogen:print-node ir)) t)))))
+  ;; A surface (res T E) value built with res/ok and res/err lowers the same way.
+  (let ((form '(module example/res-build
+                 (version "0.1")
+                 (exports divide)
+                 (imports)
+                 (def-fn divide ((a i32) (b i32)) -> (res i32 i32) ! (alloc panic)
+                   (if (i32.eq b (:int "i32" 0))
+                       (res/err i32 i32 (:int "i32" 7))
+                       (res/ok i32 i32 (i32.div-s a b)))))))
+    (multiple-value-bind (ir diags) (lt-lower-ast form)
+      (expect-equal "lower res constructors: no diagnostics" 0 (length diags))
+      (expect-true "lower res constructors: the module lowers to Core IR" (and ir t))
+      (when ir
+        (lt-expect-backends "lower res constructors" ir)
+        (expect-true "lower res constructors: the Core IR carries res/err"
+                     (and (search "res/err" (drogen:print-node ir)) t)))))
+  ;; A surface (try e (x T) (er E) body) lowers onto the Core IR try form, and the
+  ;; enclosing function returns the matching (res R E).
+  (let ((form '(module example/try-propagation
+                 (version "0.1")
+                 (exports divide twice)
+                 (imports)
+                 (def-fn divide ((a i32) (b i32)) -> (res i32 i32) ! (alloc panic)
+                   (if (i32.eq b (:int "i32" 0))
+                       (res/err i32 i32 (:int "i32" 7))
+                       (res/ok i32 i32 (i32.div-s a b))))
+                 (def-fn twice ((a i32) (b i32)) -> (res i32 i32) ! (alloc panic)
+                   (try (divide a b) (q i32) (er i32)
+                     (res/ok i32 i32 (i32.add q (:int "i32" 1))))))))
+    (multiple-value-bind (ir diags) (lt-lower-ast form)
+      (expect-equal "lower try: no diagnostics" 0 (length diags))
+      (expect-true "lower try: the module lowers to Core IR" (and ir t))
+      (when ir
+        (lt-expect-backends "lower try" ir)
+        (expect-true "lower try: the Core IR carries a try instruction"
+                     (and (search "try" (drogen:print-node ir)) t)))))
+  ;; The same for an (opt T) propagation: the error binding of an opt try is unit.
+  (let ((form '(module example/try-opt-propagation
+                 (version "0.1")
+                 (exports maybe halve)
+                 (imports)
+                 (def-fn maybe ((n i32)) -> (opt i32) ! (alloc panic)
+                   (if (i32.eq (i32.rem-s n (:int "i32" 2)) (:int "i32" 0))
+                       (opt/some i32 n)
+                       (opt/none i32)))
+                 (def-fn halve ((n i32)) -> (opt i32) ! (alloc panic)
+                   (try (maybe n) (v i32) (er unit)
+                     (opt/some i32 (i32.div-s v (:int "i32" 2))))))))
+    (multiple-value-bind (ir diags) (lt-lower-ast form)
+      (expect-equal "lower opt try: no diagnostics" 0 (length diags))
+      (expect-true "lower opt try: the module lowers to Core IR" (and ir t))
+      (when ir (lt-expect-backends "lower opt try" ir))))
+  ;; A constructor whose payload value has the wrong type is rejected by the lowerer.
+  (let ((form '(module example/opt-bad-payload
+                 (version "0.1")
+                 (exports bad)
+                 (imports)
+                 (def-fn bad ((n i64)) -> (opt i32) ! (alloc)
+                   (opt/some i32 n)))))
+    (multiple-value-bind (ir diags) (lt-lower-ast form)
+      (expect-true "lower opt payload mismatch: rejected" (or (null ir) (not (null diags))))
+      (expect-true "lower opt payload mismatch: the lowerer reports a diagnostic"
+                   (not (null diags)))))
+  ;; A try with the wrong number of parts is rejected by the lowerer.
+  (let ((form '(module example/try-bad-shape
+                 (version "0.1")
+                 (exports bad)
+                 (imports)
+                 (def-fn bad ((n i32)) -> (opt i32) ! (alloc)
+                   (try (opt/some i32 n) (v i32) v)))))
+    (multiple-value-bind (ir diags) (lt-lower-ast form)
+      (expect-true "lower try shape: rejected" (or (null ir) (not (null diags))))
+      (expect-true "lower try shape: the lowerer reports a diagnostic"
+                   (not (null diags))))))
 (defun run-lower-tests ()
   "Run every lowering check and return the number of checks that passed."
   (let ((*check-count* 0))
@@ -540,6 +638,7 @@
     (lt-check-def-struct)
     (lt-check-def-array)
     (lt-check-def-enum)
+    (lt-check-opt-res-try)
     (when (zerop *check-count*)
       (error "lowering checks produced no checks"))
     *check-count*))

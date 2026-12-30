@@ -1253,6 +1253,85 @@
                    (not (null diagnostics))))))
 
 ;;; -------------------------------------------------------------------------------------
+;;; Optional, result, and try (issue #64)
+;;; -------------------------------------------------------------------------------------
+
+(defun wasm-opt-res-module ()
+  "A module that builds an opt and a res value and propagates a failure with try."
+  '(ir-module example/wasm-opt-res
+     (version "0.1")
+     (imports)
+     (globals)
+     (types)
+     (fns
+       (ir-fn maybe
+         (params (n i32))
+         (ret (opt i32))
+         (effects alloc)
+         (locals (p (opt i32)))
+         (body
+           (let p (opt i32) (opt/some i32 n))
+           (return p)))
+       (ir-fn use
+         (params (n i32))
+         (ret (opt i32))
+         (effects alloc)
+         (locals (q i32) (p (opt i32)) (r i32))
+         (body
+           (try (call maybe n) (q i32) (er unit)
+             (let r i32 (i32.add q (:int "i32" 1)))
+             (let p (opt i32) (opt/some i32 r))
+             (return p)))))
+     (exports (use))))
+
+(defun test-wasm-opt-res-try ()
+  (let ((form (wasm-opt-res-module)))
+    (multiple-value-bind (bytes diagnostics) (wasm-emit form)
+      (expect-equal "wasm opt/res: no diagnostics" 0 (length diagnostics))
+      (expect-true "wasm opt/res: starts with the wasm magic and version 1"
+                   (wasm-magic-p bytes))
+      (multiple-value-bind (sections ok) (wasm-sections bytes)
+        (expect-true "wasm opt/res: section lengths sum to the module length" ok)
+        ;; A constructor allocates one tagged union out of the bump arena and reads the
+        ;; tag of the value a try propagates, so the module gains a Memory section and a
+        ;; Global section exactly like a module that uses the arena directly.
+        (expect-equal "wasm opt/res: the module gains the arena sections"
+                      (list 1 3 5 6 7 10)
+                      (wasm-section-ids sections))
+        (let ((body (wasm-section-payload bytes (find 10 sections :key #'first))))
+          ;; An (opt i32) is 8 bytes, so the alloc-bytes helper is called with 8: i32.const
+          ;; 8 (0x41 0x08) followed by a call (0x10).
+          (expect-true "wasm opt/res: the constructor allocates the 8 byte opt value"
+                       (and (wasm-find-bytes body (vector #x41 #x08 #x10) 0 (length body))
+                            t))
+          ;; The some variant has discriminant 1, so its tag is one i32.const 1 (0x41
+          ;; 0x01) before the tag store, and the payload sits at the payload offset 4.
+          (expect-true "wasm opt/res: the some tag is 1"
+                       (and (wasm-find-bytes body (vector #x41 #x01 #x36 #x02 #x00)
+                                             0 (length body))
+                            t))
+          (expect-true "wasm opt/res: the payload is stored at offset 4"
+                       (and (wasm-find-bytes body (vector #x41 #x04 #x6A) 0 (length body))
+                            t))
+          ;; The try compares the tag with the none discriminant 0 (i32.eq 0x46) and opens
+          ;; one void if (0x04 0x40) whose block returns (0x0F) the value it was handed.
+          (expect-true "wasm opt/res: the propagated none is an early return"
+                       (and (wasm-find-bytes body (vector #x46 #x04 #x40) 0 (length body))
+                            (wasm-find-bytes body (vector #x0F) 0 (length body))
+                            t))))
+      ;; The output is deterministic.
+      (multiple-value-bind (again again-diagnostics) (wasm-emit form)
+        (expect-equal "wasm opt/res: second run diagnostics" 0 (length again-diagnostics))
+        (expect-true "wasm opt/res: byte identical across runs" (equalp bytes again))))
+    ;; The WebAssembly text names the same instructions.
+    (multiple-value-bind (text text-diagnostics) (drogen:emit-wat-module (ast form))
+      (expect-equal "wasm opt/res wat: no diagnostics" 0 (length text-diagnostics))
+      (expect-true "wasm opt/res wat: the constructor allocates 8 bytes"
+                   (and (search "i32.const 8" text) t))
+      (expect-true "wasm opt/res wat: the try returns early"
+                   (and (search "return" text) t)))))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Entry point
 ;;; -------------------------------------------------------------------------------------
 
@@ -1278,4 +1357,5 @@
     (test-wasm-struct-field-access)
     (test-wasm-array-access)
     (test-wasm-enum-access)
+    (test-wasm-opt-res-try)
     *check-count*))
