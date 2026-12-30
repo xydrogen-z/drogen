@@ -78,7 +78,7 @@ jobs:
       - name: Install SBCL and GCC
         run: |
           sudo apt-get update
-          sudo apt-get install -y sbcl gcc
+          sudo apt-get install -y sbcl gcc python3-jsonschema
       - name: Verify Wasm validation and strict C99 compile
         run: |
           set -euo pipefail
@@ -245,6 +245,90 @@ jobs:
             --eval '(drogen:main (list "build" "examples/arena_demo.drg" "--target" "c" "-o" "/tmp/arena_demo.c"))'
           gcc -std=c99 -Wall -Wextra -Werror -Iinclude -c /tmp/arena_demo.c -o /tmp/arena_demo.o
           rm -f /tmp/arena_demo.o
+      - name: Compile the stdlib core module
+        run: |
+          set -euo pipefail
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "check" "stdlib/core.drg"))'
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "build" "stdlib/core.drg" "--target" "wasm" "-o" "/tmp/core.wasm"))'
+          node -e 'const fs=require("fs"); const b=fs.readFileSync(process.argv[1]); try { new WebAssembly.Module(b); console.log("Valid WASM:", process.argv[1], b.length, "bytes"); } catch (e) { console.error("Invalid WASM:", process.argv[1], e.message); process.exit(1); }' /tmp/core.wasm
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "build" "stdlib/core.drg" "--target" "c" "-o" "/tmp/core.c"))'
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -c /tmp/core.c -o /tmp/core.o
+          rm -f /tmp/core.o
+      - name: Compile the stdlib math module
+        run: |
+          set -euo pipefail
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "check" "stdlib/math.drg"))'
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "build" "stdlib/math.drg" "--target" "wasm" "-o" "/tmp/math.wasm"))'
+          node -e 'const fs=require("fs"); const b=fs.readFileSync(process.argv[1]); try { new WebAssembly.Module(b); console.log("Valid WASM:", process.argv[1], b.length, "bytes"); } catch (e) { console.error("Invalid WASM:", process.argv[1], e.message); process.exit(1); }' /tmp/math.wasm
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "build" "stdlib/math.drg" "--target" "c" "-o" "/tmp/math.c"))'
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -c /tmp/math.c -o /tmp/math.o
+          rm -f /tmp/math.o
+      - name: Compile the surface crc32 benchmark example
+        run: |
+          set -euo pipefail
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "check" "examples/crc32.drg"))'
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "build" "examples/crc32.drg" "--target" "wasm" "-o" "/tmp/crc32.wasm"))'
+          node -e 'const fs=require("fs"); const b=fs.readFileSync(process.argv[1]); try { new WebAssembly.Module(b); console.log("Valid WASM:", process.argv[1], b.length, "bytes"); } catch (e) { console.error("Invalid WASM:", process.argv[1], e.message); process.exit(1); }' /tmp/crc32.wasm
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "build" "examples/crc32.drg" "--target" "c" "-o" "/tmp/crc32.c"))'
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -c /tmp/crc32.c -o /tmp/crc32.o
+          rm -f /tmp/crc32.o
+      - name: Compile the surface mini_vm benchmark example
+        run: |
+          set -euo pipefail
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "check" "examples/mini_vm.drg"))'
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "build" "examples/mini_vm.drg" "--target" "wasm" "-o" "/tmp/mini_vm.wasm"))'
+          node -e 'const fs=require("fs"); const b=fs.readFileSync(process.argv[1]); try { new WebAssembly.Module(b); console.log("Valid WASM:", process.argv[1], b.length, "bytes"); } catch (e) { console.error("Invalid WASM:", process.argv[1], e.message); process.exit(1); }' /tmp/mini_vm.wasm
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "build" "examples/mini_vm.drg" "--target" "c" "-o" "/tmp/mini_vm.c"))'
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -c /tmp/mini_vm.c -o /tmp/mini_vm.o
+          rm -f /tmp/mini_vm.o
       - name: Execute the emitted loops Wasm module
         run: |
           set -euo pipefail
@@ -308,6 +392,33 @@ jobs:
           set -euo pipefail
           gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_UNIT='"/tmp/arena_demo.c"' tests/conformance/run_arena_demo_c99.c -o /tmp/run_arena_demo_c99
           /tmp/run_arena_demo_c99
+      - name: Execute the stdlib core Wasm module
+        run: |
+          set -euo pipefail
+          node tests/conformance/run_stdlib_core_wasm.mjs /tmp
+      - name: Execute the stdlib core C99 harness
+        run: |
+          set -euo pipefail
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_UNIT='"/tmp/core.c"' tests/conformance/run_stdlib_core_c99.c -o /tmp/run_stdlib_core_c99
+          /tmp/run_stdlib_core_c99
+      - name: Execute the stdlib math Wasm module
+        run: |
+          set -euo pipefail
+          node tests/conformance/run_stdlib_math_wasm.mjs /tmp
+      - name: Execute the stdlib math C99 harness
+        run: |
+          set -euo pipefail
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_UNIT='"/tmp/math.c"' tests/conformance/run_stdlib_math_c99.c -o /tmp/run_stdlib_math_c99
+          /tmp/run_stdlib_math_c99
+      - name: Execute the emitted benchmark Wasm modules
+        run: |
+          set -euo pipefail
+          node tests/conformance/run_benchmarks_wasm.mjs /tmp
+      - name: Execute the emitted benchmark C99 harness
+        run: |
+          set -euo pipefail
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_CRC32_UNIT='"/tmp/crc32.c"' -DDRG_VM_UNIT='"/tmp/mini_vm.c"' tests/conformance/run_benchmarks_c99.c -o /tmp/run_benchmarks_c99
+          /tmp/run_benchmarks_c99
       - name: Build and smoke-test the standalone drogen binary
         run: |
           set -euo pipefail
@@ -316,6 +427,11 @@ jobs:
           /tmp/drogen check examples/math_utils.drg
           /tmp/drogen check examples/loops.drg
           /tmp/drogen build examples/loops.drg --target wasm -o /tmp/loops_bin.wasm
+      - name: Validate CLI diagnostics against the schema
+        run: |
+          set -euo pipefail
+          python3 -c 'import jsonschema' || true
+          python3 tests/conformance/validate_diagnostics.py --cli /tmp/drogen
       - name: Execute emitted Wasm modules
         run: |
           set -euo pipefail
@@ -346,4 +462,59 @@ jobs:
           rm -f /tmp/run_pos_add /tmp/run_pos_branch /tmp/run_pos_call
           rm -f /tmp/run_math_utils_c99 /tmp/run_loops_c99 /tmp/run_float_math_c99
           rm -f /tmp/run_bitwise_ops_c99 /tmp/run_casts_c99
+          rm -f /tmp/core.wasm /tmp/core.c /tmp/core.o
+          rm -f /tmp/math.wasm /tmp/math.c /tmp/math.o
+          rm -f /tmp/crc32.wasm /tmp/crc32.c /tmp/crc32.o
+          rm -f /tmp/mini_vm.wasm /tmp/mini_vm.c /tmp/mini_vm.o
+          rm -f /tmp/run_stdlib_core_c99 /tmp/run_stdlib_math_c99 /tmp/run_benchmarks_c99
           rm -f /tmp/drogen /tmp/loops_bin.wasm
+
+  reproducible-builds:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        env:
+          REF: ${{ github.head_ref || github.ref_name }}
+        run: git clone --depth=1 --branch "$REF" "https://github.com/${GITHUB_REPOSITORY}.git" .
+      - name: Install SBCL
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y sbcl
+      - name: Build the standalone drogen binary
+        run: |
+          set -euo pipefail
+          DROGEN_OUT=/tmp/drogen sbcl --non-interactive --load scripts/build-cli.lisp
+          /tmp/drogen version
+      - name: Compare repeated build digests
+        run: |
+          set -euo pipefail
+          repo_root="$PWD"
+          rm -rf /tmp/repro_a /tmp/repro_b
+          mkdir -p /tmp/repro_a /tmp/repro_b
+          checked=0
+          for f in examples/*.drg stdlib/*.drg tests/conformance/fixtures/pos-*.drg; do
+            base=$(basename "$f" .drg)
+            src="$repo_root/$f"
+            for target in wasm wat c; do
+              out_a="/tmp/repro_a/$base.$target"
+              out_b="/tmp/repro_b/$base.$target"
+              (cd /tmp/repro_a && /tmp/drogen build "$src" --target "$target" -o "$out_a")
+              (cd /tmp/repro_b && /tmp/drogen build "$src" --target "$target" -o "$out_b")
+              digest_a=$(sha256sum "$out_a" | cut -d' ' -f1)
+              digest_b=$(sha256sum "$out_b" | cut -d' ' -f1)
+              if [ "$digest_a" != "$digest_b" ]; then
+                echo "Non-reproducible build: $f --target $target"
+                echo "  run A sha256: $digest_a"
+                echo "  run B sha256: $digest_b"
+                exit 1
+              fi
+              echo "Reproducible: $f --target $target $digest_a"
+              checked=$((checked + 1))
+            done
+          done
+          echo "Reproducible SHA-256 checks passed: $checked artifacts"
+      - name: Clean up emitted artifacts
+        if: always()
+        run: |
+          rm -rf /tmp/repro_a /tmp/repro_b
+          rm -f /tmp/drogen
