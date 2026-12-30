@@ -27,6 +27,10 @@
                ;; the build cache reuses the SHA-256 of the query module and the version,
                ;; and the driver stores and looks up artifacts, so it loads before cli
                (:file "src/cache")
+               ;; the multi-module loader lowers and links imported modules through the
+               ;; reader, the lowerer, and the checker tables, and the driver dispatch
+               ;; of issue #69 consults it, so it loads after both and before the driver
+               (:file "src/modules/loader")
                (:file "src/cli")
                ;; the MCP tool server answers with the driver and its subcommands, so it
                ;; loads after cli and before the test system that drives it
@@ -49,6 +53,7 @@
                (:file "tests/fuzz-tests")
                (:file "tests/opt-tests")
                (:file "tests/pkg-tests")
+               (:file "tests/modules-tests")
                (:file "tests/mcp-tests")
                (:file "tests/cache-tests")
                (:file "tests/suite"))

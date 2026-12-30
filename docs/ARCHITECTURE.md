@@ -48,6 +48,7 @@ every machine.
 | Backend artifact verification in CI | `.github/workflows/ci.yml` | Implemented (v0.1) | #27 |
 | Deterministic memory layout and ABI specification | none (documents) | Specification (v0.1 draft), see [ABI.md](ABI.md) | #68 |
 | Package manifest and lockfile verification | `src/pkg.lisp` | Implemented (v0.1), see [PACKAGES.md](PACKAGES.md) | #102 |
+| Deterministic multi-module loader and linker | `src/modules/loader.lisp` | Implemented (v0.1 subset), see SPEC.md section 4.6 | #69 |
 
 Implemented today: the ASDF scaffold (`src/package.lisp`, `tests/package.lisp`, `tests/suite.lisp`),
 the structured diagnostics runtime (`src/diagnostics.lisp`), the canonical diagnostic
@@ -66,7 +67,8 @@ cleanroom C99 emitter (`src/backend/native/c99-emitter.lisp`) with its runtime h
 `tests/reader-printer-tests.lisp`, `tests/checker-tests.lisp`, `tests/wasm-backend-tests.lisp`,
 and `tests/c99-backend-tests.lisp`; the diagnostic serializers are covered by
 `tests/diagnostics-format-tests.lisp`, the macro expander by
-`tests/expander-tests.lisp`, and the lowering pass by `tests/lower-tests.lisp`. The
+`tests/expander-tests.lisp`, the lowering pass by `tests/lower-tests.lisp`, and the
+multi-module loader and linker by `tests/modules-tests.lisp`. The
 end-to-end conformance harness of #11 lives in
 `tests/conformance-tests.lisp` and drives the fixtures under `tests/conformance/fixtures/`
 through the public pipeline. The expander implements the subset of
@@ -90,7 +92,14 @@ construct with a structured DRG-E4001 diagnostic. The command line driver of #26
 manifest `drogen.pkg.drg` and lockfile `drogen.lock` with the same canonical reader and
 recomputes every SHA-256 digest with the implementation of `src/query.lisp`, so
 `drogen pkg verify` fails deterministically on any changed byte. Its tests live in
-`tests/pkg-tests.lisp`.
+`tests/pkg-tests.lisp`. The multi-module loader of #69 (`src/modules/loader.lisp`)
+resolves the `(imports (alias "relative/path.drg") ...)` entries of a surface module,
+loads every reachable file once, orders the graph deterministically by Kahn's algorithm
+with lexicographic tie breaks, rejects import cycles with `DRG-E6002` and missing files
+with `DRG-E6001`, and links the lowered modules into one flat Core IR module where the
+entry module keeps its exported names and imported declarations are mangled to
+`<module>__<name>`. A module with an empty `(imports)` member stays on the unchanged
+single-module path; the multi-module fixture lives in `tests/conformance/multimod/`.
 
 Wave 2 is complete: the diagnostic serializers of #23, the hygienic macro expander of #24, the
 portable C99 backend and runtime header `include/drogen_rt.h` of #25, the command line driver of

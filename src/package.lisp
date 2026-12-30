@@ -83,6 +83,18 @@
            #:cache-store
            #:cache-clear
            #:cache-default-directory
+           ;; Deterministic multi-module loading and linking (#69)
+           #:loaded-program
+           #:loaded-program-entry
+           #:loaded-program-order
+           #:loaded-module
+           #:loaded-module-name
+           #:loaded-module-file
+           #:loaded-module-exports
+           #:loaded-module-imports
+           #:load-program-modules
+           #:link-program
+           #:load-linked-program
            ;; Model Context Protocol tool server
            #:mcp-serve
            #:mcp-handle-line

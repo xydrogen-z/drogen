@@ -17,6 +17,7 @@
                   (run-fuzz-tests)
                   (run-opt-tests)
                   (run-pkg-tests)
+                  (run-modules-tests)
                   (run-mcp-tests)
                   (run-cache-tests))))
     (run-conformance-tests)

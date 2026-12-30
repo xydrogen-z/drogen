@@ -1,0 +1,19 @@
+;; math_lib.drg: the imported library module of the multi-module conformance fixture (#69).
+;;
+;; It exports four pure i32 helpers and keeps one private helper, so the fixture pins both
+;; the qualified and the unqualified cross-module call of docs/SPEC.md section 4.6.
+
+(module math-lib
+  (version "0.1")
+  (exports square cube sum-squares scale)
+  (imports)
+  (def-fn square ((x i32)) -> i32 ! (pure)
+    (i32.mul x x))
+  (def-fn cube ((x i32)) -> i32 ! (pure)
+    (i32.mul (square x) x))
+  (def-fn sum-squares ((a i32) (b i32)) -> i32 ! (pure)
+    (i32.add (square a) (square b)))
+  (def-fn scale ((x i32) (k i32)) -> i32 ! (pure)
+    (i32.mul x k))
+  (def-fn hidden ((x i32)) -> i32 ! (pure)
+    (i32.add x 1i32)))
