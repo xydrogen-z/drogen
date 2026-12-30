@@ -94,6 +94,20 @@ sbcl --non-interactive --eval '(require :asdf)' --eval '(push (truename ".") asd
 handle this repository format, CI workflows clone with `git clone` instead of `actions/checkout@v4`.
 Keep that approach when you edit `.github/workflows/ci.yml`.
 
+## Tagging a Release
+
+Releases are cut from tags. An annotated tag whose name starts with `v` triggers
+`.github/workflows/release.yml`, which builds the standalone `drogen` binary on Linux x64,
+smoke-tests it, packages `include/drogen_rt.h`, `LICENSE` and `SHA256SUMS.txt` alongside it,
+and publishes every asset on a GitHub Release.
+
+```
+git tag -a v0.1.0 -m "Drogen v0.1.0"
+git push origin v0.1.0
+```
+
+The tag name becomes the release title, and release notes are generated automatically.
+
 ## Cleanroom
 
 All contributions must be cleanroom originals. Read [docs/CLEANROOM.md](docs/CLEANROOM.md) before
