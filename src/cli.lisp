@@ -12,6 +12,11 @@
 ;;;   0  the command succeeded and every diagnostic list was clean
 ;;;   1  the source was rejected, or a compiler stage reported a diagnostic
 ;;;   2  invalid usage, unknown command, missing flag, or unreadable input file
+;;;
+;;; The query subcommand of #78 reports the content addressed metadata record of one
+;;; source unit: the module name, its surface kind, the SHA-256 digest of the canonical
+;;; module AST, the declared exports, and one record per function with its own digest,
+;;; signature, declared effects, and sorted callee names.
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Usage
@@ -25,7 +30,8 @@
                "  check <file> [--diag-format json|sexp]" (string #\Newline)
                "  expand <file> [--trace]" (string #\Newline)
                "  build <file> --target wasm|c|wat -o <out> [--diag-format json|sexp]"
-               (string #\Newline))
+               (string #\Newline)
+               "  query <file> [--format json|sexp]" (string #\Newline))
   "The one line per command usage summary written to ERR on a usage error.")
 
 ;;; -------------------------------------------------------------------------------------
@@ -44,7 +50,7 @@
 
 (defun cli-value-option-p (token)
   "True when TOKEN is an option that consumes the next token as its value."
-  (member token '("--diag-format" "--target" "-o") :test #'string=))
+  (member token '("--diag-format" "--target" "-o" "--format") :test #'string=))
 
 (defun cli-positionals (args)
   "The positional tokens of ARGS, without option names and their values."
@@ -354,6 +360,30 @@
                 (t (cli-build-ir ir output target err diag-format)))))))))))
 
 ;;; -------------------------------------------------------------------------------------
+;;; query (#78)
+;;; -------------------------------------------------------------------------------------
+
+(defun cli-query (args out err)
+  "Write the content addressed metadata record of the source in ARGS to OUT.
+Exit code 0 when the source was accepted, 1 when the reader or the query rejected it,
+and 2 on invalid usage."
+  (let* ((file (first (cli-positionals args)))
+         (record-format (or (cli-option-value args "--format") "json")))
+    (cond
+      ((null file) (cli-usage-error err "query: missing input file"))
+      ((not (cli-diag-format-ok-p record-format))
+       (cli-usage-error err "query: --format must be json or sexp"))
+      (t
+       (let ((source (cli-read-file file)))
+         (if (null source)
+             (cli-no-file err "query" file)
+             (multiple-value-bind (text diagnostics)
+                 (query-source source :file file :format record-format)
+               (if diagnostics
+                   (progn (cli-emit-diagnostics diagnostics err "json") 1)
+                   (progn (write-string text out) 0)))))))))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Public entry points
 ;;; -------------------------------------------------------------------------------------
 
@@ -371,6 +401,7 @@ succeeded, 1 when a stage reported a diagnostic, and 2 on invalid usage."
       ((string= command "check") (cli-check rest out err))
       ((string= command "expand") (cli-expand rest out err))
       ((string= command "build") (cli-build rest out err))
+      ((string= command "query") (cli-query rest out err))
       (t (cli-usage-error err (concatenate 'string "unknown command " command))))))
 
 (defun main (&optional (args (uiop:command-line-arguments)))
