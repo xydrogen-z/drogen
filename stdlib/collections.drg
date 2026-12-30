@@ -1,0 +1,394 @@
+;; stdlib/collections.drg: deterministic, arena-backed i32 collections for Drogen.
+;;
+;; Every structure is laid out explicitly in linear memory through alloc-bytes,
+;; mem-load-i32, and mem-store-i32, so it carries the alloc effect wherever it touches
+;; memory and the panic effect wherever a documented trap or a rem opcode needs it. The
+;; module owns no hidden state and never touches the host heap: the caller decides where a
+;; collection lives by taking and restoring an arena mark around its own allocation, and
+;; the lifetime of a collection is exactly the arena region it was allocated in.
+;;
+;; Layouts (all fields are four byte i32 words, byte offsets from the base pointer):
+;;
+;;   vec         [len @0, cap @4, data_ptr @8]                      12 bytes, then cap i32
+;;   ring-buffer [head @0, tail @4, len @8, cap @12, data_ptr @16]  20 bytes, then cap i32
+;;   hash-map    [len @0, cap @4, states @8, keys @12, vals @16]    20 bytes, then three
+;;               arrays of cap i32: states, keys, and values
+;;
+;; vec (growable i32 vector):
+;;   vec-new(initial-cap) -> ptr. A capacity of zero or less is a documented trap, so a
+;;   vector always owns a buffer of at least one slot.
+;;   vec-len(v) -> i32, vec-cap(v) -> i32.
+;;   vec-get(v, idx) -> i32 traps when idx < 0 or idx >= len.
+;;   vec-set(v, idx, val) -> unit traps when idx < 0 or idx >= len.
+;;   vec-push(v, val) -> unit appends val. When len equals cap the capacity is doubled by
+;;   allocating a fresh buffer in the arena and copying the live elements into it; the old
+;;   buffer stays behind in the arena, because the arena frees only whole suffixes through
+;;   arena-reset.
+;;   vec-pop(v) -> i32 removes and returns the last element and traps when len is zero.
+;;
+;; ring-buffer (fixed-capacity FIFO i32 circular buffer):
+;;   ring-new(cap) -> ptr. A capacity of zero or less is a documented trap.
+;;   ring-len(r) -> i32, ring-cap(r) -> i32.
+;;   ring-push(r, val) -> i32 returns 1 when val was stored and 0 when the buffer is full;
+;;   the full buffer is left unchanged, so the policy is drop-the-push, not overwrite-oldest.
+;;   ring-pop(r) -> i32 removes and returns the oldest element and traps when len is zero.
+;;   ring-peek(r) -> i32 returns the oldest element without removing it and traps when len
+;;   is zero.
+;;   head is the index of the oldest element, tail is the index of the next free slot, and
+;;   both wrap back to zero when they reach cap, so the buffer works across any number of
+;;   full wraparounds.
+;;
+;; hash-map (open-addressing i32 -> i32 linear-probing table):
+;;   Each slot carries a state word: 0 = empty, 1 = occupied, 2 = tombstone.
+;;   map-hash(key) -> i32 is a deterministic 32 bit FNV-1a hash over the four little
+;;   endian bytes of key, finished with a murmur3 style avalanche mix and masked to the
+;;   non negative i32 range, so the bucket of key is map-hash(key) rem cap.
+;;   map-new(cap) -> ptr. A capacity of zero or less is a documented trap. Every state word
+;;   is explicitly zeroed, because arena memory is never assumed to be zero.
+;;   map-len(m) -> i32 counts live keys only, never tombstones.
+;;   map-cap(m) -> i32.
+;;   map-set(m, key, val) -> i32 inserts or updates. It probes from the bucket of key with
+;;   wraparound, reuses the first tombstone it saw when it reaches an empty slot (or the
+;;   end of the table), and returns 1 on insert or update and 0 when the table has no
+;;   empty slot and no tombstone to reuse. Updating an existing key does not change len.
+;;   map-has(m, key) -> bool probes through tombstones and stops at the first empty slot.
+;;   map-get-or(m, key, default) -> i32 returns the value of key, or default when absent.
+;;   map-delete(m, key) -> bool writes a tombstone and decrements len, returning #t when
+;;   the key was present and #f when it was not.
+;;
+;; Traps:
+;;   Every documented trap reaches trap-fail, which divides a parameter by zero. That is a
+;;   deterministic trap in both backends: WebAssembly raises the integer divide by zero
+;;   trap (a WebAssembly.RuntimeError in the host) and the C99 runtime reaches drg_trap
+;;   through drg_i32_div_s. The trap helper returns i32 so it can sit inside any i32 typed
+;;   branch, and unit returning wrappers reach it through their i32 helper.
+;;
+;; Compile it straight from the command line:
+;;   drogen check stdlib/collections.drg
+;;   drogen build stdlib/collections.drg --target wasm -o collections.wasm
+;;   drogen build stdlib/collections.drg --target c -o collections.c
+;;
+;; tests/conformance/run_stdlib_collections_wasm.mjs and
+;; tests/conformance/run_stdlib_collections_c99.c execute both emitted artifacts and assert
+;; the same results; the Wasm harness also pins every documented trap, along with vec
+;; growth, ring wraparound, hash collision chains, tombstone reuse, and lookups of keys
+;; that sit behind a tombstone.
+
+(module stdlib-collections
+  (version "0.1")
+  (exports vec-new vec-len vec-cap vec-get vec-set vec-push vec-pop
+           ring-new ring-len ring-cap ring-push ring-pop ring-peek
+           map-hash map-new map-len map-cap map-set map-has map-get-or map-delete)
+  (imports)
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Shared helpers
+  ;; ------------------------------------------------------------------------------------
+
+  ;; The documented trap helper: division by zero traps in both backends. The parameter is
+  ;; unused on purpose so the divisor stays zero for every call site; code is only a
+  ;; carrier that keeps the trap helper total in the type system.
+  (def-fn trap-fail ((code i32)) -> i32 ! (panic)
+    (i32.div-s code 0i32))
+
+  ;; Byte address of element idx of an array of i32 words starting at base.
+  (def-fn addr-of ((base i32) (idx i32)) -> i32 ! (pure)
+    (i32.add base (i32.mul idx 4i32)))
+
+  ;; Next circular index, wrapping back to zero when idx + 1 reaches cap. The cap is always
+  ;; positive, so the comparison is the whole wraparound rule and no rem opcode is needed.
+  (def-fn wrap-advance ((idx i32) (cap i32)) -> i32 ! (pure)
+    (if (i32.ge (i32.add idx 1i32) cap) 0i32 (i32.add idx 1i32)))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; vec: growable i32 vector, header [len @0, cap @4, data_ptr @8]
+  ;; ------------------------------------------------------------------------------------
+
+  (def-fn vec-new ((initial-cap i32)) -> i32 ! (alloc panic)
+    (if (i32.le initial-cap 0i32)
+        (trap-fail 1i32)
+        (let [(v i32 (alloc-bytes 12i32))
+              (data i32 (alloc-bytes (i32.mul initial-cap 4i32)))]
+          (let [(u0 unit (mem-store-i32 v 0i32))
+                (u1 unit (mem-store-i32 (i32.add v 4i32) initial-cap))
+                (u2 unit (mem-store-i32 (i32.add v 8i32) data))]
+            v))))
+
+  (def-fn vec-len ((v i32)) -> i32 ! (alloc)
+    (mem-load-i32 v))
+
+  (def-fn vec-cap ((v i32)) -> i32 ! (alloc)
+    (mem-load-i32 (i32.add v 4i32)))
+
+  ;; The pointer to the element buffer of v.
+  (def-fn vec-data ((v i32)) -> i32 ! (alloc)
+    (mem-load-i32 (i32.add v 8i32)))
+
+  (def-fn vec-get ((v i32) (idx i32)) -> i32 ! (alloc panic)
+    (if (i32.lt idx 0i32)
+        (trap-fail 2i32)
+        (if (i32.ge idx (vec-len v))
+            (trap-fail 2i32)
+            (mem-load-i32 (addr-of (vec-data v) idx)))))
+
+  ;; Bounds checked store into one element. Returns 1 on success so the public unit
+  ;; wrapper never has to branch on a unit value.
+  (def-fn vec-set-impl ((v i32) (idx i32) (val i32)) -> i32 ! (alloc panic)
+    (if (i32.lt idx 0i32)
+        (trap-fail 2i32)
+        (if (i32.ge idx (vec-len v))
+            (trap-fail 2i32)
+            (let [(u0 unit (mem-store-i32 (addr-of (vec-data v) idx) val))]
+              1i32))))
+
+  (def-fn vec-set ((v i32) (idx i32) (val i32)) -> unit ! (alloc panic)
+    (let [(r i32 (vec-set-impl v idx val))]
+      #unit))
+
+  ;; Copy n elements from src to dst in the arena. The recursion stops after n steps and
+  ;; returns 1, so the caller binds the result as a unit side effect.
+  (def-fn vec-copy ((dst i32) (src i32) (i i32) (n i32)) -> i32 ! (alloc)
+    (if (i32.lt i n)
+        (let [(u0 unit (mem-store-i32 (addr-of dst i)
+                                      (mem-load-i32 (addr-of src i))))]
+          (vec-copy dst src (i32.add i 1i32) n))
+        1i32))
+
+  ;; Append val, doubling the capacity through a fresh arena buffer when len equals cap.
+  ;; The copied elements keep their positions, the header points at the new buffer, and
+  ;; the old buffer is left behind in the arena. Returns 1 on success.
+  (def-fn vec-push-impl ((v i32) (val i32)) -> i32 ! (alloc panic)
+    (let [(len i32 (vec-len v))
+          (cap i32 (vec-cap v))
+          (data i32 (vec-data v))]
+      (if (i32.lt len cap)
+          (let [(u0 unit (mem-store-i32 (addr-of data len) val))
+                (u1 unit (mem-store-i32 v (i32.add len 1i32)))]
+            1i32)
+          (let [(new-cap i32 (i32.mul cap 2i32))
+                (new-data i32 (alloc-bytes (i32.mul new-cap 4i32)))]
+            (let [(copied i32 (vec-copy new-data data 0i32 cap))]
+              (let [(w0 unit (mem-store-i32 (i32.add v 4i32) new-cap))
+                    (w1 unit (mem-store-i32 (i32.add v 8i32) new-data))
+                    (w2 unit (mem-store-i32 (addr-of new-data len) val))
+                    (w3 unit (mem-store-i32 v (i32.add len 1i32)))]
+                1i32))))))
+
+  (def-fn vec-push ((v i32) (val i32)) -> unit ! (alloc panic)
+    (let [(r i32 (vec-push-impl v val))]
+      #unit))
+
+  (def-fn vec-pop ((v i32)) -> i32 ! (alloc panic)
+    (if (i32.le (vec-len v) 0i32)
+        (trap-fail 3i32)
+        (let [(new-len i32 (i32.sub (vec-len v) 1i32))]
+          (let [(val i32 (mem-load-i32 (addr-of (vec-data v) new-len)))
+                (u0 unit (mem-store-i32 v new-len))]
+            val))))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; ring-buffer: fixed-capacity FIFO i32 ring, header
+  ;; [head @0, tail @4, len @8, cap @12, data_ptr @16]
+  ;; ------------------------------------------------------------------------------------
+
+  (def-fn ring-new ((cap i32)) -> i32 ! (alloc panic)
+    (if (i32.le cap 0i32)
+        (trap-fail 4i32)
+        (let [(r i32 (alloc-bytes 20i32))
+              (data i32 (alloc-bytes (i32.mul cap 4i32)))]
+          (let [(u0 unit (mem-store-i32 r 0i32))
+                (u1 unit (mem-store-i32 (i32.add r 4i32) 0i32))
+                (u2 unit (mem-store-i32 (i32.add r 8i32) 0i32))
+                (u3 unit (mem-store-i32 (i32.add r 12i32) cap))
+                (u4 unit (mem-store-i32 (i32.add r 16i32) data))]
+            r))))
+
+  (def-fn ring-head ((r i32)) -> i32 ! (alloc)
+    (mem-load-i32 r))
+
+  (def-fn ring-tail ((r i32)) -> i32 ! (alloc)
+    (mem-load-i32 (i32.add r 4i32)))
+
+  (def-fn ring-len ((r i32)) -> i32 ! (alloc)
+    (mem-load-i32 (i32.add r 8i32)))
+
+  (def-fn ring-cap ((r i32)) -> i32 ! (alloc)
+    (mem-load-i32 (i32.add r 12i32)))
+
+  (def-fn ring-data ((r i32)) -> i32 ! (alloc)
+    (mem-load-i32 (i32.add r 16i32)))
+
+  ;; Store val in the next free slot and advance tail with wraparound. Returns 1 when the
+  ;; push succeeded and 0 when the buffer is full, in which case nothing is written.
+  (def-fn ring-push ((r i32) (val i32)) -> i32 ! (alloc)
+    (if (i32.ge (ring-len r) (ring-cap r))
+        0i32
+        (let [(tail i32 (ring-tail r))
+              (u0 unit (mem-store-i32 (addr-of (ring-data r) tail) val))
+              (u1 unit (mem-store-i32 (i32.add r 4i32)
+                                      (wrap-advance tail (ring-cap r))))
+              (u2 unit (mem-store-i32 (i32.add r 8i32)
+                                      (i32.add (ring-len r) 1i32)))]
+          1i32)))
+
+  (def-fn ring-pop ((r i32)) -> i32 ! (alloc panic)
+    (if (i32.le (ring-len r) 0i32)
+        (trap-fail 5i32)
+        (let [(head i32 (ring-head r))]
+          (let [(val i32 (mem-load-i32 (addr-of (ring-data r) head)))
+                (u0 unit (mem-store-i32 r (wrap-advance head (ring-cap r))))
+                (u1 unit (mem-store-i32 (i32.add r 8i32)
+                                        (i32.sub (ring-len r) 1i32)))]
+            val))))
+
+  (def-fn ring-peek ((r i32)) -> i32 ! (alloc panic)
+    (if (i32.le (ring-len r) 0i32)
+        (trap-fail 5i32)
+        (mem-load-i32 (addr-of (ring-data r) (ring-head r)))))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; hash-map: open-addressing i32 -> i32 table with linear probing, header
+  ;; [len @0, cap @4, states @8, keys @12, vals @16]
+  ;; ------------------------------------------------------------------------------------
+
+  ;; Deterministic 32 bit FNV-1a over the four little endian bytes of key, followed by a
+  ;; murmur3 style finalizer and a mask to the non negative i32 range. Every step is a
+  ;; wrapping i32 operation, so the Wasm and C99 results are identical bit for bit.
+  (def-fn map-hash ((key i32)) -> i32 ! (pure)
+    (let [(h0 i32 (i32.mul (i32.xor -2128831035i32 (i32.and key 255i32)) 16777619i32))]
+      (let [(k1 i32 (i32.shr-u key 8i32))
+            (h1 i32 (i32.mul (i32.xor h0 (i32.and k1 255i32)) 16777619i32))]
+        (let [(k2 i32 (i32.shr-u k1 8i32))
+              (h2 i32 (i32.mul (i32.xor h1 (i32.and k2 255i32)) 16777619i32))]
+          (let [(k3 i32 (i32.shr-u k2 8i32))
+                (h3 i32 (i32.mul (i32.xor h2 (i32.and k3 255i32)) 16777619i32))]
+            (let [(a i32 (i32.xor h3 (i32.shr-u h3 16i32)))]
+              (let [(b i32 (i32.mul a -2048144789i32))]
+                (let [(c i32 (i32.xor b (i32.shr-u b 13i32)))]
+                  (let [(d i32 (i32.mul c -1028477387i32))]
+                    (i32.and (i32.xor d (i32.shr-u d 16i32)) 2147483647i32))))))))))
+
+  ;; The bucket of key for a table of cap slots. cap is always positive and map-hash is
+  ;; never negative, so the signed remainder is always in 0 <= bucket < cap.
+  (def-fn map-slot ((key i32) (cap i32)) -> i32 ! (panic)
+    (i32.rem-s (map-hash key) cap))
+
+  (def-fn map-len ((m i32)) -> i32 ! (alloc)
+    (mem-load-i32 m))
+
+  (def-fn map-cap ((m i32)) -> i32 ! (alloc)
+    (mem-load-i32 (i32.add m 4i32)))
+
+  (def-fn map-states ((m i32)) -> i32 ! (alloc)
+    (mem-load-i32 (i32.add m 8i32)))
+
+  (def-fn map-keys ((m i32)) -> i32 ! (alloc)
+    (mem-load-i32 (i32.add m 12i32)))
+
+  (def-fn map-vals ((m i32)) -> i32 ! (alloc)
+    (mem-load-i32 (i32.add m 16i32)))
+
+  ;; Zero the state word of every slot. Arena memory is never assumed to be zero, so a new
+  ;; table writes all cap state words explicitly. Returns 1 after the last slot.
+  (def-fn map-zero-states ((states i32) (i i32) (cap i32)) -> i32 ! (alloc)
+    (if (i32.lt i cap)
+        (let [(u0 unit (mem-store-i32 (addr-of states i) 0i32))]
+          (map-zero-states states (i32.add i 1i32) cap))
+        1i32))
+
+  (def-fn map-new ((cap i32)) -> i32 ! (alloc panic)
+    (if (i32.le cap 0i32)
+        (trap-fail 6i32)
+        (let [(m i32 (alloc-bytes 20i32))
+              (bytes i32 (i32.mul cap 4i32))
+              (states i32 (alloc-bytes bytes))
+              (keys i32 (alloc-bytes bytes))
+              (vals i32 (alloc-bytes bytes))]
+          (let [(zeroed i32 (map-zero-states states 0i32 cap))]
+            (let [(u0 unit (mem-store-i32 m 0i32))
+                  (u1 unit (mem-store-i32 (i32.add m 4i32) cap))
+                  (u2 unit (mem-store-i32 (i32.add m 8i32) states))
+                  (u3 unit (mem-store-i32 (i32.add m 12i32) keys))
+                  (u4 unit (mem-store-i32 (i32.add m 16i32) vals))]
+              m)))))
+
+  ;; Linear probe from idx for key. Returns the slot index of key when it is present and
+  ;; -1 when an empty slot is reached or steps runs through all cap slots. Tombstones are
+  ;; stepped over, so a key that sits behind a tombstone is still found.
+  (def-fn map-probe-index ((m i32) (key i32) (idx i32) (steps i32)) -> i32 ! (alloc panic)
+    (if (i32.ge steps (map-cap m))
+        -1i32
+        (let [(state i32 (mem-load-i32 (addr-of (map-states m) idx)))]
+          (if (i32.eq state 0i32)
+              -1i32
+              (if (i32.eq state 1i32)
+                  (if (i32.eq (mem-load-i32 (addr-of (map-keys m) idx)) key)
+                      idx
+                      (map-probe-index m key
+                                       (wrap-advance idx (map-cap m))
+                                       (i32.add steps 1i32)))
+                  (map-probe-index m key
+                                   (wrap-advance idx (map-cap m))
+                                   (i32.add steps 1i32)))))))
+
+  ;; Write an occupied slot at slot and bump len. Returns 1.
+  (def-fn map-insert-at ((m i32) (key i32) (val i32) (slot i32)) -> i32 ! (alloc)
+    (let [(u0 unit (mem-store-i32 (addr-of (map-states m) slot) 1i32))
+          (u1 unit (mem-store-i32 (addr-of (map-keys m) slot) key))
+          (u2 unit (mem-store-i32 (addr-of (map-vals m) slot) val))
+          (u3 unit (mem-store-i32 m (i32.add (map-len m) 1i32)))]
+      1i32))
+
+  ;; Linear probe insert or update. At each slot the state word decides:
+  ;;   0 empty     -> insert at the remembered tombstone when there is one, else here.
+  ;;   1 occupied  -> update in place when the key matches, else keep probing.
+  ;;   2 tombstone -> remember the first tombstone and keep probing, so a key behind it is
+  ;;                  still found and updated instead of being duplicated.
+  ;; When steps reaches cap the whole table was scanned: reuse the remembered tombstone if
+  ;; there was one, otherwise the table is full and the result is 0.
+  (def-fn map-set-probe ((m i32) (key i32) (val i32) (idx i32) (steps i32)
+                         (tomb i32)) -> i32 ! (alloc panic)
+    (if (i32.ge steps (map-cap m))
+        (if (i32.ge tomb 0i32)
+            (map-insert-at m key val tomb)
+            0i32)
+        (let [(state i32 (mem-load-i32 (addr-of (map-states m) idx)))]
+          (if (i32.eq state 0i32)
+              (if (i32.ge tomb 0i32)
+                  (map-insert-at m key val tomb)
+                  (map-insert-at m key val idx))
+              (if (i32.eq state 1i32)
+                  (if (i32.eq (mem-load-i32 (addr-of (map-keys m) idx)) key)
+                      (let [(u0 unit (mem-store-i32 (addr-of (map-vals m) idx) val))]
+                        1i32)
+                      (map-set-probe m key val
+                                     (wrap-advance idx (map-cap m))
+                                     (i32.add steps 1i32)
+                                     tomb))
+                  (map-set-probe m key val
+                                 (wrap-advance idx (map-cap m))
+                                 (i32.add steps 1i32)
+                                 (if (i32.lt tomb 0i32) idx tomb)))))))
+
+  (def-fn map-set ((m i32) (key i32) (val i32)) -> i32 ! (alloc panic)
+    (map-set-probe m key val (map-slot key (map-cap m)) 0i32 -1i32))
+
+  (def-fn map-has ((m i32) (key i32)) -> bool ! (alloc panic)
+    (i32.ge (map-probe-index m key (map-slot key (map-cap m)) 0i32) 0i32))
+
+  (def-fn map-get-or ((m i32) (key i32) (default i32)) -> i32 ! (alloc panic)
+    (let [(idx i32 (map-probe-index m key (map-slot key (map-cap m)) 0i32))]
+      (if (i32.lt idx 0i32)
+          default
+          (mem-load-i32 (addr-of (map-vals m) idx)))))
+
+  ;; Delete key by writing a tombstone into its slot and decrementing len. Returns #f when
+  ;; the key was absent, in which case the table is unchanged.
+  (def-fn map-delete ((m i32) (key i32)) -> bool ! (alloc panic)
+    (let [(idx i32 (map-probe-index m key (map-slot key (map-cap m)) 0i32))]
+      (if (i32.lt idx 0i32)
+          #f
+          (let [(u0 unit (mem-store-i32 (addr-of (map-states m) idx) 2i32))
+                (u1 unit (mem-store-i32 m (i32.sub (map-len m) 1i32)))]
+            #t)))))
+
