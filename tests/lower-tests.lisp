@@ -668,6 +668,7 @@
     (lt-check-view-primitives)
     (lt-check-io-primitives)
     (lt-check-globals)
+    (lt-check-function-references)
     (when (zerop *check-count*)
       (error "lowering checks produced no checks"))
     *check-count*))
@@ -823,3 +824,63 @@
         (expect-true (format nil "lower globals: ~A reports stage lower" label)
                      (every (lambda (diag) (equal "lower" (drogen:diagnostic-stage diag)))
                             diags))))))
+
+;;; -------------------------------------------------------------------------------------
+;;; First-class function references and call-indirect (issue #70)
+;;; -------------------------------------------------------------------------------------
+
+(defun lt-hof-source (&optional (callback-type "(fn [i32] -> i32 ! (pure))")
+                               (caller-effects "(pure)"))
+  "One surface module that passes add-one as a value to apply-twice."
+  (lt-source
+   "(module example/hof"
+   "  (version \"0.1\")"
+   "  (exports apply-twice run)"
+   "  (imports)"
+   "  (def-fn add-one ((x i32)) -> i32 ! (pure) (i32.add x 1i32))"
+   (format nil "  (def-fn apply-twice ((f ~A) (x i32)) -> i32 ! ~A (f (f x)))"
+           callback-type caller-effects)
+   "  (def-fn run ((x i32)) -> i32 ! (pure) (apply-twice add-one x)))"))
+
+(defun lt-check-function-references ()
+  (multiple-value-bind (ir diagnostics)
+      (drogen:lower-source (lt-hof-source) :file "lower-test.drg")
+    (expect-equal "lower fn type: no diagnostics" 0 (length diagnostics))
+    (expect-true "lower fn type: produces Core IR" (not (null ir)))
+    (when ir
+      (let ((text (drogen:print-node ir)))
+        (expect-true "lower fn type: the parameter carries the canonical function type"
+                     (and (search "(fn (i32) i32 (effects pure))" text) t))
+        (expect-true "lower fn type: a function name lowers to fn-ref"
+                     (and (search "(fn-ref add-one)" text) t))
+        (expect-true "lower fn type: a call of a function binding lowers to call-indirect"
+                     (and (search "(call-indirect f" text) t))
+        (expect-true "lower fn type: the lowered module is deterministic"
+                     (multiple-value-bind (again again-diagnostics)
+                         (drogen:lower-source (lt-hof-source) :file "lower-test.drg")
+                       (and (null again-diagnostics)
+                            ir again
+                            (string= text (drogen:print-node again))))))
+      (lt-expect-backends "lower fn type" ir)))
+  ;; A pure caller of a callback that declares io is rejected by the checker with the
+  ;; effect diagnostic DRG-E3004.
+  (multiple-value-bind (ir diagnostics)
+      (drogen:lower-source (lt-hof-source "(fn [i32] -> i32 ! (io))")
+                           :file "lower-test.drg")
+    (expect-equal "lower fn type: an effectful callback lowers without a diagnostic"
+                  0 (length diagnostics))
+    (when ir
+      (multiple-value-bind (ok check-diags) (drogen:check-ir-module ir)
+        (expect-true "lower fn type: an effectful callback is rejected by the checker"
+                     (not ok))
+        (expect-true "lower fn type: the effect diagnostic is DRG-E3004"
+                     (member "DRG-E3004" (mapcar #'drogen:diagnostic-code check-diags)
+                             :test #'string=)))))
+  ;; A malformed function type is a structured diagnostic at stage lower.
+  (multiple-value-bind (ir diagnostics)
+      (drogen:lower-source (lt-hof-source "(fn [bogus] -> i32 ! (pure))")
+                           :file "lower-test.drg")
+    (expect-true "lower fn type: an invalid parameter type returns no Core IR" (null ir))
+    (expect-true "lower fn type: an invalid parameter type reports DRG-E3003"
+                 (member "DRG-E3003" (mapcar #'drogen:diagnostic-code diagnostics)
+                         :test #'string=))))

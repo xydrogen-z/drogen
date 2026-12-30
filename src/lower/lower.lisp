@@ -257,14 +257,115 @@
 ;;; Types and typed opcodes
 ;;; -------------------------------------------------------------------------------------
 
+(defun lower-fn-type-effect-tags (node)
+  "The effect tag names of the surface effect list node NODE, or nil after a diagnostic."
+  (let ((entries (node-children node)))
+    (when (equal "effects" (node-symbol-name (first entries)))
+      (setf entries (rest entries)))
+    (if (null entries)
+        (progn
+          (lower-diag node
+                      :expected "at least one effect tag"
+                      :found "an empty effect set"
+                      :message "An effect set of a function type must contain at least one tag."
+                      :repair-hint "write (pure) for a callback with no effects")
+          nil)
+        (let ((tags '())
+              (ok t))
+          (dolist (tag-node entries)
+            (let ((name (node-symbol-name tag-node)))
+              (cond
+                ((null name)
+                 (lower-diag tag-node
+                             :expected "an effect tag"
+                             :found (lower-describe tag-node)
+                             :message "An effect set entry must be a bare effect tag."
+                             :repair-hint "write one of pure, alloc, io, ffi, panic")
+                 (setf ok nil))
+                ((not (member name *lower-effect-tags* :test #'string=))
+                 (lower-diag tag-node
+                             :expected *lower-effect-tags*
+                             :found name
+                             :message (format nil "Unknown effect tag ~A." name)
+                             :repair-hint "write one of pure, alloc, io, ffi, panic")
+                 (setf ok nil))
+                (t (push name tags)))))
+          (and ok (nreverse tags))))))
+
+(defun lower-fn-type-name (node)
+  "The canonical Core IR type text of a surface function type node, or nil.
+   Both the docs/SPEC.md section 3.2 spelling (fn [T...] -> R ! (eff...)) and the short
+   spelling (fn (T...) R) lower to the one canonical text of ir-fn-type-text."
+  (let* ((kids (node-children node))
+         (params-node (second kids)))
+    (cond
+      ((not (node-list-p params-node))
+       (lower-diag node
+                   :expected "a function type (fn [T...] -> R ! (eff...))"
+                   :found (lower-describe node)
+                   :message "A function type must start with its parameter type list."
+                   :repair-hint "write (fn [i32] -> i32 ! (pure))")
+       nil)
+      (t
+       (let ((params '())
+             (params-ok t))
+         (dolist (param-node (node-children params-node))
+           (let ((type (lower-type-name param-node)))
+             (cond
+               (type (push type params))
+               (t
+                (lower-diag param-node
+                            :expected "a v0.1 type"
+                            :found (lower-describe param-node)
+                            :message "A parameter type of a function type is not a v0.1 type."
+                            :repair-hint "use a scalar type such as i32"
+                            :code "DRG-E3003")
+                (setf params-ok nil)))))
+         (setf params (nreverse params))
+         (if (not params-ok)
+             nil
+             (let ((remaining (cddr kids)))
+               (when (equal "->" (node-symbol-name (first remaining)))
+                 (setf remaining (rest remaining)))
+               (let* ((ret-node (first remaining))
+                      (tail (rest remaining)))
+                 (when (equal "!" (node-symbol-name (first tail)))
+                   (setf tail (rest tail)))
+                 (let ((ret (and ret-node (lower-type-name ret-node)))
+                       (eff-node (first tail)))
+                   (cond
+                     ((null ret-node)
+                      (lower-diag node
+                                  :expected "a return type after ->"
+                                  :found (lower-describe node)
+                                  :message "A function type requires a return type."
+                                  :repair-hint "write (fn [i32] -> i32 ! (pure))")
+                      nil)
+                     ((null ret) nil)
+                     ((null eff-node) (ir-fn-type-text params ret '("pure")))
+                     ((not (node-list-p eff-node))
+                      (lower-diag eff-node
+                                  :expected "an effect set such as (pure)"
+                                  :found (lower-describe eff-node)
+                                  :message "The effect set of a function type must be a list of tags."
+                                  :repair-hint "write (pure) after the ! marker")
+                      nil)
+                     (t
+                      (let ((tags (lower-fn-type-effect-tags eff-node)))
+                        (and tags (ir-fn-type-text params ret tags))))))))))))))
+
 (defun lower-type-name (node)
   "The Core IR type text of a surface type node, or nil when node is not one.
    A scalar type name is one of *lower-scalar-types*. An (opt T) and a (res T E) node of
    issue #64 are the tagged union types of docs/ABI.md section 4.3, and their payload
-   types are the same v0.1 scalar types."
+   types are the same v0.1 scalar types. A (fn ...) node of issue #70 is the function
+   type of docs/SPEC.md section 3.2."
   (let ((name (node-symbol-name node)))
     (cond
       ((and name (member name *lower-scalar-types* :test #'string=)) name)
+      ((and (node-list-p node)
+            (equal "fn" (node-symbol-name (first (node-children node)))))
+       (lower-fn-type-name node))
       ((and (node-list-p node)
             (equal "opt" (node-symbol-name (first (node-children node)))))
        (let ((payload (lower-type-name (second (node-children node)))))
@@ -417,6 +518,9 @@
 
 (declaim (ftype (function (t t &optional t) (values t t t)) lower-expr))
 (declaim (ftype (function (t t) t) lower-tail))
+(declaim (ftype (function (t t) t) lower-fn-ref-p))
+(declaim (ftype (function (t t) (values t t t)) lower-fn-ref-expr))
+(declaim (ftype (function (t t t) t) lower-fn-type-name))
 
 (defun lower-expr (node env &optional wanted)
   "Lower one surface expression in ENV.
@@ -427,11 +531,14 @@
   (cond
     ((null node) (values '() nil nil))
     ((not (node-list-p node))
-     (let ((const (and (eq :symbol (ast-node-kind node))
-                       (lower-const-lookup (node-symbol-name node)))))
-       (if const
-           (lower-global-get-expr node const)
-           (values '() node (lower-atom-type node env)))))
+     (let* ((name (and (eq :symbol (ast-node-kind node))
+                       (node-symbol-name node)))
+            (const (and name (lower-const-lookup name))))
+       (cond
+         (const (lower-global-get-expr node const))
+         ((and name (lower-fn-ref-p name env))
+          (lower-fn-ref-expr node name))
+         (t (values '() node (lower-atom-type node env))))))
     (t
      (let* ((kids (node-children node))
             (head (node-symbol-name (first kids))))
@@ -1407,12 +1514,98 @@
   (and (node-list-p node)
        (equal "match" (node-symbol-name (first (node-children node))))))
 
+(defun lower-fn-ref-p (name env)
+  "True when the surface symbol NAME is a function reference of issue #70.
+   A symbol that names a declared function and is not shadowed by a parameter or let
+   binding of the same name is a first class reference to that function."
+  (and (stringp name)
+       (null (assoc name env :test #'string=))
+       (not (null (assoc name *lower-fn-table* :test #'string=)))))
+
+(defun lower-fn-signature-type (signature)
+  "The canonical function type text of one *lower-fn-table* record."
+  (ir-fn-type-text (mapcar #'second (first signature))
+                   (second signature)
+                   (third signature)))
+
+(defun lower-fn-ref-expr (node name)
+  "Lower the surface symbol NODE that references the function NAME into one Core IR
+   (let %tN (fn ...) (fn-ref NAME)) binding."
+  (let ((signature (cdr (assoc name *lower-fn-table* :test #'string=))))
+    (cond
+      ((null signature)
+       (lower-diag node
+                   :expected "a function declared by def-fn in this module"
+                   :found name
+                   :message (format nil "Function reference ~A is not a surface function of this module." name)
+                   :repair-hint "declare the function with def-fn in the same module")
+       (values '() nil nil))
+      ((eq (fifth signature) :unexported)
+       (lower-link-diag node "DRG-E6003"
+                        :expected (format nil "a function exported by module ~A"
+                                          (sixth signature))
+                        :found name
+                        :message (format nil "The function ~A is declared by module ~A but not exported."
+                                         name (sixth signature))
+                        :repair-hint (format nil "export ~A in module ~A" name (sixth signature)))
+       (values '() nil nil))
+      ((eq (fifth signature) :ambiguous)
+       (lower-link-diag node "DRG-E6004"
+                        :expected "an unambiguous imported function"
+                        :found name
+                        :message (format nil "The imported name ~A matches exports of several imported modules."
+                                         name)
+                        :repair-hint (format nil "qualify the reference as module/~A" name))
+       (values '() nil nil))
+      (t
+       (let* ((type (lower-fn-signature-type signature))
+              (temp (lower-fresh-temp type node))
+              (instruction (lower-form (list (lower-sym "fn-ref" node)
+                                             (lower-sym name node))
+                                       node)))
+         (values (list (lower-bind (ast-node-value temp) type instruction node))
+                 temp
+                 type))))))
+
+(defun lower-indirect-call (node callee-name callee-type env)
+  "Lower a surface call of a let or parameter binding of function type into one Core IR
+   (call-indirect callee arg ...) instruction."
+  (let* ((kids (node-children node))
+         (args (rest kids))
+         (callee-atom (lower-sym callee-name node)))
+    (multiple-value-bind (instructions atoms) (lower-argument-atoms args env)
+      (multiple-value-bind (params ret effects ok) (ir-fn-type-parts callee-type)
+        (declare (ignore params effects))
+        (let ((call (lower-form (cons (lower-sym "call-indirect" node)
+                                      (cons callee-atom atoms))
+                                node)))
+          (cond
+            ((not ok)
+             (lower-diag node
+                         :expected "a binding of function type"
+                         :found callee-type
+                         :message (format nil "The call target ~A is not of function type." callee-name)
+                         :repair-hint "declare the parameter with a (fn ...) type")
+             (values instructions nil nil))
+            ((some #'null atoms) (values instructions nil nil))
+            ((equal ret "unit")
+             (values (append instructions (list call)) (lower-unit node) "unit"))
+            (t
+             (let ((temp (lower-fresh-temp ret node)))
+               (values (append instructions
+                               (list (lower-bind (ast-node-value temp) ret call node)))
+                       temp
+                       ret)))))))))
+
 (defun lower-call (node env)
   "Lower a surface call (name arg ...) into ANF."
   (let* ((kids (node-children node))
          (name-node (first kids))
          (name (node-symbol-name name-node))
-         (args (rest kids)))
+         (args (rest kids))
+         (binding (and name (assoc name env :test #'string=))))
+    (when (and binding (nth-value 3 (ir-fn-type-parts (cdr binding))))
+      (return-from lower-call (lower-indirect-call node name (cdr binding) env)))
     (multiple-value-bind (instructions atoms) (lower-argument-atoms args env)
       (let* ((signature (cdr (assoc name *lower-fn-table* :test #'string=)))
              (ret (second signature))

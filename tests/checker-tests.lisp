@@ -2734,6 +2734,7 @@
     (test-checker-try)
     (test-checker-view-primitives)
     (test-checker-io-primitives)
+    (test-checker-function-references)
     *check-count*))
 
 ;;; -------------------------------------------------------------------------------------
@@ -3170,3 +3171,48 @@
           (fns)
           (exports)))
     (expect-rejected "a malformed mutability marker" diagnostics ok "DRG-E3003")))
+
+;;; -------------------------------------------------------------------------------------
+;;; First-class function references and call-indirect (issue #70)
+;;; -------------------------------------------------------------------------------------
+
+(defun checker-hof-source (&optional (callback-type "(fn (i32) i32 (effects pure))")
+                                     (ref-name "inc"))
+  "One Core IR module with an indirect call of a callback parameter, and a direct call of
+   the canonical function type spelling of the same signature."
+  (format nil "(ir-module demo/hof~%  (version \"0.1\")~%  (fns~%    (ir-fn inc~%      (params (x i32))~%      (ret i32)~%      (effects pure)~%      (locals)~%      (body (return (i32.add x 1i32))))~%    (ir-fn apply~%      (params (f ~A) (x i32))~%      (ret i32)~%      (effects pure)~%      (locals)~%      (body (return (call-indirect f x))))~%    (ir-fn direct~%      (params (x i32))~%      (ret i32)~%      (effects pure)~%      (locals)~%      (body (return (call-indirect (fn-ref ~A) x))))))~%"
+          callback-type ref-name))
+
+(defun test-checker-function-references ()
+  ;; A pure callback parameter and a pure (fn-ref name) callee are accepted, and neither
+  ;; form adds an effect the enclosing function did not declare.
+  (expect-clean-source "fn-ref and call-indirect" (checker-hof-source))
+  ;; The short (fn (T...) R) spelling of a function type is the same canonical type.
+  (expect-clean-source "the short function type spelling"
+                       (checker-hof-source "(fn (i32) i32)"))
+  ;; A callback that declares an effect the caller does not declare is rejected.
+  (multiple-value-bind (ok diagnostics)
+      (check-source (checker-hof-source "(fn (i32) i32 (effects io))"))
+    (expect-rejected "an effectful callback in a pure caller" diagnostics ok "DRG-E3004")
+    (expect-diagnostic-fields "an effectful callback in a pure caller" diagnostics))
+  ;; The argument types of an indirect call must match the function type.
+  (multiple-value-bind (ok diagnostics)
+      (check-source (checker-hof-source "(fn (i64) i64 (effects pure))"))
+    (expect-rejected "an indirect call argument type mismatch" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "an indirect call argument type mismatch" diagnostics))
+  ;; The argument count of an indirect call must match the function type.
+  (multiple-value-bind (ok diagnostics)
+      (check-source (checker-hof-source "(fn (i32 i32) i32 (effects pure))"))
+    (expect-rejected "an indirect call arity mismatch" diagnostics ok "DRG-E3002")
+    (expect-diagnostic-fields "an indirect call arity mismatch" diagnostics))
+  ;; A function reference has to name a declared function.
+  (multiple-value-bind (ok diagnostics)
+      (check-source (checker-hof-source "(fn (i32) i32 (effects pure))" "missing"))
+    (expect-rejected "a function reference to an undeclared function" diagnostics ok "DRG-E3001")
+    (expect-diagnostic-fields "a function reference to an undeclared function" diagnostics))
+  ;; A callee that has no function type at all is rejected.
+  (multiple-value-bind (ok diagnostics)
+      (check-source
+       (format nil "(ir-module demo/hof-bad~%  (version \"0.1\")~%  (fns~%    (ir-fn apply~%      (params (f i32) (x i32))~%      (ret i32)~%      (effects pure)~%      (locals)~%      (body (return (call-indirect f x))))))~%"))
+    (expect-rejected "a call-indirect of a non function binding" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "a call-indirect of a non function binding" diagnostics)))

@@ -1188,6 +1188,7 @@
     (test-c99-enum-access)
     (test-c99-opt-res-try)
     (test-c99-view-primitives)
+    (test-c99-function-references)
     *check-count*))
 
 ;;; -------------------------------------------------------------------------------------
@@ -1401,3 +1402,67 @@
     (expect-true "c99 globals: a write to an immutable global emits no unit" (null source))
     (expect-true "c99 globals: a write to an immutable global reports DRG-E3003"
                  (member "DRG-E3003" (c99-codes diagnostics) :test #'string=))))
+
+;;; -------------------------------------------------------------------------------------
+;;; First-class function references and call-indirect (issue #70)
+;;; -------------------------------------------------------------------------------------
+
+(defun c99-hof-module ()
+  "One module that references inc and calls it through a callback parameter."
+  '(ir-module example/hof
+     (version "0.1")
+     (imports)
+     (globals)
+     (types)
+     (fns
+       (ir-fn inc
+         (params (x i32))
+         (ret i32)
+         (effects pure)
+         (locals)
+         (body (return (i32.add x (:int "i32" 1)))))
+       (ir-fn apply-twice
+         (params (f (fn (i32) i32 (effects pure))) (x i32))
+         (ret i32)
+         (effects pure)
+         (locals)
+         (body (return (call-indirect f x))))
+       (ir-fn main
+         (params (x i32))
+         (ret i32)
+         (effects pure)
+         (locals)
+         (body (return (call-indirect (fn-ref inc) x)))))
+     (exports)))
+
+(defun test-c99-function-references ()
+  (multiple-value-bind (source diagnostics) (c99-emit (c99-hof-module))
+    (expect-equal "c99 fn-ref: no diagnostics" 0 (length diagnostics))
+    (expect-true "c99 fn-ref: the unit is non empty text"
+                 (and (stringp source) (> (length source) 0)))
+    (when source
+      (expect-true "c99 fn-ref: the callback parameter is an int32_t slot"
+                   (c99-contains-p
+                    "DRG_MAYBE_UNUSED static int32_t drg_fn_apply_x002dtwice(int32_t drg_v_f, int32_t drg_v_x)"
+                    source))
+      (expect-true "c99 fn-ref: one typed function pointer typedef per signature"
+                   (c99-contains-p "typedef int32_t (*drg_fnty_0)(int32_t);" source))
+      (expect-true "c99 fn-ref: the dispatch function switches on the slot"
+                   (c99-contains-p "DRG_MAYBE_UNUSED static int32_t drg_fnty_0_apply(int32_t slot, int32_t a0) {"
+                                   source))
+      (expect-true "c99 fn-ref: the dispatch arm calls the referenced function"
+                   (c99-contains-p "case 0: return drg_fn_inc(a0);" source))
+      (expect-true "c99 fn-ref: an invalid slot traps through drg_trap"
+                   (c99-contains-p "drg_trap(\"call-indirect: invalid function reference\");" source))
+      (expect-true "c99 fn-ref: the indirect call dispatches through the typed table"
+                   (c99-contains-p "drg_fnty_0_apply(drg_v_f, drg_v_x)" source))
+      (expect-true "c99 fn-ref: the function reference lowers to the slot constant"
+                   (c99-contains-p "drg_fnty_0_apply(0, drg_v_x)" source)))
+    (multiple-value-bind (again again-diagnostics) (c99-emit (c99-hof-module))
+      (expect-equal "c99 fn-ref: second run diagnostics" 0 (length again-diagnostics))
+      (expect-true "c99 fn-ref: byte identical across runs" (string= source again))))
+  ;; A module that never mentions fn-ref or call-indirect emits no dispatch table.
+  (multiple-value-bind (source diagnostics) (c99-emit (c99-add-module))
+    (expect-equal "c99 fn-ref: a reference free module diagnostics" 0 (length diagnostics))
+    (expect-true "c99 fn-ref: a reference free module emits no function type table"
+                 (not (c99-contains-p "drg_fnty_" source)))))

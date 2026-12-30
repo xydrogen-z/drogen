@@ -1478,6 +1478,7 @@
     (test-wasm-enum-access)
     (test-wasm-opt-res-try)
     (test-wasm-view-primitives)
+    (test-wasm-function-references)
     *check-count*))
 
 ;;; -------------------------------------------------------------------------------------
@@ -1801,5 +1802,67 @@
     (multiple-value-bind (sections ok) (wasm-sections bytes)
       (expect-true "wasm globals: global free module framing holds" ok)
       (expect-equal "wasm globals: a global free module writes no Global section"
+                    (list 1 3 7 10)
+                    (wasm-section-ids sections)))))
+
+;;; -------------------------------------------------------------------------------------
+;;; First-class function references and call-indirect (issue #70)
+;;; -------------------------------------------------------------------------------------
+
+(defun wasm-hof-module ()
+  "One module that references inc and calls it through a callback parameter."
+  '(ir-module example/hof
+     (version "0.1")
+     (imports)
+     (globals)
+     (types)
+     (fns
+       (ir-fn inc
+         (params (x i32))
+         (ret i32)
+         (effects pure)
+         (locals)
+         (body (return (i32.add x (:int "i32" 1)))))
+       (ir-fn apply-twice
+         (params (f (fn (i32) i32 (effects pure))) (x i32))
+         (ret i32)
+         (effects pure)
+         (locals)
+         (body (return (call-indirect f x))))
+       (ir-fn main
+         (params (x i32))
+         (ret i32)
+         (effects pure)
+         (locals)
+         (body (return (call-indirect (fn-ref inc) x)))))
+     (exports)))
+
+(defun test-wasm-function-references ()
+  (multiple-value-bind (bytes diagnostics) (wasm-emit (wasm-hof-module))
+    (expect-equal "wasm fn-ref: no diagnostics" 0 (length diagnostics))
+    (expect-true "wasm fn-ref: the module is a wasm binary" (and (vectorp bytes) (wasm-magic-p bytes)))
+    (multiple-value-bind (sections ok) (wasm-sections bytes)
+      (expect-true "wasm fn-ref: framing holds" ok)
+      (expect-equal "wasm fn-ref: Table section 4 and Element section 9 are written"
+                    (list 1 3 4 9 10)
+                    (wasm-section-ids sections)))
+    (multiple-value-bind (again again-diagnostics) (wasm-emit (wasm-hof-module))
+      (expect-equal "wasm fn-ref: second run diagnostics" 0 (length again-diagnostics))
+      (expect-true "wasm fn-ref: byte identical across runs" (equalp bytes again)))
+    (multiple-value-bind (text wat-diagnostics) (drogen:emit-wat-module (ast (wasm-hof-module)))
+      (expect-equal "wasm fn-ref wat: no diagnostics" 0 (length wat-diagnostics))
+      (expect-true "wasm fn-ref wat: the table is declared"
+                   (and (search "(table 1 funcref)" text) t))
+      (expect-true "wasm fn-ref wat: the element segment names the referenced function"
+                   (and (search "(elem (i32.const 0) $inc)" text) t))
+      (expect-true "wasm fn-ref wat: the indirect call names its type index"
+                   (and (search "call_indirect (type $t" text) t))))
+  ;; A module that never mentions fn-ref or call-indirect keeps its bytes: no Table
+  ;; section 4 and no Element section 9 are written.
+  (multiple-value-bind (bytes diagnostics) (wasm-emit (wasm-add-module))
+    (expect-equal "wasm fn-ref: a reference free module diagnostics" 0 (length diagnostics))
+    (multiple-value-bind (sections ok) (wasm-sections bytes)
+      (expect-true "wasm fn-ref: reference free framing holds" ok)
+      (expect-equal "wasm fn-ref: a reference free module writes no table or element section"
                     (list 1 3 7 10)
                     (wasm-section-ids sections)))))
