@@ -22,6 +22,7 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <string.h>
 
 #if defined(__GNUC__) || defined(__clang__)
 #define DRG_MAYBE_UNUSED __attribute__((unused))
@@ -36,6 +37,39 @@
 DRG_MAYBE_UNUSED static inline void drg_trap(const char *msg) {
   fprintf(stderr, "drogen trap: %s\n", msg == NULL ? "trap" : msg);
   abort();
+}
+
+/* ---------------------------------------------------------------------------------------
+ * Default linear memory
+ *
+ * A generated unit reaches linear memory only through drg_mem_store_i32 and
+ * drg_mem_load_i32, so a unit that never uses the memory primitives of Core IR never
+ * touches the buffer. The buffer is one 64 KiB page, which matches the single page of
+ * minimum one that the WebAssembly emitter declares in the Memory section. Every access
+ * is bounds checked against that page and traps through drg_trap when the four bytes it
+ * needs are not inside it, so an out of bounds access is always a deterministic trap and
+ * never undefined behaviour. The transfer itself goes through memcpy in both directions,
+ * so the emitter never performs an unaligned access and never violates strict aliasing.
+ * ------------------------------------------------------------------------------------- */
+
+#define DRG_MEM_SIZE 65536u
+
+DRG_MAYBE_UNUSED static uint8_t drg_mem[DRG_MEM_SIZE];
+
+DRG_MAYBE_UNUSED static inline void drg_mem_store_i32(int32_t addr, int32_t val) {
+  if (addr < 0 || (size_t)addr + 4u > (size_t)DRG_MEM_SIZE) {
+    drg_trap("mem-store-i32 OOB");
+  }
+  memcpy(&drg_mem[(size_t)addr], &val, 4u);
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_mem_load_i32(int32_t addr) {
+  int32_t val = 0;
+  if (addr < 0 || (size_t)addr + 4u > (size_t)DRG_MEM_SIZE) {
+    drg_trap("mem-load-i32 OOB");
+  }
+  memcpy(&val, &drg_mem[(size_t)addr], 4u);
+  return val;
 }
 
 /* ---------------------------------------------------------------------------------------

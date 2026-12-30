@@ -15,6 +15,7 @@
 ;;;   constants i32.const, i64.const, f32.const, f64.const
 ;;;   locals    local.get, local.set
 ;;;   calls     call, return, unreachable
+;;;   memory    mem-load-i32, mem-store-i32, and the Memory section they need
 ;;;   control   block, loop, if, else, end, br, br_if
 ;;;   integer   add, sub, mul, div_s, div_u, eq, ne, lt_s, lt_u, gt_s, gt_u, and, or, xor
 ;;;   float     f32 and f64 add, sub, mul, div and their comparisons
@@ -226,6 +227,8 @@
     ("drop" . #x1A)
     ("local.get" . #x20)
     ("local.set" . #x21)
+    ("i32.load" . #x28)
+    ("i32.store" . #x36)
     ("i32.const" . #x41)
     ("i64.const" . #x42)
     ("f32.const" . #x43)
@@ -396,6 +399,28 @@
 (defun wasm-io-builtin-p (name)
   "True when name is the Core IR name of the capability gated print shim."
   (and (stringp name) (string= name *wasm-io-builtin-name*)))
+
+(defparameter *wasm-memory-store-builtin-name* "mem-store-i32"
+  "The Core IR name of the linear memory store primitive of issue #54.")
+
+(defparameter *wasm-memory-load-builtin-name* "mem-load-i32"
+  "The Core IR name of the linear memory load primitive of issue #54.")
+
+(defparameter *wasm-memory-align* 2
+  "The alignment exponent of an i32 memory access: two, that is, four bytes.")
+
+(defparameter *wasm-memory-offset* 0
+  "The static offset immediate of every memory access this backend emits.")
+
+(defun wasm-memory-builtin-p (name)
+  "True when name is one of the two linear memory primitives of issue #54."
+  (and (stringp name)
+       (or (string= name *wasm-memory-store-builtin-name*)
+           (string= name *wasm-memory-load-builtin-name*))))
+
+(defun wasm-memory-builtin-store-p (name)
+  "True when name is the linear memory store primitive."
+  (and (stringp name) (string= name *wasm-memory-store-builtin-name*)))
 
 (defun wasm-node-references-io-p (node)
   "True when node is or contains a reference to the capability gated print shim."
@@ -694,6 +719,7 @@
       ((string= head "binop") (wasm-lower-operator (ir-symbol-name (second kids)) (cddr kids) node))
       ((string= head "unop") (wasm-lower-operator (ir-symbol-name (second kids)) (cddr kids) node))
       ((string= head "call") (wasm-lower-call node))
+      ((wasm-memory-builtin-p head) (wasm-lower-memory-primitive head (rest kids)))
       ((string= head "const") (wasm-lower-const node))
       ((string= head "global-get") (wasm-lower-global-get node))
       ((string= head "if") (wasm-lower-if-value node wanted))
@@ -729,6 +755,21 @@
       (setf instructions (append instructions (wasm-lower-atom arg "i32"))))
     (append instructions (list (list "call" *wasm-io-import-index*)))))
 
+(defun wasm-lower-memory-primitive (name args)
+  "Lower one linear memory primitive from its argument nodes.
+   A store pops the address and the value and pushes nothing; a load pops the address and
+   pushes the loaded i32. Both set the memory flag, so the module writes its Memory
+   section, and both carry the alignment exponent two and the static offset zero as their
+   two immediates, which is the i32 alignment of four bytes at offset zero."
+  (setf *wasm-memory-used* t)
+  (let ((instructions '()))
+    (dolist (arg args)
+      (setf instructions (append instructions (wasm-lower-atom arg "i32"))))
+    (append instructions
+            (list (list (if (wasm-memory-builtin-store-p name) "i32.store" "i32.load")
+                        *wasm-memory-align*
+                        *wasm-memory-offset*)))))
+
 (defun wasm-lower-call (node)
   "Lower (call name arg ...) to instructions that leave the result on the stack."
   (let* ((kids (ir-children node))
@@ -740,6 +781,7 @@
        (wasm-fail (ir-span node) "a call without a callee name")
        '())
       ((wasm-io-builtin-p name) (wasm-lower-io-print args))
+      ((wasm-memory-builtin-p name) (wasm-lower-memory-primitive name args))
       ((null callee)
        (wasm-diag "DRG-E4001" (ir-span node)
                   :expected "a function declared in this module"
@@ -759,6 +801,7 @@
          (callee (and name (wasm-find-function name))))
     (cond
       ((wasm-io-builtin-p name) "unit")
+      ((wasm-memory-builtin-p name) (if (wasm-memory-builtin-store-p name) "unit" "i32"))
       (t (and callee (wasm-function-return-type callee))))))
 
 (defun wasm-lower-const (node)
@@ -869,6 +912,11 @@
                 instructions
                 (append instructions (list (list "drop"))))))
          ((wasm-io-builtin-p head) (wasm-lower-io-print (rest kids)))
+         ((wasm-memory-builtin-p head)
+          (let ((instructions (wasm-lower-memory-primitive head (rest kids))))
+            (if (wasm-memory-builtin-store-p head)
+                instructions
+                (append instructions (list (list "drop"))))))
          ((string= head "binop")
           (append (wasm-lower-operator (ir-symbol-name (second kids)) (cddr kids) node)
                   (list (list "drop"))))
@@ -1273,6 +1321,11 @@
     ((string= mnemonic "f64.const") (wasm-append-bytes buffer (encode-f64-le (float operand 1.0d0))))
     ((member mnemonic '("block" "loop" "if") :test #'string=)
      (wasm-push-byte buffer (wasm-block-type-byte operand)))
+    ((member mnemonic '("i32.load" "i32.store") :test #'string=)
+     ;; A memory access carries two immediates: the alignment exponent and the static
+     ;; offset, both unsigned LEB128.
+     (wasm-append-bytes buffer (encode-u32-leb128 operand))
+     (wasm-append-bytes buffer (encode-u32-leb128 *wasm-memory-offset*)))
     ((member mnemonic '("local.get" "local.set" "call" "br" "br_if") :test #'string=)
      (wasm-append-bytes buffer (encode-u32-leb128 operand)))
     (t buffer))
@@ -1535,10 +1588,12 @@
     (push "  )" lines)
     (nreverse lines)))
 
-(defun wasm-wat-text (functions exports io-import)
+(defun wasm-wat-text (functions exports io-import memory)
   "The deterministic WebAssembly text of one lowered module.
    io-import declares the capability gated env.print_i32 import, and the defined function
-   type and call indices of the module then follow the import at index zero."
+   type and call indices of the module then follow the import at index zero. memory
+   declares the single 64 KiB page of linear memory the memory primitives of issue #54
+   address, and is nil for every module that never touches linear memory."
   (let ((lines '())
         (types (if io-import (list (list (list "i32") "unit")) '())))
     (dolist (fn functions)
@@ -1560,6 +1615,8 @@
                       (wasm-wat-result (second type)))
               lines)
         (setf index (1+ index))))
+    (when memory
+      (push "  (memory 1)" lines))
     (dolist (fn functions)
       (let ((type-index (position (wasm-function-type fn) types :test #'equal)))
         (dolist (line (wasm-wat-function fn type-index))
@@ -1594,12 +1651,11 @@
    Returns (values text diagnostics). text is nil when any diagnostic was recorded."
   (multiple-value-bind (functions exports ok diagnostics memory-used io-import)
       (wasm-compile-module node)
-    (declare (ignore memory-used))
     (if (not ok)
         (values nil diagnostics)
         (let ((*wasm-functions* functions)
               (*wasm-io-import-p* io-import))
-          (values (wasm-wat-text functions exports io-import) nil)))))
+          (values (wasm-wat-text functions exports io-import memory-used) nil)))))
 
 (defun emit-wasm-source (source &key (file "<input>"))
   "Read, validate, and emit WebAssembly MVP bytes for Core IR source text.

@@ -416,6 +416,79 @@
                       (not (null (search "local.set $i" text)))))))
 
 ;;; -------------------------------------------------------------------------------------
+;;; linear memory (issue #54)
+;;; -------------------------------------------------------------------------------------
+
+(defun wasm-memory-primitive-module ()
+  "A module that stores a value into linear memory and loads it back."
+  '(ir-module example/mem-round-trip
+     (version "0.1")
+     (imports)
+     (globals)
+     (types)
+     (fns
+       (ir-fn round-trip
+         (params (addr i32) (n i32))
+         (ret i32)
+         (effects alloc)
+         (locals (%t0 i32))
+         (body
+           (mem-store-i32 addr n)
+           (let %t0 i32 (mem-load-i32 addr))
+           (return %t0))))
+     (exports (round-trip))))
+
+(defun test-wasm-memory-primitives ()
+  (let ((form (wasm-memory-primitive-module)))
+    (multiple-value-bind (bytes diagnostics) (wasm-emit form)
+      (expect-equal "wasm mem: no diagnostics" 0 (length diagnostics))
+      (expect-true "wasm mem: starts with the wasm magic and version 1" (wasm-magic-p bytes))
+      (multiple-value-bind (sections ok) (wasm-sections bytes)
+        (expect-true "wasm mem: section lengths sum to the module length" ok)
+        (expect-equal "wasm mem: the memory section sits between function and export"
+                      (list 1 3 5 7 10)
+                      (wasm-section-ids sections))
+        (let ((memory-section (find 5 sections :key #'first))
+              (code-section (find 10 sections :key #'first)))
+          (expect-true "wasm mem: a memory section is present" (not (null memory-section)))
+          (expect-true "wasm mem: the memory declares one page of at least one"
+                       (equalp (wasm-section-payload bytes memory-section)
+                               (vector 1 0 1)))
+          (let ((body (wasm-section-payload bytes code-section)))
+            (expect-true "wasm mem: the body carries i32.store with align 2 and offset 0"
+                         (and (wasm-find-bytes body (vector #x36 #x02 #x00) 0 (length body))
+                              t))
+            (expect-true "wasm mem: the body carries i32.load with align 2 and offset 0"
+                         (and (wasm-find-bytes body (vector #x28 #x02 #x00) 0 (length body))
+                              t)))))
+      (multiple-value-bind (again again-diagnostics) (wasm-emit form)
+        (expect-equal "wasm mem: second run diagnostics" 0 (length again-diagnostics))
+        (expect-true "wasm mem: byte identical across runs" (equalp bytes again))))
+    (multiple-value-bind (text text-diagnostics) (drogen:emit-wat-module (ast form))
+      (expect-equal "wasm mem wat: no diagnostics" 0 (length text-diagnostics))
+      (expect-true "wasm mem wat: declares one page of linear memory"
+                   (and (search "  (memory 1)" text) t))
+      (expect-true "wasm mem wat: renders the store" (and (search "i32.store" text) t))
+      (expect-true "wasm mem wat: renders the load" (and (search "i32.load" text) t)))))
+
+(defun test-wasm-pure-module-has-no-memory ()
+  "A module that never touches linear memory writes no Memory section, so every emitted
+   byte of a pure or io module stays the same."
+  (multiple-value-bind (bytes diagnostics) (wasm-emit (wasm-add-module))
+    (expect-equal "wasm pure no memory: no diagnostics" 0 (length diagnostics))
+    (multiple-value-bind (sections ok) (wasm-sections bytes)
+      (expect-true "wasm pure no memory: framing holds" ok)
+      (expect-true "wasm pure no memory: no Memory section is written"
+                   (not (member 5 (wasm-section-ids sections))))
+      (expect-equal "wasm pure no memory: canonical section order"
+                    (list 1 3 7 10)
+                    (wasm-section-ids sections))))
+  (multiple-value-bind (text diagnostics) (drogen:emit-wat-module (ast (wasm-add-module)))
+    (expect-equal "wasm pure no memory wat: no diagnostics" 0 (length diagnostics))
+    (expect-true "wasm pure no memory wat: declares no memory"
+                 (not (search "(memory" text)))))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Encoder tests
 ;;; -------------------------------------------------------------------------------------
 
@@ -455,5 +528,7 @@
     (test-wasm-pure-module-has-no-import)
     (test-wasm-rejects-invalid-ir)
     (test-wasm-loop-recur)
+    (test-wasm-memory-primitives)
+    (test-wasm-pure-module-has-no-memory)
     (test-wasm-leb128-encoders)
     *check-count*))

@@ -400,6 +400,163 @@
     (expect-rejected "a function may not shadow the print-i32 built-in" diagnostics ok
                      "DRG-E3001")))
 
+;; The linear memory primitives of issue #54 read and write four bytes at an i32 byte
+;; offset and require the alloc effect on the caller, exactly as alloc does.
+(defun test-checker-memory-primitives ()
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/pure-memory
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn peek
+              (params (addr i32))
+              (ret i32)
+              (effects pure)
+              (locals (v i32))
+              (body
+                (mem-store-i32 addr v)
+                (let v i32 (mem-load-i32 addr))
+                (return v))))
+          (exports)))
+    (expect-rejected "pure caller of the memory primitives" diagnostics ok "DRG-E3004")
+    (expect-diagnostic-fields "pure caller of the memory primitives" diagnostics)
+    (expect-true "memory primitive repair hint names the alloc effect"
+                 (some (lambda (diag)
+                         (let ((hint (drogen:diagnostic-repair-hint diag)))
+                           (and (stringp hint) (search "alloc" hint))))
+                       diagnostics)))
+  (expect-clean
+   "alloc caller of the memory primitives"
+   '(ir-module example/alloc-memory
+      (version "0.1")
+      (imports)
+      (globals)
+      (types)
+      (fns
+        (ir-fn round-trip
+          (params (addr i32) (n i32))
+          (ret i32)
+          (effects alloc)
+          (locals (v i32))
+          (body
+            (mem-store-i32 addr n)
+            (let v i32 (mem-load-i32 addr))
+            (return v))))
+      (exports)))
+  (expect-clean
+   "alloc caller of the memory primitives through the call form"
+   '(ir-module example/call-memory
+      (version "0.1")
+      (imports)
+      (globals)
+      (types)
+      (fns
+        (ir-fn round-trip
+          (params (addr i32) (n i32))
+          (ret i32)
+          (effects alloc)
+          (locals (v i32))
+          (body
+            (call mem-store-i32 addr n)
+            (let v i32 (call mem-load-i32 addr))
+            (return v))))
+      (exports)))
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/store-arity
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn bad
+              (params (addr i32))
+              (ret unit)
+              (effects alloc)
+              (locals)
+              (body
+                (mem-store-i32 addr)
+                (return (:unit)))))
+          (exports)))
+    (expect-rejected "mem-store-i32 with one argument" diagnostics ok "DRG-E3002")
+    (expect-diagnostic-fields "mem-store-i32 with one argument" diagnostics))
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/load-arity
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn bad
+              (params (addr i32) (n i32))
+              (ret i32)
+              (effects alloc)
+              (locals)
+              (body
+                (return (mem-load-i32 addr n)))))
+          (exports)))
+    (expect-rejected "mem-load-i32 with two arguments" diagnostics ok "DRG-E3002")
+    (expect-diagnostic-fields "mem-load-i32 with two arguments" diagnostics))
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/store-type
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn bad
+              (params (addr i32))
+              (ret unit)
+              (effects alloc)
+              (locals)
+              (body
+                (mem-store-i32 addr (:int "i64" 1))
+                (return (:unit)))))
+          (exports)))
+    (expect-rejected "mem-store-i32 with an i64 value" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "mem-store-i32 with an i64 value" diagnostics))
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/load-type
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn bad
+              (params (addr i64))
+              (ret i32)
+              (effects alloc)
+              (locals)
+              (body
+                (return (mem-load-i32 addr)))))
+          (exports)))
+    (expect-rejected "mem-load-i32 with an i64 address" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "mem-load-i32 with an i64 address" diagnostics))
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/load-result-type
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn bad
+              (params (addr i32))
+              (ret i64)
+              (effects alloc)
+              (locals)
+              (body
+                (return (mem-load-i32 addr)))))
+          (exports)))
+    (expect-rejected "mem-load-i32 returned as an i64" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "mem-load-i32 returned as an i64" diagnostics)))
+
 ;; The alloc fixture is built as nodes rather than read as text: a layout member carries
 ;; bare sizes such as (size 4), and read-source requires a width suffix on every integer
 ;; literal, so the reader would reject the fixture with DRG-E1005 before the checker ran.
@@ -599,6 +756,7 @@
     (test-checker-operator-type-mismatch)
     (test-checker-undeclared-io-effect)
     (test-checker-print-i32-effect)
+    (test-checker-memory-primitives)
     (test-checker-undeclared-alloc-effect)
     (test-checker-invalid-branch-label)
     (test-checker-loop-recur)
