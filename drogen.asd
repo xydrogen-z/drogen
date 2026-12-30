@@ -24,6 +24,9 @@
                ;; the pkg module reuses the SHA-256 of the query module and the reader,
                ;; and the driver dispatches its verify command, so it loads before the driver
                (:file "src/pkg")
+               ;; the build cache reuses the SHA-256 of the query module and the version,
+               ;; and the driver stores and looks up artifacts, so it loads before cli
+               (:file "src/cache")
                (:file "src/cli")
                ;; the MCP tool server answers with the driver and its subcommands, so it
                ;; loads after cli and before the test system that drives it
@@ -47,6 +50,7 @@
                (:file "tests/opt-tests")
                (:file "tests/pkg-tests")
                (:file "tests/mcp-tests")
+               (:file "tests/cache-tests")
                (:file "tests/suite"))
   :perform (test-op (o s)
              (uiop:symbol-call :drogen/tests :run)))

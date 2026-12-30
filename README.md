@@ -140,7 +140,7 @@ The driver lives in `src/cli.lisp`. `drogen:cli-run` is a pure function of its a
 | `format <file>` | Emit canonical formatted surface source from `print-program`. |
 | `check <file> [--diag-format json\|sexp]` | Parse, expand, lower, and validate a module; print diagnostic envelope. |
 | `expand <file> [--trace] [--trace-format json\|sexp]` | Expand macros and print canonical output, preceded by the expansion trace when `--trace` is given. |
-| `build <file> --target wasm\|c\|wat -o <out> [--diag-format json\|sexp]` | Compile a surface `(module ...)` or Core IR `(ir-module ...)` unit. |
+| `build <file> --target wasm\|c\|wat -o <out> [--diag-format json\|sexp] [--no-cache] [--cache-dir <dir>]` | Compile a surface `(module ...)` or Core IR `(ir-module ...)` unit. |
 | `run <file> [--target wasm\|c] [--fn <name>] [--args <v1,v2,...>] [--diag-format json\|sexp]` | Compile the unit and print the value one exported function returns for the given arguments. |
 | `pkg verify [<dir>] [--format json\|sexp]` | Check a package root against its `drogen.pkg.drg` manifest and its `drogen.lock` lockfile. |
 | `mcp` | Serve the Model Context Protocol tool server on stdin and stdout. |
@@ -158,6 +158,21 @@ drogen run examples/math_utils.drg --target c --fn square --args 7
 ```
 
 `check` and `build` automatically detect whether the top-level form is a surface `(module ...)` program (optionally preceded by `def-macro` forms) or a Core IR `(ir-module ...)` unit.
+
+### Build cache
+
+`build` keeps a deterministic, content addressed cache of emitted artifacts (`src/cache.lisp`). The key of one build is `SHA-256(version + "\n" + target + "\n" + max-mem + "\n" + source text)`, so the same source, the same target, the same `--max-mem` ceiling, and the same compiler version always map to the same artifact, and any edit to the source, the ceiling, or the target produces a new key. A cache hit copies the stored bytes onto `-o` byte for byte, and a cache miss compiles and then stores the emitted bytes. A rejected build is never stored, so caching never changes the output of `drogen build`.
+
+| Flag | Effect |
+| --- | --- |
+| `--cache-dir <dir>` | Use `<dir>` as the cache root instead of the default. |
+| `--no-cache` | Bypass the cache: neither read from it nor write to it. |
+
+The cache root defaults to the `DROGEN_CACHE_DIR` environment variable when it is set and to `build/cache/` otherwise. Inside it, each target has one subdirectory of `<key>.art` files. `scripts/bench_cache.py` measures cold and warm build latency over the example set and checks that every pair of artifacts is byte identical:
+
+```
+python scripts/bench_cache.py --drogen build/drogen
+```
 
 ## MCP tool server
 
