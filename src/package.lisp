@@ -44,12 +44,16 @@
            #:expansion-step-step-id
            #:expansion-step-macro
            #:expansion-step-invocation-id
+           #:expansion-step-depth
            #:expansion-step-span
            #:expansion-step-before
            #:expansion-step-after
            #:expansion-step-marks-added
            #:expand-module
            #:expand-source
+           #:trace-module-name
+           #:format-expansion-trace-json
+           #:format-expansion-trace-sexp
            ;; Surface to Core IR lowering
            #:lower-module
            #:lower-source

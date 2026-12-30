@@ -69,7 +69,7 @@ sbcl --non-interactive --eval '(require :asdf)' --eval '(push (truename ".") asd
 - `(main &optional (args (uiop:command-line-arguments)))` calls `(uiop:quit (cli-run args))`.
 
 Subcommands: `version`, `format <file>`, `check <file> [--diag-format json|sexp]`,
-`expand <file> [--trace]`, `build <file> --target wasm|c|wat -o <out> [--diag-format
+`expand <file> [--trace] [--trace-format json|sexp]`, `build <file> --target wasm|c|wat -o <out> [--diag-format
 json|sexp]`, `query <file> [--format json|sexp]`, and `run <file> [--target wasm|c] [--fn
 <name>] [--args <v1,v2,...>] [--diag-format json|sexp]`.
 

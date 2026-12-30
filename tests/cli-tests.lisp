@@ -97,12 +97,96 @@
       (declare (ignore err))
       (+ (cli-test-expect "expand code" 0 code)
          (cli-test-expect-true "expand non-empty" (> (length out) 0))
-         (cli-test-expect-true "expand canonical" (search "(ir-module example/add" out))))
+         (cli-test-expect-true "expand canonical" (search "(ir-module example/add" out))
+         (cli-test-expect-true "expand default writes no trace"
+                               (not (search "macro-trace" out)))
+         (cli-test-expect-true "expand default writes no trace envelope"
+                               (not (search "schema_version" out)))))
     (multiple-value-bind (code out err)
         (cli-test-invoke (list "expand" source "--trace"))
       (declare (ignore err))
       (+ (cli-test-expect "expand trace code" 0 code)
-         (cli-test-expect-true "expand trace canonical" (search "(ir-module example/add" out))))))
+         (cli-test-expect-true "expand trace canonical" (search "(ir-module example/add" out))
+         (cli-test-expect-true "expand trace defaults to the sexp trace"
+                               (search "(macro-trace" out))))))
+
+(defparameter *cli-test-trace-source*
+  (concatenate 'string
+               "(def-macro shape (a)" (string #\Newline)
+               "  (rule" (string #\Newline)
+               "    ((shape (some a)) (box a))" (string #\Newline)
+               "    ((shape none) (zero))))" (string #\Newline)
+               "(module demo" (string #\Newline)
+               "  (version \"0.1\")" (string #\Newline)
+               "  (def-fn main (a i32) -> i32 ! (pure)" (string #\Newline)
+               "    (shape (some 5i32))))" (string #\Newline))
+  "A surface macro source used by the expand trace tests.")
+
+(defun cli-test-expand-trace ()
+  "Check --trace and --trace-format on a source that expands one macro call."
+  (let* ((path (merge-pathnames "drogen-cli-trace-test.drg"
+                                (uiop:temporary-directory)))
+         (source (namestring path))
+         (checks 0))
+    (when (probe-file path)
+      (ignore-errors (delete-file path)))
+    (unwind-protect
+         (progn
+           (with-open-file (stream path
+                                   :direction :output
+                                   :external-format :utf-8
+                                   :if-exists :supersede
+                                   :if-does-not-exist :create)
+             (write-string *cli-test-trace-source* stream))
+           (multiple-value-bind (code out err)
+               (cli-test-invoke (list "expand" source "--trace" "--trace-format" "json"))
+             (incf checks (cli-test-expect "expand trace json code" 0 code))
+             (incf checks (cli-test-expect "expand trace json stderr" "" err))
+             (incf checks (cli-test-expect-true "expand trace json schema version"
+                                                (search "\"schema_version\": \"0.1\"" out)))
+             (incf checks (cli-test-expect-true "expand trace json module"
+                                                (search "\"module\": \"demo\"" out)))
+             (incf checks (cli-test-expect-true "expand trace json status"
+                                                (search "\"status\": \"ok\"" out)))
+             (incf checks (cli-test-expect-true "expand trace json step id"
+                                                (search "\"step_id\": 1" out)))
+             (incf checks (cli-test-expect-true "expand trace json step after"
+                                                (search "\"after\": \"(box 5i32)\"" out)))
+             (incf checks (cli-test-expect-true "expand trace json marks"
+                                                (search "\"marks_added\"" out)))
+             (incf checks (cli-test-expect-true "expand trace json still prints the program"
+                                                (search "(module demo" out))))
+           (multiple-value-bind (code out err)
+               (cli-test-invoke (list "expand" source "--trace" "--trace-format" "sexp"))
+             (incf checks (cli-test-expect "expand trace sexp code" 0 code))
+             (incf checks (cli-test-expect "expand trace sexp stderr" "" err))
+             (incf checks (cli-test-expect-true "expand trace sexp head"
+                                                (search "(macro-trace" out)))
+             (incf checks (cli-test-expect-true "expand trace sexp status"
+                                                (search "(status ok)" out)))
+             (incf checks (cli-test-expect-true "expand trace sexp step id"
+                                                (search "(step-id 1)" out)))
+             (incf checks (cli-test-expect-true "expand trace sexp marks"
+                                                (search "(marks-added (\"m#1\"))" out))))
+           (multiple-value-bind (code out err)
+               (cli-test-invoke (list "expand" source "--trace-format" "xml"))
+             (declare (ignore out))
+             (incf checks (cli-test-expect "expand invalid trace format code" 2 code))
+             (incf checks (cli-test-expect-true "expand invalid trace format message"
+                                                (search "--trace-format" err))))
+           (multiple-value-bind (code out err)
+               (cli-test-invoke (list "expand" source))
+             (incf checks (cli-test-expect "expand plain code" 0 code))
+             (incf checks (cli-test-expect "expand plain stderr" "" err))
+             (incf checks (cli-test-expect-true "expand plain writes no trace"
+                                                (not (search "macro-trace" out))))
+             (incf checks (cli-test-expect-true "expand plain writes no envelope"
+                                                (not (search "schema_version" out))))
+             (incf checks (cli-test-expect-true "expand plain prints the expanded program"
+                                                (search "(box 5i32)" out)))))
+      (when (probe-file path)
+        (ignore-errors (delete-file path))))
+    checks))
 
 (defun cli-test-build-target (target)
   "Build the pos-add fixture for TARGET into a temporary file and clean it up."
@@ -544,6 +628,7 @@
      (cli-test-check-sexp)
      (cli-test-format)
      (cli-test-expand)
+     (cli-test-expand-trace)
      (cli-test-build)
      (cli-test-surface-example)
      (cli-test-query)

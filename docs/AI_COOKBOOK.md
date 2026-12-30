@@ -46,7 +46,7 @@ types and effects are invariants: never rely on inference.
 | `drogen version` | Print the compiler version. |
 | `drogen format <file>` | Print the canonically re-printed source. |
 | `drogen check <file> [--diag-format json\|sexp]` | Read, expand, lower, check. |
-| `drogen expand <file> [--trace]` | Print the expanded surface, with macro steps. |
+| `drogen expand <file> [--trace] [--trace-format json\|sexp]` | Print the expanded surface, with the expansion trace when `--trace` is given. |
 | `drogen build <file> --target wasm\|c\|wat -o <out>` | Emit a backend artifact. |
 
 Exit codes: `0` success, `1` diagnostics, `2` invalid usage. The JSON envelope is

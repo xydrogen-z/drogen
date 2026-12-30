@@ -301,7 +301,7 @@ element to `steps`, in order.
 | --- | --- | --- |
 | `schema_version` | string | Always `"0.1"` for this document. A consumer that does not recognize the major version refuses the document. |
 | `module` | string | Module name from the `module` form. Never a path. |
-| `status` | `"ok"` or `"failed"` | `"failed"` when any expander diagnostic was emitted. |
+| `status` | `"ok"` or `"error"` | `"error"` when any expander diagnostic was emitted, matching `docs/DIAGNOSTICS.md`. |
 | `steps` | array | Expansion steps in traversal order. |
 
 Each element of `steps` has exactly these members, in this order:
@@ -333,6 +333,28 @@ mapping of `docs/DIAGNOSTICS.md` section 3.1: JSON member names become kebab-cas
   (status ok)
   (steps ((step-id 1) ...)))
 ```
+
+### 5.2.1 Requesting a trace from the command line
+
+The driver writes the trace document of section 5.1 or 5.2 on demand:
+
+```
+drogen expand <file> --trace --trace-format json
+drogen expand <file> --trace --trace-format sexp
+```
+
+- `--trace` writes the trace first, then the expanded program. Without `--trace` the
+  expanded program is written alone, with no trace of any kind.
+- `--trace-format json` selects the JSON envelope of section 5.1, `--trace-format sexp`
+  selects its S-expression mirror of section 5.2. Any other value is a usage error and
+  exits with code `2`.
+- When `--trace-format` is omitted the trace is written as S-expressions.
+- The status of the emitted trace is `error` when the expansion reported a diagnostic and
+  `ok` otherwise. A source that fails expansion still reports its diagnostics on stderr
+  and exits with code `1`.
+- The emitters are the pure functions `format-expansion-trace-json` and
+  `format-expansion-trace-sexp`, so two runs over the same source produce identical
+  bytes.
 
 `before` and `after` are strings in both encodings, so the S-expression mirror never
 re-parses expansion output and the trace stays readable by the standard Drogen reader.
@@ -536,15 +558,29 @@ substituted unchanged, so a caller variable of the same name is never captured.
 - Byte identical output for the same module source: the trace, the expanded AST, and the
 diagnostics of two runs are identical.
 
+Implemented by issue #71:
+
+- The `(rule (pattern template) ...)` clause language of section 2.1. A declaration is
+`(def-macro name (param ...) (rule (pattern template) ...))` and carries one or more
+clauses, tried in written order. The first pattern that matches the whole invocation form
+`(name arg ...)` wins. A pattern symbol listed in `(param ...)` binds the matched node,
+and every other pattern node is a literal that must match structurally. A pattern
+variable that occurs twice must bind structurally equal nodes. A declaration whose
+clauses all fail reports `DRG-E2001`. The legacy single body template
+`(def-macro name (param ...) body)` keeps its positional substitution and its
+`DRG-E2003` report for a missing argument.
+- `expansion-step-depth`, the expansion depth of a step, counted from 1.
+- The trace document of sections 5.1 and 5.2, written by `format-expansion-trace-json`
+and `format-expansion-trace-sexp`, with the status wording of `docs/DIAGNOSTICS.md`
+(`ok` or `error`), and the `--trace` / `--trace-format` options of `drogen expand`.
+
 Planned, not implemented:
 
-- The `(rule (pattern template) ...)` clause language of section 2.1. A declaration binds
-one body template to one parameter list.
 - Scope sets and the resolution rule of sections 3.2 and 3.3, and the `name@m#N` rendering
 of section 3.4. The shipped expander renames introduced bindings instead of marking every
 identifier, so traces show renamed identifiers, not marked ones.
-- The JSON trace envelope of section 5.1 and its S-expression mirror of section 5.2. The
-trace is exposed as `expansion-step` records.
+- `context.reason` and the other `context` members of section 4.3. Diagnostics carry the
+stable code, stage, span, expected, found, and message fields only.
 - The expansion cache of section 6.2.
 
 ## 10. References
