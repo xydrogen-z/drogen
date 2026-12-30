@@ -146,6 +146,7 @@ The driver lives in `src/cli.lisp`. `drogen:cli-run` is a pure function of its a
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Compiler pipeline overview and stage status. |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | Staged milestones linked to GitHub issues. |
 | [docs/CLEANROOM.md](docs/CLEANROOM.md) | Cleanroom provenance and implementation rules. |
+| [SECURITY.md](SECURITY.md) | Security policy, supported versions, vulnerability reporting, supply chain, and execution threat model. |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Issue/PR workflow, commit author policy, and checks. |
 | [AGENTS.md](AGENTS.md) | Machine-oriented guide for AI agents working in this repo. |
 | [CHANGELOG.md](CHANGELOG.md) | Release notes and known limitations. |
