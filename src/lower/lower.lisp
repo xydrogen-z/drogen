@@ -467,6 +467,13 @@
                   (equal head (node-symbol-name (first (node-children member))))))
            members))
 
+(defun lower-member-form-p (member heads)
+  "True when MEMBER is a list form headed by one of the symbols in HEADS."
+  (and (node-list-p member)
+       (not (null (member (node-symbol-name (first (node-children member)))
+                          heads
+                          :test #'string=)))))
+
 (defun lower-def-fn-form-p (node)
   "True when node is a surface (def-fn ...) declaration."
   (and (node-list-p node)
@@ -587,6 +594,16 @@
        nil)
       (t (list name params ret effects body node)))))
 
+(defun lower-member-body (body-member rest-kids)
+  "The body expression of a member style def-fn.
+   It is the second element of an explicit (body ...) member, or else the first form of
+   REST-KIDS that is not a params, ret, or effects member."
+  (if body-member
+      (second (node-children body-member))
+      (find-if-not (lambda (member)
+                     (lower-member-form-p member '("params" "ret" "effects")))
+                   rest-kids)))
+
 (defun lower-parse-def-fn (node)
   "Parse one surface (def-fn ...) declaration into a record, or nil.
    Both the docs/SPEC.md section 4.3 signature and a member style convenience form
@@ -608,15 +625,7 @@
        (let* ((ret-member (lower-member-of rest-kids "ret"))
               (effects-member (lower-member-of rest-kids "effects"))
               (body-member (lower-member-of rest-kids "body"))
-              (body (if body-member
-                        (second (node-children body-member))
-                        (find-if-not
-                         (lambda (member)
-                           (and (node-list-p member)
-                                (member (node-symbol-name (first (node-children member)))
-                                        '("params" "ret" "effects")
-                                        :test #'string=))))
-                         rest-kids))))
+              (body (lower-member-body body-member rest-kids)))
          (lower-finish-def-fn name
                               (second (node-children params-member))
                               (and ret-member (second (node-children ret-member)))
@@ -647,7 +656,7 @@
                                  (third rest-kids)
                                  (fifth rest-kids)
                                  (sixth rest-kids)
-                                 node)))))))
+                                 node))))))))
 
 (defun lower-build-ir-fn (record)
   "Build the (ir-fn ...) node of one parsed surface function record."
