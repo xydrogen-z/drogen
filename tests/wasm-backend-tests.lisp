@@ -354,8 +354,8 @@
             (types)
             (fns
               (ir-fn echo
-                (params (s str))
-                (ret str)
+                (params (s (tuple i32)))
+                (ret (tuple i32))
                 (effects pure)
                 (locals)
                 (body (return s))))
@@ -1358,4 +1358,74 @@
     (test-wasm-array-access)
     (test-wasm-enum-access)
     (test-wasm-opt-res-try)
+    (test-wasm-view-primitives)
     *check-count*))
+
+;;; -------------------------------------------------------------------------------------
+;;; View primitives and the static data section (issue #67)
+;;; -------------------------------------------------------------------------------------
+
+(defun wasm-view-module ()
+  "A module with a string literal, a bytes literal, and the view length primitives."
+  '(ir-module example/views
+     (version "0.1")
+     (imports)
+     (globals)
+     (types)
+     (fns
+       (ir-fn strl
+         (params (x i32))
+         (ret i32)
+         (effects alloc)
+         (locals (n i32))
+         (body
+           (let n i32 (str-len "hi"))
+           (return n)))
+       (ir-fn bg
+         (params (i i32))
+         (ret u32)
+         (effects alloc)
+         (locals (b u32))
+         (body
+           (let b u32 (bytes-get (:bytes 1 2 3) i))
+           (return b))))
+     (exports (strl) (bg))))
+
+(defun test-wasm-view-primitives ()
+  (let ((form (wasm-view-module)))
+    (multiple-value-bind (bytes diagnostics) (wasm-emit form)
+      (expect-equal "wasm views: no diagnostics" 0 (length diagnostics))
+      (expect-true "wasm views: starts with the wasm magic and version 1"
+                   (wasm-magic-p bytes))
+      (multiple-value-bind (sections ok) (wasm-sections bytes)
+        (expect-true "wasm views: section lengths sum to the module length" ok)
+        ;; The Data section (id 11) follows the Code section and the Memory section (id
+        ;; 5) is written because the view reads linear memory.
+        (expect-equal "wasm views: section ids include the Data section"
+                      (list 1 3 5 7 10 11)
+                      (wasm-section-ids sections))
+        (let ((data-section (find 11 sections :key #'first)))
+          (expect-true "wasm views: the Data section is written"
+                       (not (null data-section)))
+          ;; One active segment at byte offset 8: count 1, flags 0, i32.const (0x41) 8
+          ;; (0x08), end (0x0b), then the 24 byte blob length (0x18).
+          (let ((payload (wasm-section-payload bytes data-section)))
+            (expect-true "wasm views: the data segment header is count 1 flags 0 i32.const 8"
+                         (equalp (vector 1 0 #x41 #x08 #x0b 24)
+                                 (subseq payload 0 6)))
+            ;; The first literal payload "hi" is 104 105 at blob offset 0, and its
+            ;; descriptor at blob offset 4 holds ptr 8 and len 2.
+            (expect-true "wasm views: the string payload bytes are at offset 8"
+                         (equalp (vector 104 105)
+                                 (subseq payload 6 8)))
+            (expect-true "wasm views: the string descriptor holds ptr 8 and len 2"
+                         (equalp (vector 8 0 0 0 2 0 0 0)
+                                 (subseq payload 10 18))))))
+      (multiple-value-bind (again again-diagnostics) (wasm-emit form)
+        (expect-equal "wasm views: second run diagnostics" 0 (length again-diagnostics))
+        (expect-true "wasm views: byte identical across runs" (equalp bytes again))))
+    ;; The WebAssembly text names the data segment too.
+    (multiple-value-bind (text text-diagnostics) (drogen:emit-wat-module (ast form))
+      (expect-equal "wasm views wat: no diagnostics" 0 (length text-diagnostics))
+      (expect-true "wasm views wat: the data segment is rendered"
+                   (and (search "(data (i32.const 8)" text) t)))))

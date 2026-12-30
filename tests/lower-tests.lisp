@@ -639,6 +639,28 @@
     (lt-check-def-array)
     (lt-check-def-enum)
     (lt-check-opt-res-try)
+    (lt-check-view-primitives)
     (when (zerop *check-count*)
       (error "lowering checks produced no checks"))
     *check-count*))
+
+;;; -------------------------------------------------------------------------------------
+;;; View primitives and literals (issue #67)
+;;; -------------------------------------------------------------------------------------
+
+(defun lt-check-view-primitives ()
+  (let ((source (lt-source
+                 "(module example/views"
+                 "  (version \"0.1\")"
+                 "  (exports slen bget sget)"
+                 "  (imports)"
+                 "  (def-fn slen ((x i32)) -> i32 ! (alloc)"
+                 "    (i32.add (str-len \"hi\") x))"
+                 "  (def-fn bget ((i i32)) -> u32 ! (alloc)"
+                 "    (bytes-get #b[1 2 3] i))"
+                 "  (def-fn sget ((s (slice i32)) (i i32)) -> i32 ! (alloc)"
+                 "    (slice-get s i)))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower views: no diagnostics" 0 (length diags))
+      (expect-true "lower views: produces Core IR" (not (null ir)))
+      (lt-expect-backends "lower views" ir))))

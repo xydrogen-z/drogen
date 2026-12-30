@@ -104,6 +104,16 @@
   the checker so the two never disagree. They are provided by the language instead of being
   declared by def-fn, so the lowerer recognises them by name.")
 
+(defparameter *lower-view-primitives*
+  '(;; name result-type ordered argument types (issue #67)
+    ("str-len" "i32" "str")
+    ("bytes-len" "i32" "bytes")
+    ("bytes-get" "u32" "bytes" "i32")
+    ("slice-len" "i32" "(slice T)"))
+  "The view primitives of issue #67 that do not depend on the element type of the
+  operand. slice-get is lowered separately because its result type is the element type
+  of the slice it indexes.")
+
 (defparameter *lower-arena-primitives*
   '(;; name result-type ordered argument types (issue #66)
     ("alloc-bytes" "i32" "i32")
@@ -115,7 +125,7 @@
   (arena-mark), and (arena-reset m) inside an expression or in a statement position.")
 
 (defparameter *lower-primitives*
-  (append *lower-memory-primitives* *lower-arena-primitives*)
+  (append *lower-memory-primitives* *lower-arena-primitives* *lower-view-primitives*)
   "Every language provided primitive the surface lowerer recognises by name.")
 
 ;;; -------------------------------------------------------------------------------------
@@ -211,6 +221,10 @@
        (let ((ok (lower-type-name (second (node-children node))))
              (err (lower-type-name (third (node-children node)))))
          (and ok err (format nil "(res ~A ~A)" ok err))))
+      ((and (node-list-p node)
+            (equal "slice" (node-symbol-name (first (node-children node)))))
+       (let ((element (lower-type-name (second (node-children node)))))
+         (and element (format nil "(slice ~A)" element))))
       (t nil))))
 
 (defun lower-operator-parts (opcode)
@@ -319,6 +333,7 @@
                       :repair-hint "use literals, symbol references, typed operators, calls, let, and if")
           (values '() nil nil))
          ((lower-memory-primitive-p head) (lower-memory-primitive node env))
+         ((string= head "slice-get") (lower-slice-get-expr node env))
          ((string= head "struct-size") (lower-struct-size-expr node env))
          ((string= head "field-get") (lower-field-access-expr node env :load))
          ((string= head "field-set") (lower-field-access-expr node env :store))
@@ -374,9 +389,51 @@
 
 (defun lower-memory-primitive-p (name)
   "True when name is one of the primitive heads the surface lowerer provides, meaning a
-   linear memory primitive of *ir-memory-ops* or an arena primitive of issue #66."
+   linear memory primitive of *ir-memory-ops*, an arena primitive of issue #66, or a view
+   primitive of issue #67."
   (and (stringp name)
        (not (null (assoc name *lower-primitives* :test #'string=)))))
+
+(defun lower-slice-get-expr (node env)
+  "Lower a surface (slice-get s idx) into one Core IR slice-get instruction.
+   The result type is the element type of the slice operand, so the temporary the
+   instruction binds carries that element type and the checker can verify the binding."
+  (let* ((kids (node-children node))
+         (args (rest kids)))
+    (cond
+      ((/= (length args) 2)
+       (lower-diag node
+                   :expected "2 arguments"
+                   :found (format nil "~D arguments" (length args))
+                   :message "The primitive slice-get requires two arguments."
+                   :repair-hint "write (slice-get xs idx)")
+       (values '() nil nil))
+      (t
+       (multiple-value-bind (instructions atoms) (lower-argument-atoms args env)
+         (let* ((view-atom (first atoms))
+                (index-atom (second atoms))
+                (view-type (and view-atom (lower-atom-type view-atom env)))
+                (element (and view-type (ir-slice-element-type view-type))))
+           (cond
+             ((some #'null atoms) (values instructions nil nil))
+             ((null element)
+              (lower-diag node
+                          :expected "a slice operand"
+                          :found (or view-type "an unknown type")
+                          :message "The first argument of slice-get must have a slice type."
+                          :repair-hint "pass a value declared with a (slice T) type")
+              (values instructions nil nil))
+             (t
+              (let* ((instruction
+                       (lower-form (list (lower-sym "slice-get" node)
+                                         view-atom index-atom)
+                                   node))
+                     (temp (lower-fresh-temp element node)))
+                (values (append instructions
+                                (list (lower-bind (ast-node-value temp) element
+                                                  instruction node)))
+                        temp
+                        element))))))))))
 
 (defun lower-memory-primitive (node env)
   "Lower a nested (mem-load-i32 addr) or (mem-store-i32 addr value) into ANF, and every
