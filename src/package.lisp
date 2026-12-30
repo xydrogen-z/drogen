@@ -74,6 +74,9 @@
            ;; Content addressed AST hashing and module queries
            #:query-source
            #:query-sha256-hex
+           ;; Content addressed package manifest and lockfile verification
+           #:verify-package
+           #:pkg-package-digest
            ;; Command line driver
            #:cli-run
            #:main))

@@ -142,6 +142,12 @@ The driver lives in `src/cli.lisp`. `drogen:cli-run` is a pure function of its a
 | `expand <file> [--trace] [--trace-format json\|sexp]` | Expand macros and print canonical output, preceded by the expansion trace when `--trace` is given. |
 | `build <file> --target wasm\|c\|wat -o <out> [--diag-format json\|sexp]` | Compile a surface `(module ...)` or Core IR `(ir-module ...)` unit. |
 | `run <file> [--target wasm\|c] [--fn <name>] [--args <v1,v2,...>] [--diag-format json\|sexp]` | Compile the unit and print the value one exported function returns for the given arguments. |
+| `pkg verify [<dir>] [--format json\|sexp]` | Check a package root against its `drogen.pkg.drg` manifest and its `drogen.lock` lockfile. |
+
+`pkg verify` recomputes the SHA-256 digest of every declared entrypoint and dependency and
+prints the diagnostic envelope. It exits `0` when every digest matches, `1` when the
+manifest, the lockfile, a path, or a digest is rejected, and `2` on invalid usage. Both
+package documents and the digest rules are specified in [docs/PACKAGES.md](docs/PACKAGES.md).
 
 `run` compiles and executes in a single command: `--target wasm` instantiates the emitted module with `node`, and `--target c` compiles the emitted C99 unit with a tiny driver using `cc`, `gcc`, or `clang`. Both write the returned value to stdout. The name given to `--fn` defaults to `main` and must be an export of the module, and `--args` is a comma separated list of integers such as `3,4`. A rejected source reports the diagnostic envelope and exits `1` without running anything, and a bad argument list or a missing export exits `2`. Nothing is left behind: each invocation works in a fresh scratch directory that is removed on exit.
 
