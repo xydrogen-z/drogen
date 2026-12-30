@@ -61,6 +61,7 @@ never rely on inference.
 | `drogen version` | Print the compiler version. |
 | `drogen format <file>` | Print the canonically re-printed source. |
 | `drogen check <file> [--diag-format json\|sexp]` | Read, expand, lower, check. |
+| `drogen fix <file> [--apply] [--format json\|sexp\|text]` | Propose the safe repairs (bare literals, missing effect tags, formatting drift) and write them with `--apply`. |
 | `drogen expand <file> [--trace] [--trace-format json\|sexp]` | Print the expanded surface, with the expansion trace when `--trace` is given. |
 | `drogen build <file> --target wasm\|c\|wat -o <out>` | Emit a backend artifact. |
 

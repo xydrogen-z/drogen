@@ -284,6 +284,43 @@
                     state mark text
                     (format nil "Integer literal does not fit in type ~A." suffix))))))))))
 
+(defun bare-number-suffix (text)
+  "The width suffix that turns the suffixless numeric literal TEXT into a valid literal,
+   or NIL when no single suffix makes TEXT valid. A float body takes f64, and an integer
+   body takes i32, or i64 when its magnitude is past the i32 range."
+  (cond
+    ((valid-float-body-p text) "f64")
+    (t
+     (let* ((n (length text))
+            (negative (and (> n 0) (char= (char text 0) #\-)))
+            (digits (if negative (subseq text 1) text)))
+       (when (and (> (length digits) 0)
+                  (every #'ascii-digit-p digits)
+                  (or (= (length digits) 1)
+                      (not (char= (char digits 0) #\0))))
+         (let* ((magnitude (ignore-errors (parse-integer digits)))
+                (value (and magnitude (if negative (- magnitude) magnitude))))
+           (cond
+             ((null value) nil)
+             ((int-in-range-p value "i32") "i32")
+             ((int-in-range-p value "i64") "i64")
+             (t nil))))))))
+
+(defun bare-number-repair-hint (state text)
+  "The repair hint for a numeric literal TEXT that carries no width suffix.
+   When one suffix turns TEXT into a valid literal the hint is a structured insert hint
+   whose single edit places that suffix at the end of the literal, so an agent can apply
+   it without parsing any prose. Otherwise the hint is the plain rewrite summary, since
+   no mechanical repair is known."
+  (let ((suffix (bare-number-suffix text)))
+    (if (null suffix)
+        "add an explicit width suffix such as i32 or i64"
+        (list :kind "insert"
+              :summary (format nil "Append the width suffix ~A to the literal ~A."
+                               suffix text)
+              :edits (list (list :span (rs-span state (rs-mark state))
+                                 :replacement suffix))))))
+
 (defun read-number (state mark text)
   (multiple-value-bind (body suffix) (split-number-suffix text)
     (cond
@@ -292,7 +329,7 @@
                     "Numeric literal must carry an explicit width suffix."
                     :expected "int or float literal with a width suffix"
                     :found text
-                    :repair-hint "add an explicit width suffix such as i32 or i64"))
+                    :repair-hint (bare-number-repair-hint state text)))
       ((or (string= suffix "f32") (string= suffix "f64"))
        (if (valid-float-body-p body)
            (rs-node state mark :float (list :type suffix :raw body))

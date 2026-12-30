@@ -31,6 +31,9 @@
                ;; reader, the lowerer, and the checker tables, and the driver dispatch
                ;; of issue #69 consults it, so it loads after both and before the driver
                (:file "src/modules/loader")
+               ;; the fix engine reuses the reader, the lowerer, the checker, and the
+               ;; printer, and the driver dispatches its fix command, so it loads before cli
+               (:file "src/fix")
                (:file "src/cli")
                ;; the MCP tool server answers with the driver and its subcommands, so it
                ;; loads after cli and before the test system that drives it
@@ -56,6 +59,7 @@
                (:file "tests/modules-tests")
                (:file "tests/mcp-tests")
                (:file "tests/cache-tests")
+               (:file "tests/fix-tests")
                (:file "tests/suite"))
   :perform (test-op (o s)
              (uiop:symbol-call :drogen/tests :run)))

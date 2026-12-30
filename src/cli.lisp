@@ -28,6 +28,7 @@
                "  version" (string #\Newline)
                "  format <file>" (string #\Newline)
                "  check <file> [--diag-format json|sexp]" (string #\Newline)
+               "  fix <file> [--apply] [--format json|sexp|text]" (string #\Newline)
                "  expand <file> [--trace] [--trace-format json|sexp]" (string #\Newline)
                "  build <file> --target wasm|c|wat -o <out> [--max-mem <pages>]"
                " [--diag-format json|sexp]" (string #\Newline)
@@ -293,6 +294,78 @@
                        (multiple-value-bind (ok diagnostics) (check-ir-module ir)
                          (cli-emit-diagnostics diagnostics out diag-format)
                          (if ok 0 1)))))))))))
+
+;;; -------------------------------------------------------------------------------------
+;;; fix (#79)
+;;; -------------------------------------------------------------------------------------
+;;; The fix subcommand proposes the safe repairs of one source unit and, with --apply,
+;;; writes the repaired text back. Without --apply it never writes anything. The repairs
+;;; themselves are the pure engine of src/fix.lisp: the driver owns the one write and the
+;;; one report. Exit code 0 when the unit is clean or at least one repair is proposed or
+;;; applied, 1 when diagnostics remain that no repair covers, and 2 on invalid usage or
+;;; an unreadable file.
+
+(defun cli-fix-edit-line (edit)
+  "The deterministic one line text summary of the repair EDIT."
+  (let* ((span (getf edit :span))
+         (insert-p (= (source-span-byte-start span) (source-span-byte-end span))))
+    (format nil "  ~A ~D:~D ~S"
+            (if insert-p "insert" "replace")
+            (source-span-line-start span)
+            (source-span-col-start span)
+            (getf edit :replacement))))
+
+(defun cli-fix-clean-p (diagnostics)
+  "True when DIAGNOSTICS holds no record of severity error."
+  (not (some (lambda (diag) (eq (diagnostic-severity diag) :error)) diagnostics)))
+
+(defun cli-fix-report-text (applied apply-p file remaining out err)
+  "Write the text report of one fix invocation to OUT and any remaining diagnostics to ERR."
+  (cond
+    (apply-p
+     (format out "drogen fix: ~D edit~:P applied to ~A~%" (length applied) file))
+    ((null applied)
+     (format out "drogen fix: no repair proposed for ~A~%" file))
+    (t
+     (format out "drogen fix: ~D edit~:P proposed for ~A (dry run, pass --apply to write)~%"
+             (length applied) file)))
+  (dolist (edit applied)
+    (write-string (cli-fix-edit-line edit) out)
+    (terpri out))
+  (when (and apply-p remaining)
+    (format err "drogen fix: ~D diagnostic~:P remain~%" (length remaining)))
+  (length applied))
+
+(defun cli-fix (args out err)
+  "Propose the safe repairs of the source in ARGS, and write them with --apply.
+The repairs are the concrete edits of the structured repair hints, the effect clause
+edits computed from the DRG-E3004 records, and the canonical formatting rewrite of a
+clean unit. With --format json or sexp the diagnostic envelope of docs/DIAGNOSTICS.md is
+written to OUT instead of the text report: the envelope of the current text on a dry
+run, and the envelope of the repaired text after --apply."
+  (let* ((file (first (cli-positionals args)))
+         (apply-p (cli-flag-p args "--apply"))
+         (record-format (or (cli-option-value args "--format") "text")))
+    (cond
+      ((null file) (cli-usage-error err "fix: missing input file"))
+      ((not (member record-format '("json" "sexp" "text") :test #'string=))
+       (cli-usage-error err "fix: --format must be json, sexp, or text"))
+      (t
+       (let ((source (cli-read-file file)))
+         (if (null source)
+             (cli-no-file err "fix" file)
+             (multiple-value-bind (fixed applied remaining changed-p)
+                 (fix-source source :file file)
+               (let ((reported (if apply-p remaining (fix-diagnostics source :file file))))
+                 (when (and apply-p changed-p)
+                   (cli-write-text-file fixed file))
+                 (if (string= record-format "text")
+                     (cli-fix-report-text applied apply-p file remaining out err)
+                     (cli-emit-diagnostics reported out record-format))
+                 (cond
+                   (apply-p (if (cli-fix-clean-p remaining) 0 1))
+                   ((or (cli-fix-clean-p reported) applied) 0)
+                   (t 1))))))))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; expand
@@ -925,6 +998,7 @@ succeeded, 1 when a stage reported a diagnostic, and 2 on invalid usage."
       ((string= command "version") (cli-version out))
       ((string= command "format") (cli-format rest out err))
       ((string= command "check") (cli-check rest out err))
+      ((string= command "fix") (cli-fix rest out err))
       ((string= command "expand") (cli-expand rest out err))
       ((string= command "build") (cli-build rest out err))
       ((string= command "query") (cli-query rest out err))

@@ -95,6 +95,10 @@
            #:load-program-modules
            #:link-program
            #:load-linked-program
+           ;; Machine actionable repair edits and the fix engine
+           #:apply-text-edits
+           #:fix-source
+           #:fix-diagnostics
            ;; Model Context Protocol tool server
            #:mcp-serve
            #:mcp-handle-line
