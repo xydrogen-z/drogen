@@ -98,6 +98,27 @@ jobs:
             gcc -std=c99 -Wall -Wextra -Werror -Iinclude -c "/tmp/$name.c" -o "/tmp/$name.o"
             rm -f "/tmp/$name.o"
           done
+      - name: Compile the surface math_utils example
+        run: |
+          set -euo pipefail
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "check" "examples/math_utils.drg"))'
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "build" "examples/math_utils.drg" "--target" "wasm" "-o" "/tmp/math_utils.wasm"))'
+          node -e 'const fs=require("fs"); const b=fs.readFileSync(process.argv[1]); try { new WebAssembly.Module(b); console.log("Valid WASM:", process.argv[1], b.length, "bytes"); } catch (e) { console.error("Invalid WASM:", process.argv[1], e.message); process.exit(1); }' /tmp/math_utils.wasm
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "build" "examples/math_utils.drg" "--target" "c" "-o" "/tmp/math_utils.c"))'
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -c /tmp/math_utils.c -o /tmp/math_utils.o
+          rm -f /tmp/math_utils.o
       - name: Execute emitted Wasm modules
         run: |
           set -euo pipefail
@@ -116,4 +137,5 @@ jobs:
         run: |
           rm -f /tmp/pos-add.wasm /tmp/pos-branch.wasm /tmp/pos-call.wasm
           rm -f /tmp/pos-add.c /tmp/pos-branch.c /tmp/pos-call.c
+          rm -f /tmp/math_utils.wasm /tmp/math_utils.c
           rm -f /tmp/run_pos_add /tmp/run_pos_branch /tmp/run_pos_call

@@ -127,6 +127,37 @@
    :repair-hint "write exactly one ir-module in the source text"))
 
 ;;; -------------------------------------------------------------------------------------
+;;; Surface program detection (#37)
+;;; -------------------------------------------------------------------------------------
+
+(defun cli-node-head (node)
+  "The head symbol name of the list NODE, or nil when NODE is not a list form."
+  (and (node-list-p node)
+       (node-symbol-name (first (node-children node)))))
+
+(defun cli-surface-program-p (nodes)
+  "True when NODES is a surface Drogen program rather than a Core IR module.
+   A program is surface when any top level form is headed by module or def-macro, so a
+   macro definition that precedes the module form is recognized as surface too."
+  (not (null (some (lambda (node)
+                     (member (cli-node-head node)
+                             '("module" "def-macro")
+                             :test #'string=))
+                   nodes))))
+
+(defun cli-lower-surface (source file)
+  "Lower SOURCE when it is a surface Drogen program.
+   Returns (values t ir-node diagnostics) for a surface program, where ir-node is the
+   validated (ir-module ...) node produced by lower-module and is nil whenever a
+   diagnostic was recorded. Returns (values nil nil nil) for a Core IR unit, so the
+   caller keeps the unchanged Core IR path for ir-module sources."
+  (multiple-value-bind (nodes read-diagnostics) (read-source source :file file)
+    (if (or read-diagnostics (not (cli-surface-program-p nodes)))
+        (values nil nil nil)
+        (multiple-value-bind (ir lower-diagnostics) (lower-module nodes)
+          (values t ir lower-diagnostics)))))
+
+;;; -------------------------------------------------------------------------------------
 ;;; version
 ;;; -------------------------------------------------------------------------------------
 
@@ -169,10 +200,20 @@
        (let ((source (cli-read-file file)))
          (if (null source)
              (cli-no-file err "check" file)
-             (multiple-value-bind (ok diagnostics)
-                 (check-ir-source source :file file)
-               (cli-emit-diagnostics diagnostics out diag-format)
-               (if ok 0 1))))))))
+             (multiple-value-bind (surface-p ir lower-diagnostics)
+                 (cli-lower-surface source file)
+               (if (not surface-p)
+                   (multiple-value-bind (ok diagnostics)
+                       (check-ir-source source :file file)
+                     (cli-emit-diagnostics diagnostics out diag-format)
+                     (if ok 0 1))
+                   (if lower-diagnostics
+                       (progn
+                         (cli-emit-diagnostics lower-diagnostics out diag-format)
+                         1)
+                       (multiple-value-bind (ok diagnostics) (check-ir-module ir)
+                         (cli-emit-diagnostics diagnostics out diag-format)
+                         (if ok 0 1)))))))))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; expand
@@ -255,6 +296,28 @@
                      1)
                    (progn (cli-write-text-file text output) 0)))))))))
 
+(defun cli-build-ir (ir output target err diag-format)
+  "Validate the lowered Core IR node IR and emit TARGET into OUTPUT."
+  (multiple-value-bind (ok diagnostics) (check-ir-module ir)
+    (if (not ok)
+        (progn (cli-emit-diagnostics diagnostics err diag-format) 1)
+        (cond
+          ((string= target "wasm")
+           (multiple-value-bind (bytes emit-diagnostics) (emit-wasm-module ir)
+             (if emit-diagnostics
+                 (progn (cli-emit-diagnostics emit-diagnostics err diag-format) 1)
+                 (progn (write-wasm-file bytes output) 0))))
+          ((string= target "c")
+           (multiple-value-bind (text emit-diagnostics) (emit-c99-module ir)
+             (if emit-diagnostics
+                 (progn (cli-emit-diagnostics emit-diagnostics err diag-format) 1)
+                 (progn (write-c99-file text output) 0))))
+          (t
+           (multiple-value-bind (text emit-diagnostics) (emit-wat-module ir)
+             (if emit-diagnostics
+                 (progn (cli-emit-diagnostics emit-diagnostics err diag-format) 1)
+                 (progn (cli-write-text-file text output) 0))))))))
+
 (defun cli-build (args out err)
   "Build the source in ARGS for the requested target into the requested output file."
   (declare (ignore out))
@@ -274,11 +337,21 @@
        (let ((source (cli-read-file file)))
          (cond
            ((null source) (cli-no-file err "build" file))
-           ((string= target "wasm")
-            (cli-build-wasm source file output err diag-format))
-           ((string= target "c")
-            (cli-build-c99 source file output err diag-format))
-           (t (cli-build-wat source file output err diag-format))))))))
+           (t
+            (multiple-value-bind (surface-p ir lower-diagnostics)
+                (cli-lower-surface source file)
+              (cond
+                ((not surface-p)
+                 (cond
+                   ((string= target "wasm")
+                    (cli-build-wasm source file output err diag-format))
+                   ((string= target "c")
+                    (cli-build-c99 source file output err diag-format))
+                   (t (cli-build-wat source file output err diag-format))))
+                (lower-diagnostics
+                 (cli-emit-diagnostics lower-diagnostics err diag-format)
+                 1)
+                (t (cli-build-ir ir output target err diag-format)))))))))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Public entry points

@@ -41,6 +41,23 @@ expand <file> [--trace]
 build <file> --target wasm|c|wat -o <out> [--diag-format json|sexp]
 ```
 
+`check` and `build` accept both source surfaces and pick the right path on their own:
+
+- a surface Drogen program, whose top level form is `(module ...)`, optionally preceded by
+  `def-macro` definitions. It is expanded and lowered to Core IR by `lower-module` before the
+  module is validated or emitted.
+- a Core IR unit, whose top level form is `(ir-module ...)`. It is validated and emitted
+  directly, unchanged.
+
+The repository ships a multi-function surface example, `examples/math_utils.drg`, so the whole
+surface path is compilable straight from the command line:
+
+```
+drogen check examples/math_utils.drg
+drogen build examples/math_utils.drg --target wasm -o math_utils.wasm
+drogen build examples/math_utils.drg --target c -o math_utils.c
+```
+
 Run one subcommand without building an executable image:
 
 ```
