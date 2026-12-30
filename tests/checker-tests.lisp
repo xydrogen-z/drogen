@@ -2182,6 +2182,377 @@
     (expect-diagnostic-fields "a declared enum alignment that disagrees" diagnostics)))
 
 ;;; -------------------------------------------------------------------------------------
+;;; Optional, result, and try (issue #64)
+;;; -------------------------------------------------------------------------------------
+
+(defun test-checker-opt-res-constructors ()
+  ;; An (opt T) value built with opt/none and opt/some and a (res T E) value built with
+  ;; res/err and res/ok are accepted, and every constructor allocates so every function
+  ;; that builds one declares alloc.
+  (expect-clean
+   "opt and res constructors"
+   '(ir-module example/opt-res-constructors
+      (version "0.1")
+      (imports)
+      (globals)
+      (types)
+      (fns
+        (ir-fn build-opt
+          (params (n i32))
+          (ret i32)
+          (effects alloc)
+          (locals (p (opt i32)) (v i32))
+          (body
+            (let p (opt i32) (opt/none i32))
+            (let p (opt i32) (opt/some i32 n))
+            (let v i32 (enum-payload p (opt i32) some))
+            (return v)))
+        (ir-fn build-res
+          (params (n i32))
+          (ret i32)
+          (effects alloc)
+          (locals (p (res i32 i64)) (v i32))
+          (body
+            (let p (res i32 i64) (res/err i32 i64 (:int "i64" 3)))
+            (let p (res i32 i64) (res/ok i32 i64 n))
+            (let v i32 (enum-payload p (res i32 i64) ok))
+            (return v))))
+      (exports (build-opt) (build-res))))
+  ;; The constructors of issue #64 allocate, so a function that does not declare alloc is
+  ;; DRG-E3004.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/opt-no-alloc
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn bad
+              (params (n i32))
+              (ret (opt i32))
+              (effects pure)
+              (locals)
+              (body
+                (return (opt/some i32 n)))))
+          (exports)))
+    (expect-rejected "opt/some without the alloc effect" diagnostics ok "DRG-E3004")
+    (expect-diagnostic-fields "opt/some without the alloc effect" diagnostics))
+  ;; The payload value must have the payload type the constructor states.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/opt-bad-payload
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn bad
+              (params (n i64))
+              (ret (opt i32))
+              (effects alloc)
+              (locals)
+              (body
+                (return (opt/some i32 n)))))
+          (exports)))
+    (expect-rejected "opt/some with an i64 payload for i32" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "opt/some with an i64 payload for i32" diagnostics))
+  ;; A payload type without a scalar layout is not a tagged union field.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/opt-bad-payload-type
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn bad
+              (params)
+              (ret (opt i32))
+              (effects alloc)
+              (locals (p (opt i32)))
+              (body
+                (let p (opt i32) (opt/none (opt i32)))
+                (return p))))
+          (exports)))
+    (expect-rejected "opt/none of a non scalar payload type" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "opt/none of a non scalar payload type" diagnostics))
+  ;; The discriminant of the opt and res variants is fixed by declaration order, so
+  ;; enum-tag through an (opt T) or a (res T E) type node is the pure constant 0 or 1.
+  (expect-clean
+   "enum-tag and enum-size through an opt and a res type node"
+   '(ir-module example/opt-res-constants
+      (version "0.1")
+      (imports)
+      (globals)
+      (types)
+      (fns
+        (ir-fn tags
+          (params)
+          (ret i32)
+          (effects pure)
+          (locals (n i32) (s i32) (e i32) (o i32) (z i32))
+          (body
+            (let n i32 (enum-tag (opt i32) none))
+            (let s i32 (enum-tag (opt i32) some))
+            (let e i32 (enum-tag (res i32 i32) err))
+            (let o i32 (enum-tag (res i32 i32) ok))
+            (let z i32 (enum-size (opt i32)))
+            (return z))))
+      (exports (tags)))))
+
+(defun test-checker-opt-res-match ()
+  ;; match over an (opt T) and over a (res T E) reuses the exhaustive match of issue #63.
+  (expect-clean
+   "match over an opt and a res value"
+   '(ir-module example/opt-res-match
+      (version "0.1")
+      (imports)
+      (globals)
+      (types)
+      (fns
+        (ir-fn read-opt
+          (params (p (opt i32)))
+          (ret i32)
+          (effects alloc)
+          (locals (r i32) (v i32))
+          (body
+            (match p (opt i32)
+              (none _ (let r i32 (:int "i32" 0)))
+              (some v (let r i32 v)))
+            (return r)))
+        (ir-fn read-res
+          (params (p (res i32 i32)))
+          (ret i32)
+          (effects alloc)
+          (locals (r i32) (v i32) (e i32))
+          (body
+            (match p (res i32 i32)
+              (err e (let r i32 e))
+              (ok v (let r i32 v)))
+            (return r))))
+      (exports (read-opt) (read-res))))
+  ;; A match over an (opt T) that misses the none arm is DRG-E3005.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/opt-match-missing-none
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn bad
+              (params (p (opt i32)))
+              (ret i32)
+              (effects alloc)
+              (locals (r i32) (v i32))
+              (body
+                (match p (opt i32)
+                  (some v (let r i32 v)))
+                (return r))))
+          (exports)))
+    (expect-rejected "a match over an opt that misses none" diagnostics ok "DRG-E3005")
+    (expect-diagnostic-fields "a match over an opt that misses none" diagnostics))
+  ;; A match over a (res T E) that misses the err arm is DRG-E3005.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/res-match-missing-err
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn bad
+              (params (p (res i32 i64)))
+              (ret i32)
+              (effects alloc)
+              (locals (r i32) (v i32))
+              (body
+                (match p (res i32 i64)
+                  (ok v (let r i32 v)))
+                (return r))))
+          (exports)))
+    (expect-rejected "a match over a res that misses err" diagnostics ok "DRG-E3005")
+    (expect-diagnostic-fields "a match over a res that misses err" diagnostics)))
+
+(defun test-checker-try ()
+  ;; A try inside a function that returns the matching (res R E) and one inside a function
+  ;; that returns the matching (opt R) are both accepted, and the type of the try is the
+  ;; type of its body.
+  (expect-clean
+   "try inside a res function and inside an opt function"
+   '(ir-module example/try-ok
+      (version "0.1")
+      (imports)
+      (globals)
+      (types)
+      (fns
+        (ir-fn take-opt
+          (params (n i32))
+          (ret (opt i32))
+          (effects alloc)
+          (locals (p (opt i32)))
+          (body
+            (let p (opt i32) (opt/some i32 n))
+            (return p)))
+        (ir-fn use-opt
+          (params (n i32))
+          (ret (opt i32))
+          (effects alloc)
+          (locals (p (opt i32)) (v i32) (h i32))
+          (body
+            (try (call take-opt n) (v i32) (er unit)
+              (let h i32 v)
+              (let p (opt i32) (opt/some i32 h))
+              (return p))))
+        (ir-fn take-res
+          (params (n i32))
+          (ret (res i32 i32))
+          (effects alloc)
+          (locals (r (res i32 i32)))
+          (body
+            (let r (res i32 i32) (res/ok i32 i32 n))
+            (return r)))
+        (ir-fn use-res
+          (params (n i32))
+          (ret (res i32 i32))
+          (effects alloc)
+          (locals (r (res i32 i32)) (v i32))
+          (body
+            (try (call take-res n) (v i32) (er i32)
+              (let r (res i32 i32) (res/ok i32 i32 v))
+              (return r)))))
+      (exports (use-opt) (use-res))))
+  ;; A try in a function that returns something other than an opt or a res is DRG-E3003.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/try-wrong-enclosing
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn bad
+              (params (n i32))
+              (ret i32)
+              (effects alloc)
+              (locals (p (opt i32)) (v i32))
+              (body
+                (let p (opt i32) (opt/some i32 n))
+                (try p (v i32) (er unit)
+                  (return v)))))
+          (exports)))
+    (expect-rejected "a try in an i32 function" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "a try in an i32 function" diagnostics))
+  ;; A try whose operand is not an opt or a res is DRG-E3003.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/try-non-opt-operand
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn bad
+              (params (n i32))
+              (ret (opt i32))
+              (effects alloc)
+              (locals (p (opt i32)) (v i32))
+              (body
+                (try n (v i32) (er unit)
+                  (let p (opt i32) (opt/some i32 v))
+                  (return p)))))
+          (exports)))
+    (expect-rejected "a try over an i32 operand" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "a try over an i32 operand" diagnostics))
+  ;; A try over a res whose error type differs from the error type of the enclosing
+  ;; function is DRG-E3003: the error has nowhere sound to be propagated to.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/try-mismatched-error
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn bad
+              (params (n i32))
+              (ret (res i32 i64))
+              (effects alloc)
+              (locals (p (res i32 i32)) (v i32) (r (res i32 i64)))
+              (body
+                (let p (res i32 i32) (res/ok i32 i32 n))
+                (try p (v i32) (er i32)
+                  (let r (res i32 i64) (res/ok i32 i64 v))
+                  (return r)))))
+          (exports)))
+    (expect-rejected "a try with a mismatched error type" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "a try with a mismatched error type" diagnostics))
+  ;; A try over an opt inside a res function is DRG-E3003: the kinds differ.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/try-kind-mismatch
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn bad
+              (params (n i32))
+              (ret (res i32 i32))
+              (effects alloc)
+              (locals (p (opt i32)) (v i32) (r (res i32 i32)))
+              (body
+                (let p (opt i32) (opt/some i32 n))
+                (try p (v i32) (er unit)
+                  (let r (res i32 i32) (res/ok i32 i32 v))
+                  (return r)))))
+          (exports)))
+    (expect-rejected "a try over an opt inside a res function" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "a try over an opt inside a res function" diagnostics))
+  ;; The error binding of an opt try is unit, and a different one is DRG-E3003.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/try-opt-error-binding
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn bad
+              (params (n i32))
+              (ret (opt i32))
+              (effects alloc)
+              (locals (p (opt i32)) (v i32))
+              (body
+                (let p (opt i32) (opt/some i32 n))
+                (try p (v i32) (er i32)
+                  (return p)))))
+          (exports)))
+    (expect-rejected "a try over an opt with an i32 error binding" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "a try over an opt with an i32 error binding" diagnostics))
+  ;; A try needs the alloc effect, because it reads the tag out of linear memory.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/try-no-alloc
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn bad
+              (params (p (opt i32)))
+              (ret (opt i32))
+              (effects pure)
+              (locals (v i32))
+              (body
+                (try p (v i32) (er unit)
+                  (return p)))))
+          (exports)))
+    (expect-rejected "a try without the alloc effect" diagnostics ok "DRG-E3004")
+    (expect-diagnostic-fields "a try without the alloc effect" diagnostics)))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Entry point
 ;;; -------------------------------------------------------------------------------------
 
@@ -2216,4 +2587,7 @@
     (test-checker-array-access)
     (test-checker-enum-layout)
     (test-checker-enum-access)
+    (test-checker-opt-res-constructors)
+    (test-checker-opt-res-match)
+    (test-checker-try)
     *check-count*))

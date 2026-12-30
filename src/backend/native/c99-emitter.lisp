@@ -45,6 +45,17 @@
   "An alist of array type name to its (element-type . length) declaration for the module
   being emitted.")
 
+(defvar *c99-temp-index* 0
+  "The monotonic scratch counter of the function under emission. A try form of issue #64
+  evaluates its operand once into a block scoped temporary before it compares the tag, so
+  the operand is never evaluated twice.")
+
+(defun c99-fresh-temp ()
+  "The C99 identifier of one fresh scratch temporary of the function under emission."
+  (let ((name (format nil "_drg_tmp_~D" *c99-temp-index*)))
+    (setf *c99-temp-index* (1+ *c99-temp-index*))
+    name))
+
 (defvar *c99-current-return* "unit"
   "The declared Core IR return type of the function that is currently being emitted.")
 
@@ -104,6 +115,10 @@
     ((string= type-text "f64") "double")
     ((string= type-text "bool") "int32_t")
     ((string= type-text "unit") "void")
+    ;; An (opt T) value and a (res T E) value are tagged unions carried by an i32 pointer
+    ;; to linear memory, exactly like an enum value of issue #63, so their C99 type is the
+    ;; int32_t address the constructors of issue #64 hand back.
+    ((not (null (nth-value 0 (ir-opt-res-parts type-text)))) "int32_t")
     (t nil)))
 
 ;;; -------------------------------------------------------------------------------------
@@ -235,6 +250,7 @@
        (c99-enum-const-text node head))
       ((string= head "enum-is") (c99-enum-access-expression node :is))
       ((string= head "enum-payload") (c99-enum-access-expression node :payload))
+      ((c99-opt-res-constructor-p head) (c99-opt-res-constructor-text node))
       ((c99-arena-builtin-p head) (c99-arena-expression head (rest kids) node))
       ((string= head "const") (c99-const-expression node))
       ((string= head "global-get") (c99-global-expression node))
@@ -898,6 +914,143 @@
                              (format nil "~A  drg_trap(\"match tag\");" indent)
                              (format nil "~A}" indent))))))))))
 
+;;; -------------------------------------------------------------------------------------
+;;; Optional and result lowering (issue #64)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; Every instruction of issue #64 reaches the helpers of include/drogen_rt.h that a struct
+;;; or an enum already reaches: drg_tagged_make_* allocates one tagged union of
+;;; docs/ABI.md section 4.3, writes the tag at offset 0 and the payload at the
+;;; deterministic payload offset, and a try form reads that tag with drg_mem_load_i32 and
+;;; returns the value the enclosing function was handed when the tag names the failing
+;;; variant. Nothing is thrown and no setjmp or longjmp exists, so the propagation is the
+;;; ordinary early return the emitted body states.
+
+(defparameter *c99-opt-res-constructors* '("opt/none" "opt/some" "res/ok" "res/err")
+  "The four opt and res constructor instructions of issue #64.")
+
+(defun c99-opt-res-constructor-p (name)
+  "True when NAME is one of the four opt or res constructors of issue #64."
+  (and (stringp name)
+       (not (null (member name *c99-opt-res-constructors* :test #'string=)))))
+
+(defun c99-opt-res-constructor-variant (head)
+  "The variant name an opt or res constructor HEAD builds, or nil."
+  (cond
+    ((string= head "opt/none") *ir-opt-none-variant*)
+    ((string= head "opt/some") *ir-opt-some-variant*)
+    ((string= head "res/ok") *ir-res-ok-variant*)
+    ((string= head "res/err") *ir-res-err-variant*)
+    (t nil)))
+
+(defun c99-opt-res-constructor-type (node)
+  "The canonical type text of the value an opt or res constructor NODE builds, or nil."
+  (let ((head (ir-head node))
+        (kids (ir-children node)))
+    (cond
+      ((member head '("opt/none" "opt/some") :test #'string=)
+       (let ((payload (c99-type-text (second kids))))
+         (and payload (format nil "(opt ~A)" payload))))
+      ((member head '("res/ok" "res/err") :test #'string=)
+       (let ((ok (c99-type-text (second kids)))
+             (err (c99-type-text (third kids))))
+         (and ok err (format nil "(res ~A ~A)" ok err))))
+      (t nil))))
+
+(defun c99-opt-res-constructor-value (node)
+  "The payload value node of one opt or res constructor NODE, or nil when it carries none."
+  (let ((head (ir-head node))
+        (kids (ir-children node)))
+    (cond
+      ((string= head "opt/some") (third kids))
+      ((member head '("res/ok" "res/err") :test #'string=) (fourth kids))
+      (t nil))))
+
+(defun c99-tagged-make-helper (payload-type)
+  "The include/drogen_rt.h constructor helper of one payload type, or nil."
+  (cond
+    ((string= payload-type "unit") "drg_tagged_make_unit")
+    ((member payload-type '("i32" "bool") :test #'string=) "drg_tagged_make_i32")
+    ((string= payload-type "u32") "drg_tagged_make_u32")
+    ((string= payload-type "i64") "drg_tagged_make_i64")
+    ((string= payload-type "u64") "drg_tagged_make_u64")
+    ((string= payload-type "f32") "drg_tagged_make_f32")
+    ((string= payload-type "f64") "drg_tagged_make_f64")
+    (t nil)))
+
+(defun c99-opt-res-constructor-text (node)
+  "The C99 expression text of one opt or res constructor.
+   The expression allocates one tagged union, writes its tag and its payload, and yields
+   the int32_t address of the value, so a constructor composes with every atom position."
+  (let* ((head (ir-head node))
+         (type-text (c99-opt-res-constructor-type node))
+         (value-node (c99-opt-res-constructor-value node)))
+    (multiple-value-bind (entries offset total align)
+        (and type-text (ir-enum-info type-text *c99-enums*))
+      (declare (ignore align))
+      (let* ((variant (c99-opt-res-constructor-variant head))
+             (entry (and entries (find variant entries :key #'first :test #'string=)))
+             (payload (third entry))
+             (helper (and entry (c99-tagged-make-helper payload))))
+        (cond
+          ((null entry)
+           (c99-fail (ir-span node) (format nil "an opt or res constructor ~A" head))
+           "0")
+          ((null helper)
+           (c99-fail (ir-span node)
+                     (format nil "a payload type the backend can construct in ~A" head))
+           "0")
+          ((string= payload "unit")
+           (format nil "~A(~D, ~D)" helper total (second entry)))
+          (t
+           (format nil "~A(~D, ~D, ~D, ~A)"
+                   helper total (second entry) offset
+                   (c99-expression value-node))))))))
+
+(defun c99-try-lines (node level)
+  "The C99 statements of one (try expr (x T) (er E) body ...) form.
+   The operand is evaluated once into a block scoped temporary, its tag at offset 0 is
+   compared with the discriminant of the failing variant of the enclosing return type, and
+   the address itself is returned when the comparison holds. Otherwise the payload of the
+   carrying variant is loaded into the local the binding names and the body runs."
+  (let* ((indent (c99-indent level))
+         (kids (ir-children node))
+         (expr (second kids))
+         (ok-binding (third kids))
+         (bind-kids (ir-children ok-binding))
+         (bind (ir-symbol-name (first bind-kids)))
+         (body (nthcdr 4 kids))
+         (return-type *c99-current-return*))
+    (multiple-value-bind (entries offset total align)
+        (and return-type (ir-enum-info return-type *c99-enums*))
+      (declare (ignore total align))
+      (cond
+        ((null entries)
+         (c99-fail (ir-span node)
+                   "a try inside a function that returns an opt or a res value")
+         '())
+        (t
+         (let* ((fail-tag (second (first entries)))
+                (hit (second entries))
+                (temp (c99-fresh-temp))
+                (lines (list (format nil "~Aint32_t ~A = ~A;" indent temp (c99-expression expr))
+                             (format nil "~Aif (drg_mem_load_i32(drg_i32_add(~A, 0)) == ~D) {"
+                                     indent temp fail-tag)
+                             (format nil "~A  return ~A;" indent temp)
+                             (format nil "~A}" indent))))
+           (when (and hit bind (not (string= bind "_")) (not (string= (third hit) "unit")))
+             (let ((transfer (c99-enum-transfer (third hit) :load)))
+               (when transfer
+                 (setf lines
+                       (append lines
+                               (list (format nil "~A~A = ~A(drg_i32_add(~A, ~D));"
+                                             indent
+                                             (c99-variable bind)
+                                             transfer
+                                             temp
+                                             offset)))))))
+           (append lines (c99-body-lines body level))))))))
+
 (defun c99-memory-statement-lines (name args node level)
   "The C99 statement line of one linear memory primitive used as an instruction.
    A store becomes the helper call with a semicolon, and a load becomes the same helper
@@ -983,6 +1136,9 @@
             (list (format nil "~A(void)(~A);" indent (c99-enum-access-expression node :payload))))
            ((string= head "enum-set") (c99-enum-set-lines node level))
            ((string= head "match") (c99-match-lines node level))
+           ((c99-opt-res-constructor-p head)
+            (list (format nil "~A(void)(~A);" indent (c99-opt-res-constructor-text node))))
+           ((string= head "try") (c99-try-lines node level))
            ((c99-arena-builtin-p head)
             (c99-arena-statement-lines head (rest kids) node level))
            ((or (string= head "binop") (string= head "unop")
@@ -1416,6 +1572,7 @@
   "The C99 body lines of one function record, without the enclosing braces."
   (let ((lines '())
         (declarations (c99-declaration-list fn))
+        (*c99-temp-index* 0)
         (*c99-current-return* (c99-function-return-type fn)))
     (dolist (binding declarations)
       (unless (c99-param-declared-p fn (car binding))

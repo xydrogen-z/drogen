@@ -305,10 +305,19 @@ Both are tagged unions laid out by the rule of section 4.3 exactly, with no spec
 | Type | Tag `0` | Tag `1` | Payload alignment | Size example |
 | --- | --- | --- | --- | --- |
 | `(opt T)` | `none`, no payload | `some`, payload of type `T` | `max(4, align-of(T))` | `(opt i32)` is 8 bytes, alignment 4; `(opt i64)` is 16 bytes, alignment 8 |
-| `(res T E)` | `ok`, payload of type `T` | `err`, payload of type `E` | `max(4, align-of(T), align-of(E))` | `(res i32 i32)` is 8 bytes, alignment 4 |
+| `(res T E)` | `err`, payload of type `E` | `ok`, payload of type `T` | `max(4, align-of(T), align-of(E))` | `(res i32 i32)` is 8 bytes, alignment 4; `(res i32 i64)` is 16 bytes, alignment 8 |
 
-A `none` or an `ok` whose payload is not the widest payload of the union leaves the unused
-payload bytes zero, by the same rule as section 4.3.
+The failing variant of either type is tag `0` and the carrying variant is tag `1`, so the
+early return an explicit `(try ...)` of `docs/CORE_IR.md` section 4.5.4 emits is always one
+comparison against the constant `0`. A `none` or an `err` whose payload is not the widest
+payload of the union leaves the unused payload bytes zero, by the same rule as section 4.3.
+
+The four constructors of issue #64 allocate one value out of the bump arena and write the
+tag at offset `0` and, when the variant carries one, the payload at the payload offset: the
+Wasm backend calls its internal `alloc-bytes` helper and then one `i32.store` per field, and
+the C99 backend calls `drg_tagged_make_<T>` of `include/drogen_rt.h`, which reaches the same
+`drg_arena_alloc_bytes` helper and the same `drg_mem_store_*` helpers. No new opcode and no
+new runtime behaviour exists beyond them.
 
 ## 5. Fat Pointers: `str`, `bytes`, `slice<T>` (Planned)
 
