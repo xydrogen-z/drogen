@@ -205,17 +205,36 @@
                              :test #'string=))
                    nodes))))
 
+(defun cli-surface-module-imports (nodes)
+  "The (imports ...) entries of the surface module form of NODES, or nil.
+   A module that holds one or more import entries is linked by the loader of issue #69;
+   a module with an empty (imports) member keeps the unchanged single-module path."
+  (let ((module (find-if (lambda (node)
+                           (equal "module" (cli-node-head node)))
+                         nodes)))
+    (when module
+      (let ((imports (find-if (lambda (child)
+                                (and (node-list-p child)
+                                     (equal "imports" (cli-node-head child))))
+                              (cddr (node-children module)))))
+        (when imports (rest (node-children imports)))))))
+
 (defun cli-lower-surface (source file)
   "Lower SOURCE when it is a surface Drogen program.
    Returns (values t ir-node diagnostics) for a surface program, where ir-node is the
    validated (ir-module ...) node produced by lower-module and is nil whenever a
    diagnostic was recorded. Returns (values nil nil nil) for a Core IR unit, so the
-   caller keeps the unchanged Core IR path for ir-module sources."
+   caller keeps the unchanged Core IR path for ir-module sources. A surface module with
+   a non-empty (imports ...) member is loaded and linked by the multi-module loader of
+   issue #69 instead, and its entry module names and exports are preserved."
   (multiple-value-bind (nodes read-diagnostics) (read-source source :file file)
     (if (or read-diagnostics (not (cli-surface-program-p nodes)))
         (values nil nil nil)
-        (multiple-value-bind (ir lower-diagnostics) (lower-module nodes)
-          (values t ir lower-diagnostics)))))
+        (if (cli-surface-module-imports nodes)
+            (multiple-value-bind (ir module-diagnostics) (load-linked-program file)
+              (values t ir module-diagnostics))
+            (multiple-value-bind (ir lower-diagnostics) (lower-module nodes)
+              (values t ir lower-diagnostics))))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; version
@@ -423,6 +442,15 @@
     (when bytes
       (cache-write-bytes bytes to))))
 
+(defun cli-source-multi-module-p (source file)
+  "True when SOURCE is a surface program with a non-empty (imports ...) member.
+   Such a program links several files, so the content addressed build cache key of the
+   entry file alone would be stale when an imported file changes; the driver compiles a
+   multi-module program without consulting the cache instead."
+  (multiple-value-bind (nodes diagnostics) (read-source source :file file)
+    (and (null diagnostics)
+         (not (null (cli-surface-module-imports nodes))))))
+
 (defun cli-build (args out err)
   "Build the source in ARGS for the requested target into the requested output file.
    The build consults the content addressed build cache of src/cache.lisp unless
@@ -431,7 +459,8 @@
    covers the source, the target, the compiler version, and the --max-mem page ceiling,
    so a different ceiling is always a different key. A rejected build is never stored,
    and the bytes of a hit are the bytes of the miss, so caching never changes the
-   output of drogen build."
+   output of drogen build. A multi-module program with a non-empty (imports ...) member
+   is compiled without the cache, because its key would not cover the imported files."
   (declare (ignore out))
   (let* ((file (first (cli-positionals args)))
          (target (cli-option-value args "--target"))
@@ -456,8 +485,10 @@
                (cond
                  ((null source) (cli-no-file err "build" file))
                  (t
-                  (let* ((key (and cache-p (cache-key source target
-                                                      :max-mem max-mem-pages)))
+                  (let* ((key (and cache-p
+                                   (not (cli-source-multi-module-p source file))
+                                   (cache-key source target
+                                              :max-mem max-mem-pages)))
                          (hit (and key (cache-lookup cache-dir key target))))
                     (if (and hit (cli-copy-bytes-file hit output))
                         0

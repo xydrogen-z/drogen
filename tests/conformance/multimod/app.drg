@@ -1,0 +1,17 @@
+;; app.drg: the entry module of the multi-module conformance fixture (#69).
+;;
+;; It imports math_lib.drg under the alias math-lib and calls imported helpers both
+;; qualified (math-lib/cube) and unqualified (square). The three exported functions are
+;; the ones both harnesses execute.
+
+(module app
+  (version "0.1")
+  (exports answer double-square cube-plus-one)
+  (imports (math-lib "math_lib.drg"))
+  (def-fn answer ((a i32) (b i32)) -> i32 ! (pure)
+    (math-lib/sum-squares a b))
+  (def-fn double-square ((x i32)) -> i32 ! (pure)
+    (let [(s i32 (square x))]
+      (i32.add s s)))
+  (def-fn cube-plus-one ((x i32)) -> i32 ! (pure)
+    (i32.add (math-lib/cube x) 1i32)))

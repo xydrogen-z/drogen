@@ -661,9 +661,31 @@ jobs:
           /tmp/run_pos_branch
           gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_TEST_POS_CALL -DDRG_UNIT='"/tmp/pos-call.c"' tests/conformance/run_c99_exec.c -o /tmp/run_pos_call
           /tmp/run_pos_call
+      - name: Compile and execute the multi-module program
+        run: |
+          set -euo pipefail
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "check" "tests/conformance/multimod/app.drg"))'
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "build" "tests/conformance/multimod/app.drg" "--target" "wasm" "-o" "/tmp/multimod.wasm"))'
+          timeout 15 node tests/conformance/run_multimod_wasm.mjs /tmp
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "build" "tests/conformance/multimod/app.drg" "--target" "c" "-o" "/tmp/multimod.c"))'
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_UNIT='"/tmp/multimod.c"' tests/conformance/run_multimod_c99.c -o /tmp/run_multimod_c99
+          /tmp/run_multimod_c99
       - name: Clean up emitted artifacts
         if: always()
         run: |
+          rm -f /tmp/multimod.wasm /tmp/multimod.c /tmp/run_multimod_c99
           rm -f /tmp/pos-add.wasm /tmp/pos-branch.wasm /tmp/pos-call.wasm
           rm -f /tmp/pos-add.c /tmp/pos-branch.c /tmp/pos-call.c
           rm -f /tmp/math_utils.wasm /tmp/math_utils.c

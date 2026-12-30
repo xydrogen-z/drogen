@@ -278,7 +278,7 @@ Because these symbols are reserved, every form is unambiguously classified by it
     (module name
       (version "0.1")
       (exports name ...)
-      (imports (name "0.1") ...)
+      (imports (name "relative/path.drg") ...)
       decl ...)
 
 - The file contains exactly one `module` form and nothing else. Any other top-level form is an error
@@ -469,6 +469,39 @@ every float opcode of the section 4.5 operator table.
   them and covers them by conformance tests; no module, including `stdlib/math.drg`, may
   invent a spelling for them in v0.1.
 
+### 4.6 Multi-module imports and cross-module references
+
+The multi-module subset is implemented by the deterministic loader and linker of
+`src/modules/loader.lisp` (issue #69). A module file imports another file with a path
+entry in its mandatory `(imports ...)` member:
+
+    (imports (mod-name "relative/path.drg") ...)
+
+The path is resolved relative to the directory of the importing file, and the stated
+alias is the name that module uses in qualified calls. The shorthand `(imports
+"relative/path.drg" ...)` is also accepted and uses the declared module name of the
+loaded file as its alias. A module with an empty `(imports)` member imports nothing and
+is compiled by the unchanged single-module path, so its emitted bytes never change.
+
+A call to a function of an imported module is written in one of two ways:
+
+- `(mod-name/fn args ...)` is a qualified reference. `mod-name` MUST be an import alias
+  of the calling module and `fn` MUST be a function that the imported module lists in
+  its `(exports ...)` member.
+- `(fn args ...)` is an unqualified reference. It resolves when exactly one imported
+  module exports `fn`; it is `DRG-E6004` when several do.
+
+A reference to a function a module declares but does not export is `DRG-E6003`. The
+loader links the reachable modules into one flat program in a deterministic topological
+order (dependencies first, lexicographic tie break on module name), rejects an import
+cycle with `DRG-E6002`, and reports a missing import file as `DRG-E6001`. Imported
+functions keep their declared effect set, so calling an imported `! (io)` function from a
+`! (pure)` caller is rejected by the ordinary checker as `DRG-E3004`. The entry module
+keeps its exported names, while the internal declarations of imported modules are
+mangled to `<module>__<name>` inside the linked program. Cross-module type references are
+outside this subset; a link that would produce two declarations with one name is
+`DRG-E6006`.
+
 ## 5. Formal EBNF Grammar (v0.1)
 
 Tokens are the categories of Section 2. `Digit`, `Lower` are ASCII classes. `{ x }` is repetition
@@ -481,7 +514,7 @@ matched against whole tokens, not character prefixes.
     version         = "(" "version" string ")" ;
     exports         = "(" "exports" { symbol } ")" ;
     imports         = "(" "imports" { import } ")" ;
-    import          = "(" symbol string ")" ;
+    import          = "(" symbol string ")" | string ;
 
     decl            = def-type | def-const | def-global | def-fn ;
 

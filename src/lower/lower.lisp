@@ -52,7 +52,17 @@
   "The monotonic temporary counter of the function under construction.")
 
 (defvar *lower-fn-table* nil
-  "An alist of surface function name to its (params ret effects) signature record.")
+  "An alist of surface function name to its (params ret effects) signature record.
+  An imported function record of issue #69 extends the record with the target name of the
+  linked function, the resolution status, and the imported module name.")
+
+(defvar *lower-import-fn-table* nil
+  "The imported function records seeded into *lower-fn-table* by the module linker of
+  issue #69. Each record has the shape (key params ret effects target status module).")
+
+(defvar *lower-import-modules* nil
+  "The imported module aliases of the module under construction, or nil when the module is
+  not being lowered by the multi-module linker of issue #69.")
 
 (defvar *lower-struct-table* nil
   "An alist of surface struct name to its ((field-name . field-type) ...) field alist,
@@ -170,6 +180,20 @@
   (push (make-diagnostic :severity :error
                          :code code
                          :stage "lower"
+                         :span (lower-span-of node)
+                         :expected expected
+                         :found found
+                         :message message
+                         :repair-hint repair-hint)
+        *lower-diagnostics*)
+  nil)
+
+(defun lower-link-diag (node code &key expected found (message "") repair-hint)
+  "Record one diagnostic of stage modules from the lowering of a linked program and
+   return nil. The DRG-E6xxx codes of issue #69 name a cross-module resolution failure."
+  (push (make-diagnostic :severity :error
+                         :code code
+                         :stage "modules"
                          :span (lower-span-of node)
                          :expected expected
                          :found found
@@ -1392,7 +1416,10 @@
     (multiple-value-bind (instructions atoms) (lower-argument-atoms args env)
       (let* ((signature (cdr (assoc name *lower-fn-table* :test #'string=)))
              (ret (second signature))
-             (call (lower-form (cons (lower-sym "call" node) (cons name-node atoms)) node)))
+             (status (fifth signature))
+             (target (fourth signature))
+             (target-node (if target (lower-sym target name-node) name-node))
+             (call (lower-form (cons (lower-sym "call" node) (cons target-node atoms)) node)))
         (cond
           ((null signature)
            (lower-diag name-node
@@ -1401,6 +1428,24 @@
                        :message (format nil "Call target ~A is not a surface function of this module."
                                         name)
                        :repair-hint "declare the callee with def-fn in the same module")
+           (values instructions nil nil))
+          ((eq status :unexported)
+           (lower-link-diag name-node "DRG-E6003"
+                            :expected (format nil "a function exported by module ~A"
+                                              (sixth signature))
+                            :found name
+                            :message (format nil "The function ~A is declared by module ~A but not exported."
+                                             name (sixth signature))
+                            :repair-hint (format nil "export ~A in module ~A or call an exported function"
+                                                 name (sixth signature)))
+           (values instructions nil nil))
+          ((eq status :ambiguous)
+           (lower-link-diag name-node "DRG-E6004"
+                            :expected "an unambiguous imported function"
+                            :found name
+                            :message (format nil "The imported name ~A matches exports of several imported modules."
+                                             name)
+                            :repair-hint (format nil "qualify the call as module/~A" name))
            (values instructions nil nil))
           ((some #'null atoms) (values instructions nil nil))
           ((equal ret "unit")
@@ -2626,7 +2671,7 @@
                                  declarations)))
     (setf *lower-array-table* (nreverse arrays))
     (setf *lower-enum-table* (nreverse enums))
-    (setf *lower-fn-table* (nreverse table))
+    (setf *lower-fn-table* (append (nreverse table) *lower-import-fn-table*))
     (dolist (member members)
       (let ((head (and (node-list-p member)
                        (node-symbol-name (first (node-children member))))))
@@ -2640,7 +2685,8 @@
           ((string= head "version") (setf version-node member))
           ((string= head "exports") (setf exports-node member))
           ((string= head "imports")
-           (when (rest (node-children member))
+           (when (and (rest (node-children member))
+                      (null *lower-import-modules*))
              (lower-diag member
                          :expected "(imports)"
                          :found (lower-describe member)
@@ -2683,16 +2729,21 @@
 ;;; Public API
 ;;; -------------------------------------------------------------------------------------
 
-(defun lower-module (nodes)
+(defun lower-module (nodes &key import-fn-table import-modules)
   "Lower surface Drogen module AST NODES into one Core IR (ir-module ...) node.
    Macros are expanded first by the deterministic expander of stage expander, so the
    lowering always sees the same expanded tree. Returns (values ir-node diagnostics).
    ir-node is nil whenever any diagnostic was recorded, so a rejected module never
-   yields a partial Core IR tree."
+   yields a partial Core IR tree. IMPORT-FN-TABLE and IMPORT-MODULES are supplied by the
+   multi-module linker of issue #69 to resolve qualified and unqualified references into
+   the imported modules; both default to nil, which keeps a single module lowering
+   unchanged."
   (let ((*lower-diagnostics* nil)
         (*lower-locals* nil)
         (*lower-temp-index* 0)
         (*lower-fn-table* nil)
+        (*lower-import-fn-table* import-fn-table)
+        (*lower-import-modules* import-modules)
         (*lower-struct-table* nil)
         (*lower-array-table* nil)
         (*lower-enum-table* nil)
