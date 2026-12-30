@@ -33,6 +33,7 @@
                (:file "tests/c99-backend-tests")
                (:file "tests/cli-tests")
                (:file "tests/lower-tests")
+               (:file "tests/fuzz-tests")
                (:file "tests/suite"))
   :perform (test-op (o s)
              (uiop:symbol-call :drogen/tests :run)))
