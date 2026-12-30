@@ -858,6 +858,88 @@
                (= #x24 (cdr (assoc "global.set" drogen::*wasm-opcodes* :test #'string=)))))
 
 ;;; -------------------------------------------------------------------------------------
+;;; Unit typed let bindings (issue #121)
+;;; -------------------------------------------------------------------------------------
+
+(defparameter *wasm-unit-let-source*
+  (concatenate 'string
+               "(module example/unit-let" (string #\Newline)
+               "  (version \"0.1\")" (string #\Newline)
+               "  (exports store-and-ret)" (string #\Newline)
+               "  (imports)" (string #\Newline)
+               "  (def-fn store-and-ret ((x i32)) -> i32 ! (alloc)" (string #\Newline)
+               "    (let [(u unit (mem-store-i32 8i32 x))]" (string #\Newline)
+               "      (mem-load-i32 8i32))))")
+  "A surface module whose let binding has type unit.
+   Lowering declares the unit binding as a local, and unit carries no WebAssembly value
+   type byte and no C99 variable type, so both backends have to skip it.")
+
+(defun test-wasm-unit-let-binding ()
+  (multiple-value-bind (ir lower-diagnostics)
+      (drogen:lower-source *wasm-unit-let-source* :file "unit-let-test.drg")
+    (expect-equal "wasm unit let: lowering reports no diagnostics"
+                  0 (length lower-diagnostics))
+    (expect-true "wasm unit let: lowering produces Core IR" (and ir t))
+    (expect-true "wasm unit let: the lowered module declares a unit local"
+                 (and (search "(u unit)" (drogen:print-node ir)) t))
+    (multiple-value-bind (bytes diagnostics) (drogen:emit-wasm-module ir :memory t)
+      (expect-equal "wasm unit let: no diagnostics" 0 (length diagnostics))
+      (expect-true "wasm unit let: emits a wasm binary" (wasm-magic-p bytes))
+      (multiple-value-bind (sections ok) (wasm-sections bytes)
+        (expect-true "wasm unit let: section framing holds" ok)
+        (expect-equal "wasm unit let: the module gains a Memory section"
+                      (list 1 3 5 7 10)
+                      (wasm-section-ids sections)))
+      (multiple-value-bind (again again-diagnostics) (drogen:emit-wasm-module ir :memory t)
+        (expect-equal "wasm unit let: second run diagnostics" 0 (length again-diagnostics))
+        (expect-true "wasm unit let: byte identical across runs" (equalp bytes again))))
+    ;; The unit local owns no slot, so the text form declares only the i32 temporary.
+    (multiple-value-bind (text text-diagnostics) (drogen:emit-wat-module ir)
+      (expect-equal "wasm unit let wat: no diagnostics" 0 (length text-diagnostics))
+      (expect-true "wasm unit let wat: renders the text module" (and (stringp text) t))
+      (expect-true "wasm unit let wat: declares no local for the unit binding"
+                   (not (search "(local $u " text)))
+      (expect-true "wasm unit let wat: declares the i32 temporary"
+                   (and (search "(local $_t0 i32)" text) t))
+      (expect-true "wasm unit let wat: stores the loaded value once"
+                   (and (search "local.set $_t0" text) t)))
+    ;; C99 has no variable that can hold a unit, so the binding declares no variable.
+    (multiple-value-bind (code c99-diagnostics) (drogen:emit-c99-module ir)
+      (expect-equal "c99 unit let: no diagnostics" 0 (length c99-diagnostics))
+      (expect-true "c99 unit let: emits C source" (and (stringp code) t))
+      (expect-true "c99 unit let: declares no void variable"
+                   (not (search "void drg_v_" code)))
+      (expect-true "c99 unit let: names no variable for the unit binding"
+                   (not (search "drg_v_u" code)))
+      (expect-true "c99 unit let: keeps the store instruction"
+                   (and (search "drg_mem_store_i32" code) t))))
+  ;; A unit parameter has no value either, so both backends report it instead of
+  ;; writing a parameter or a local with no type byte.
+  (let ((form '(ir-module example/unit-param
+                 (version "0.1")
+                 (imports)
+                 (globals)
+                 (types)
+                 (fns
+                   (ir-fn f
+                     (params (x unit))
+                     (ret i32)
+                     (effects pure)
+                     (locals)
+                     (body (return (:int "i32" 1)))))
+                 (exports (f)))))
+    (multiple-value-bind (bytes diagnostics) (wasm-emit form)
+      (expect-true "wasm unit param: emits no binary" (null bytes))
+      (expect-equal "wasm unit param: reports DRG-E4001"
+                    (list "DRG-E4001")
+                    (wasm-diagnostic-codes diagnostics)))
+    (multiple-value-bind (code diagnostics) (drogen:emit-c99-module (ast form))
+      (expect-true "c99 unit param: emits no source" (null code))
+      (expect-equal "c99 unit param: reports DRG-E4001"
+                    (list "DRG-E4001")
+                    (wasm-diagnostic-codes diagnostics)))))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Entry point
 ;;; -------------------------------------------------------------------------------------
 
@@ -879,4 +961,5 @@
     (test-wasm-numeric-conversions)
     (test-wasm-memory-widths)
     (test-wasm-arena-primitives)
+    (test-wasm-unit-let-binding)
     *check-count*))

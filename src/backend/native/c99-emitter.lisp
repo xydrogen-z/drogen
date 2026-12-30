@@ -655,6 +655,18 @@
             (c99-fail (ir-span node) (format nil "the instruction ~A" head))
             '())))))))
 
+(defun c99-unit-binding-lines (value-node level)
+  "The C99 statement lines of one binding whose declared type is unit.
+   C99 has no variable that can hold a unit, so the binding declares nothing and only the
+   side effects of its initializer remain, exactly like the same expression used as a bare
+   instruction. A unit literal on its own emits no line at all."
+  (cond
+    ((null value-node) '())
+    ((and (not (ir-node-list-p value-node))
+          (eq :unit (ast-node-kind value-node)))
+     '())
+    (t (c99-statement-lines value-node level))))
+
 (defun c99-binding-lines (node level)
   "The C99 assignment line of one (let name type expr) or (name type expr) binding."
   (let* ((indent (c99-indent level))
@@ -663,6 +675,7 @@
                      (t kids)))
          (name (ir-symbol-name (first rest)))
          (tail (rest rest))
+         (type (and (= (length tail) 2) (c99-type-text (first tail))))
          (value-node (cond ((= (length tail) 2) (second tail))
                            ((= (length tail) 1) (first tail))
                            (t nil))))
@@ -673,6 +686,7 @@
       ((null value-node)
        (c99-fail (ir-span node) "a binding without a value")
        '())
+      ((equal type "unit") (c99-unit-binding-lines value-node level))
       (t
        (list (format nil "~A~A = ~A;" indent (c99-variable name)
                      (c99-expression value-node)))))))
@@ -771,6 +785,9 @@
     (cond
       ((null bindings)
        (c99-fail (ir-span node) "a loop without bindings")
+       '())
+      ((some (lambda (binding) (equal (second binding) "unit")) bindings)
+       (c99-fail (ir-span node) "a loop variable of type unit")
        '())
       (t
        (dolist (binding bindings)
@@ -940,7 +957,9 @@
     (and entry (cdr entry))))
 
 (defun c99-declaration-list (fn)
-  "The ordered (name . type-text) list of every variable fn declares."
+  "The ordered (name . type-text) list of every variable fn declares.
+   A unit binding carries no value, so it declares no variable: C99 cannot store a unit in
+   one, and the side effects of its initializer become plain statements instead."
   (let ((result (copy-list (c99-function-params fn))))
     (dolist (local (c99-function-locals fn))
       (unless (assoc (car local) result :test #'string=)
@@ -948,7 +967,7 @@
     (dolist (binding (c99-function-bindings fn))
       (unless (assoc (car binding) result :test #'string=)
         (setf result (append result (list binding)))))
-    result))
+    (remove-if (lambda (binding) (equal (cdr binding) "unit")) result)))
 
 (defun c99-type-fail (fn label type-text)
   "Report the unsupported type of one parameter, local, or return value."
@@ -963,8 +982,18 @@
 (defun c99-check-function-types (fn)
   "Report DRG-E4001 for every type of fn outside the C99 subset."
   (dolist (binding (c99-function-params fn))
-    (unless (c99-type-name (cdr binding))
-      (c99-type-fail fn "parameter" (cdr binding))))
+    (cond
+      ;; C99 has no parameter that can hold a unit, so the backend reports it instead of
+      ;; writing a parameter of type void.
+      ((equal (cdr binding) "unit")
+       (c99-diag "DRG-E4001" (ir-span (c99-function-node fn))
+                 :expected "a C99 parameter type"
+                 :found "unit"
+                 :message (format nil "The parameter ~A of function ~A is declared unit."
+                                  (car binding) (c99-function-name fn))
+                 :repair-hint "use bool, i32, u32, i64, u64, f32, or f64"))
+      ((not (c99-type-name (cdr binding)))
+       (c99-type-fail fn "parameter" (cdr binding)))))
   (dolist (local (c99-function-locals fn))
     (unless (c99-type-name (cdr local))
       (c99-type-fail fn "local" (cdr local))))
