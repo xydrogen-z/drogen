@@ -111,8 +111,9 @@ Casts (`pure` when widening, `panic` when truncating) and `f64` math:
   (def-fn fma-f64 ((a f64) (b f64) (c f64)) -> f64 ! (pure) (f64.add (f64.mul a b) c)))
 ```
 
-Linear memory needs `! (alloc)`; use Core IR for it today, because a surface `let` binding of a
-`unit` value does not reach the wasm binary emitter:
+Linear memory needs `! (alloc)`. A surface `let` binding of a `unit` value compiles in both
+backends, because a `unit` binding declares no variable and only the side effects of its
+initializer are emitted:
 
 ```lisp
 (ir-module example/memory (version "0.1") (imports) (globals) (types)

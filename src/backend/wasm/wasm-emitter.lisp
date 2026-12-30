@@ -729,6 +729,12 @@
           (push (cons name type) result))))
     (nreverse result)))
 
+(defun wasm-slot-bindings (bindings)
+  "The bindings of a locals member that own a WebAssembly local slot.
+   A unit binding carries no value and has no WebAssembly value type byte, so it never
+   takes a slot, and the slots of the remaining bindings stay monotonically indexed."
+  (remove-if (lambda (binding) (equal (cdr binding) "unit")) bindings))
+
 (defun wasm-collect-globals (members)
   "An alist of global name to its initializer node."
   (let ((result '())
@@ -758,7 +764,9 @@
                (locals-node (ir-member fn-members "locals"))
                (body-node (ir-member fn-members "body"))
                (params (if params-node (wasm-parse-bindings params-node) '()))
-               (locals (if locals-node (wasm-parse-bindings locals-node) '()))
+               (locals (if locals-node
+                           (wasm-slot-bindings (wasm-parse-bindings locals-node))
+                           '()))
                (ret (if ret-node
                         (or (wasm-type-text (second (ir-children ret-node))) "unit")
                         "unit"))
@@ -1163,15 +1171,20 @@
       ((null name)
        (wasm-fail (ir-span node) "a binding without a name")
        '())
+      ((null value-node)
+       (wasm-fail (ir-span node) "a binding without a value")
+       '())
+      ((equal wanted "unit")
+       ;; A unit binding holds no value: it has no WebAssembly local slot and the operand
+       ;; stack stays balanced, so only the side effects of the initializer are emitted
+       ;; and no local.set follows, exactly like a discarded unit instruction.
+       (wasm-lower-atom value-node wanted))
       ((null entry)
        (wasm-diag "DRG-E4001" (ir-span node)
                   :expected "a binding declared in (locals ...)"
                   :found name
                   :message (format nil "The binding ~A has no WebAssembly local slot." name)
                   :repair-hint "list every binding in the locals member of the ir-fn")
-       '())
-      ((null value-node)
-       (wasm-fail (ir-span node) "a binding without a value")
        '())
       (t
        (let ((instructions (wasm-lower-atom value-node wanted)))
@@ -1401,8 +1414,18 @@
   (when (null (wasm-function-node fn))
     (return-from wasm-check-function-types nil))
   (dolist (binding (wasm-function-params fn))
-    (unless (wasm-supportable-type-p (cdr binding))
-      (wasm-type-fail fn "parameter" (cdr binding))))
+    (cond
+      ;; A unit parameter carries no value and has no WebAssembly value type byte, so the
+      ;; backend reports it instead of writing a parameter with no type.
+      ((equal (cdr binding) "unit")
+       (wasm-diag "DRG-E4001" (ir-span (wasm-function-node fn))
+                  :expected "a parameter type with a WebAssembly value type"
+                  :found "unit"
+                  :message (format nil "The parameter ~A of function ~A is declared unit."
+                                   (car binding) (wasm-function-name fn))
+                  :repair-hint "use bool, i32, u32, i64, u64, f32, or f64"))
+      ((not (wasm-supportable-type-p (cdr binding)))
+       (wasm-type-fail fn "parameter" (cdr binding)))))
   (dolist (binding (wasm-function-locals fn))
     (unless (wasm-supportable-type-p (cdr binding))
       (wasm-type-fail fn "local" (cdr binding))))
