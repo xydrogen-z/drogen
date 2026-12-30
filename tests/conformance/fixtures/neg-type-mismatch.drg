@@ -1,0 +1,13 @@
+;; Negative conformance fixture: an i64 literal is returned from a function declared to
+;; return i32. The checker must reject the module with DRG-E3003.
+(ir-module example/type-mismatch
+  (version "0.1")
+  (fns
+    (ir-fn main
+      (params)
+      (ret i32)
+      (effects pure)
+      (locals)
+      (body
+        (return 1i64))))
+  (exports (main)))

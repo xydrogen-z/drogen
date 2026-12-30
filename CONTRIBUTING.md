@@ -59,6 +59,35 @@ Hygiene rules enforced on every file, commit message, pull request body, and rep
 - No em-dashes.
 - No secrets, keys, tokens, or unintended binary artifacts.
 
+## Adding Conformance Fixtures
+
+The end-to-end conformance harness in `tests/conformance-tests.lisp` runs every fixture under
+`tests/conformance/fixtures/` through the public pipeline, which is `read-source`,
+`check-ir-module`, and `emit-wasm-module` reached through `drogen:emit-wasm-source`.
+
+Fixture naming:
+
+- `pos-*.drg` is a Core IR module that must validate cleanly and emit a WebAssembly MVP module.
+  The harness also checks that the emitted bytes are identical across two runs.
+- `neg-*.drg` is a Core IR module that must be rejected, and the matching `neg-*.expected` file
+  holds the single diagnostic code the first reported diagnostic must carry.
+
+Guidelines:
+
+- Keep one fixture per behaviour, and sort order in the harness is by file name, so the report is
+  deterministic.
+- Write integer literals with an explicit width suffix such as `42i32`, because the canonical
+  reader rejects a bare integer with `DRG-E1005`.
+- Use lowercase symbol names, because the canonical reader rejects a dotted or mixed case symbol
+  with `DRG-E1004`.
+- Put the expected code on line 1 of the `.expected` file and nothing else.
+
+Run the suite exactly as CI does:
+
+```
+sbcl --non-interactive --eval '(require :asdf)' --eval '(push (truename ".") asdf:*central-registry*)' --eval '(asdf:load-system "drogen")' --eval '(asdf:test-system "drogen")'
+```
+
 ## SHA-256 repository note
 
 `xydrogen-z/drogen` uses the SHA-256 Git object format. Because `actions/checkout@v4` does not

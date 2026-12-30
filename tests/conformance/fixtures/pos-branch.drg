@@ -1,0 +1,23 @@
+;; Positive conformance fixture: a pure max(c: bool, a: i32, b: i32) -> i32 module
+;; exporting max, with an if that returns from a then arm and an else arm.
+;; The comparison instruction i32.lt cannot be spelled in source text yet, because the
+;; canonical reader accepts lowercase symbols without dots. The condition is therefore
+;; carried by a bool parameter while the branching shape stays the same.
+(ir-module example/max
+  (version "0.1")
+  (imports)
+  (globals)
+  (types)
+  (fns
+    (ir-fn max
+      (params (c bool) (a i32) (b i32))
+      (ret i32)
+      (effects pure)
+      (locals)
+      (body
+        (if c
+          (then
+            (return a))
+          (else
+            (return b))))))
+  (exports (max)))

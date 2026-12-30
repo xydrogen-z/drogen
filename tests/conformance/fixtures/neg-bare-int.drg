@@ -1,0 +1,13 @@
+;; Negative conformance fixture: the integer literal carries no width suffix, so the
+;; canonical reader rejects the source before the checker runs.
+(ir-module example/bare-int
+  (version "0.1")
+  (fns
+    (ir-fn main
+      (params)
+      (ret i32)
+      (effects pure)
+      (locals)
+      (body
+        (return 1))))
+  (exports (main)))

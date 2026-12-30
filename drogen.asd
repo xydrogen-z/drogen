@@ -19,6 +19,7 @@
                (:file "tests/reader-printer-tests")
                (:file "tests/checker-tests")
                (:file "tests/wasm-backend-tests")
+               (:file "tests/conformance-tests")
                (:file "tests/suite"))
   :perform (test-op (o s)
              (uiop:symbol-call :drogen/tests :run)))

@@ -38,7 +38,7 @@ every machine.
 | IR validator and type/effect checker | `src/checker/` | Implemented (v0.1) | #8 |
 | WebAssembly MVP backend emitter | `src/backend/wasm/` | Implemented (v0.1 MVP) | #9 |
 | Native backend strategy | `src/backend/native/` | Planned | #10 |
-| End-to-end conformance test harness | `tests/` | Planned | #11 |
+| End-to-end conformance test harness | `tests/conformance/` | Implemented (v0.1) | #11 |
 
 Implemented today: the ASDF scaffold (`src/package.lisp`, `tests/package.lisp`, `tests/suite.lisp`),
 the structured diagnostics runtime (`src/diagnostics.lisp`), the canonical reader
@@ -47,7 +47,9 @@ the structured diagnostics runtime (`src/diagnostics.lisp`), the canonical reade
 (`src/checker/ir-checker.lisp`), and the WebAssembly MVP backend emitter
 (`src/backend/wasm/wasm-emitter.lisp`, described in [BACKEND_WASM.md](BACKEND_WASM.md)) with
 their tests in `tests/reader-printer-tests.lisp`, `tests/checker-tests.lisp`, and
-`tests/wasm-backend-tests.lisp`. The expander, the IR builder, and the native backend are
+`tests/wasm-backend-tests.lisp`. The end-to-end conformance harness of #11 lives in
+`tests/conformance-tests.lisp` and drives the fixtures under `tests/conformance/fixtures/`
+through the public pipeline. The expander, the IR builder, and the native backend are
 still planned. The WebAssembly backend implements the MVP subset of
 [BACKEND_WASM.md](BACKEND_WASM.md) only.
 

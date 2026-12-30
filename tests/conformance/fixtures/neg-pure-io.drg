@@ -1,0 +1,21 @@
+;; Negative conformance fixture: a pure function calls a function that declares the io
+;; effect. The checker must reject the module with DRG-E3004.
+(ir-module example/pure-io
+  (version "0.1")
+  (fns
+    (ir-fn drain
+      (params)
+      (ret unit)
+      (effects io)
+      (locals)
+      (body
+        (return #unit)))
+    (ir-fn main
+      (params)
+      (ret unit)
+      (effects pure)
+      (locals)
+      (body
+        (call drain)
+        (return #unit))))
+  (exports))
