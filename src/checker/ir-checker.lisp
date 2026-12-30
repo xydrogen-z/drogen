@@ -290,14 +290,23 @@
             (rest tokens)
             tokens)))))
 
-(defun ir-fn-type-parts (text)
-  "Parse the canonical text TEXT of a function type into (values params ret effects ok),
-   or nil when TEXT is not a function type. ok is true exactly when TEXT describes one."
-  (when (and (stringp text)
-             (>= (length text) 8)
-             (string= "(fn " (subseq text 0 4))
+(defun ir-closure-type-text (params ret effects)
+  "The canonical text of a closure type with parameter types PARAMS, result RET, and
+   effect tags EFFECTS. A closure type of issue #88 names the same signature and effect
+   set a function type of issue #70 names, and its value is the i32 pointer of the
+   closure environment record of docs/ABI.md section 6.7, never a bare table slot."
+  (format nil "(closure (~{~A~^ ~}) ~A (effects ~{~A~^ ~}))"
+          params ret (ir-fn-type-canonical-effects effects)))
+
+(defun ir-callable-type-parts (text head)
+  "Parse the canonical text TEXT of a callable type headed by HEAD into
+   (values params ret effects ok), or nil when TEXT is not one."
+  (let* ((prefix (format nil "(~A " head)))
+    (when (and (stringp text)
+             (> (length text) (+ (length prefix) 1))
+             (string= prefix (subseq text 0 (length prefix)))
              (char= #\) (char text (1- (length text)))))
-    (let* ((body (subseq text 4 (1- (length text))))
+    (let* ((body (subseq text (length prefix) (1- (length text))))
            (tokens (ir-split-type-tokens body))
            (params-text (ir-unparen (first tokens)))
            (ret (second tokens))
@@ -313,7 +322,25 @@
                      (every (lambda (param) (and (stringp param) (plusp (length param)))) params)
                      (every (lambda (tag) (member tag *ir-effect-tags* :test #'string=))
                             effect-tags))
-            (values params ret (ir-fn-type-canonical-effects effect-tags) t)))))))
+            (values params ret (ir-fn-type-canonical-effects effect-tags) t))))))))
+
+(defun ir-fn-type-parts (text)
+  "Parse the canonical text TEXT of a function type into (values params ret effects ok),
+   or nil when TEXT is not a function type. ok is true exactly when TEXT describes one.
+   A closure type of issue #88 describes the same signature and effect set, so it parses
+   to the same four values; ir-closure-type-p tells the two apart."
+  (multiple-value-bind (params ret effects ok) (ir-callable-type-parts text "fn")
+    (if ok
+        (values params ret effects ok)
+        (ir-callable-type-parts text "closure"))))
+
+(defun ir-closure-type-parts (text)
+  "Parse the canonical text TEXT of a closure type into (values params ret effects ok)."
+  (ir-callable-type-parts text "closure"))
+
+(defun ir-closure-type-p (text)
+  "True when TEXT is the canonical text of a closure type of issue #88."
+  (and (nth-value 3 (ir-closure-type-parts text)) t))
 
 (defun ir-fn-type-node-text (node)
   "The canonical text of the (fn ...) type node NODE, or nil when it is malformed."
@@ -388,6 +415,7 @@
          ((not (null (nth-value 0 (ir-opt-res-parts name)))) name)
          ((not (null (ir-slice-element-type name))) name)
          ((nth-value 3 (ir-fn-type-parts name)) name)
+         ((nth-value 3 (ir-closure-type-parts name)) name)
          (t nil))))
     ((ir-node-list-p node) (ir-compound-type node))
     (t nil)))
@@ -1423,6 +1451,11 @@
     ((member type-name '("bool" "i32" "u32" "f32") :test #'string=) (values 4 4))
     ((member type-name '("i64" "u64" "f64") :test #'string=) (values 8 8))
     ((string= type-name "unit") (values 0 1))
+    ;; A function type of issue #70 is carried by one i32 function table slot and a
+    ;; closure type of issue #88 by one i32 environment pointer, so both are four byte
+    ;; four aligned carriers that a closure environment record of docs/ABI.md section 6.7
+    ;; can hold in one field.
+    ((nth-value 3 (ir-fn-type-parts type-name)) (values 4 4))
     (t (values nil nil))))
 
 (defun ir-struct-layout (fields)
@@ -1494,6 +1527,9 @@
     ((string= field-type "bool") "i32")
     ((member field-type '("i32" "u32" "i64" "u64" "f32" "f64") :test #'string=)
      field-type)
+    ;; A function reference of issue #70 and a closure of issue #88 are both carried by
+    ;; one i32 word, so a field of either type is transferred as an i32.
+    ((nth-value 3 (ir-fn-type-parts field-type)) "i32")
     (t nil)))
 
 (defun ir-field-memory-op (field-type kind)
@@ -2031,6 +2067,8 @@
        (values (ir-check-match node scope labels sig) scope))
       ((member head '("opt/none" "opt/some" "res/ok" "res/err") :test #'string=)
        (values (ir-check-opt-res-constructor node scope labels sig) scope))
+      ((string= head "closure-make")
+       (values (ir-check-closure-make node scope labels sig) scope))
       ((string= head "try")
        (values (ir-check-try node scope labels sig) scope))
       ((string= head "tag-get") (values "i32" scope))
@@ -3586,6 +3624,114 @@
          (if (and ok-type err-type)
              (format nil "(res ~A ~A)" ok-type err-type)
              nil))))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Closure environment records (issue #88)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; A closure is one environment record allocated out of the arena of issue #66:
+;;;
+;;;   (closure-make EnvType ClosureType slot capture ...)
+;;;
+;;; EnvType names the declared struct type of the record. Its first field is the function
+;;; slot of the lifted trampoline and the remaining fields are the captured bindings in
+;;; declaration order, laid out by the ir-struct-layout rules of issue #61 with no field
+;;; reordered, packed, or overlapped. ClosureType is the canonical closure type text the
+;;; instruction produces, SLOT is the atom of function type that holds the table slot of
+;;; the trampoline, and every capture is an atom whose type is the declared field type.
+;;; The instruction allocates, so it requires the alloc effect of its function.
+
+(defun ir-closure-env-fields (type-node)
+  "The ((field-name . field-type) ...) alist of the closure environment record type
+   TYPE-NODE, or nil when it is not a declared struct type."
+  (and type-node (ir-struct-fields-for type-node)))
+
+(defun ir-check-closure-make (node scope labels sig)
+  "Check (closure-make EnvType ClosureType slot capture ...) and return ClosureType.
+   The environment record of the instruction must agree with the closure type it
+   produces and with the trampoline the slot names, so no closure can be built whose
+   record, signature, or captures disagree with its declared type."
+  (declare (ignore labels))
+  (ir-require-effect "alloc" (ir-span node) sig "closure-make")
+  (let* ((kids (ir-children node))
+         (env-node (second kids))
+         (type-node (third kids))
+         (slot-node (fourth kids))
+         (captures (cddddr kids))
+         (fields (ir-closure-env-fields env-node))
+         (closure-type (and type-node (ir-canonical-type type-node))))
+    (cond
+      ((< (length kids) 5)
+       (ir-diag "DRG-E3002" (ir-span node)
+                :expected "(closure-make EnvType ClosureType slot capture ...)"
+                :found (format nil "~D operands" (1- (length kids)))
+                :message "A closure-make instruction takes an environment type, a closure type, a slot operand, and one operand per capture."
+                :repair-hint "write (closure-make EnvType ClosureType slot)")
+       nil)
+      ((null fields)
+       (ir-diag "DRG-E3001" (ir-span env-node)
+                :expected "a closure environment struct type declared in this module"
+                :found (ir-describe env-node)
+                :message (format nil "The closure environment type ~A is not declared in this module."
+                                 (or (ir-symbol-name env-node) "in this position"))
+                :repair-hint "declare it with (ir-type Name (struct ...) (layout ...)) in (types ...)")
+       nil)
+      ((not (ir-closure-type-p closure-type))
+       (ir-diag "DRG-E3003" (ir-span (or type-node node))
+                :expected "a closure type such as (closure (i32) i32 (effects pure))"
+                :found (or closure-type (ir-describe type-node))
+                :message "A closure-make instruction must state the closure type it produces."
+                :repair-hint "write the canonical (closure (T...) R (effects ...)) type text")
+       nil)
+      ((not (nth-value 3 (ir-fn-type-parts (cdr (first fields)))))
+       (ir-diag "DRG-E3003" (ir-span env-node)
+                :expected "a closure environment record whose first field is the function slot"
+                :found (cdr (first fields))
+                :message "The first field of a closure environment record must have a function type."
+                :repair-hint "declare the record as (struct (fn-slot (fn (i32 T...) R (effects ...))) (capture T) ...)")
+       nil)
+      ((/= (length captures) (1- (length fields)))
+       (ir-diag "DRG-E3002" (ir-span node)
+                :expected (format nil "~D capture operands" (1- (length fields)))
+                :found (format nil "~D capture operands" (length captures))
+                :message (format nil "The closure environment record ~A declares ~D captures."
+                                 (ir-symbol-name env-node) (1- (length fields)))
+                :repair-hint "supply one operand per declared capture field")
+       nil)
+      (t
+       (let* ((slot-field-type (cdr (first fields)))
+              (slot-type (ir-atom-type slot-node scope sig)))
+         (when (and slot-type (not (string= slot-type slot-field-type)))
+           (ir-diag "DRG-E3003" (ir-span slot-node)
+                    :expected slot-field-type
+                    :found slot-type
+                    :message "The function slot operand is not a reference to the trampoline of the record."
+                    :repair-hint "pass the (fn-ref name) value of the lifted trampoline"))
+         ;; The trampoline takes the environment pointer ahead of the declared parameters,
+         ;; so the closure type is exactly its signature without that leading i32.
+         (multiple-value-bind (slot-params slot-ret slot-effects slot-ok)
+             (ir-fn-type-parts slot-field-type)
+           (multiple-value-bind (type-params type-ret type-effects type-ok)
+               (ir-closure-type-parts closure-type)
+             (when (and slot-ok type-ok
+                        (not (and (equal (rest slot-params) type-params)
+                                  (string= slot-ret type-ret))))
+               (ir-diag "DRG-E3003" (ir-span (or type-node node))
+                        :expected (ir-closure-type-text (rest slot-params) slot-ret slot-effects)
+                        :found closure-type
+                        :message "The closure type disagrees with the signature of its trampoline."
+                        :repair-hint "state the closure type without the environment pointer parameter"))))
+         (loop for capture in captures
+               for field in (rest fields)
+               do (let ((capture-type (ir-atom-type capture scope sig)))
+                    (when (and capture-type (not (string= capture-type (cdr field))))
+                      (ir-diag "DRG-E3003" (ir-span capture)
+                               :expected (cdr field)
+                               :found capture-type
+                               :message (format nil "The capture operand of the field ~A has type ~A where ~A is required."
+                                                (car field) capture-type (cdr field))
+                               :repair-hint (format nil "capture a ~A value" (cdr field)))))))
+         closure-type))))
 
 (defun ir-check-opt-res-constructor (node scope labels sig)
   "Check one opt or res constructor and return the Core IR type text it produces."

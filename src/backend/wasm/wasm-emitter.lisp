@@ -732,10 +732,12 @@
 
 (defun wasm-module-uses-allocator-p (node)
   "True when the module node needs the internal alloc-bytes helper of issue #66.
-   That holds when a function calls alloc-bytes by name and when a function builds an opt
-   or a res value of issue #64, because a constructor allocates one tagged union."
+   That holds when a function calls alloc-bytes by name, when a function builds an opt or
+   a res value of issue #64, and when a function builds a closure of issue #88, because
+   each of those constructors allocates one record out of the arena."
   (or (wasm-module-calls-p node *wasm-arena-alloc-name*)
-      (some (lambda (name) (wasm-module-calls-p node name)) *wasm-opt-res-constructors*)))
+      (some (lambda (name) (wasm-module-calls-p node name)) *wasm-opt-res-constructors*)
+      (wasm-module-calls-p node "closure-make")))
 
 (defun wasm-module-uses-arena-p (node)
   "True when the module node calls any arena primitive, so the module needs the Memory
@@ -1168,6 +1170,7 @@
       ((string= head "enum-is") (wasm-lower-enum-access node :is))
       ((string= head "enum-payload") (wasm-lower-enum-access node :payload))
       ((wasm-opt-res-constructor-p head) (wasm-lower-opt-res-constructor node))
+      ((string= head "closure-make") (wasm-lower-closure-make node))
       ((wasm-arena-builtin-p head) (wasm-lower-arena-primitive head (rest kids) node))
       ((member head '("str-len" "bytes-len" "slice-len" "bytes-get" "slice-get")
                :test #'string=)
@@ -1632,6 +1635,71 @@
                              (list (wasm-memory-transfer (third entry) :store)))))
              (append instructions (list (list "local.get" temp))))))))))
 
+(defun wasm-lower-closure-make (node)
+  "Lower (closure-make EnvType ClosureType slot capture ...) to one environment record.
+   The record is allocated out of the arena of issue #66 with its deterministic byte size,
+   the table slot of the lifted trampoline is stored at offset 0, and every captured value
+   is stored at the offset the shared ir-struct-layout helper of issue #61 fixes. The
+   result is the i32 pointer of the record, which is what the closure type of issue #88
+   carries, so the closure call of wasm-lower-call-indirect reads the slot back and passes
+   the pointer as the environment argument."
+  (let* ((kids (ir-children node))
+         (env-node (second kids))
+         (slot-node (fourth kids))
+         (captures (cddddr kids))
+         (total (and env-node (ir-struct-size-of env-node *wasm-types*))))
+    (cond
+      ((null total)
+       (wasm-fail (ir-span node) "a closure environment record type")
+       '())
+      ((null *wasm-arena-alloc-index*)
+       (wasm-fail (ir-span node) "the internal alloc-bytes helper")
+       '())
+      (t
+       (setf *wasm-memory-used* t)
+       (let* ((temp (wasm-fresh-temp))
+              (instructions
+                (append (list (list "i32.const" total))
+                        (list (list "call" *wasm-arena-alloc-index*))
+                        (list (list "local.set" temp))
+                        (list (list "local.get" temp)
+                              (list "i32.const" 0)
+                              (list "i32.add")))))
+         ;; The slot word of the trampoline sits at offset 0 of the record.
+         (setf instructions
+               (append instructions
+                       (wasm-lower-atom slot-node "i32")
+                       (list (wasm-memory-transfer "i32" :store))))
+         (loop for capture in captures
+               for index from 0
+               do (multiple-value-bind (field-type offset)
+                      (wasm-closure-capture-field env-node index)
+                    (if (null offset)
+                        (progn
+                          (wasm-fail (ir-span node)
+                                     (format nil "the closure capture field ~D" index))
+                          (return))
+                        (setf instructions
+                              (append instructions
+                                      (list (list "local.get" temp)
+                                            (list "i32.const" offset)
+                                            (list "i32.add"))
+                                      (wasm-lower-atom capture field-type)
+                                      (list (wasm-memory-transfer field-type :store)))))))
+         (append instructions (list (list "local.get" temp))))))))
+
+(defun wasm-closure-capture-field (env-node index)
+  "The (values field-type offset) of the capture field at INDEX of one closure record."
+  (let ((name (ir-symbol-name env-node)))
+    (when name
+      (let ((fields (cdr (assoc name *wasm-types* :test #'string=))))
+        (multiple-value-bind (entries total align) (ir-struct-layout fields)
+          (declare (ignore total align))
+          (let ((entry (nth (1+ index) entries)))
+            (if entry
+                (values (second entry) (third entry))
+                (values nil nil))))))))
+
 (defun wasm-lower-try (node)
   "Lower (try expr (x T) (er E) body ...) into an early return of the failing variant.
    The operand is evaluated once into a scratch local, its tag at offset 0 is compared
@@ -1906,7 +1974,10 @@
 
 (defun wasm-lower-call-indirect (node)
   "Lower (call-indirect callee arg ...) to the arguments, the table index, and the
-   call_indirect of the exact Type section index of the callee signature."
+   call_indirect of the exact Type section index of the callee signature.
+   A callee of closure type of issue #88 is the i32 pointer of one environment record of
+   docs/ABI.md section 6.7: the pointer is passed as the first argument of the lifted
+   trampoline and the table index is the i32 at offset 0 of that record."
   (let* ((kids (ir-children node))
          (callee (second kids))
          (args (cddr kids))
@@ -1919,15 +1990,16 @@
          '())
         ((not ok)
          (wasm-diag "DRG-E4001" (ir-span node)
-                    :expected "a callee operand of function type"
+                    :expected "a callee operand of function or closure type"
                     :found (or callee-type "an untyped operand")
                     :message "The callee of call-indirect has no function type."
-                    :repair-hint "pass a parameter or binding declared with a (fn ...) type")
+                    :repair-hint "pass a parameter or binding declared with a (fn ...) or (closure ...) type")
          '())
         (t
-         (let* ((key (list params ret))
+         (let* ((closure-p (ir-closure-type-p callee-type))
+                (key (if closure-p (list (cons "i32" params) ret) (list params ret)))
                 (type-index (position key (wasm-module-type-list) :test #'equal))
-                (instructions '()))
+                (arg-instructions '()))
            (cond
              ((null type-index)
               (wasm-diag "DRG-E4001" (ir-span node)
@@ -1938,9 +2010,17 @@
               '())
              (t
               (dolist (arg args)
-                (setf instructions (append instructions (wasm-lower-atom arg))))
-              (setf instructions (append instructions (wasm-lower-atom callee)))
-              (append instructions (list (list "call_indirect" type-index)))))))))))
+                (setf arg-instructions (append arg-instructions (wasm-lower-atom arg))))
+              (when closure-p (setf *wasm-memory-used* t))
+              (if closure-p
+                  (append (wasm-lower-atom callee "i32")
+                          arg-instructions
+                          (wasm-lower-atom callee "i32")
+                          (list (list "i32.load" 2))
+                          (list (list "call_indirect" type-index)))
+                  (append arg-instructions
+                          (wasm-lower-atom callee)
+                          (list (list "call_indirect" type-index))))))))))))
 
 (defun wasm-lower-call (node)
   "Lower (call name arg ...) to instructions that leave the result on the stack."
@@ -2216,6 +2296,8 @@
           (wasm-lower-match node))
          ((wasm-opt-res-constructor-p head)
           (append (wasm-lower-opt-res-constructor node) (list (list "drop"))))
+         ((string= head "closure-make")
+          (append (wasm-lower-closure-make node) (list (list "drop"))))
          ((member head '("str-len" "bytes-len" "slice-len" "bytes-get" "slice-get")
                   :test #'string=)
           (append (wasm-lower-view-primitive node) (list (list "drop"))))

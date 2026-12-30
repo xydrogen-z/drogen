@@ -669,6 +669,7 @@
     (lt-check-io-primitives)
     (lt-check-globals)
     (lt-check-function-references)
+    (lt-check-closures)
     (lt-check-externs)
     (lt-check-host-shim-primitives)
     (when (zerop *check-count*)
@@ -885,6 +886,99 @@
     (expect-true "lower fn type: an invalid parameter type returns no Core IR" (null ir))
     (expect-true "lower fn type: an invalid parameter type reports DRG-E3003"
                  (member "DRG-E3003" (mapcar #'drogen:diagnostic-code diagnostics)
+                         :test #'string=))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Explicit closures with declared capture lists (issue #88)
+;;; -------------------------------------------------------------------------------------
+
+(defun lt-closure-source (&optional (maker-effects "(alloc)") (captures "(k i32)")
+                                    (call-form "(closure-call c v)"))
+  "One surface module that builds a closure of one capture and calls it."
+  (lt-source
+   "(module example/closures"
+   "  (version \"0.1\")"
+   "  (exports make apply)"
+   "  (imports)"
+   (format nil "  (def-fn make ((k i32)) -> (closure [i32] -> i32 ! (pure)) ! ~A"
+           maker-effects)
+   (format nil "    (closure (captures ~A) ((x i32)) -> i32 ! (pure)" captures)
+   "      (i32.add x k)))"
+   "  (def-fn apply ((c (closure [i32] -> i32 ! (pure))) (v i32)) -> i32 ! (pure)"
+   (format nil "    ~A))" call-form)))
+
+(defun lt-check-closures ()
+  ;; The closure body is lifted into a trampoline that takes the environment pointer, and
+  ;; the creation site allocates the record and stores the slot and the capture.
+  (multiple-value-bind (ir diagnostics)
+      (drogen:lower-source (lt-closure-source) :file "lower-test.drg")
+    (expect-equal "lower closure: no diagnostics" 0 (length diagnostics))
+    (expect-true "lower closure: produces Core IR" (not (null ir)))
+    (when ir
+      (let ((text (drogen:print-node ir)))
+        (expect-true "lower closure: the lifted trampoline takes the environment pointer"
+                     (and (search "(ir-fn %clos-fn-0" text) t))
+        (expect-true "lower closure: the trampoline reads a capture with field-get"
+                     (and (search "(field-get %env %clos-env-0 k)" text) t))
+        (expect-true "lower closure: the record type is declared with its layout"
+                     (and (search "(ir-type %clos-env-0" text) t))
+        (expect-true "lower closure: the creation site allocates the record"
+                     (and (search "(closure-make %clos-env-0" text) t))
+        (expect-true "lower closure: the closure type is the canonical text"
+                     (and (search "(closure (i32) i32 (effects pure))" text) t))
+        (expect-true "lower closure: a call lowers to call-indirect"
+                     (and (search "(call-indirect c v)" text) t))
+        (expect-true "lower closure: the lowered module is deterministic"
+                     (multiple-value-bind (again again-diagnostics)
+                         (drogen:lower-source (lt-closure-source) :file "lower-test.drg")
+                       (and (null again-diagnostics)
+                            ir again
+                            (string= text (drogen:print-node again))))))
+      (lt-expect-backends "lower closure" ir)))
+  ;; A body that reads a binding of the enclosing function which the capture list does
+  ;; not declare is the implicit capture of issue #88, and it is DRG-E3001.
+  (multiple-value-bind (ir diagnostics)
+      (drogen:lower-source (lt-closure-source "(alloc)" "")
+                           :file "lower-test.drg")
+    (expect-true "lower closure: an uncaptured free variable returns no Core IR" (null ir))
+    (expect-true "lower closure: an uncaptured free variable reports DRG-E3001"
+                 (member "DRG-E3001" (mapcar #'drogen:diagnostic-code diagnostics)
+                         :test #'string=)))
+  ;; A capture whose declared type disagrees with the enclosing binding is DRG-E3003.
+  (multiple-value-bind (ir diagnostics)
+      (drogen:lower-source (lt-closure-source "(alloc)" "(k i64)")
+                           :file "lower-test.drg")
+    (expect-true "lower closure: a capture type mismatch returns no Core IR" (null ir))
+    (expect-true "lower closure: a capture type mismatch reports DRG-E3003"
+                 (member "DRG-E3003" (mapcar #'drogen:diagnostic-code diagnostics)
+                         :test #'string=)))
+  ;; A capture must name a binding of the enclosing function at all.
+  (multiple-value-bind (ir diagnostics)
+      (drogen:lower-source (lt-closure-source "(alloc)" "(missing i32)")
+                           :file "lower-test.drg")
+    (expect-true "lower closure: an unbound capture returns no Core IR" (null ir))
+    (expect-true "lower closure: an unbound capture reports DRG-E3001"
+                 (member "DRG-E3001" (mapcar #'drogen:diagnostic-code diagnostics)
+                         :test #'string=)))
+  ;; Building a closure allocates its environment record, so a pure maker is rejected by
+  ;; the checker with the effect diagnostic DRG-E3004.
+  (multiple-value-bind (ir diagnostics)
+      (drogen:lower-source (lt-closure-source "(pure)") :file "lower-test.drg")
+    (expect-equal "lower closure: a pure maker lowers without a lower diagnostic"
+                  0 (length diagnostics))
+    (when ir
+      (multiple-value-bind (ok check-diags) (drogen:check-ir-module ir)
+        (expect-true "lower closure: a pure maker is rejected by the checker" (not ok))
+        (expect-true "lower closure: the effect diagnostic is DRG-E3004"
+                     (member "DRG-E3004" (mapcar #'drogen:diagnostic-code check-diags)
+                             :test #'string=)))))
+  ;; A malformed capture list is a structured diagnostic at stage lower.
+  (multiple-value-bind (ir diagnostics)
+      (drogen:lower-source (lt-closure-source "(alloc)" "(k)")
+                           :file "lower-test.drg")
+    (expect-true "lower closure: a malformed capture returns no Core IR" (null ir))
+    (expect-true "lower closure: a malformed capture reports DRG-E3002"
+                 (member "DRG-E3002" (mapcar #'drogen:diagnostic-code diagnostics)
                          :test #'string=))))
 
 ;;; -------------------------------------------------------------------------------------

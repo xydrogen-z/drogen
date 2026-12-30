@@ -80,6 +80,30 @@ released from `docs/SPEC.md`.
   - A build with `--emit-sourcemap` bypasses the build cache so the map always matches the
     artifact, and a build without the flag keeps its artifact byte identical to the build
     emitted before source maps existed.
+- Explicit closures with declared capture lists and effects (`#88`):
+  - A closure declares every binding it captures and its type:
+    `(closure (captures (k i32)) ((x i32)) -> i32 ! (pure) (i32.add x k))`.
+    Nothing is captured implicitly, so a body that reads another binding of the enclosing
+    function is `DRG-E3001`.
+  - The closure type `(closure [T...] -> R ! (eff...))` names the same signature and effect
+    set a function type names and is never interchangeable with it. A closure value is the
+    `i32` byte offset of one environment record of `docs/ABI.md` section 6.7, whose first
+    field is the function slot of the lifted trampoline and whose remaining fields are the
+    captures in declaration order, laid out by the deterministic struct rules of issue #61.
+  - Lowering lifts the body into a top level trampoline that takes the environment pointer
+    and the declared parameters, and emits `(closure-make EnvType ClosureType slot capture
+    ...)` at the creation site. The instruction allocates the record out of the arena of
+    issue #66 and requires the `alloc` effect, so building a closure is never a hidden
+    allocation.
+  - `(closure-call c arg ...)`, and `(c arg ...)` for a binding of closure type, lower to
+    the `call-indirect` of issue #70. Calling a closure checks the arity as `DRG-E3002`,
+    the argument types as `DRG-E3003`, and the effect set of the closure type as
+    `DRG-E3004`.
+  - Both backends reuse the existing table, memory, and arena machinery: the WebAssembly
+    backend emits the allocation, one `i32.store` per record field, and a `call_indirect`
+    of the trampoline signature, and the C99 backend emits one `drg_closure_<env>`
+    constructor per environment record type. A module that mentions no closure keeps its
+    byte identical output (`examples/closures_demo.drg`).
 - Parametric generics and their deterministic monomorphization (`#87`):
   - A `def-fn` or a `def-struct` may declare type parameters in a square bracket list
     right after its name, and an instantiation names its type arguments the same way, with

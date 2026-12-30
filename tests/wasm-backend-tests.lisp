@@ -1479,6 +1479,7 @@
     (test-wasm-opt-res-try)
     (test-wasm-view-primitives)
     (test-wasm-function-references)
+    (test-wasm-closures)
     (test-wasm-externs)
     (test-wasm-host-shims)
     *check-count*))
@@ -1866,6 +1867,89 @@
     (multiple-value-bind (sections ok) (wasm-sections bytes)
       (expect-true "wasm fn-ref: reference free framing holds" ok)
       (expect-equal "wasm fn-ref: a reference free module writes no table or element section"
+                    (list 1 3 7 10)
+                    (wasm-section-ids sections)))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Closure environment records (issue #88)
+;;; -------------------------------------------------------------------------------------
+
+(defun wasm-closure-module ()
+  "One module with a closure environment record, its lifted trampoline, the maker that
+   allocates the record, and the higher order caller that calls the closure."
+  `(ir-module example/closures
+     (version "0.1")
+     (imports)
+     (globals)
+     (types
+       (ir-type |%clos-env-0|
+         (struct (fn-slot ,(intern "(fn (i32 i32) i32 (effects alloc))" :keyword)) (k i32))
+         (layout (size 8) (align 4) (fields (fn-slot 0) (k 4)))))
+     (fns
+       (ir-fn |%clos-fn-0|
+         (params (|%env| i32) (x i32))
+         (ret i32)
+         (effects alloc)
+         (locals (k i32))
+         (body
+           (let k i32 (field-get |%env| |%clos-env-0| k))
+           (return (i32.add x k))))
+       (ir-fn make
+         (params (k i32))
+         (ret ,(intern "(closure (i32) i32 (effects pure))" :keyword))
+         (effects alloc)
+         (locals (t0 ,(intern "(fn (i32 i32) i32 (effects alloc))" :keyword))
+                  (t1 ,(intern "(closure (i32) i32 (effects pure))" :keyword)))
+         (body
+           (let t0 ,(intern "(fn (i32 i32) i32 (effects alloc))" :keyword)
+             (fn-ref |%clos-fn-0|))
+           (let t1 ,(intern "(closure (i32) i32 (effects pure))" :keyword)
+             (closure-make |%clos-env-0|
+                           ,(intern "(closure (i32) i32 (effects pure))" :keyword)
+                           t0 k))
+           (return t1)))
+       (ir-fn apply
+         (params (f ,(intern "(closure (i32) i32 (effects pure))" :keyword)) (x i32))
+         (ret i32)
+         (effects pure)
+         (locals)
+         (body (return (call-indirect f x)))))
+     (exports)))
+
+(defun test-wasm-closures ()
+  (multiple-value-bind (bytes diagnostics) (wasm-emit (wasm-closure-module))
+    (expect-equal "wasm closure: no diagnostics" 0 (length diagnostics))
+    (expect-true "wasm closure: the module is a wasm binary"
+                 (and (vectorp bytes) (wasm-magic-p bytes)))
+    (multiple-value-bind (sections ok) (wasm-sections bytes)
+      (expect-true "wasm closure: framing holds" ok)
+      ;; The record is allocated out of the arena, so the module writes its Memory
+      ;; section 5, its Global section 6, its Table section 4, and its Element section 9.
+      (expect-equal "wasm closure: the table, memory, and element sections are written"
+                    (list 1 3 4 5 6 9 10)
+                    (wasm-section-ids sections)))
+    (multiple-value-bind (again again-diagnostics) (wasm-emit (wasm-closure-module))
+      (expect-equal "wasm closure: second run diagnostics" 0 (length again-diagnostics))
+      (expect-true "wasm closure: byte identical across runs" (equalp bytes again)))
+    (multiple-value-bind (text wat-diagnostics)
+        (drogen:emit-wat-module (ast (wasm-closure-module)))
+      (expect-equal "wasm closure wat: no diagnostics" 0 (length wat-diagnostics))
+      (expect-true "wasm closure wat: the trampoline is declared with the environment pointer"
+                   (and (search "(func $_clos-fn-0 (type $t0) (param $_env i32)" text) t))
+      (expect-true "wasm closure wat: the trampoline is in the function table"
+                   (and (search "(elem (i32.const 0) $_clos-fn-0)" text) t))
+      (expect-true "wasm closure wat: the creation site allocates the record"
+                   (and (search "call $__drg_alloc_bytes" text) t))
+      (expect-true "wasm closure wat: the creation site stores the trampoline slot"
+                   (and (search "i32.store" text) t))
+      (expect-true "wasm closure wat: the closure call reads the slot out of the record"
+                   (and (search "i32.load" text) t))))
+  ;; A module that never mentions closure-make keeps its bytes and writes no arena helper.
+  (multiple-value-bind (bytes diagnostics) (wasm-emit (wasm-add-module))
+    (expect-equal "wasm closure: a closure free module diagnostics" 0 (length diagnostics))
+    (multiple-value-bind (sections ok) (wasm-sections bytes)
+      (expect-true "wasm closure: closure free framing holds" ok)
+      (expect-equal "wasm closure: a closure free module writes no memory or table section"
                     (list 1 3 7 10)
                     (wasm-section-ids sections)))))
 

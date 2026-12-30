@@ -2735,6 +2735,7 @@
     (test-checker-view-primitives)
     (test-checker-io-primitives)
     (test-checker-function-references)
+    (test-checker-closures)
     (test-checker-externs)
     (test-checker-host-shims)
     *check-count*))
@@ -3218,6 +3219,161 @@
        (format nil "(ir-module demo/hof-bad~%  (version \"0.1\")~%  (fns~%    (ir-fn apply~%      (params (f i32) (x i32))~%      (ret i32)~%      (effects pure)~%      (locals)~%      (body (return (call-indirect f x))))))~%"))
     (expect-rejected "a call-indirect of a non function binding" diagnostics ok "DRG-E3003")
     (expect-diagnostic-fields "a call-indirect of a non function binding" diagnostics)))
+
+;;; -------------------------------------------------------------------------------------
+;;; Closure environment records (issue #88)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; The fixtures below are built as test forms rather than read as source text: a closure
+;;; environment record names its type and its fields with the internal percent names, and
+;;; a layout member carries bare integers such as (size 8), which read-source would reject
+;;; with DRG-E1004 and DRG-E1005 before the checker ever ran.
+
+(defparameter cl-closure-slot-type
+  (intern "(fn (i32 i32) i32 (effects alloc))" :keyword)
+  "The function type of the trampoline slot field of the closure fixture record.")
+
+(defparameter cl-closure-type
+  (intern "(closure (i32) i32 (effects pure))" :keyword)
+  "The closure type the closure fixture produces and calls.")
+
+(defparameter cl-closure-io-type
+  (intern "(closure (i32) i32 (effects io))" :keyword)
+  "A closure type that declares an effect the pure fixtures do not declare.")
+
+(defparameter cl-closure-i64-type
+  (intern "(closure (i64) i32 (effects pure))" :keyword)
+  "A closure type whose parameter type disagrees with the closure fixture call.")
+
+(defparameter cl-fn-type
+  (intern "(fn (i32) i32 (effects pure))" :keyword)
+  "A function type, which is never interchangeable with a closure type.")
+
+(defun checker-closure-form (&key (record-fields '((fn-slot (fn (i32 i32) i32 (effects alloc))) (k i32)))
+                                  (record-layout '((size 8) (align 4) (fields (fn-slot 0) (k 4))))
+                                  (slot-type cl-closure-slot-type)
+                                  (closure-type cl-closure-type)
+                                  (maker-ret nil)
+                                  (maker-effects 'alloc)
+                                  (maker-params '((k i32)))
+                                  (caller-closure cl-closure-type)
+                                  (caller-effects 'pure)
+                                  (capture-operands '(k))
+                                  (caller-call '(call-indirect f x)))
+  "One Core IR module with a closure environment record, its lifted trampoline, the maker
+   that builds the record, and the higher order caller that calls the closure."
+  `(ir-module demo/clos
+     (version "0.1")
+     (types
+       (ir-type |%clos-env-0|
+         (struct ,@record-fields)
+         (layout ,@record-layout)))
+     (fns
+       (ir-fn |%clos-fn-0|
+         (params (|%env| i32) (x i32))
+         (ret i32)
+         (effects alloc)
+         (locals (k i32))
+         (body
+           (let k i32 (field-get |%env| |%clos-env-0| k))
+           (return (i32.add x k))))
+       (ir-fn make
+         (params ,@maker-params)
+         (ret ,(or maker-ret closure-type))
+         (effects ,maker-effects)
+         (locals (t0 ,slot-type) (t1 ,closure-type))
+         (body
+           (let t0 ,slot-type (fn-ref |%clos-fn-0|))
+           (let t1 ,closure-type
+             (closure-make |%clos-env-0| ,closure-type t0 ,@capture-operands))
+           (return t1)))
+       (ir-fn apply
+         (params (f ,caller-closure) (x i32))
+         (ret i32)
+         (effects ,caller-effects)
+         (locals)
+         (body (return ,caller-call))))
+     (exports)))
+
+(defun test-checker-closures ()
+  ;; One capture, a lifted trampoline, and a pure higher order caller are accepted.
+  (expect-clean "closure-make and a closure call" (checker-closure-form))
+  ;; Two captures of different widths, an i32 and an i64, are laid out deterministically:
+  ;; the slot at 0, the i32 at 4, and the i64 at 8, so the record is sixteen bytes with
+  ;; an alignment of eight.
+  (expect-clean
+   "a closure with two captures of different widths"
+   (checker-closure-form
+    :record-fields '((fn-slot (fn (i32 i32) i32 (effects alloc))) (k i32) (n i64))
+    :record-layout '((size 16) (align 8) (fields (fn-slot 0) (k 4) (n 8)))
+    :maker-params '((k i32) (n i64))
+    :capture-operands '(k n)))
+  ;; The environment record is allocated out of the arena, so a pure maker is rejected.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form (checker-closure-form :maker-effects 'pure))
+    (expect-rejected "a closure built by a pure function" diagnostics ok "DRG-E3004")
+    (expect-diagnostic-fields "a closure built by a pure function" diagnostics))
+  ;; A capture operand must have the declared field type.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       (checker-closure-form
+        :record-fields '((fn-slot (fn (i32 i32) i32 (effects alloc))) (k i64))
+        :record-layout '((size 16) (align 8) (fields (fn-slot 0) (k 8)))))
+    (expect-rejected "a capture operand of the wrong type" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "a capture operand of the wrong type" diagnostics))
+  ;; The declared layout of the record can never drift from the deterministic one.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       (checker-closure-form
+        :record-layout '((size 8) (align 4) (fields (fn-slot 0) (k 8)))))
+    (expect-rejected "a closure record with a wrong declared offset" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "a closure record with a wrong declared offset" diagnostics))
+  ;; The record has to open with the function slot field.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       (checker-closure-form
+        :record-fields '((k i32))
+        :record-layout '((size 4) (align 4) (fields (k 0)))))
+    (expect-rejected "a closure record without a function slot field" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "a closure record without a function slot field" diagnostics))
+  ;; The closure type must be the signature of the trampoline without the environment
+  ;; pointer, so a closure type of another arity is rejected.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form (checker-closure-form :closure-type cl-closure-i64-type))
+    (expect-rejected "a closure type that disagrees with its trampoline" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "a closure type that disagrees with its trampoline" diagnostics))
+  ;; Calling a closure needs the effect set its type declares.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form (checker-closure-form :caller-closure cl-closure-io-type))
+    (expect-rejected "a closure call whose effect the caller does not declare"
+                     diagnostics ok "DRG-E3004")
+    (expect-diagnostic-fields "a closure call whose effect the caller does not declare"
+                              diagnostics))
+  ;; The argument count of a closure call is the arity of the closure type.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form (checker-closure-form :caller-call '(call-indirect f x x)))
+    (expect-rejected "a closure call with the wrong arity" diagnostics ok "DRG-E3002")
+    (expect-diagnostic-fields "a closure call with the wrong arity" diagnostics))
+  ;; The argument types of a closure call are the parameter types of the closure type.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       (checker-closure-form
+        :caller-closure (intern "(closure (i64) i32 (effects pure))" :keyword)
+        :caller-call '(call-indirect f x)))
+    (expect-rejected "a closure call with the wrong argument type" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "a closure call with the wrong argument type" diagnostics))
+  ;; A closure type and a function type are never interchangeable: a function declared to
+  ;; return a function type cannot return the closure value of its own body.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form (checker-closure-form :maker-ret cl-fn-type))
+    (expect-rejected "a closure value used where a function type is expected"
+                     diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "a closure value used where a function type is expected"
+                              diagnostics))
+  ;; The same holds the other way round: a parameter declared with a function type is not
+  ;; a closure parameter, so a call of it is the plain indirect call of issue #70.
+  (expect-clean "a function typed parameter is called with call-indirect"
+                (checker-closure-form :caller-closure cl-fn-type)))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Deterministic FFI declarations (issue #76)
