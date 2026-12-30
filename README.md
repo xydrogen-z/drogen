@@ -58,6 +58,12 @@ drogen build examples/math_utils.drg --target wasm -o math_utils.wasm
 drogen build examples/math_utils.drg --target c -o math_utils.c
 ```
 
+The example exports `square`, `clamp-positive`, and `sum-of-squares` over real `i32`
+arithmetic with the typed operators `i32.mul`, `i32.lt`, and `i32.add`. The `verify-backends`
+job of CI executes both emitted artifacts: `tests/conformance/run_math_utils_wasm.mjs` runs the
+Wasm build in Node, and `tests/conformance/run_math_utils_c99.c` runs the C99 build under
+`gcc`, and both assert the same eight results.
+
 Run one subcommand without building an executable image:
 
 ```

@@ -1,30 +1,31 @@
 ;; math_utils.drg: multi function surface Drogen module.
 ;;
-;; This is the AI agent dogfood example of issue #37. It uses only the v0.1 surface
-;; subset that the canonical reader accepts and that src/lower/lower.lisp lowers:
-;; def-macro, module, version, exports, imports, def-fn, let, if, calls between
-;; functions of the same module, and typed literals.
+;; This is the AI agent dogfood example of issue #37, upgraded by issue #44 to real i32
+;; arithmetic. It uses only the v0.1 surface subset that the canonical reader accepts and
+;; that src/lower/lower.lisp lowers: module, version, exports, imports, def-fn, let, if,
+;; typed operators such as i32.mul, i32.lt, and i32.add, calls between functions of the
+;; same module, and typed literals.
 ;;
-;; Typed opcodes such as i32.add are not spellable in source text yet, because the
-;; canonical reader of SPEC section 2.3 accepts lowercase symbol names without a dot,
-;; so the conditions of this module arrive as bool parameters instead of comparisons.
+;; The canonical reader accepts dots inside symbol names since issue #43, so the
+;; conditions of this module are real comparisons instead of bool parameters.
 ;;
 ;; Compile it straight from the command line:
 ;;   drogen check examples/math_utils.drg
 ;;   drogen build examples/math_utils.drg --target wasm -o math_utils.wasm
 ;;   drogen build examples/math_utils.drg --target c -o math_utils.c
-
-(def-macro pick (c a b) (if c a b))
+;;
+;; tests/conformance/run_math_utils_wasm.mjs and tests/conformance/run_math_utils_c99.c
+;; execute both emitted artifacts and assert the exact same eight results.
 
 (module math-utils
   (version "0.1")
-  (exports select clamp-positive pick-positive)
+  (exports square clamp-positive sum-of-squares)
   (imports)
-  (def-fn select ((take-first bool) (a i32) (b i32)) -> i32 ! (pure)
-    (pick take-first a b))
-  (def-fn clamp-positive ((positive bool) (x i32)) -> i32 ! (pure)
-    (pick positive x 0i32))
-  (def-fn pick-positive ((prefer-a bool) (positive bool) (a i32) (b i32)) -> i32 ! (pure)
-    (let [(candidate i32 (select prefer-a a b))
-          (clamped i32 (clamp-positive positive candidate))]
-      clamped)))
+  (def-fn square ((x i32)) -> i32 ! (pure)
+    (i32.mul x x))
+  (def-fn clamp-positive ((x i32)) -> i32 ! (pure)
+    (if (i32.lt x 0i32) 0i32 x))
+  (def-fn sum-of-squares ((a i32) (b i32)) -> i32 ! (pure)
+    (let [(sa i32 (square a))
+          (sb i32 (square b))]
+      (i32.add sa sb))))

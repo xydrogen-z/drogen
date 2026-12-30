@@ -52,6 +52,7 @@ Milestones are staged and each item maps to exactly one GitHub issue.
 | #35 | Surface to Core IR lowering pass (v0.1 subset) | Done |
 | #36 | Capability-gated `print-i32` shim in the Wasm and C99 backends | Done |
 | #37 | Surface module compilation in the CLI and the `math_utils` dogfood example | Done |
+| #44 | `math_utils` upgraded to real `i32` math and executed in CI | Done |
 
 The lowering pass of #35 lives in `src/lower/lower.lisp` and is covered by
 `tests/lower-tests.lisp`. It lowers the v0.1 surface subset of `docs/SPEC.md` section 4 into
@@ -64,6 +65,13 @@ validate or emit the resulting Core IR, while `(ir-module ...)` sources keep the
 IR path. `examples/math_utils.drg` is the multi-function surface example used by
 `tests/cli-tests.lisp`, and the `verify-backends` job validates its Wasm output with Node and
 compiles its C99 output with `gcc -std=c99 -Wall -Wextra -Werror`.
+
+Issue #44 upgraded `examples/math_utils.drg` to real `i32` arithmetic: the module now exports
+`square`, `clamp-positive`, and `sum-of-squares`, built from `i32.mul`, `i32.lt`, and `i32.add`
+with no `bool` stand-ins for comparisons. Both emitted artifacts are executed in the
+`verify-backends` job: `tests/conformance/run_math_utils_wasm.mjs` runs the Wasm build in Node
+and `tests/conformance/run_math_utils_c99.c` runs the C99 build under `gcc`, and the two harnesses
+assert the same eight results.
 
 Wave 3 is complete: the end-to-end execution of emitted Wasm and C99 units in CI (#33), the SBCL
 style-warning cleanup in the command line driver (#34), the surface to Core IR lowering pass
