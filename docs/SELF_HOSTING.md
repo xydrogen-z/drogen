@@ -1,0 +1,302 @@
+# Drogen Self-Hosting Bootstrap Specification v0.1
+
+| Field | Value |
+| --- | --- |
+| Status | Specification / Roadmap Plan (v0.1 draft) |
+| Version | 0.1 |
+| License | `AGPL-3.0-or-later` |
+| Provenance | Cleanroom, original work. No third-party source, compiler tables, or emitter tables. |
+| Issue | #84 (Write self-hosting bootstrap specification) |
+| Depends on | `docs/ARCHITECTURE.md`, `docs/CORE_IR.md`, `docs/ABI.md` |
+
+This document specifies the planned self-hosting bootstrap of the Drogen compiler. It fixes
+the stage definitions, the required language features, the planned module layout of
+`selfhost/`, the fixed-point verification protocol, and the exit criteria for every
+self-hosting milestone.
+
+**Self-hosting is planned and is not implemented today.** The only working compiler is the
+stage-0 Common Lisp (SBCL) bootstrap compiler under `src/`, loaded as the ASDF system
+`drogen`. No file under `selfhost/`, no `stdlib/` module, and no stage-1 or later binary
+exists in this repository yet. Every item below is a roadmap plan until the corresponding
+tracking issue lands with tests. Nothing in this document MAY be read as a claim that a
+self-hosted stage, a standard library module, or a fixed-point build is implemented.
+
+The key words MUST, MUST NOT, SHOULD, and MAY are normative and carry the meaning given in
+`docs/CORE_IR.md`.
+
+## 1. Goals and Non-Goals
+
+### 1.1 Goals
+
+1. **Prove completeness of the language design.** A self-hosted compiler exercises every
+   construct the compiler itself depends on: the reader and printer surface, the type and
+   effect checker, the aggregate and view types of `docs/ABI.md`, and both backends. If a
+   construct needed by the compiler cannot be expressed cleanly in Drogen, the surface or
+   the Core IR is defective and MUST be fixed before the self-hosting milestone is claimed.
+2. **Prove determinism end to end.** The bootstrap MUST reach a fixed point: compiling the
+   self-hosted sources with two successive compiler stages MUST produce byte-identical
+   WebAssembly output, as defined in section 5.
+3. **Remove the host SBCL dependency only after fixed-point verification.** The Common Lisp
+   compiler stays the reference implementation until the fixed point of section 5 holds on
+   every CI run. Only then MAY the archival decision of milestone M4 be proposed.
+4. **Keep one semantics.** The self-hosted compiler MUST implement the same language,
+   the same Core IR invariants of `docs/CORE_IR.md`, the same ABI of `docs/ABI.md`, and the
+   same structured diagnostics as the stage-0 compiler. A semantic difference is a bug in
+   whichever stage disagrees with the specifications.
+
+### 1.2 Non-Goals
+
+- Rushing self-hosting before core semantics stabilize. Self-hosting MUST NOT start on a
+  language surface that is still changing per wave, and a feature marked planned in
+  `docs/ABI.md` MUST NOT be pulled into the self-hosted compiler before it lands in the
+  stage-0 compiler and both backends.
+- Bootstrapping against a C host compiler as the reference semantics. The C99 output of the
+  native backend is a target artifact, not the definition of Drogen semantics.
+- Changing the language surface to make the compiler easier to write. The canonical
+  S-expression surface and the invariants in the repository guide are frozen for this
+  effort.
+- A self-hosted macro expander in the first fixed point. The expander used to build the
+  stages is the stage-0 expander; self-hosting the expander is a follow-up milestone that
+  requires its own specification.
+
+## 2. Stage Definitions
+
+| Stage | Definition | Produced by | Artifact |
+| --- | --- | --- | --- |
+| Stage 0 | Common Lisp (SBCL) bootstrap compiler in `src/`. Compiles `.drg` sources to `.wasm` and `.c`. | The host SBCL runtime and the ASDF system `drogen`. | `drogen` standalone image (`scripts/build-cli.lisp`) or in-process `drogen:cli-run`. |
+| Stage 1 | Self-hosted compiler sources `selfhost/*.drg` compiled by Stage 0. | Stage 0. | `drogen-stage1.wasm` and a native C99 build. |
+| Stage 2 | `selfhost/*.drg` compiled by Stage 1. | Stage 1 running on a WebAssembly host (or the Stage 1 C99 build). | `drogen-stage2.wasm`. |
+| Stage 3 | `selfhost/*.drg` compiled by Stage 2. Fixed-point check stage. | Stage 2. | `drogen-stage3.wasm`. |
+
+Rules:
+
+- **Stage 0** is the only stage that exists today. It is the reference semantics for the
+  reader, the printer, the macro expander, the lowering pass, the checker, the diagnostics,
+  and both backends.
+- **Stage 1** MUST be produced by the unchanged Stage 0 compiler from one commit, with no
+  hand edits to any emitted `.wasm` or `.c` file. A native C99 build of the Stage 1
+  compiler is REQUIRED alongside `drogen-stage1.wasm` so that a bug in the WebAssembly host
+  shim cannot mask or cause a mismatch.
+- **Stage 2** MUST be produced by running Stage 1 on the same `selfhost/*.drg` sources and
+  the same invocation used for Stage 1.
+- **Stage 3 (Fixed-Point Check)** MUST be produced by running Stage 2 on the same sources.
+  The fixed point holds if and only if:
+  `sha256(drogen-stage2.wasm) == sha256(drogen-stage3.wasm)` on two independent runs, and
+  the two Stage 3 runs also produce identical digests.
+
+## 3. Required Language Feature Checklist
+
+The self-hosted compiler cannot be written until every feature below exists in the stage-0
+compiler, is specified, and is covered by tests. Each row maps to one open tracking issue.
+The state column below is the state at the time of writing; an issue landing does not by
+itself complete this checklist until the feature is documented and tested.
+
+### 3.1 Aggregates
+
+| Feature | Issue | Needed for |
+| --- | --- | --- |
+| `struct` declarations, deterministic layout, `field-get`/`field-set` | #61 | AST nodes, Core IR nodes, diagnostic records |
+| Fixed-size `array` with bounds-checked indexing | #62 | Token and byte buffers, opcode tables, symbol tables |
+| `enum` tagged union with exhaustive `match` | #63 | AST variants, Core IR instruction variants, diagnostic codes |
+| `opt`, `res`, and explicit `try` propagation | #64 | Reader and checker fallible results without hidden traps |
+
+### 3.2 Memory and Strings
+
+| Feature | Issue | Needed for |
+| --- | --- | --- |
+| Full-width load/store for `i64`, `u32`, `u64`, `f32`, `f64`, and byte lanes | #65 | Constant pools, source buffers, f64 literal encoding |
+| Arena bump allocator (`alloc-bytes`, region reset) and bounds traps | #66 | All compiler allocations with deterministic lifetime |
+| UTF-8 `str`, `bytes`, and `slice` views with length and indexing primitives | #67 | Source text, symbol names, emitted output buffers |
+| Dynamic `memory.grow` and arena growth | #107 | Compiling inputs larger than the fixed initial memory |
+
+### 3.3 Modules and Tooling
+
+| Feature | Issue | Needed for |
+| --- | --- | --- |
+| Multi-module imports, exports, and cross-module symbol resolution | #69 | The compiler split across `selfhost/*.drg` modules |
+| First-class function references and `call-indirect` | #70 | Dispatch tables for AST and instruction visitors |
+| Core standard library `stdlib/core.drg` | #73 | Shared scalar helpers and option/result plumbing |
+| UTF-8 string and formatting library `stdlib/str.drg` | #91 | Diagnostics, symbol interning, emitted text |
+| Arena-backed core collections `stdlib/collections.drg` | #92 | Symbol maps, temporary tables, interners |
+
+### 3.4 Capabilities
+
+| Feature | Issue | Needed for |
+| --- | --- | --- |
+| Expanded `io`: `print-str`, `print-i64`, `print-f64`, and exit code | #74 | CLI output and error exit codes |
+| Capability-gated `fs`, `env`, and `argv` host shims (WASI and C99) | #75 | Reading source files and CLI arguments |
+
+### 3.5 Determinism and Verification
+
+| Feature | Issue | Needed for |
+| --- | --- | --- |
+| Reproducible build SHA-256 verification job in CI | #99 | The fixed-point gate of section 5 |
+| Differential Wasm-vs-C99 execution oracle in CI | #98 | Proving Stage 1 Wasm and Stage 1 C99 agree on every fixture |
+
+The self-hosted compiler MUST NOT use a feature that is still marked planned in
+`docs/ABI.md` or refused with `DRG-E4001` by either backend. The checklist is complete only
+when every listed issue is closed and every row is verified by the test suite.
+
+## 4. Module Architecture of `selfhost/`
+
+The planned layout mirrors the deterministic single-pass pipeline of
+`docs/ARCHITECTURE.md`: reader, macro expander, lowering, typed Core IR, checker, backends.
+Each module is one `.drg` file under `selfhost/` and communicates only through the explicit
+Core IR types and declared effect sets of `docs/CORE_IR.md`. No module reads global mutable
+state outside the arena tree of its caller.
+
+| Planned module | Responsibility | Tracking issue |
+| --- | --- | --- |
+| `selfhost/reader.drg` | Canonical reader and printer: bytes to canonical S-expressions and back, byte-identical round-trip. | #108 |
+| `selfhost/ast.drg` | Surface AST and Core IR node types as `struct` and `enum` declarations, with the canonical layout from `docs/ABI.md`. | Follow-up under #84 |
+| `selfhost/checker.drg` | Core IR validator and static type/effect checker, producing structured diagnostics. | Follow-up under #84 |
+| `selfhost/wasm.drg` | Core IR to WebAssembly MVP emitter and the native C99 emitter driver. | #109 |
+| `selfhost/diag.drg` | Diagnostic records, codes, and the JSON and S-expression serializers matching `docs/DIAGNOSTICS.md`. | Follow-up under #84 |
+| `selfhost/cli.drg` | Subcommand dispatch matching `src/cli.lisp`: `version`, `format`, `check`, `expand`, `build`, returning an integer exit code. | Follow-up under #84 |
+
+Rules:
+
+- The module split MUST keep the pipeline order of `docs/ARCHITECTURE.md`. A later module
+  MUST NOT reach back into an earlier module's internal representation; it consumes the
+  canonical Core IR only.
+- The macro expander is not listed as a `selfhost/` module because the first fixed point
+  uses the stage-0 expander (section 1.2). `selfhost/ast.drg` and `selfhost/reader.drg` MUST
+  therefore work from expanded or directly constructed Core IR.
+- Every module MUST declare its effect set explicitly, and only `selfhost/cli.drg` MAY
+  carry the `io`, `fs`, `env`, and `argv` capabilities of section 3.4.
+- The exact file list, the ownership of `selfhost/wasm.drg` between the Wasm and C99
+  emitters, and the symbol naming across modules are finalized by the milestone issues
+  (#108, #109) and MUST be recorded in this document when they land.
+
+## 5. Fixed-Point Verification Protocol and CI Gate
+
+### 5.1 Artifact flow
+
+The bootstrap flow is exactly:
+
+```
+selfhost/*.drg
+    |  stage0: drogen build --target wasm -o build/selfhost/drogen-stage1.wasm
+    v
+drogen-stage1.wasm      (and the native C99 build of stage 1)
+    |  run stage1 on selfhost/*.drg
+    v
+drogen-stage2.wasm
+    |  run stage2 on selfhost/*.drg
+    v
+drogen-stage3.wasm
+```
+
+The concrete shell flow in the CI gate is a sequence of three build invocations and four
+SHA-256 digests:
+
+```
+mkdir -p build/selfhost
+./build/drogen build selfhost/cli.drg --target wasm -o build/selfhost/drogen-stage1.wasm
+./build/drogen build selfhost/cli.drg --target c -o build/selfhost/drogen-stage1.c
+# stage 1 runs the same build command against selfhost/cli.drg to produce stage 2,
+# stage 2 runs it again to produce stage 3 (the two runs are independent).
+sha256sum build/selfhost/drogen-stage2.wasm
+sha256sum build/selfhost/drogen-stage3.wasm
+```
+
+The exact host command used to execute a stage MAY differ between the WebAssembly host and
+the native C99 build, but the same command MUST be used for both independent runs of Stage 2
+and Stage 3.
+
+### 5.2 Gate conditions
+
+The CI gate MUST enforce all of the following:
+
+1. `sha256(drogen-stage2.wasm) == sha256(drogen-stage3.wasm)` from the first run pair.
+2. The second independent run pair produces the same two digests, so two runs agree with
+   each other and with themselves.
+3. `drogen-stage1.wasm` and the Stage 1 C99 build, when executed on the same `selfhost/*.drg`
+   sources, produce byte-identical `drogen-stage2.wasm` output; any difference fails the
+   gate before the fixed point is evaluated.
+4. No compiler output contains a timestamp, a host absolute path, a user name, a locale
+   dependent string, a random identifier, or a value derived from hash iteration order.
+   Module maps, symbol tables, and temporaries MUST be emitted in a deterministic order
+   fixed by the source, never by a hash table walk.
+5. Building the same source twice in the same environment already produces identical bytes
+   for every stage artifact, as required by `docs/ARCHITECTURE.md`.
+
+### 5.3 Failure triage procedure
+
+When the fixed point fails, the triage compares the three stages and isolates the first
+divergent stage:
+
+1. **Compare the stage digests.** Record `sha256(drogen-stage1.wasm)`,
+   `sha256(drogen-stage2.wasm)`, and `sha256(drogen-stage3.wasm)`. If two runs of Stage 0
+   produce different Stage 1 bytes for the same source, the bug is in Stage 0 or in the
+   build environment, not in the self-hosted compiler. If Stage 2 equals Stage 1 but Stage
+   3 differs, the self-hosted compiler is not deterministic or not idempotent on its own
+   input.
+2. **Compile to WAT and diff.** Rebuild the divergent stages with the WebAssembly text
+   output (`--target wat`) and diff the two WAT files. The first differing instruction
+   identifies the module, function, and temporary index responsible.
+3. **Minimize.** Reduce the input to the smallest `selfhost/*.drg` function or source
+   snippet that reproduces the divergence, and add it as a regression fixture under the
+   conformance harness.
+4. **Assign the defect.** If the divergence traces to a language rule, fix the specification
+   first and then the stage that disagrees. If it traces to a `docs/ABI.md` layout rule, the
+   backend that disagrees with the ABI is defective. The Stage 0 compiler is the reference
+   only where the specifications are silent, and any such silence MUST become a documented
+   rule.
+5. **Re-run both independent runs.** A fix is accepted only after the full gate of section
+   5.2 passes twice from a clean build directory.
+
+## 6. Exit Criteria per Milestone
+
+Each milestone is complete only when every listed gate passes on CI. A partial pass is a
+fail.
+
+### 6.1 Self-Host M1: Reader and Printer (#108)
+
+- `selfhost/reader.drg` reads every conformance fixture and every `selfhost/*.drg` source,
+  and its printer output is byte-identical to the Stage 0 printer output on every input.
+- Round-trip parity: reading, printing, and reading again produces the identical canonical
+  S-expression tree for every fixture, and the printed bytes match the Stage 0 `format`
+  output byte for byte.
+- Reader and printer diagnostics carry the same stable codes and structured fields as the
+  Stage 0 diagnostics, serialized in both the JSON and S-expression forms.
+
+### 6.2 Self-Host M2: Checker (#84 follow-up)
+
+- `selfhost/checker.drg` accepts every positive fixture and rejects every negative fixture
+  with the same stable diagnostic code as the Stage 0 checker.
+- **Diagnostic JSON parity:** for every negative fixture, the serialized diagnostic JSON
+  output is byte-identical to the Stage 0 `check --diag-format json` output.
+- Effect and capability checking matches `docs/CORE_IR.md` section 5, including
+  `DRG-E3004` violation cases.
+
+### 6.3 Self-Host M3: Wasm Emitter Fixed Point (#109)
+
+- `selfhost/wasm.drg` emits WebAssembly for every conformance fixture that passes Stage 0
+  type validation, with a valid module per `WebAssembly.validate`.
+- The native C99 emitter path is exercised by the differential oracle of #98, and the Wasm
+  and C99 outputs agree on every executed fixture.
+- **Fixed point:** `sha256(drogen-stage2.wasm) == sha256(drogen-stage3.wasm)` on two
+  independent runs, as specified in section 5.2. This is the gate that opens M4.
+
+### 6.4 Self-Host M4: Stage 0 Archival Decision
+
+- Owner approval is REQUIRED. This milestone MUST NOT be closed by an automated change.
+- The decision record MUST state whether the Common Lisp Stage 0 compiler moves to an
+  archived directory or stays as the reference implementation, and what the maintenance
+  policy for the archived or retained stage is.
+- Before the decision is proposed, the repository MUST contain a green CI run with the M1,
+  M2, and M3 gates and the reproducible build job of #99, and this document MUST be updated
+  to mark self-hosting as implemented with the exact commit and digests of the fixed point.
+
+## 7. Related Documents
+
+- [ARCHITECTURE.md](ARCHITECTURE.md)
+- [CORE_IR.md](CORE_IR.md)
+- [ABI.md](ABI.md)
+- [ROADMAP.md](ROADMAP.md)
+- [DIAGNOSTICS.md](DIAGNOSTICS.md)
+- [BACKEND_WASM.md](BACKEND_WASM.md)
+- [BACKEND_NATIVE.md](BACKEND_NATIVE.md)
+- [CLEANROOM.md](CLEANROOM.md)
+- [CONTRIBUTING.md](../CONTRIBUTING.md)
