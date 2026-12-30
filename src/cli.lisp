@@ -31,6 +31,8 @@
                "  expand <file> [--trace] [--trace-format json|sexp]" (string #\Newline)
                "  build <file> --target wasm|c|wat -o <out> [--max-mem <pages>]"
                " [--diag-format json|sexp]" (string #\Newline)
+               "        [--no-cache] [--cache-dir <dir>]"
+               (string #\Newline)
                "  query <file> [--format json|sexp]" (string #\Newline)
                "  pkg verify [<dir>] [--format json|sexp]" (string #\Newline)
                "  mcp" (string #\Newline)
@@ -55,7 +57,7 @@
 (defun cli-value-option-p (token)
   "True when TOKEN is an option that consumes the next token as its value."
   (member token '("--diag-format" "--trace-format" "--target" "-o" "--format" "--fn"
-                  "--args" "--max-mem")
+                  "--args" "--max-mem" "--cache-dir")
           :test #'string=))
 
 (defun cli-positionals (args)
@@ -390,13 +392,53 @@
                  (progn (cli-emit-diagnostics emit-diagnostics err diag-format) 1)
                  (progn (cli-write-text-file text output) 0))))))))
 
+(defun cli-build-compile (source file target output err diag-format max-mem-pages)
+  "Compile SOURCE for TARGET into OUTPUT without consulting the build cache, with
+   MAX-MEM-PAGES as the linear memory page ceiling of the emitted artifact."
+  (multiple-value-bind (surface-p ir lower-diagnostics)
+      (cli-lower-surface source file)
+    (cond
+      ((not surface-p)
+       (cond
+         ((string= target "wasm")
+          (cli-build-wasm source file output err diag-format max-mem-pages))
+         ((string= target "c")
+          (cli-build-c99 source file output err diag-format max-mem-pages))
+         (t (cli-build-wat source file output err diag-format))))
+      (lower-diagnostics
+       (cli-emit-diagnostics lower-diagnostics err diag-format)
+       1)
+      (t (cli-build-ir ir output target err diag-format max-mem-pages)))))
+
+(defun cli-build-cache-directory (args)
+  "The build cache directory of one invocation: the value of --cache-dir when it is
+   given, and the default cache directory otherwise."
+  (or (cli-option-value args "--cache-dir") (cache-default-directory)))
+
+(defun cli-copy-bytes-file (from to)
+  "Copy the bytes of the file FROM onto the file TO and return TO, or NIL when FROM
+   cannot be read. The copy is byte for byte, so a cached artifact is reproduced
+   exactly."
+  (let ((bytes (cache-read-bytes from)))
+    (when bytes
+      (cache-write-bytes bytes to))))
+
 (defun cli-build (args out err)
-  "Build the source in ARGS for the requested target into the requested output file."
+  "Build the source in ARGS for the requested target into the requested output file.
+   The build consults the content addressed build cache of src/cache.lisp unless
+   --no-cache is given: a cache hit copies the stored artifact onto -o, and a cache miss
+   compiles and then stores the emitted bytes under the key of this build. The key
+   covers the source, the target, the compiler version, and the --max-mem page ceiling,
+   so a different ceiling is always a different key. A rejected build is never stored,
+   and the bytes of a hit are the bytes of the miss, so caching never changes the
+   output of drogen build."
   (declare (ignore out))
   (let* ((file (first (cli-positionals args)))
          (target (cli-option-value args "--target"))
          (output (cli-option-value args "-o"))
-         (diag-format (or (cli-option-value args "--diag-format") "json")))
+         (diag-format (or (cli-option-value args "--diag-format") "json"))
+         (cache-p (not (cli-flag-p args "--no-cache")))
+         (cache-dir (cli-build-cache-directory args)))
     (cond
       ((null file) (cli-usage-error err "build: missing input file"))
       ((null target) (cli-usage-error err "build: missing --target wasm|c|wat"))
@@ -414,21 +456,19 @@
                (cond
                  ((null source) (cli-no-file err "build" file))
                  (t
-                  (multiple-value-bind (surface-p ir lower-diagnostics)
-                      (cli-lower-surface source file)
-                    (cond
-                      ((not surface-p)
-                       (cond
-                         ((string= target "wasm")
-                          (cli-build-wasm source file output err diag-format max-mem-pages))
-                         ((string= target "c")
-                          (cli-build-c99 source file output err diag-format max-mem-pages))
-                         (t (cli-build-wat source file output err diag-format))))
-                      (lower-diagnostics
-                       (cli-emit-diagnostics lower-diagnostics err diag-format)
-                       1)
-                      (t (cli-build-ir ir output target err diag-format
-                                        max-mem-pages)))))))))))))
+                  (let* ((key (and cache-p (cache-key source target
+                                                      :max-mem max-mem-pages)))
+                         (hit (and key (cache-lookup cache-dir key target))))
+                    (if (and hit (cli-copy-bytes-file hit output))
+                        0
+                        (let ((code (cli-build-compile source file target output err
+                                                       diag-format max-mem-pages)))
+                          (when (and key (= code 0))
+                            (let ((bytes (cache-read-bytes output)))
+                              (when bytes
+                                (ignore-errors
+                                 (cache-store cache-dir key target bytes)))))
+                          code))))))))))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; query (#78)

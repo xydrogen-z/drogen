@@ -77,6 +77,12 @@
            ;; Content addressed package manifest and lockfile verification
            #:verify-package
            #:pkg-package-digest
+           ;; Incremental content addressed build cache
+           #:cache-key
+           #:cache-lookup
+           #:cache-store
+           #:cache-clear
+           #:cache-default-directory
            ;; Model Context Protocol tool server
            #:mcp-serve
            #:mcp-handle-line

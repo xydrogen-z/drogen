@@ -13,7 +13,7 @@ backends, and the CLI driver in `src/cli.lisp`. |
 `tests/suite.lisp`. |
 | `examples/` | Compilable Drogen programs; `examples/math_utils.drg` is the surface dogfood example. |
 | `stdlib/` | Reusable pure surface modules; `stdlib/core.drg` exports the core helpers below. |
-| `scripts/` | Helper scripts; `scripts/build-cli.lisp` builds a standalone `drogen` executable image. |
+| `scripts/` | Helper scripts; `scripts/build-cli.lisp` builds a standalone `drogen` executable image and `scripts/bench_cache.py` benchmarks the build cache. |
 | `docs/` | Cleanroom, architecture, and roadmap documents. |
 | `.github/workflows/ci.yml` | CI jobs `hygiene` and `sbcl-test`. |
 | `.github/pull_request_template.md` | Required pull request sections and cleanroom checkboxes. |
@@ -70,9 +70,20 @@ sbcl --non-interactive --eval '(require :asdf)' --eval '(push (truename ".") asd
 
 Subcommands: `version`, `format <file>`, `check <file> [--diag-format json|sexp]`,
 `expand <file> [--trace] [--trace-format json|sexp]`, `build <file> --target wasm|c|wat -o <out> [--diag-format
-json|sexp]`, `query <file> [--format json|sexp]`, `pkg verify [<dir>] [--format json|sexp]`,
-`mcp`, and `run <file> [--target wasm|c] [--fn <name>] [--args <v1,v2,...>] [--diag-format
-json|sexp]`.
+json|sexp] [--no-cache] [--cache-dir <dir>]`, `query <file> [--format json|sexp]`, `pkg verify
+[<dir>] [--format json|sexp]`, `mcp`, and `run <file> [--target wasm|c] [--fn <name>] [--args
+<v1,v2,...>] [--diag-format json|sexp]`.
+
+`build` consults the content addressed build cache of `src/cache.lisp` unless `--no-cache` is
+given. The key of one build is
+`SHA-256(version + "\n" + target + "\n" + max-mem + "\n" + source text)`, where `max-mem` is
+the `--max-mem` page ceiling, so any edit to the source and any change of ceiling produces a
+new key and a cache hit copies the bytes a miss would have emitted. The cache root is
+`--cache-dir <dir>` when given, else the `DROGEN_CACHE_DIR` environment variable, else
+`build/cache/`. A rejected build is never stored. The pure helpers
+are `cache-key`, `cache-lookup`, `cache-store`, `cache-clear`, and `cache-default-directory`.
+`scripts/bench_cache.py` measures cold and warm build latency over the example set and checks
+that every cold and warm artifact is byte identical.
 
 `run` compiles the source, invokes the named export (`--fn`, default `main`) with the
 comma separated integer `--args` values, and prints the returned value on stdout. The wasm
