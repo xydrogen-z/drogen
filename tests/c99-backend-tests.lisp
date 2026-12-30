@@ -721,6 +721,53 @@
                  (not (c99-contains-p "drg_mem_" source)))))
 
 ;;; -------------------------------------------------------------------------------------
+;;; Deterministic arena bump allocator (issue #66)
+;;; -------------------------------------------------------------------------------------
+
+(defun c99-arena-module ()
+  "A module that calls all three arena primitives of issue #66."
+  '(ir-module example/c99-arena
+     (version "0.1")
+     (imports)
+     (globals)
+     (types)
+     (fns
+       (ir-fn bump
+         (params (n i32))
+         (ret i32)
+         (effects alloc)
+         (locals (%m i32) (%p i32))
+         (body
+           (let %m i32 (arena-mark))
+           (let %p i32 (alloc-bytes n))
+           (arena-reset %m)
+           (return %p))))
+     (exports (bump))))
+
+(defun test-c99-arena-primitives ()
+  (multiple-value-bind (source diagnostics) (c99-emit (c99-arena-module))
+    (expect-equal "c99 arena: no diagnostics" 0 (length diagnostics))
+    (expect-true "c99 arena: emits a translation unit"
+                 (and (stringp source) (> (length source) 0)))
+    (expect-true "c99 arena: includes the runtime header that defines the helpers"
+                 (c99-contains-p "#include \"drogen_rt.h\"" source))
+    ;; Each of the three primitives reaches its own include/drogen_rt.h helper.
+    (expect-true "c99 arena: lowers arena-mark to drg_arena_mark"
+                 (c99-contains-p "drg_v__x0025m = drg_arena_mark();" source))
+    (expect-true "c99 arena: lowers alloc-bytes to drg_arena_alloc_bytes"
+                 (c99-contains-p "drg_v__x0025p = drg_arena_alloc_bytes(drg_v_n);" source))
+    (expect-true "c99 arena: lowers arena-reset to a bare drg_arena_reset call"
+                 (c99-contains-p "drg_arena_reset(drg_v__x0025m);" source))
+    (multiple-value-bind (again again-diagnostics) (c99-emit (c99-arena-module))
+      (expect-equal "c99 arena: second run diagnostics" 0 (length again-diagnostics))
+      (expect-true "c99 arena: byte identical across runs" (string= source again))))
+  ;; A pure module never reaches the arena helpers.
+  (multiple-value-bind (source diagnostics) (c99-emit (c99-add-module))
+    (expect-equal "c99 arena pure: no diagnostics" 0 (length diagnostics))
+    (expect-true "c99 arena pure: a pure module never reaches an arena helper"
+                 (not (c99-contains-p "drg_arena_" source)))))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Entry point
 ;;; -------------------------------------------------------------------------------------
 
@@ -739,4 +786,5 @@
     (test-c99-source-api)
     (test-c99-numeric-conversions)
     (test-c99-memory-widths)
+    (test-c99-arena-primitives)
     *check-count*))

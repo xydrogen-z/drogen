@@ -108,8 +108,20 @@ the address against the page, trap through `drg_trap` when the bytes they need a
 inside it, and transfer through `memcpy`, so the generated unit never performs an unaligned
 access and never violates strict aliasing. The single byte store keeps the low eight bits
 of its `u32` value and the single byte load zero extends the byte it reads. These
-primitives are the only way a generated unit reaches linear memory until the arena and
-region passes land.
+primitives are the only way a generated unit reaches linear memory until the region
+passes land.
+
+The deterministic arena bump allocator of issue #66 sits on top of that page. Per
+`docs/ABI.md`, addresses `0..7` are the null sentinel, so the bump pointer starts at
+`DRG_HEAP_BASE` `8` and every allocation is eight byte aligned. All three primitives
+require the `alloc` effect on the calling function, and each lowers to the helper of the
+same name in `include/drogen_rt.h`: `(alloc-bytes size)` lowers to the expression
+`drg_arena_alloc_bytes(size)`, `(arena-mark)` lowers to `drg_arena_mark()`, and
+`(arena-reset mark)` lowers to the statement `drg_arena_reset(mark);`. The allocation traps
+through `drg_trap` on a negative size, on an aligned mark above the page, and on a size
+that does not fit in the page, and the reset traps on a mark below `8` or above the current
+bump pointer, so an allocation failure is always a deterministic trap. The caller owned
+drg_arena struct and drg_arena_alloc helper stay in the header unchanged.
 
 Still planned: the arena and region emission passes of `alloc`, `load`, `store`, `field-get`,
 `field-set`, and `tag-get`, the labelled control flow of `block`, `loop` with a label, `br`,

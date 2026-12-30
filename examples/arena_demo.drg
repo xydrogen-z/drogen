@@ -1,0 +1,123 @@
+;; arena_demo.drg: deterministic arena bump allocator and bounds traps (issue #66).
+;;
+;; This is the dogfood example of issue #66. The three arena primitives of Core IR appear
+;; here with their exact checked signatures:
+;;
+;;   (alloc-bytes size)  (size i32) -> i32  ! (alloc)
+;;   (arena-mark)        () -> i32          ! (alloc)
+;;   (arena-reset mark)  (mark i32) -> unit ! (alloc)
+;;
+;; Per docs/ABI.md, addresses 0..7 are the null sentinel, so the heap pointer starts at
+;; DRG_HEAP_BASE 8 and every allocation is eight byte aligned inside the single 64 KiB
+;; linear memory page. An allocation therefore never returns 0 and always returns an
+;; address a mem-load or a mem-store can use directly.
+;;
+;; Three properties are pinned by the conformance harnesses:
+;;   - a pair of four byte allocations is eight bytes apart, because the second one is
+;;     aligned up before it is handed out;
+;;   - arena-reset hands a whole suffix of the page back, so the same allocation sequence
+;;     run twice after a reset yields the same addresses;
+;;   - the mark of a fresh arena is the base 8, and it is the base again after a reset.
+;;
+;; A negative size and a request that does not fit in the page are deterministic traps in
+;; both backends: Wasm traps through unreachable and the C99 runtime through drg_trap. Both
+;; conformance harnesses assert that the negative size and the oversized request trap.
+;;
+;; The module is written directly in the canonical Core IR surface of docs/CORE_IR.md, so
+;; a store and the load that follows it are two consecutive body instructions.
+;;
+;; Compile it straight from the command line:
+;;   drogen check examples/arena_demo.drg
+;;   drogen build examples/arena_demo.drg --target wasm -o arena_demo.wasm
+;;   drogen build examples/arena_demo.drg --target c -o arena_demo.c
+;;
+;; tests/conformance/run_arena_demo_wasm.mjs and
+;; tests/conformance/run_arena_demo_c99.c execute both emitted artifacts and assert the
+;; same results and the same traps.
+
+(ir-module arena-demo
+  (version "0.1")
+  (imports)
+  (globals)
+  (types)
+  (fns
+    ;; Allocate two four byte cells, write a and b into them, read both back, reset the
+    ;; arena to the mark it started from, and return a + b. The two cells are eight bytes
+    ;; apart because the second allocation is aligned up from 12 to 16.
+    (ir-fn alloc-pair-sum
+      (params (a i32) (b i32))
+      (ret i32)
+      (effects alloc)
+      (locals (m i32) (p1 i32) (p2 i32) (r1 i32) (r2 i32) (s i32))
+      (body
+        (let m i32 (arena-mark))
+        (let p1 i32 (alloc-bytes 4i32))
+        (let p2 i32 (alloc-bytes 4i32))
+        (mem-store-i32 p1 a)
+        (mem-store-i32 p2 b)
+        (let r1 i32 (mem-load-i32 p1))
+        (let r2 i32 (mem-load-i32 p2))
+        (arena-reset m)
+        (let s i32 (i32.add r1 r2))
+        (return s)))
+    ;; Allocate n bytes, allocate one more byte, reset to the mark, and return the
+    ;; distance between the two addresses. The distance is always a multiple of eight, so
+    ;; the result proves the eight byte alignment of every allocation.
+    (ir-fn check-alignment
+      (params (n i32))
+      (ret i32)
+      (effects alloc)
+      (locals (m i32) (p1 i32) (p2 i32) (d i32))
+      (body
+        (let m i32 (arena-mark))
+        (let p1 i32 (alloc-bytes n))
+        (let p2 i32 (alloc-bytes 1i32))
+        (arena-reset m)
+        (let d i32 (i32.sub p2 p1))
+        (return d)))
+    ;; Allocate sixteen bytes, reset, allocate sixteen bytes again, reset, and return the
+    ;; distance between the two addresses. A reset that really rewinds the heap pointer
+    ;; makes the two addresses identical, so the result must be zero.
+    (ir-fn check-reset-reuse
+      (params)
+      (ret i32)
+      (effects alloc)
+      (locals (m i32) (p1 i32) (p2 i32) (d i32))
+      (body
+        (let m i32 (arena-mark))
+        (let p1 i32 (alloc-bytes 16i32))
+        (arena-reset m)
+        (let p2 i32 (alloc-bytes 16i32))
+        (arena-reset m)
+        (let d i32 (i32.sub p2 p1))
+        (return d)))
+    ;; The current mark of the arena. It is DRG_HEAP_BASE 8 on a fresh arena, and it is
+    ;; the base again after every function above resets to the mark it took.
+    (ir-fn cur-mark
+      (params)
+      (ret i32)
+      (effects alloc)
+      (locals (m i32))
+      (body
+        (let m i32 (arena-mark))
+        (return m)))
+    ;; The trap path: a negative size is a deterministic trap in both backends.
+    (ir-fn alloc-negative
+      (params)
+      (ret i32)
+      (effects alloc)
+      (locals (p i32))
+      (body
+        (let p i32 (alloc-bytes -1i32))
+        (return p)))
+    ;; The trap path: a size larger than the whole 64 KiB page is a deterministic trap.
+    (ir-fn alloc-too-big
+      (params)
+      (ret i32)
+      (effects alloc)
+      (locals (p i32))
+      (body
+        (let p i32 (alloc-bytes 70000i32))
+        (return p))))
+  (exports (alloc-pair-sum) (check-alignment) (check-reset-reuse) (cur-mark)
+           (alloc-negative) (alloc-too-big)))

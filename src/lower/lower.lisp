@@ -86,6 +86,20 @@
   the checker so the two never disagree. They are provided by the language instead of being
   declared by def-fn, so the lowerer recognises them by name.")
 
+(defparameter *lower-arena-primitives*
+  '(;; name result-type ordered argument types (issue #66)
+    ("alloc-bytes" "i32" "i32")
+    ("arena-mark" "i32")
+    ("arena-reset" "unit" "i32"))
+  "The arena primitives of issue #66: the name, the result type, and the ordered argument
+  types of each one. Like the linear memory primitives they are provided by the language
+  instead of being declared by def-fn, so a surface module may call (alloc-bytes n),
+  (arena-mark), and (arena-reset m) inside an expression or in a statement position.")
+
+(defparameter *lower-primitives*
+  (append *lower-memory-primitives* *lower-arena-primitives*)
+  "Every language provided primitive the surface lowerer recognises by name.")
+
 ;;; -------------------------------------------------------------------------------------
 ;;; Diagnostics and node helpers
 ;;; -------------------------------------------------------------------------------------
@@ -314,9 +328,10 @@
                      type))))))))
 
 (defun lower-memory-primitive-p (name)
-  "True when name is one of the linear memory primitive heads of *ir-memory-ops*."
+  "True when name is one of the primitive heads the surface lowerer provides, meaning a
+   linear memory primitive of *ir-memory-ops* or an arena primitive of issue #66."
   (and (stringp name)
-       (not (null (assoc name *lower-memory-primitives* :test #'string=)))))
+       (not (null (assoc name *lower-primitives* :test #'string=)))))
 
 (defun lower-memory-primitive (node env)
   "Lower a nested (mem-load-i32 addr) or (mem-store-i32 addr value) into ANF, and every
@@ -328,7 +343,7 @@
   (let* ((kids (node-children node))
          (head (node-symbol-name (first kids)))
          (args (rest kids))
-         (entry (assoc head *lower-memory-primitives* :test #'string=))
+         (entry (assoc head *lower-primitives* :test #'string=))
          (ret (second entry))
          (argument-types (cddr entry)))
     (multiple-value-bind (instructions atoms) (lower-argument-atoms args env)
@@ -338,11 +353,15 @@
          (lower-diag node
                      :expected (format nil "~D arguments" (length argument-types))
                      :found (format nil "~D arguments" (length args))
-                     :message (format nil "The memory primitive ~A requires ~D arguments."
+                     :message (format nil "The primitive ~A requires ~D arguments."
                                       head (length argument-types))
-                     :repair-hint (if (= (length argument-types) 1)
-                                      "write (mem-load-i32 addr)"
-                                      "write (mem-store-i32 addr value)"))
+                     :repair-hint (cond
+                                    ((= (length argument-types) 0)
+                                     (format nil "write (~A)" head))
+                                    ((= (length argument-types) 1)
+                                     (format nil "write (~A arg)" head))
+                                    (t
+                                     (format nil "write (~A addr value)" head))))
          (values instructions nil nil))
         ((some #'null atoms) (values instructions nil nil))
         (t

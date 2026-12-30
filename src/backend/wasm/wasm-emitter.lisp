@@ -227,6 +227,9 @@
     ("drop" . #x1A)
     ("local.get" . #x20)
     ("local.set" . #x21)
+    ;; globals of the deterministic arena bump pointer (issue #66)
+    ("global.get" . #x23)
+    ("global.set" . #x24)
     ;; linear memory accesses, one pair per scalar width (issue #54 and issue #65)
     ("i32.load" . #x28)
     ("i64.load" . #x29)
@@ -412,6 +415,18 @@
 (defvar *wasm-memory-used* nil
   "True when the module being emitted requires a linear memory.")
 
+(defvar *wasm-arena-used* nil
+  "True when the module being emitted calls an arena primitive of issue #66, so it needs
+  the Global section and the Memory section of the bump allocator.")
+
+(defvar *wasm-arena-alloc-index* nil
+  "The function index of the internal alloc-bytes helper, or nil when the module never
+  calls alloc-bytes.")
+
+(defvar *wasm-arena-reset-index* nil
+  "The function index of the internal arena-reset helper, or nil when the module never
+  calls arena-reset.")
+
 (defvar *wasm-io-import-p* nil
   "True when the module being emitted calls the capability gated print_i32 shim.")
 
@@ -447,6 +462,83 @@
   (and (stringp mnemonic)
        (not (null (find mnemonic *ir-memory-ops*
                         :key #'ir-memory-op-wasm-mnemonic :test #'string=)))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Deterministic arena bump allocator (issue #66)
+;;;
+;;; The three arena primitives lower to one mutable i32 global, shared by every function of
+;;; the module, plus two internal helper functions. The global holds the bump pointer, it
+;;; starts at DRG_HEAP_BASE 8 because addresses 0..7 are the null sentinel of docs/ABI.md,
+;;; and it is only declared when the module actually calls an arena primitive, so a pure
+;;; module keeps emitting neither a Memory nor a Global section.
+;;;
+;;; alloc-bytes and arena-reset need scratch space that is not a caller local, so they are
+;;; lowered by a call of an internal helper appended after the user functions:
+;;;
+;;;   $__drg_alloc_bytes (param i32) (result i32)   with one i32 local for the aligned mark
+;;;   $__drg_arena_reset (param i32)
+;;;
+;;; arena-mark needs no scratch space, so it is just a global.get of the bump pointer.
+;;; -------------------------------------------------------------------------------------
+
+(defparameter *wasm-arena-global-index* 0
+  "The global index of the arena bump pointer of issue #66.")
+
+(defparameter *wasm-heap-base* 8
+  "The initial value of the bump pointer has to be the null sentinel of docs/ABI.md.")
+
+(defparameter *wasm-mem-size* 65536
+  "The byte size of the single 64 KiB page the Memory section declares.")
+
+(defparameter *wasm-arena-alloc-name* "alloc-bytes"
+  "The Core IR name of the arena allocation primitive.")
+
+(defparameter *wasm-arena-mark-name* "arena-mark"
+  "The Core IR name of the arena mark primitive.")
+
+(defparameter *wasm-arena-reset-name* "arena-reset"
+  "The Core IR name of the arena reset primitive.")
+
+(defparameter *wasm-arena-alloc-helper-name* "__drg_alloc_bytes"
+  "The WebAssembly name of the internal alloc-bytes helper function.")
+
+(defparameter *wasm-arena-reset-helper-name* "__drg_arena_reset"
+  "The WebAssembly name of the internal arena-reset helper function.")
+
+(defparameter *wasm-arena-global-name* "__drg_heap_ptr"
+  "The WebAssembly name of the arena bump pointer global.")
+
+(defun wasm-arena-builtin-p (name)
+  "True when name is one of the three arena primitives of issue #66."
+  (and (stringp name)
+       (or (string= name *wasm-arena-alloc-name*)
+           (string= name *wasm-arena-mark-name*)
+           (string= name *wasm-arena-reset-name*))))
+
+(defun wasm-node-references-name-p (node name)
+  "True when node is or contains a call of the named primitive."
+  (cond
+    ((null node) nil)
+    ((not (ast-node-p node)) nil)
+    ((let ((symbol (ir-symbol-name node)))
+       (and (stringp symbol) (string= symbol name)))
+     t)
+    ((ir-node-list-p node) (some (lambda (kid) (wasm-node-references-name-p kid name))
+                                 (ir-children node)))
+    (t nil)))
+
+(defun wasm-module-calls-p (node name)
+  "True when any function body of the module node calls the named primitive."
+  (let* ((members (if (ir-node-list-p node) (cddr (ir-children node)) '()))
+         (fns-node (ir-member members "fns")))
+    (and fns-node (wasm-node-references-name-p fns-node name) t)))
+
+(defun wasm-module-uses-arena-p (node)
+  "True when the module node calls any arena primitive, so the module needs the Memory
+   and Global sections of issue #66 as well as the arena helpers."
+  (or (wasm-module-calls-p node *wasm-arena-alloc-name*)
+      (wasm-module-calls-p node *wasm-arena-mark-name*)
+      (wasm-module-calls-p node *wasm-arena-reset-name*)))
 
 (defun wasm-node-references-io-p (node)
   "True when node is or contains a reference to the capability gated print shim."
@@ -759,6 +851,7 @@
       ((string= head "unop") (wasm-lower-operator (ir-symbol-name (second kids)) (cddr kids) node))
       ((string= head "call") (wasm-lower-call node))
       ((wasm-memory-builtin-p head) (wasm-lower-memory-primitive head (rest kids)))
+      ((wasm-arena-builtin-p head) (wasm-lower-arena-primitive head (rest kids) node))
       ((string= head "const") (wasm-lower-const node))
       ((string= head "global-get") (wasm-lower-global-get node))
       ((string= head "if") (wasm-lower-if-value node wanted))
@@ -823,6 +916,42 @@
                                   *wasm-memory-offset*))))))
     instructions))
 
+(defun wasm-arena-builtin-return-type (name)
+  "The Core IR return type of one arena primitive of issue #66."
+  (cond
+    ((string= name *wasm-arena-reset-name*) "unit")
+    (t "i32")))
+
+(defun wasm-lower-arena-primitive (name args node)
+  "Lower one arena primitive of issue #66 to Wasm instructions.
+   arena-mark is a single global.get of the bump pointer. alloc-bytes pushes its size then
+   calls the internal alloc-bytes helper, and arena-reset pushes its mark then calls the
+   internal reset helper, because both need scratch space that a caller local cannot
+   supply. Every one of them marks the module as using the arena, so the Memory and Global
+   sections of the bump allocator are written."
+  (setf *wasm-arena-used* t)
+  (setf *wasm-memory-used* t)
+  (cond
+    ((string= name *wasm-arena-mark-name*)
+     (if args
+         (progn
+           (wasm-fail (ir-span node) "an arena-mark without arguments")
+           '())
+         (list (list "global.get" *wasm-arena-global-index*))))
+    (t
+     (let ((index (if (string= name *wasm-arena-reset-name*)
+                      *wasm-arena-reset-index*
+                      *wasm-arena-alloc-index*))
+           (instructions '()))
+       (cond
+         ((null index)
+          (wasm-fail (ir-span node) "an arena helper the module did not reserve")
+          '())
+         (t
+          (dolist (arg args)
+            (setf instructions (append instructions (wasm-lower-atom arg "i32"))))
+          (append instructions (list (list "call" index)))))))))
+
 (defun wasm-lower-call (node)
   "Lower (call name arg ...) to instructions that leave the result on the stack."
   (let* ((kids (ir-children node))
@@ -835,6 +964,7 @@
        '())
       ((wasm-io-builtin-p name) (wasm-lower-io-print args))
       ((wasm-memory-builtin-p name) (wasm-lower-memory-primitive name args))
+      ((wasm-arena-builtin-p name) (wasm-lower-arena-primitive name args node))
       ((null callee)
        (wasm-diag "DRG-E4001" (ir-span node)
                   :expected "a function declared in this module"
@@ -854,6 +984,7 @@
          (callee (and name (wasm-find-function name))))
     (cond
       ((wasm-io-builtin-p name) "unit")
+      ((wasm-arena-builtin-p name) (wasm-arena-builtin-return-type name))
       ((wasm-memory-builtin-p name)
        (let ((spec (ir-memory-op-spec name)))
          (if (ir-memory-op-store-p spec) "unit" (ir-memory-op-value-type spec))))
@@ -970,6 +1101,11 @@
          ((wasm-memory-builtin-p head)
           (let ((instructions (wasm-lower-memory-primitive head (rest kids))))
             (if (wasm-memory-builtin-store-p head)
+                instructions
+                (append instructions (list (list "drop"))))))
+         ((wasm-arena-builtin-p head)
+          (let ((instructions (wasm-lower-arena-primitive head (rest kids) node)))
+            (if (equal (wasm-arena-builtin-return-type head) "unit")
                 instructions
                 (append instructions (list (list "drop"))))))
          ((string= head "binop")
@@ -1322,9 +1458,124 @@
             (t (push (cons name (wasm-function-index fn)) result))))))
     (nreverse result)))
 
+(defun wasm-arena-alloc-helper-instructions ()
+  "The lowered Wasm body of the internal alloc-bytes helper.
+   Local 0 is the requested size and local 1 is the eight byte aligned mark. A negative
+   size traps, an aligned mark above the 64 KiB page traps, a size that does not fit in the
+   page traps, and otherwise the bump pointer advances by the unaligned size while the
+   aligned mark is returned, so every allocation the primitive hands back is eight byte
+   aligned and never zero. The final local.get leaves the result on the stack. The unsigned
+   comparisons keep the check free of signed overflow."
+  (list
+   (list "local.get" 0)
+   (list "i32.const" 0)
+   (list "i32.lt_s")
+   (list "if" :void)
+   (list "unreachable")
+   (list "end")
+   (list "global.get" *wasm-arena-global-index*)
+   (list "i32.const" 7)
+   (list "i32.add")
+   (list "i32.const" -8)
+   (list "i32.and")
+   (list "local.set" 1)
+   (list "local.get" 1)
+   (list "i32.const" *wasm-mem-size*)
+   (list "i32.gt_u")
+   (list "if" :void)
+   (list "unreachable")
+   (list "end")
+   (list "local.get" 0)
+   (list "i32.const" *wasm-mem-size*)
+   (list "local.get" 1)
+   (list "i32.sub")
+   (list "i32.gt_u")
+   (list "if" :void)
+   (list "unreachable")
+   (list "end")
+   (list "local.get" 1)
+   (list "local.get" 0)
+   (list "i32.add")
+   (list "global.set" *wasm-arena-global-index*)
+   (list "local.get" 1)))
+
+(defun wasm-arena-reset-helper-instructions ()
+  "The lowered Wasm body of the internal arena-reset helper.
+   Local 0 is the mark. A mark below the null sentinel 8 or above the current bump pointer
+   traps, and otherwise the bump pointer moves back to the mark, which hands the whole
+   suffix of the page back to the next allocation."
+  (list
+   (list "local.get" 0)
+   (list "i32.const" *wasm-heap-base*)
+   (list "i32.lt_s")
+   (list "if" :void)
+   (list "unreachable")
+   (list "end")
+   (list "local.get" 0)
+   (list "global.get" *wasm-arena-global-index*)
+   (list "i32.gt_u")
+   (list "if" :void)
+   (list "unreachable")
+   (list "end")
+   (list "local.get" 0)
+   (list "global.set" *wasm-arena-global-index*)))
+
+(defun wasm-arena-helper-functions (node start-index)
+  "The internal arena helper function records the module node needs.
+   start-index is the function index the first helper takes, which is one past the last
+   user function. The helpers are returned in a fixed order, alloc-bytes then arena-reset,
+   so the emitted bytes are deterministic, and each helper is only created when the module
+   actually calls its primitive."
+  (let ((alloc-p (wasm-module-calls-p node *wasm-arena-alloc-name*))
+        (reset-p (wasm-module-calls-p node *wasm-arena-reset-name*))
+        (index start-index)
+        (helpers '()))
+    (when alloc-p
+      (setf *wasm-arena-alloc-index* index)
+      (push (make-wasm-function
+             :name *wasm-arena-alloc-helper-name*
+             :node nil
+             :params (list (cons "size" "i32"))
+             :locals (list (cons "aligned" "i32"))
+             :return-type "i32"
+             :body-nodes '()
+             :instructions (wasm-arena-alloc-helper-instructions)
+             :index index)
+            helpers)
+      (setf index (1+ index)))
+    (when reset-p
+      (setf *wasm-arena-reset-index* index)
+      (push (make-wasm-function
+             :name *wasm-arena-reset-helper-name*
+             :node nil
+             :params (list (cons "mark" "i32"))
+             :locals '()
+             :return-type "unit"
+             :body-nodes '()
+             :instructions (wasm-arena-reset-helper-instructions)
+             :index index)
+            helpers)
+      (setf index (1+ index)))
+    (nreverse helpers)))
+
+(defun wasm-global-section ()
+  "The Global section payload: one mutable i32 global holding the arena bump pointer,
+   initialized to the null sentinel base of docs/ABI.md."
+  (let ((payload (wasm-buffer 8)))
+    (wasm-append-bytes payload (encode-u32-leb128 1))
+    (wasm-push-byte payload (wasm-value-type "i32"))
+    (wasm-push-byte payload #x01)
+    (wasm-push-byte payload (cdr (assoc "i32.const" *wasm-opcodes* :test #'string=)))
+    (wasm-append-bytes payload (encode-s32-leb128 *wasm-heap-base*))
+    (wasm-push-byte payload (cdr (assoc "end" *wasm-opcodes* :test #'string=)))
+    (wasm-finish payload)))
+
 (defun wasm-compile-module (node &key memory)
   "Validate and lower one Core IR module node.
-   Returns (values functions exports ok-p diagnostics memory-used io-import)."
+   Returns (values functions exports ok-p diagnostics memory-used io-import arena-used).
+   arena-used is true when the module calls an arena primitive of issue #66, so the
+   Memory and Global sections of the bump allocator have to be written; a module that
+   never calls one keeps its bytes unchanged."
   (let ((*wasm-diagnostics* nil)
         (*wasm-functions* nil)
         (*wasm-globals* nil)
@@ -1333,11 +1584,14 @@
         (*wasm-loop-context* nil)
         (*wasm-current-return* nil)
         (*wasm-memory-used* (if memory t nil))
-        (*wasm-io-import-p* nil))
+        (*wasm-io-import-p* nil)
+        (*wasm-arena-used* nil)
+        (*wasm-arena-alloc-index* nil)
+        (*wasm-arena-reset-index* nil))
     (multiple-value-bind (check-ok check-diagnostics) (check-ir-module node)
       (unless check-ok
         (return-from wasm-compile-module
-          (values nil nil nil check-diagnostics *wasm-memory-used*))))
+          (values nil nil nil check-diagnostics *wasm-memory-used* nil nil))))
     (let* ((members (if (ir-node-list-p node) (cddr (ir-children node)) '()))
            (imports-node (ir-member members "imports")))
       (when (and imports-node (rest (ir-children imports-node)))
@@ -1347,21 +1601,31 @@
                    :message "Imported functions are not supported by the WebAssembly MVP backend yet."
                    :repair-hint "remove the imports member or inline the imported function"))
       (setf *wasm-io-import-p* (wasm-module-uses-io-p node))
+      (setf *wasm-arena-used* (wasm-module-uses-arena-p node))
+      (when *wasm-arena-used*
+        (setf *wasm-memory-used* t))
       (setf *wasm-globals* (wasm-collect-globals members))
-      (let ((functions (wasm-collect-functions members)))
+      (let* ((functions (wasm-collect-functions members))
+             (helpers nil))
         (setf *wasm-functions* functions)
         (let ((index (if *wasm-io-import-p* (1+ *wasm-io-import-index*) 0)))
           (dolist (fn functions)
             (setf (wasm-function-index fn) index)
-            (setf index (1+ index))))
+            (setf index (1+ index)))
+          ;; The internal arena helpers take the indices after the last user function, so
+          ;; they are created before any body is lowered and their calls can name them.
+          (setf helpers (wasm-arena-helper-functions node index)))
         (dolist (fn functions)
           (wasm-check-function-types fn)
           (wasm-lower-function fn))
-        (let ((exports (wasm-collect-exports members functions)))
+        (let* ((all (append functions helpers))
+               (exports (wasm-collect-exports members functions)))
+          (setf *wasm-functions* all)
           (if *wasm-diagnostics*
               (values nil nil nil (ir-sort-diagnostics *wasm-diagnostics*) *wasm-memory-used*
-                      *wasm-io-import-p*)
-              (values functions exports t nil *wasm-memory-used* *wasm-io-import-p*)))))))
+                      *wasm-io-import-p* *wasm-arena-used*)
+              (values all exports t nil *wasm-memory-used* *wasm-io-import-p*
+                      *wasm-arena-used*)))))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Binary encoding of lowered instructions
@@ -1381,7 +1645,9 @@
      ;; offset, both unsigned LEB128.
      (wasm-append-bytes buffer (encode-u32-leb128 operand))
      (wasm-append-bytes buffer (encode-u32-leb128 *wasm-memory-offset*)))
-    ((member mnemonic '("local.get" "local.set" "call" "br" "br_if") :test #'string=)
+    ((member mnemonic '("local.get" "local.set" "call" "br" "br_if"
+                         "global.get" "global.set")
+             :test #'string=)
      (wasm-append-bytes buffer (encode-u32-leb128 operand)))
     (t buffer))
   buffer)
@@ -1497,12 +1763,14 @@
         (wasm-append-bytes payload body)))
     (wasm-finish payload)))
 
-(defun wasm-assemble-module (functions exports memory io-import)
+(defun wasm-assemble-module (functions exports memory io-import &optional arena)
   "Assemble the complete WebAssembly MVP binary of one lowered module.
    io-import is true when the module calls the capability gated print_i32 shim. It adds
    Import section 2 and puts the (i32) -> () signature first in the Type section, so the
    import takes index zero and every defined function index shifts by one. When it is nil
-   no Import section is written and defined function indices start at zero."
+   no Import section is written and defined function indices start at zero. arena is true
+   when the module calls an arena primitive of issue #66, which adds the mutable bump
+   pointer global of Global section 6 between the Memory and Export sections."
   (let ((out (wasm-buffer 128))
         (types (if io-import (list (list (list "i32") "unit")) '()))
         (type-indices '()))
@@ -1524,6 +1792,8 @@
       (wasm-append-bytes out (encode-section 3 (wasm-function-section type-indices))))
     (when memory
       (wasm-append-bytes out (encode-section 5 (wasm-memory-section))))
+    (when arena
+      (wasm-append-bytes out (encode-section 6 (wasm-global-section))))
     (when exports
       (wasm-append-bytes out (encode-section 7 (wasm-export-section exports))))
     (when functions
@@ -1600,6 +1870,10 @@
                   (format nil "call ~D" operand)))))))
       ((member mnemonic '("br" "br_if") :test #'string=)
        (format nil "~A ~D" mnemonic operand))
+      ((member mnemonic '("global.get" "global.set") :test #'string=)
+       (if (= operand *wasm-arena-global-index*)
+           (format nil "~A $~A" mnemonic (wasm-wat-id *wasm-arena-global-name*))
+           (format nil "~A ~D" mnemonic operand)))
       ((member mnemonic '("i32.const" "i64.const") :test #'string=)
        (format nil "~A ~D" mnemonic operand))
       ((member mnemonic '("f32.const" "f64.const") :test #'string=)
@@ -1643,7 +1917,7 @@
     (push "  )" lines)
     (nreverse lines)))
 
-(defun wasm-wat-text (functions exports io-import memory)
+(defun wasm-wat-text (functions exports io-import memory &optional arena)
   "The deterministic WebAssembly text of one lowered module.
    io-import declares the capability gated env.print_i32 import, and the defined function
    type and call indices of the module then follow the import at index zero. memory
@@ -1672,6 +1946,11 @@
         (setf index (1+ index))))
     (when memory
       (push "  (memory 1)" lines))
+    (when arena
+      (push (format nil "  (global $~A (mut i32) (i32.const ~D))"
+                    (wasm-wat-id *wasm-arena-global-name*)
+                    *wasm-heap-base*)
+            lines))
     (dolist (fn functions)
       (let ((type-index (position (wasm-function-type fn) types :test #'equal)))
         (dolist (line (wasm-wat-function fn type-index))
@@ -1695,22 +1974,23 @@
    Returns (values bytes diagnostics). bytes is nil when any diagnostic was recorded, so
    a failed emission never yields a partial module. memory requests one 64 KiB page of
    linear memory in the Memory section."
-  (multiple-value-bind (functions exports ok diagnostics memory-used io-import)
+  (multiple-value-bind (functions exports ok diagnostics memory-used io-import arena-used)
       (wasm-compile-module node :memory memory)
     (if (not ok)
         (values nil diagnostics)
-        (values (wasm-assemble-module functions exports memory-used io-import) nil))))
+        (values (wasm-assemble-module functions exports memory-used io-import arena-used)
+                nil))))
 
 (defun emit-wat-module (node)
   "Emit deterministic WebAssembly text for one validated Core IR module node.
    Returns (values text diagnostics). text is nil when any diagnostic was recorded."
-  (multiple-value-bind (functions exports ok diagnostics memory-used io-import)
+  (multiple-value-bind (functions exports ok diagnostics memory-used io-import arena-used)
       (wasm-compile-module node)
     (if (not ok)
         (values nil diagnostics)
         (let ((*wasm-functions* functions)
               (*wasm-io-import-p* io-import))
-          (values (wasm-wat-text functions exports io-import memory-used) nil)))))
+          (values (wasm-wat-text functions exports io-import memory-used arena-used) nil)))))
 
 (defun emit-wasm-source (source &key (file "<input>"))
   "Read, validate, and emit WebAssembly MVP bytes for Core IR source text.
