@@ -372,6 +372,42 @@
 (defvar *wasm-memory-used* nil
   "True when the module being emitted requires a linear memory.")
 
+(defvar *wasm-io-import-p* nil
+  "True when the module being emitted calls the capability gated print_i32 shim.")
+
+(defparameter *wasm-io-import-module* "env"
+  "The WebAssembly import module name of the capability gated io shim.")
+
+(defparameter *wasm-io-import-name* "print_i32"
+  "The WebAssembly import field name of the capability gated io shim.")
+
+(defparameter *wasm-io-import-index* 0
+  "The function index of the imported io shim. Defined functions start after it.")
+
+(defparameter *wasm-io-builtin-name* "print-i32"
+  "The Core IR name of the capability gated print shim.")
+
+(defun wasm-io-builtin-p (name)
+  "True when name is the Core IR name of the capability gated print shim."
+  (and (stringp name) (string= name *wasm-io-builtin-name*)))
+
+(defun wasm-node-references-io-p (node)
+  "True when node is or contains a reference to the capability gated print shim."
+  (cond
+    ((null node) nil)
+    ((not (ast-node-p node)) nil)
+    ((wasm-io-builtin-p (ir-symbol-name node)) t)
+    ((ir-node-list-p node) (some #'wasm-node-references-io-p (ir-children node)))
+    (t nil)))
+
+(defun wasm-module-uses-io-p (node)
+  "True when the module node calls the capability gated print shim.
+   A module that never calls it emits no Import section and keeps its defined function
+   indices starting at zero, so every pure module stays byte identical."
+  (let* ((members (if (ir-node-list-p node) (cddr (ir-children node)) '()))
+         (fns-node (ir-member members "fns")))
+    (and fns-node (wasm-node-references-io-p fns-node) t)))
+
 (defun wasm-diag (code span &key expected found message repair-hint)
   "Record one backend diagnostic and return nil."
   (push (make-diagnostic :severity :error
@@ -678,6 +714,15 @@
            (setf instructions (append instructions (wasm-lower-atom arg wanted))))
          (append instructions (list (list mnemonic))))))))
 
+(defun wasm-lower-io-print (args)
+  "Lower a call to the capability gated print-i32 shim from its argument nodes.
+   The shim is the function import at index zero, so the lowered form is the argument
+   followed by a call of the import index and no drop, because the shim returns unit."
+  (let ((instructions '()))
+    (dolist (arg args)
+      (setf instructions (append instructions (wasm-lower-atom arg "i32"))))
+    (append instructions (list (list "call" *wasm-io-import-index*)))))
+
 (defun wasm-lower-call (node)
   "Lower (call name arg ...) to instructions that leave the result on the stack."
   (let* ((kids (ir-children node))
@@ -688,6 +733,7 @@
       ((null name)
        (wasm-fail (ir-span node) "a call without a callee name")
        '())
+      ((wasm-io-builtin-p name) (wasm-lower-io-print args))
       ((null callee)
        (wasm-diag "DRG-E4001" (ir-span node)
                   :expected "a function declared in this module"
@@ -705,7 +751,9 @@
   "The declared return type of the callee named by a call node, or nil."
   (let* ((name (ir-symbol-name (second (ir-children node))))
          (callee (and name (wasm-find-function name))))
-    (and callee (wasm-function-return-type callee))))
+    (cond
+      ((wasm-io-builtin-p name) "unit")
+      (t (and callee (wasm-function-return-type callee))))))
 
 (defun wasm-lower-const (node)
   "Lower (const type value) in value position."
@@ -810,6 +858,7 @@
             (if (equal ret "unit")
                 instructions
                 (append instructions (list (list "drop"))))))
+         ((wasm-io-builtin-p head) (wasm-lower-io-print (rest kids)))
          ((string= head "binop")
           (append (wasm-lower-operator (ir-symbol-name (second kids)) (cddr kids) node)
                   (list (list "drop"))))
@@ -1051,14 +1100,15 @@
 
 (defun wasm-compile-module (node &key memory)
   "Validate and lower one Core IR module node.
-   Returns (values functions exports ok-p diagnostics memory-used)."
+   Returns (values functions exports ok-p diagnostics memory-used io-import)."
   (let ((*wasm-diagnostics* nil)
         (*wasm-functions* nil)
         (*wasm-globals* nil)
         (*wasm-local-table* nil)
         (*wasm-labels* nil)
         (*wasm-current-return* nil)
-        (*wasm-memory-used* (if memory t nil)))
+        (*wasm-memory-used* (if memory t nil))
+        (*wasm-io-import-p* nil))
     (multiple-value-bind (check-ok check-diagnostics) (check-ir-module node)
       (unless check-ok
         (return-from wasm-compile-module
@@ -1071,10 +1121,11 @@
                    :found "one or more import declarations"
                    :message "Imported functions are not supported by the WebAssembly MVP backend yet."
                    :repair-hint "remove the imports member or inline the imported function"))
+      (setf *wasm-io-import-p* (wasm-module-uses-io-p node))
       (setf *wasm-globals* (wasm-collect-globals members))
       (let ((functions (wasm-collect-functions members)))
         (setf *wasm-functions* functions)
-        (let ((index 0))
+        (let ((index (if *wasm-io-import-p* (1+ *wasm-io-import-index*) 0)))
           (dolist (fn functions)
             (setf (wasm-function-index fn) index)
             (setf index (1+ index))))
@@ -1083,8 +1134,9 @@
           (wasm-lower-function fn))
         (let ((exports (wasm-collect-exports members functions)))
           (if *wasm-diagnostics*
-              (values nil nil nil (ir-sort-diagnostics *wasm-diagnostics*) *wasm-memory-used*)
-              (values functions exports t nil *wasm-memory-used*)))))))
+              (values nil nil nil (ir-sort-diagnostics *wasm-diagnostics*) *wasm-memory-used*
+                      *wasm-io-import-p*)
+              (values functions exports t nil *wasm-memory-used* *wasm-io-import-p*)))))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Binary encoding of lowered instructions
@@ -1167,6 +1219,18 @@
               (wasm-push-byte payload (wasm-value-type ret))))))
     (wasm-finish payload)))
 
+(defun wasm-import-section ()
+  "The Import section payload: one function import of the io print_i32 shim.
+   The shim carries type index zero, which is the (i32) -> () signature the Type section
+   places first when the shim is used."
+  (let ((payload (wasm-buffer 32)))
+    (wasm-append-bytes payload (encode-u32-leb128 1))
+    (wasm-append-bytes payload (encode-name *wasm-io-import-module*))
+    (wasm-append-bytes payload (encode-name *wasm-io-import-name*))
+    (wasm-push-byte payload #x00)
+    (wasm-append-bytes payload (encode-u32-leb128 0))
+    (wasm-finish payload)))
+
 (defun wasm-function-section (type-indices)
   "The Function section payload: one type index per defined function."
   (let ((payload (wasm-buffer 16)))
@@ -1203,10 +1267,14 @@
         (wasm-append-bytes payload body)))
     (wasm-finish payload)))
 
-(defun wasm-assemble-module (functions exports memory)
-  "Assemble the complete WebAssembly MVP binary of one lowered module."
+(defun wasm-assemble-module (functions exports memory io-import)
+  "Assemble the complete WebAssembly MVP binary of one lowered module.
+   io-import is true when the module calls the capability gated print_i32 shim. It adds
+   Import section 2 and puts the (i32) -> () signature first in the Type section, so the
+   import takes index zero and every defined function index shifts by one. When it is nil
+   no Import section is written and defined function indices start at zero."
   (let ((out (wasm-buffer 128))
-        (types '())
+        (types (if io-import (list (list (list "i32") "unit")) '()))
         (type-indices '()))
     (wasm-append-bytes out *wasm-magic*)
     (wasm-append-bytes out *wasm-version*)
@@ -1220,6 +1288,8 @@
     (setf type-indices (nreverse type-indices))
     (when types
       (wasm-append-bytes out (encode-section 1 (wasm-type-section types))))
+    (when io-import
+      (wasm-append-bytes out (encode-section 2 (wasm-import-section))))
     (when functions
       (wasm-append-bytes out (encode-section 3 (wasm-function-section type-indices))))
     (when memory
@@ -1289,10 +1359,15 @@
              (format nil "~A $~A" mnemonic (wasm-wat-id name))
              (format nil "~A ~D" mnemonic operand))))
       ((string= mnemonic "call")
-       (let ((callee (nth operand *wasm-functions*)))
-         (if callee
-             (format nil "call $~A" (wasm-wat-id (wasm-function-name callee)))
-             (format nil "call ~D" operand))))
+       (let ((offset (if *wasm-io-import-p* (1+ *wasm-io-import-index*) 0)))
+         (cond
+           ((and *wasm-io-import-p* (= operand *wasm-io-import-index*))
+            (format nil "call $~A" (wasm-wat-id *wasm-io-import-name*)))
+           (t
+            (let ((callee (nth (- operand offset) *wasm-functions*)))
+              (if callee
+                  (format nil "call $~A" (wasm-wat-id (wasm-function-name callee)))
+                  (format nil "call ~D" operand)))))))
       ((member mnemonic '("br" "br_if") :test #'string=)
        (format nil "~A ~D" mnemonic operand))
       ((member mnemonic '("i32.const" "i64.const") :test #'string=)
@@ -1338,15 +1413,23 @@
     (push "  )" lines)
     (nreverse lines)))
 
-(defun wasm-wat-text (functions exports)
-  "The deterministic WebAssembly text of one lowered module."
+(defun wasm-wat-text (functions exports io-import)
+  "The deterministic WebAssembly text of one lowered module.
+   io-import declares the capability gated env.print_i32 import, and the defined function
+   type and call indices of the module then follow the import at index zero."
   (let ((lines '())
-        (types '()))
+        (types (if io-import (list (list (list "i32") "unit")) '())))
     (dolist (fn functions)
       (let ((key (wasm-function-type fn)))
         (unless (member key types :test #'equal)
           (setf types (append types (list key))))))
     (push "(module" lines)
+    (when io-import
+      (push (format nil "  (import ~S ~S (func $~A (param i32)))"
+                    *wasm-io-import-module*
+                    *wasm-io-import-name*
+                    (wasm-wat-id *wasm-io-import-name*))
+            lines))
     (let ((index 0))
       (dolist (type types)
         (push (format nil "  (type $t~D (func~A~A))"
@@ -1355,17 +1438,17 @@
                       (wasm-wat-result (second type)))
               lines)
         (setf index (1+ index))))
-    (let ((index 0))
-      (dolist (fn functions)
-        (dolist (line (wasm-wat-function fn index))
-          (push line lines))
-        (setf index (1+ index))))
-    (dolist (entry exports)
-      (let ((fn (nth (cdr entry) functions)))
-        (when fn
-          (push (format nil "  (export ~S (func $~A))" (car entry)
-                        (wasm-wat-id (wasm-function-name fn)))
-                lines))))
+    (dolist (fn functions)
+      (let ((type-index (position (wasm-function-type fn) types :test #'equal)))
+        (dolist (line (wasm-wat-function fn type-index))
+          (push line lines))))
+    (let ((offset (if io-import (1+ *wasm-io-import-index*) 0)))
+      (dolist (entry exports)
+        (let ((fn (nth (- (cdr entry) offset) functions)))
+          (when fn
+            (push (format nil "  (export ~S (func $~A))" (car entry)
+                          (wasm-wat-id (wasm-function-name fn)))
+                  lines)))))
     (push ")" lines)
     (format nil "~{~A~%~}" (nreverse lines))))
 
@@ -1378,21 +1461,23 @@
    Returns (values bytes diagnostics). bytes is nil when any diagnostic was recorded, so
    a failed emission never yields a partial module. memory requests one 64 KiB page of
    linear memory in the Memory section."
-  (multiple-value-bind (functions exports ok diagnostics memory-used)
+  (multiple-value-bind (functions exports ok diagnostics memory-used io-import)
       (wasm-compile-module node :memory memory)
     (if (not ok)
         (values nil diagnostics)
-        (values (wasm-assemble-module functions exports memory-used) nil))))
+        (values (wasm-assemble-module functions exports memory-used io-import) nil))))
 
 (defun emit-wat-module (node)
   "Emit deterministic WebAssembly text for one validated Core IR module node.
    Returns (values text diagnostics). text is nil when any diagnostic was recorded."
-  (multiple-value-bind (functions exports ok diagnostics)
+  (multiple-value-bind (functions exports ok diagnostics memory-used io-import)
       (wasm-compile-module node)
+    (declare (ignore memory-used))
     (if (not ok)
         (values nil diagnostics)
-        (let ((*wasm-functions* functions))
-          (values (wasm-wat-text functions exports) nil)))))
+        (let ((*wasm-functions* functions)
+              (*wasm-io-import-p* io-import))
+          (values (wasm-wat-text functions exports io-import) nil)))))
 
 (defun emit-wasm-source (source &key (file "<input>"))
   "Read, validate, and emit WebAssembly MVP bytes for Core IR source text.

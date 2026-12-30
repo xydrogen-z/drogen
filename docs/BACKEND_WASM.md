@@ -61,6 +61,7 @@ checker diagnostics, so a rejected module never produces a partial `.wasm` file.
 | `block`, `loop` | `block`, `loop`, `end` |
 | `br`, `br-if` | `br`, `br_if` |
 | `global-get` | the literal initializer of the global |
+| `print-i32`, `call print-i32` | the argument, then `call 0` of the `env.print_i32` import |
 | `binop`, `unop`, and bare opcode forms | the matching numeric opcode |
 
 Supported integer and bool operations, for the `i32`, `u32`, `i64`, `u64`, and `bool`
@@ -79,8 +80,9 @@ the `i32` value `0` or `1`, which is how `bool` is carried.
 
 ### 2.3 Constructs refused with `DRG-E4001`
 
-- Import declarations. The MVP emitter writes no Import section, so a module with
-  `(imports ...)` entries is refused.
+- Import declarations written by the module. The only import the emitter ever writes is
+  the capability gated `env.print_i32` shim of section 2.4, so a module with
+  `(imports ...)` entries is still refused.
 - `alloc`, `region-push`, `region-pop`, `load`, `store`, `field-get`, `field-set`, and
   `tag-get`. These need the linear memory model of `docs/CORE_IR.md` section 3.5, which
   the MVP subset does not cover yet.
@@ -91,6 +93,34 @@ the `i32` value `0` or `1`, which is how `bool` is carried.
 Every refusal is a `DRG-E4001` diagnostic at stage `backend-wasm` carrying the span of the
 offending node, an `expected` field, a `found` field, a message, and a repair hint.
 
+### 2.4 Capability gated io shim
+
+`print-i32` is the one built-in of v0.1 Core IR. It takes exactly one `i32` argument,
+returns `unit`, and requires the `io` effect on the calling function: the checker reports
+`DRG-E3004` for a `pure` caller, `DRG-E3002` for a wrong argument count, and `DRG-E3003`
+for an argument that is not an `i32`. Both spellings, `(print-i32 v)` and
+`(call print-i32 v)`, lower the same way.
+
+When a validated module uses the shim the emitter writes:
+
+- Type section entry 0 as the signature `(i32) -> ()`.
+- Import section 2 with one function import: module `env`, field `print_i32`, function
+  kind `#x00`, type index 0.
+- Function indices shifted by one, because the import is function index 0 and the defined
+  functions of `(fns ...)` start at index 1. The shift applies to the Export section and
+  to every `call` instruction.
+- WAT text that declares
+  `(import "env" "print_i32" (func $print_i32 (param i32)))` and calls `$print_i32`.
+
+When a module does not use the shim, no Import section is written, the first defined
+function keeps index 0, and every emitted byte is unchanged, so a pure or alloc module
+from before this hook stays byte identical.
+
+A host that instantiates such a module provides the matching import, for example a host
+function that writes the `i32` to a port or to standard output. The import is the only
+boundary crossing the MVP binary can name, and it exists only when the module declared the
+`io` effect and exported the function with `(capability io)`.
+
 ## 3. Binary Layout
 
 The emitter writes the eight byte header first: the magic bytes `#x00 #x61 #x73 #x6D`
@@ -98,13 +128,15 @@ followed by the version `#x01 #x00 #x00 #x00`. Sections follow in ascending id o
 
 | Section | Id | Emitted when |
 | --- | --- | --- |
-| Type | 1 | the module declares at least one function |
+| Type | 1 | the module declares at least one function, or uses `print-i32` |
+| Import | 2 | the module uses the capability gated `print-i32` shim |
 | Function | 3 | the module declares at least one function |
 | Memory | 5 | the caller passes `:memory t` to `emit-wasm-module` |
 | Export | 7 | the module exports at least one function |
 | Code | 10 | the module declares at least one function |
 
 Each section is the id byte, the unsigned LEB128 length of the payload, and the payload.
+The Import section is id 2, so it sits between the Type and the Function section.
 Function signatures in the Type section are deduplicated in first appearance order, so two
 functions with the same parameter and return types share one type entry. The Export
 section lists exported functions in the declaration order of the `(exports ...)` member.
@@ -117,7 +149,8 @@ The emitter is a pure function of the input AST node.
 - No hash tables, timestamps, host names, process ids, absolute paths, or file system order
   influence the output. Every collection is a list processed in declaration order.
 - Type indices are assigned in first appearance order, and function indices follow the
-  `(fns ...)` declaration order.
+  `(fns ...)` declaration order. The io import, when it exists, always takes function
+  index 0 and the `(i32) -> ()` type index 0, and nothing else shifts.
 - Floats are encoded by a portable IEEE-754 encoder that does not print and re-read text.
 - Two calls to `emit-wasm-module` on the same module return byte identical vectors, and
   two calls to `emit-wat-module` return identical text. Both properties are covered by
@@ -125,7 +158,9 @@ The emitter is a pure function of the input AST node.
 
 ## 5. Limitations of the MVP Subset
 
-- No imports, no linear memory instructions, and no data segments.
+- No module written imports, no linear memory instructions, and no data segments. The
+  only import the emitter writes is the capability gated `env.print_i32` shim of
+  section 2.4.
 - No GC, no reference types, no SIMD, no threads, no atomics, no exceptions.
 - No `call_indirect`, no tables, no multiple return values.
 - Aggregates are refused until the layout and region model of `docs/CORE_IR.md` section 3.5
@@ -159,6 +194,8 @@ that the section lengths sum exactly to the length of the module.
 | pure `add` module | header, section framing, canonical section order, determinism |
 | branch and call module | `if` with two arms, `i32.lt`, `call`, `global-get`, framing |
 | memory section | `:memory t` places section 5 between the function and export sections |
+| io print shim | an `io` module using `print-i32` emits section 2 with `env.print_i32`, shifts the export index past the import, calls import index 0, and stays deterministic |
+| pure module without the shim | no section 2, section order `1 3 7 10`, and the exported function keeps index 0 |
 | WAT emitter | non-empty `(module ...)` text, identical across runs |
 | source entry point | `emit-wasm-source` reads, validates, and emits |
 | invalid IR | no bytes for a type mismatch and for a `pure` function calling an `io` import |

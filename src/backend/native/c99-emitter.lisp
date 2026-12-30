@@ -447,6 +447,19 @@
   "The indentation text of one statement level."
   (make-string (* 2 level) :initial-element #\Space))
 
+(defparameter *c99-io-builtin-name* "print-i32"
+  "The Core IR name of the capability gated print shim.")
+
+(defun c99-io-builtin-p (name)
+  "True when name is the Core IR name of the capability gated print shim."
+  (and (stringp name) (string= name *c99-io-builtin-name*)))
+
+(defun c99-io-print-line (value-node level)
+  "The C99 statement line of one call to the capability gated print-i32 shim.
+   The line is the only place a generated unit reaches the io hook drg_io_print_i32, so
+   the io surface of a translation unit can be enumerated by scanning for that name."
+  (format nil "~Adrg_io_print_i32(~A);" (c99-indent level) (c99-expression value-node)))
+
 (defun c99-body-lines (nodes level)
   "The C99 statement lines of the instruction sequence nodes."
   (let ((lines '()))
@@ -477,7 +490,11 @@
            ((member head '("then" "else") :test #'string=)
             (c99-body-lines (rest kids) level))
            ((string= head "call")
-            (list (format nil "~A(void)(~A);" indent (c99-call-expression node))))
+            (if (c99-io-builtin-p (ir-symbol-name (second kids)))
+                (list (c99-io-print-line (third kids) level))
+                (list (format nil "~A(void)(~A);" indent (c99-call-expression node)))))
+           ((c99-io-builtin-p head)
+            (list (c99-io-print-line (second kids) level)))
            ((or (string= head "binop") (string= head "unop")
                 (string= head "global-get") (find #\. head))
             (list (format nil "~A(void)(~A);" indent (c99-instruction-expression node))))

@@ -66,6 +66,20 @@
   "The diagnostic codes of diagnostics."
   (mapcar #'drogen:diagnostic-code diagnostics))
 
+(defun wasm-section-payload (bytes section)
+  "The payload bytes of one walked section record."
+  (multiple-value-bind (size next) (wasm-read-u32 bytes (1+ (second section)))
+    (declare (ignore size))
+    (subseq bytes next (third section))))
+
+(defun wasm-find-bytes (bytes pattern start end)
+  "The first index of pattern inside bytes between start and end, or nil."
+  (let ((n (length pattern)))
+    (loop for i from start to (- end n)
+          when (loop for j from 0 below n
+                     always (= (aref bytes (+ i j)) (aref pattern j)))
+            do (return i))))
+
 ;;; -------------------------------------------------------------------------------------
 ;;; Fixtures
 ;;; -------------------------------------------------------------------------------------
@@ -205,6 +219,81 @@
 ;;; Rejection tests
 ;;; -------------------------------------------------------------------------------------
 
+(defun wasm-io-module ()
+  "An io module that prints its parameter through the capability gated print-i32 shim."
+  '(ir-module example/io-print
+     (version "0.1")
+     (imports)
+     (globals)
+     (types)
+     (fns
+       (ir-fn main
+         (params (n i32))
+         (ret unit)
+         (effects io)
+         (locals)
+         (body
+           (print-i32 n)
+           (return (:unit)))))
+     (exports (main (capability io)))))
+
+(defun test-wasm-io-print-i32 ()
+  (let ((form (wasm-io-module)))
+    (multiple-value-bind (bytes diagnostics) (wasm-emit form)
+      (expect-equal "wasm io: no diagnostics" 0 (length diagnostics))
+      (expect-true "wasm io: starts with the wasm magic and version 1" (wasm-magic-p bytes))
+      (multiple-value-bind (sections ok) (wasm-sections bytes)
+        (expect-true "wasm io: section lengths sum to the module length" ok)
+        (expect-equal "wasm io: the import section sits between type and function"
+                      (list 1 2 3 7 10)
+                      (wasm-section-ids sections))
+        (let ((import-section (find 2 sections :key #'first))
+              (export-section (find 7 sections :key #'first))
+              (code-section (find 10 sections :key #'first)))
+          (expect-true "wasm io: an import section is present" (not (null import-section)))
+          (expect-true "wasm io: the import declares env.print_i32 of type (i32) -> ()"
+                       (equalp (wasm-section-payload bytes import-section)
+                               (vector 1
+                                       3 101 110 118
+                                       9 112 114 105 110 116 95 105 51 50
+                                       0
+                                       0)))
+          (expect-true "wasm io: the export index is shifted past the import"
+                       (equalp (wasm-section-payload bytes export-section)
+                               (vector 1 4 109 97 105 110 0 1)))
+          (let ((body (wasm-section-payload bytes code-section)))
+            (expect-true "wasm io: the body calls import index 0"
+                         (and (wasm-find-bytes body (vector #x10 #x00) 0 (length body))
+                              t)))))
+      (multiple-value-bind (again again-diagnostics) (wasm-emit form)
+        (expect-equal "wasm io: second run diagnostics" 0 (length again-diagnostics))
+        (expect-true "wasm io: byte identical across runs" (equalp bytes again))))
+    (multiple-value-bind (text text-diagnostics) (drogen:emit-wat-module (ast form))
+      (expect-equal "wasm io: wat has no diagnostics" 0 (length text-diagnostics))
+      (expect-true "wasm io: wat declares the env.print_i32 import"
+                   (and (search "(import \"env\" \"print_i32\" (func $print_i32 (param i32)))"
+                                text)
+                        t))
+      (expect-true "wasm io: wat calls the imported shim"
+                   (and (search "call $print_i32" text) t)))))
+
+(defun test-wasm-pure-module-has-no-import ()
+  "A module that never calls print-i32 writes no Import section and keeps function
+   index zero, so every pure module stays byte identical."
+  (multiple-value-bind (bytes diagnostics) (wasm-emit (wasm-add-module))
+    (expect-equal "wasm pure no import: no diagnostics" 0 (length diagnostics))
+    (multiple-value-bind (sections ok) (wasm-sections bytes)
+      (expect-true "wasm pure no import: framing holds" ok)
+      (expect-true "wasm pure no import: no Import section is written"
+                   (not (member 2 (wasm-section-ids sections))))
+      (expect-equal "wasm pure no import: canonical section order"
+                    (list 1 3 7 10)
+                    (wasm-section-ids sections))
+      (let ((export-section (find 7 sections :key #'first)))
+        (expect-true "wasm pure no import: the exported function keeps index 0"
+                     (equalp (wasm-section-payload bytes export-section)
+                             (vector 1 3 97 100 100 0 0)))))))
+
 (defun test-wasm-rejects-invalid-ir ()
   (let ((type-mismatch
          '(ir-module example/bad
@@ -318,6 +407,8 @@
     (test-wasm-memory-section)
     (test-wasm-wat)
     (test-wasm-source-api)
+    (test-wasm-io-print-i32)
+    (test-wasm-pure-module-has-no-import)
     (test-wasm-rejects-invalid-ir)
     (test-wasm-leb128-encoders)
     *check-count*))

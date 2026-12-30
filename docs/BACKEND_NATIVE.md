@@ -34,8 +34,8 @@ declares every function of the module in declaration order, and renders one defi
 function.
 
 The supported Core IR subset is the same one the WebAssembly MVP backend renders: `const`,
-`let`, `binop`, `unop`, `call`, `global-get`, `if` with an else arm, `return`, and
-`unreachable`. Every other node becomes a structured `DRG-E4001` diagnostic at stage
+`let`, `binop`, `unop`, `call`, `global-get`, `if` with an else arm, `return`,
+`unreachable`, and the capability gated `print-i32` shim. Every other node becomes a structured `DRG-E4001` diagnostic at stage
 `backend-native`. Mapping of Core IR types to C99 types: `i32` to `int32_t`, `i64` to
 `int64_t`, `u32` to `uint32_t`, `u64` to `uint64_t`, `f32` to `float`, `f64` to `double`,
 `bool` to `int32_t`, and `unit` to `void`.
@@ -49,10 +49,19 @@ one. Names are mapped to C identifiers by a fixed escape table: a letter or digi
 lower case and every other character becomes `_xNNNN`, so hyphens, dots, slashes, percent
 signs, question marks, and exclamation marks are safe and no name can spell a C keyword.
 
+The one capability gated io hook of v0.1 is `print-i32`, a built-in that takes exactly one
+`i32`, returns `unit`, and requires the `io` effect. The checker reports `DRG-E3004` for a
+`pure` caller, `DRG-E3002` for a wrong argument count, and `DRG-E3003` for an argument that
+is not an `i32`. The emitter lowers `(print-i32 v)` and `(call print-i32 v)` to the single
+statement `drg_io_print_i32(<expr>);`, which calls the `drg_io_print_i32` helper of
+`include/drogen_rt.h`. That helper is the only place a generated unit reaches `stdio`, and
+it appears in the generated text only when the module declares the `io` effect, so the io
+surface of a translation unit can be enumerated by scanning for the hook name.
+
 Still planned: the arena and region emission passes of `alloc`, `load`, `store`, `field-get`,
 `field-set`, and `tag-get`, the labelled control flow of `block`, `loop`, `br`, and `br-if`,
-the effect and capability hook table, the host compiler driver, and the reproducibility and
-differential conformance harnesses. The emitter does not spawn a C compiler, does not link,
+the full effect and capability hook table of section 5.3, the host compiler driver, and the
+reproducibility and differential conformance harnesses. The emitter does not spawn a C compiler, does not link,
 and does not produce an executable today.
 
 ## 1. Requirements and Evaluation Criteria
@@ -422,10 +431,13 @@ typedef struct drg_host {
 
 - `alloc`: satisfied entirely by the arena of section 5.2. No host callback. The emitter
   records no capability token because `alloc` is not a boundary-crossing effect.
-- `io`: satisfied only through `drg_host.io_read` and `drg_host.io_write`. A module with
-  no `io` import receives a zeroed hook table, so a stray call fails deterministically
-  instead of reaching the operating system. The capability token of the Core IR export
-  decides whether the hook table is populated.
+- `io`: satisfied only through the io hook of the runtime header. The v0.1 hook is
+  `drg_io_print_i32(int32_t v)` of `include/drogen_rt.h`, which writes one line to standard
+  output; the emitter emits it only for a module that declares the `io` effect, and the
+  capability token of the Core IR export decides whether the hook table is populated. A
+  module with no `io` import receives a zeroed hook table, so a stray call fails
+  deterministically instead of reaching the operating system. The `drg_host.io_read` and
+  `drg_host.io_write` callbacks above remain the planned general form.
 - `ffi`: satisfied only through `drg_host.ffi_call`, keyed by a symbol id the emitter
   assigns in declaration order. Only a module whose export carries `(capability ffi)`
   receives a populated table.
