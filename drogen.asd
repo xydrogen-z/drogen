@@ -34,6 +34,11 @@
                ;; the fix engine reuses the reader, the lowerer, the checker, and the
                ;; printer, and the driver dispatches its fix command, so it loads before cli
                (:file "src/fix")
+               ;; the test runner reuses the reader, the lowerer, the checker, the loader,
+               ;; and the shared JSON and S-expression writers, and the driver dispatches
+               ;; its test command with the executor the run probe builds, so it loads
+               ;; before cli
+               (:file "src/test-runner")
                (:file "src/cli")
                ;; the MCP tool server answers with the driver and its subcommands, so it
                ;; loads after cli and before the test system that drives it
@@ -60,6 +65,7 @@
                (:file "tests/mcp-tests")
                (:file "tests/cache-tests")
                (:file "tests/fix-tests")
+               (:file "tests/test-runner-tests")
                (:file "tests/suite"))
   :perform (test-op (o s)
              (uiop:symbol-call :drogen/tests :run)))

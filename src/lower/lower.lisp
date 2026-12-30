@@ -2088,7 +2088,10 @@
                    :message "A def-fn declaration requires a parameter list."
                    :repair-hint "write the parameters as ((a i32) (b i32))")
        nil)
-      ((null params) nil)
+      ;; an explicitly empty parameter list () is a zero argument function; the test
+      ;; wrapper of issue #80 is one. A rejected list of parameters is nil too, but it
+      ;; carries children, so only the empty list is accepted here.
+      ((and (null params) (node-children params-node)) nil)
       ((null ret-node)
        (lower-diag node
                    :expected "a return type"
@@ -2885,17 +2888,22 @@
                          :found (lower-describe member)
                          :message "Imports are outside the v0.1 lowering subset."
                          :repair-hint "write an empty (imports) member")))
-          ((member head '("def-fn" "def-struct" "def-array" "def-enum" "def-const" "def-global")
+          ;; A (def-test name expr) member carries a built-in test of issue #80. It is
+          ;; stripped here, so check, build, and run emit artifacts that carry no test
+          ;; code: src/test-runner.lisp is the only consumer of the blocks, and the
+          ;; lowered module of a tested source is the module without the blocks.
+          ((member head '("def-fn" "def-struct" "def-array" "def-enum" "def-const" "def-global"
+                          "def-test")
                    :test #'string=)
            nil)
           (t
            (lower-diag member
                        :expected '("version" "exports" "imports" "def-fn" "def-struct" "def-array"
-                                   "def-enum" "def-const" "def-global")
+                                   "def-enum" "def-const" "def-global" "def-test")
                        :found head
                        :message (format nil "The surface member ~A is outside the v0.1 lowering subset."
                                         head)
-                       :repair-hint "use version, exports, imports, def-fn, def-struct, def-array, def-enum, def-const, or def-global")))))
+                       :repair-hint "use version, exports, imports, def-fn, def-struct, def-array, def-enum, def-const, def-global, or def-test")))))
     (let* ((fn-nodes (mapcar #'lower-build-ir-fn records))
            (types-member (if declarations
                              (lower-types-member declarations node)

@@ -264,7 +264,7 @@ The following symbols are reserved and MUST NOT be defined by a module, used as 
 used as a module name:
 
 - Top-level heads: `module`, `version`, `exports`, `imports`, `def-type`, `def-const`,
-  `def-global`, `def-fn`.
+  `def-global`, `def-fn`, `def-test`.
 - Expression heads: `let`, `if`, `match`, `loop`, `recur`, `do`, `try`, `global-set`.
 - Type heads: `fn`, `tuple`, `struct`, `enum`, `slice`, `array`, `opt`, `res`.
 - Primitive type names: `unit`, `bool`, `i32`, `i64`, `u32`, `u64`, `f32`, `f64`, `str`, `bytes`.
@@ -502,6 +502,31 @@ mangled to `<module>__<name>` inside the linked program. Cross-module type refer
 outside this subset; a link that would produce two declarations with one name is
 `DRG-E6006`.
 
+### 4.7 Built-in test blocks
+
+A module may carry one or more
+
+    (def-test name expr)
+
+members next to its declarations. `name` is a `symbol` and `expr` is a `bool`
+expression over the functions of the same module, so a test needs no parameter and no
+explicit return declaration. A test name MUST be distinct inside one module
+(`DRG-E3003`), and a module may hold as many blocks as it needs.
+
+    (def-test test-square-positive
+      (i32.eq (square 5i32) 25i32))
+
+A `def-test` member is never part of an artifact. `check`, `build`, and `run` strip every
+block before lowering, so the wasm binary, the C translation unit, and the WebAssembly
+text of a tested module are byte identical to the artifact of the same module with the
+blocks removed. `drogen test <file>` is the command that runs the blocks: it synthesizes
+a module that also exports one zero argument `bool` wrapper `__drg_test_<name>` per test,
+checks and compiles that module, and executes every wrapper in declaration order. The
+report is written in `text`, `json`, or `sexp` form with `--format`. The exit code is `0`
+when every test passed, `1` when a test failed or the module was rejected, and `2` on
+invalid usage. A test body whose type is not `bool` is rejected by the checker as
+`DRG-E3003`.
+
 ## 5. Formal EBNF Grammar (v0.1)
 
 Tokens are the categories of Section 2. `Digit`, `Lower` are ASCII classes. `{ x }` is repetition
@@ -516,12 +541,13 @@ matched against whole tokens, not character prefixes.
     imports         = "(" "imports" { import } ")" ;
     import          = "(" symbol string ")" | string ;
 
-    decl            = def-type | def-const | def-global | def-fn ;
+    decl            = def-type | def-const | def-global | def-fn | def-test ;
 
     def-type        = "(" "def-type" symbol type ")" ;
     def-const       = "(" "def-const" symbol type expr ")" ;
     def-global      = "(" "def-global" symbol type expr ")" ;
     def-fn          = "(" "def-fn" symbol params "->" type effects expr ")" ;
+    def-test        = "(" "def-test" symbol expr ")" ;
     params          = "(" { param } ")" ;
     param           = "(" symbol type ")" ;
 

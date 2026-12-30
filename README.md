@@ -143,6 +143,7 @@ The driver lives in `src/cli.lisp`. `drogen:cli-run` is a pure function of its a
 | `expand <file> [--trace] [--trace-format json\|sexp]` | Expand macros and print canonical output, preceded by the expansion trace when `--trace` is given. |
 | `build <file> --target wasm\|c\|wat -o <out> [--diag-format json\|sexp] [--no-cache] [--cache-dir <dir>]` | Compile a surface `(module ...)` or Core IR `(ir-module ...)` unit. |
 | `run <file> [--target wasm\|c] [--fn <name>] [--args <v1,v2,...>] [--diag-format json\|sexp]` | Compile the unit and print the value one exported function returns for the given arguments. |
+| `test <file> [--target wasm\|c] [--format json\|sexp\|text] [--max-mem <pages>]` | Run every `(def-test name expr)` block of the module and report one pass or fail per block. |
 | `pkg verify [<dir>] [--format json\|sexp]` | Check a package root against its `drogen.pkg.drg` manifest and its `drogen.lock` lockfile. |
 | `mcp` | Serve the Model Context Protocol tool server on stdin and stdout. |
 
@@ -156,6 +157,21 @@ package documents and the digest rules are specified in [docs/PACKAGES.md](docs/
 ```
 drogen run examples/math_utils.drg --fn sum-of-squares --args 3,4
 drogen run examples/math_utils.drg --target c --fn square --args 7
+```
+
+`test` runs the built-in `(def-test name expr)` blocks of a module (`src/test-runner.lisp`).
+The body of one block is a `bool` expression over the functions of the same module, and
+the blocks are executed in declaration order through the same backend probe as `run`. The
+report is one `PASS <name>` or `FAIL <name>` line per block plus a summary, or the JSON or
+S-expression record that `--format` selects. The exit code is `0` when every block passed,
+`1` when a block failed or the module was rejected, and `2` on invalid usage. A `def-test`
+member never reaches an artifact: `check`, `build`, and `run` strip every block, so the
+emitted wasm, C, and text artifacts of a tested module are byte identical to those of the
+module with the blocks removed.
+
+```
+drogen test examples/tested_math.drg
+drogen test examples/tested_math.drg --target c --format json
 ```
 
 `check` and `build` automatically detect whether the top-level form is a surface `(module ...)` program (optionally preceded by `def-macro` forms) or a Core IR `(ir-module ...)` unit.
