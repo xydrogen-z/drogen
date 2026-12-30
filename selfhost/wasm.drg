@@ -1,0 +1,1264 @@
+;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; selfhost/wasm.drg: cleanroom self-hosted WebAssembly MVP emitter (issue #109).
+;;
+;; This is the stage-1 WebAssembly emitter of docs/SELF_HOSTING.md milestone M3. It is pure
+;; Drogen: a single v0.1 surface module with an empty import list whose only state lives in
+;; linear memory, and it consumes the exact 40 byte node table of selfhost/reader.drg.
+;;
+;; Memory layout inside the single 64 KiB page of docs/ABI.md section 3.3:
+;;
+;;   0xFC00 - 0xFCFF   emitter context block
+;;   0xF000 - 0xF5FF   function table (48 bytes per function, 32 entries)
+;;   0xF600 - 0xF9FF   section payload scratch (1024 bytes)
+;;   0xFA00 - 0xFBFF   function body scratch (512 bytes)
+;;
+;; Context cells at 0xFC00:
+;;   +0 nodes      +4 root      +8 src       +12 bound
+;;   +16 fn-count  +20 type-count +24 outbase +28 outcap +32 err
+;;   +44..56 member scratch +68 cur-fn +84 export pos +88 code pos
+;;
+;; Node records (40 bytes, node index times 40 from the node table base), shared with
+;; selfhost/reader.drg:
+;;   +0 kind          +4 span-start   +8 span-end     +12 line     +16 col
+;;   +20 payload-ptr  +24 payload-len +28 first-child +32 next-sibling  (+36 padding)
+;;
+;; The emitter writes a cleanroom WebAssembly MVP binary with four sections:
+;;   Type (1), Function (3), Export (7), Code (10)
+;; and lowers the scalar i32/i64/u32/u64/bool/unit function subset:
+;;   params, locals, let, if/else/end with an unreachable fallthrough guard, call, return,
+;;   and the core arithmetic, comparison, bitwise, and unary opcodes.
+;;
+;; Exported entry points:
+;;   sh-wasm-bind(nodes-ptr, root-head, src-ptr) -> i32   0
+;;   sh-wasm-emit(out-ptr, out-cap) -> i32   byte count, or -1 overflow, -2 unbound, -3 unsupported
+;;   sh-wasm-peek(addr) -> u32
+;;   sh-wasm-poke(addr, b) -> unit
+
+(module selfhost-wasm
+  (version "0.1")
+  (exports sh-wasm-bind sh-wasm-emit sh-wasm-peek sh-wasm-poke)
+  (imports)
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Context cells at 0xFC00 (64512)
+  ;; ------------------------------------------------------------------------------------
+
+  (def-fn ws-get ((off i32)) -> i32 ! (alloc)
+    (mem-load-i32 (i32.add 64512i32 off)))
+
+  (def-fn ws-put ((off i32) (v i32)) -> unit ! (alloc)
+    (mem-store-i32 (i32.add 64512i32 off) v))
+
+  (def-fn sh-wasm-bind ((nodes i32) (root i32) (src i32)) -> i32 ! (alloc)
+    (let [(u0 unit (ws-put 0i32 nodes))
+          (u1 unit (ws-put 4i32 root))
+          (u2 unit (ws-put 8i32 src))
+          (u3 unit (ws-put 12i32 1i32))
+          (u4 unit (ws-put 16i32 0i32))
+          (u5 unit (ws-put 20i32 0i32))
+          (u6 unit (ws-put 24i32 0i32))
+          (u7 unit (ws-put 28i32 0i32))
+          (u8 unit (ws-put 32i32 0i32))
+          (u9 unit (ws-put 68i32 -1i32))]
+      0i32))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Node table accessors
+  ;; ------------------------------------------------------------------------------------
+
+  (def-fn ws-addr ((idx i32)) -> i32 ! (alloc)
+    (i32.add (ws-get 0i32) (i32.mul idx 40i32)))
+
+  (def-fn ws-field ((idx i32) (off i32)) -> i32 ! (alloc)
+    (mem-load-i32 (i32.add (ws-addr idx) off)))
+
+  (def-fn ws-kind ((idx i32)) -> i32 ! (alloc)
+    (ws-field idx 0i32))
+
+  (def-fn ws-pp ((idx i32)) -> i32 ! (alloc)
+    (ws-field idx 20i32))
+
+  (def-fn ws-pl ((idx i32)) -> i32 ! (alloc)
+    (ws-field idx 24i32))
+
+  (def-fn ws-child ((idx i32)) -> i32 ! (alloc)
+    (ws-field idx 28i32))
+
+  (def-fn ws-next ((idx i32)) -> i32 ! (alloc)
+    (ws-field idx 32i32))
+
+  (def-fn ws-pbyte ((ptr i32) (i i32)) -> i32 ! (alloc)
+    (u32.to-i32 (mem-load-u8 (i32.add ptr i))))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; String hashing and the fixed name ids of the emitter vocabulary
+  ;; ------------------------------------------------------------------------------------
+
+  (def-fn ws-hash ((ptr i32) (len i32)) -> u32 ! (alloc)
+    (loop [(i i32 0i32) (h u32 2166136261u32)]
+      (if (i32.ge-s i len)
+          h
+          (recur (i32.add i 1i32)
+                 (u32.mul (u32.xor h (mem-load-u8 (i32.add ptr i))) 16777619u32)))))
+
+  (def-fn ws-name-id ((h u32)) -> i32 ! (pure)
+    (if (u32.eq h 1420282085u32) 1i32
+     (if (u32.eq h 1181855383u32) 2i32
+      (if (u32.eq h 2902570725u32) 3i32
+       (if (u32.eq h 360173031u32) 4i32
+        (if (u32.eq h 4292920474u32) 5i32
+         (if (u32.eq h 3052785746u32) 6i32
+          (if (u32.eq h 3987477056u32) 7i32
+           (if (u32.eq h 3102388285u32) 8i32
+            (if (u32.eq h 559900755u32) 9i32
+             (if (u32.eq h 821323692u32) 10i32
+              (if (u32.eq h 4278727781u32) 11i32
+               (if (u32.eq h 2031871649u32) 12i32
+                (if (u32.eq h 3685382517u32) 13i32
+                 (if (u32.eq h 1349190650u32) 14i32
+                  (if (u32.eq h 959999494u32) 15i32
+                   (if (u32.eq h 3844270454u32) 16i32
+                    (if (u32.eq h 3183434736u32) 17i32
+                     (if (u32.eq h 2246981567u32) 18i32
+                      (if (u32.eq h 3018949801u32) 19i32
+                       (if (u32.eq h 1716507092u32) 20i32
+                        (if (u32.eq h 3634242033u32) 21i32
+                         (if (u32.eq h 1619038978u32) 22i32
+                          (if (u32.eq h 271136777u32) 23i32
+                           (if (u32.eq h 4038697933u32) 24i32
+                            (if (u32.eq h 3400004773u32) 25i32
+                             (if (u32.eq h 3332055654u32) 26i32
+                              (if (u32.eq h 99841201u32) 27i32
+                               (if (u32.eq h 2046486290u32) 28i32
+                                (if (u32.eq h 2218221252u32) 29i32
+                                 (if (u32.eq h 4414187u32) 30i32
+                                  (if (u32.eq h 3365180733u32) 31i32
+                                   (if (u32.eq h 3904182791u32) 32i32
+                                    (if (u32.eq h 3259748752u32) 33i32
+                                     (if (u32.eq h 1706151940u32) 34i32
+                                      (if (u32.eq h 2523781347u32) 35i32
+                                       (if (u32.eq h 3132209942u32) 36i32
+                                        (if (u32.eq h 1110998065u32) 37i32
+                                         (if (u32.eq h 2886289484u32) 38i32
+                                          (if (u32.eq h 4126408564u32) 39i32
+                                           (if (u32.eq h 1445123422u32) 40i32
+                                            (if (u32.eq h 2022607796u32) 41i32
+                                             0i32)))))))))))))))))))))))))))))))))))))))))
+  )
+
+  (def-fn ws-op-id ((h u32)) -> i32 ! (pure)
+    (if (u32.eq h 993596020u32) 201i32
+     (if (u32.eq h 3696113941u32) 202i32
+      (if (u32.eq h 3951357313u32) 203i32
+       (if (u32.eq h 3848448840u32) 204i32
+        (if (u32.eq h 4243568996u32) 205i32
+         (if (u32.eq h 4210013758u32) 206i32
+          (if (u32.eq h 1240764167u32) 207i32
+           (if (u32.eq h 2329753751u32) 208i32
+            (if (u32.eq h 2296198513u32) 209i32
+             (if (u32.eq h 254395046u32) 210i32
+              (if (u32.eq h 1563699588u32) 211i32
+               (if (u32.eq h 3429620606u32) 212i32
+                (if (u32.eq h 3761105846u32) 213i32
+                 (if (u32.eq h 3660440132u32) 214i32
+                  (if (u32.eq h 2726938920u32) 215i32
+                   (if (u32.eq h 2827604634u32) 216i32
+                    (if (u32.eq h 1142581827u32) 217i32
+                     (if (u32.eq h 1479958588u32) 218i32
+                      (if (u32.eq h 1563552493u32) 219i32
+                       (if (u32.eq h 1260422518u32) 220i32
+                        (if (u32.eq h 1278332970u32) 221i32
+                         (if (u32.eq h 1008758233u32) 222i32
+                          (if (u32.eq h 1272493129u32) 223i32
+                           (if (u32.eq h 413162178u32) 224i32
+                            (if (u32.eq h 3449419958u32) 225i32
+                             (if (u32.eq h 2224808893u32) 226i32
+                              (if (u32.eq h 1306048367u32) 227i32
+                               (if (u32.eq h 312496464u32) 228i32
+                                (if (u32.eq h 3482975196u32) 229i32
+                                 (if (u32.eq h 2124143179u32) 230i32
+                                  (if (u32.eq h 1855272891u32) 231i32
+                                   (if (u32.eq h 4203749280u32) 232i32
+                                    (if (u32.eq h 4199806328u32) 233i32
+                                     (if (u32.eq h 949595969u32) 234i32
+                                      (if (u32.eq h 709362235u32) 235i32
+                                       (if (u32.eq h 699505802u32) 236i32
+                                        0i32))))))))))))))))))))))))))))))))))))
+  )
+
+  (def-fn ws-streq-loop ((p1 i32) (l1 i32) (p2 i32) (i i32)) -> bool ! (alloc)
+    (loop [(k i32 i)]
+      (if (i32.ge-s k l1)
+          #t
+          (if (i32.ne (ws-pbyte p1 k) (ws-pbyte p2 k))
+              #f
+              (recur (i32.add k 1i32))))))
+
+  (def-fn ws-streq ((p1 i32) (l1 i32) (p2 i32) (l2 i32)) -> bool ! (alloc)
+    (if (i32.ne l1 l2)
+        #f
+        (ws-streq-loop p1 l1 p2 0i32)))
+
+  (def-fn ws-sym-id ((node i32)) -> i32 ! (alloc)
+    (if (i32.lt-s node 0i32)
+        0i32
+        (if (i32.eq (ws-kind node) 3i32)
+            (ws-name-id (ws-hash (ws-pp node) (ws-pl node)))
+            0i32)))
+
+  (def-fn ws-type-id-code ((id i32)) -> i32 ! (pure)
+    (if (i32.eq id 25i32)
+        3i32
+        (if (i32.eq id 26i32)
+            4i32
+            (if (i32.eq id 27i32)
+                5i32
+                (if (i32.eq id 28i32)
+                    6i32
+                    (if (i32.eq id 29i32)
+                        7i32
+                        (if (i32.eq id 30i32)
+                            8i32
+                            (if (i32.eq id 31i32)
+                                2i32
+                                (if (i32.eq id 32i32)
+                                    1i32
+                                    (if (i32.eq id 33i32)
+                                        9i32
+                                        (if (i32.eq id 34i32) 10i32 0i32)))))))))))
+
+  (def-fn ws-type-code ((node i32)) -> i32 ! (alloc)
+    (ws-type-id-code (ws-sym-id node)))
+
+  (def-fn ws-valtype ((code i32)) -> i32 ! (pure)
+    (if (i32.eq code 4i32)
+        126i32
+        (if (i32.eq code 6i32)
+            126i32
+            (if (i32.eq code 7i32)
+                125i32
+                (if (i32.eq code 8i32)
+                    124i32
+                    (if (i32.eq code 1i32)
+                        0i32
+                        (if (bool.and (i32.ge-s code 2i32) (i32.le-s code 8i32))
+                            127i32
+                            0i32)))))))
+
+  (def-fn ws-lit-code ((node i32)) -> i32 ! (alloc)
+    (let [(pp i32 (ws-pp node))
+          (pl i32 (ws-pl node))]
+      (if (i32.lt-s pl 3i32)
+          0i32
+          (let [(a i32 (ws-pbyte pp (i32.sub pl 3i32)))
+                (b i32 (ws-pbyte pp (i32.sub pl 2i32)))
+                (c i32 (ws-pbyte pp (i32.sub pl 1i32)))]
+            (if (bool.and (i32.eq a 105i32) (bool.and (i32.eq b 51i32) (i32.eq c 50i32)))
+                3i32
+                (if (bool.and (i32.eq a 105i32) (bool.and (i32.eq b 54i32) (i32.eq c 52i32)))
+                    4i32
+                    (if (bool.and (i32.eq a 117i32) (bool.and (i32.eq b 51i32) (i32.eq c 50i32)))
+                        5i32
+                        (if (bool.and (i32.eq a 117i32) (bool.and (i32.eq b 54i32) (i32.eq c 52i32)))
+                            6i32
+                            (if (bool.and (i32.eq a 102i32) (bool.and (i32.eq b 51i32) (i32.eq c 50i32)))
+                                7i32
+                                (if (bool.and (i32.eq a 102i32) (bool.and (i32.eq b 54i32) (i32.eq c 52i32)))
+                                    8i32
+                                    0i32))))))))))
+
+  (def-fn ws-count-from ((cur i32)) -> i32 ! (alloc)
+    (loop [(c i32 cur) (n i32 0i32)]
+      (if (i32.lt-s c 0i32)
+          n
+          (recur (ws-next c) (i32.add n 1i32)))))
+
+  (def-fn ws-put-ok ((off i32) (v i32)) -> bool ! (alloc)
+    (let [(u unit (ws-put off v))] #t))
+
+  (def-fn ws-err ((v i32)) -> bool ! (alloc)
+    (let [(u unit (ws-put 32i32 v))] #f))
+
+  (def-fn ws-err-put ((v i32)) -> i32 ! (alloc)
+    (let [(u unit (ws-put 32i32 v))] v))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Function table at 0xF000 (48 bytes per function)
+  ;;   +0 name-ptr  +4 name-len  +8 fn-node  +12 params-node  +16 locals-node
+  ;;   +20 body-node  +24 ret-code  +28 type-index  +32 param-count
+  ;; ------------------------------------------------------------------------------------
+
+  (def-fn ws-fn-count () -> i32 ! (alloc)
+    (ws-get 16i32))
+
+  (def-fn ws-type-count () -> i32 ! (alloc)
+    (ws-get 20i32))
+
+  (def-fn ws-fn-addr ((idx i32)) -> i32 ! (alloc)
+    (i32.add 61440i32 (i32.mul idx 48i32)))
+
+  (def-fn ws-fn-get ((idx i32) (off i32)) -> i32 ! (alloc)
+    (mem-load-i32 (i32.add (ws-fn-addr idx) off)))
+
+  (def-fn ws-fn-put ((idx i32) (off i32) (v i32)) -> unit ! (alloc)
+    (mem-store-i32 (i32.add (ws-fn-addr idx) off) v))
+
+  (def-fn ws-cur-fn () -> i32 ! (alloc)
+    (ws-get 68i32))
+
+  (def-fn ws-member-find ((cur i32) (want i32)) -> i32 ! (alloc)
+    (loop [(c i32 cur)]
+      (if (i32.lt-s c 0i32)
+          -1i32
+          (if (bool.and (i32.eq (ws-kind c) 1i32)
+                        (i32.eq (ws-sym-id (ws-child c)) want))
+              c
+              (recur (ws-next c))))))
+
+  (def-fn ws-find-module-member ((want i32)) -> i32 ! (alloc)
+    (let [(root i32 (ws-get 4i32))]
+      (if (i32.lt-s root 0i32)
+          -1i32
+          (let [(name i32 (ws-next (ws-child root)))]
+            (ws-member-find (ws-next name) want)))))
+
+  (def-fn ws-fn-member-take ((node i32)) -> bool ! (alloc)
+    (if (i32.ne (ws-kind node) 1i32)
+        #t
+        (let [(id i32 (ws-sym-id (ws-child node)))]
+          (if (i32.eq id 9i32)
+              (ws-put-ok 44i32 node)
+              (if (i32.eq id 10i32)
+                  (ws-put-ok 48i32 node)
+                  (if (i32.eq id 12i32)
+                      (ws-put-ok 52i32 node)
+                      (if (i32.eq id 13i32)
+                          (ws-put-ok 56i32 node)
+                          #t)))))))
+
+  (def-fn ws-fn-scan-loop ((cur i32)) -> bool ! (alloc)
+    (loop [(c i32 cur)]
+      (if (i32.lt-s c 0i32)
+          #t
+          (if (ws-fn-member-take c)
+              (recur (ws-next c))
+              #f))))
+
+  (def-fn ws-param-entry-ok ((entry i32)) -> bool ! (alloc)
+    (if (i32.ne (ws-kind entry) 1i32)
+        (ws-err -3i32)
+        (let [(name i32 (ws-child entry))]
+          (let [(ty i32 (ws-next name))]
+            (if (bool.or (i32.lt-s name 0i32) (i32.lt-s ty 0i32))
+                (ws-err -3i32)
+                (if (i32.ne (ws-kind name) 3i32)
+                    (ws-err -3i32)
+                    (let [(code i32 (ws-type-code ty))]
+                      (if (bool.or (i32.lt-s code 2i32) (i32.gt-s code 8i32))
+                          (ws-err -3i32)
+                          #t))))))))
+
+  (def-fn ws-local-entry-ok ((entry i32)) -> bool ! (alloc)
+    (if (i32.ne (ws-kind entry) 1i32)
+        (ws-err -3i32)
+        (let [(name i32 (ws-child entry))]
+          (let [(ty i32 (ws-next name))]
+            (if (bool.or (i32.lt-s name 0i32) (i32.lt-s ty 0i32))
+                (ws-err -3i32)
+                (if (i32.ne (ws-kind name) 3i32)
+                    (ws-err -3i32)
+                    (let [(code i32 (ws-type-code ty))]
+                      (if (bool.or (i32.lt-s code 1i32) (i32.gt-s code 8i32))
+                          (ws-err -3i32)
+                          #t))))))))
+
+  (def-fn ws-validate-params-loop ((cur i32)) -> bool ! (alloc)
+    (loop [(c i32 cur)]
+      (if (i32.lt-s c 0i32)
+          #t
+          (if (ws-param-entry-ok c)
+              (recur (ws-next c))
+              #f))))
+
+  (def-fn ws-validate-locals-loop ((cur i32)) -> bool ! (alloc)
+    (loop [(c i32 cur)]
+      (if (i32.lt-s c 0i32)
+          #t
+          (if (ws-local-entry-ok c)
+              (recur (ws-next c))
+              #f))))
+
+  (def-fn ws-add-fn ((fnnode i32)) -> bool ! (alloc)
+    (if (bool.or (i32.ne (ws-kind fnnode) 1i32)
+                 (i32.ne (ws-sym-id (ws-child fnnode)) 8i32))
+        (ws-err -3i32)
+        (let [(namenode i32 (ws-next (ws-child fnnode)))]
+          (if (bool.or (i32.lt-s namenode 0i32) (i32.ne (ws-kind namenode) 3i32))
+              (ws-err -3i32)
+              (let [(idx i32 (ws-fn-count))]
+                (if (i32.ge-s idx 32i32)
+                    (ws-err -3i32)
+                    (let [(u0 bool (ws-put-ok 44i32 -1i32))
+                          (u1 bool (ws-put-ok 48i32 -1i32))
+                          (u2 bool (ws-put-ok 52i32 -1i32))
+                          (u3 bool (ws-put-ok 56i32 -1i32))]
+                      (if (bool.not (ws-fn-scan-loop (ws-next namenode)))
+                          (ws-err -3i32)
+                          (let [(pnode i32 (ws-get 44i32))
+                                (rnode i32 (ws-get 48i32))
+                                (lnode i32 (ws-get 52i32))
+                                (bnode i32 (ws-get 56i32))]
+                            (if (bool.or (i32.lt-s pnode 0i32)
+                                         (bool.or (i32.lt-s rnode 0i32)
+                                                  (bool.or (i32.lt-s lnode 0i32)
+                                                           (i32.lt-s bnode 0i32))))
+                                (ws-err -3i32)
+                                (if (bool.not (ws-validate-params-loop (ws-next (ws-child pnode))))
+                                    (ws-err -3i32)
+                                    (if (bool.not (ws-validate-locals-loop (ws-next (ws-child lnode))))
+                                        (ws-err -3i32)
+                                        (let [(retchild i32 (ws-next (ws-child rnode)))]
+                                          (if (i32.lt-s retchild 0i32)
+                                              (ws-err -3i32)
+                                              (let [(retcode i32 (ws-type-code retchild))]
+                                                (if (bool.or (i32.lt-s retcode 1i32)
+                                                             (i32.gt-s retcode 8i32))
+                                                    (ws-err -3i32)
+                                                    (let [(pc i32 (ws-count-from (ws-next (ws-child pnode))))
+                                                          (u4 unit (ws-fn-put idx 0i32 (ws-pp namenode)))
+                                                          (u5 unit (ws-fn-put idx 4i32 (ws-pl namenode)))
+                                                          (u6 unit (ws-fn-put idx 8i32 fnnode))
+                                                          (u7 unit (ws-fn-put idx 12i32 pnode))
+                                                          (u8 unit (ws-fn-put idx 16i32 lnode))
+                                                          (u9 unit (ws-fn-put idx 20i32 bnode))
+                                                          (ua unit (ws-fn-put idx 24i32 retcode))
+                                                          (ub unit (ws-fn-put idx 28i32 0i32))
+                                                          (uc unit (ws-fn-put idx 32i32 pc))
+                                                          (ud unit (ws-put 16i32 (i32.add idx 1i32)))]
+                                                      #t)))))))))))))))))
+
+  (def-fn ws-collect-loop ((cur i32)) -> bool ! (alloc)
+    (loop [(c i32 cur)]
+      (if (i32.lt-s c 0i32)
+          #t
+          (if (ws-add-fn c)
+              (recur (ws-next c))
+              #f))))
+
+  (def-fn ws-param-entry-code ((entry i32)) -> i32 ! (alloc)
+    (let [(name i32 (ws-child entry))]
+      (ws-type-code (ws-next name))))
+
+  (def-fn ws-param-lists-equal-loop ((a i32) (b i32)) -> bool ! (alloc)
+    (loop [(pa i32 a) (pb i32 b)]
+      (if (i32.lt-s pa 0i32)
+          (i32.lt-s pb 0i32)
+          (if (i32.lt-s pb 0i32)
+              #f
+              (if (i32.ne (ws-param-entry-code pa) (ws-param-entry-code pb))
+                  #f
+                  (recur (ws-next pa) (ws-next pb)))))))
+
+  (def-fn ws-sig-equal ((i i32) (j i32)) -> bool ! (alloc)
+    (if (i32.ne (ws-fn-get i 24i32) (ws-fn-get j 24i32))
+        #f
+        (if (i32.ne (ws-fn-get i 32i32) (ws-fn-get j 32i32))
+            #f
+            (ws-param-lists-equal-loop
+             (ws-next (ws-child (ws-fn-get i 12i32)))
+             (ws-next (ws-child (ws-fn-get j 12i32)))))))
+
+  (def-fn ws-type-find-prev-loop ((idx i32) (j i32)) -> i32 ! (alloc)
+    (loop [(k i32 j)]
+      (if (i32.lt-s k 0i32)
+          -1i32
+          (if (ws-sig-equal idx k)
+              (ws-fn-get k 28i32)
+              (recur (i32.sub k 1i32))))))
+
+  (def-fn ws-assign-one ((idx i32)) -> bool ! (alloc)
+    (let [(prev i32 (ws-type-find-prev-loop idx (i32.sub idx 1i32)))]
+      (if (i32.ge-s prev 0i32)
+          (let [(u0 unit (ws-fn-put idx 28i32 prev))] #t)
+          (let [(tid i32 (ws-type-count))]
+            (let [(u1 unit (ws-fn-put idx 28i32 tid))
+                  (u2 unit (ws-put 20i32 (i32.add tid 1i32)))]
+              #t)))))
+
+  (def-fn ws-assign-loop ((idx i32)) -> bool ! (alloc)
+    (loop [(i i32 idx)]
+      (if (i32.ge-s i (ws-fn-count))
+          #t
+          (if (ws-assign-one i)
+              (recur (i32.add i 1i32))
+              #f))))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Binary encoding helpers
+  ;; ------------------------------------------------------------------------------------
+
+  (def-fn ws-wbyte ((buf i32) (cap i32) (pos i32) (b i32)) -> i32 ! (alloc)
+    (if (i32.lt-s pos 0i32)
+        -1i32
+        (if (i32.ge-s pos cap)
+            -1i32
+            (let [(u unit (mem-store-u8 (i32.add buf pos) (i32.to-u32 b)))]
+              (i32.add pos 1i32)))))
+
+  (def-fn ws-leb-u32 ((buf i32) (cap i32) (pos i32) (v i32)) -> i32 ! (alloc)
+    (loop [(p i32 pos) (val i32 v)]
+      (if (i32.lt-s p 0i32)
+          -1i32
+          (if (i32.ge-s p cap)
+              -1i32
+              (if (i32.lt-s val 128i32)
+                  (ws-wbyte buf cap p val)
+                  (recur (ws-wbyte buf cap p (i32.or (i32.and val 127i32) 128i32))
+                         (i32.shr-u val 7i32)))))))
+
+  (def-fn ws-sleb-i32-done ((val i32)) -> bool ! (pure)
+    (let [(nextv i32 (i32.shr-s val 7i32))]
+      (bool.or (bool.and (i32.eq nextv 0i32)
+                         (i32.eq (i32.and val 64i32) 0i32))
+               (bool.and (i32.eq nextv -1i32)
+                         (i32.ne (i32.and val 64i32) 0i32)))))
+
+  (def-fn ws-sleb-i32 ((buf i32) (cap i32) (pos i32) (v i32)) -> i32 ! (alloc)
+    (loop [(p i32 pos) (val i32 v)]
+      (if (i32.lt-s p 0i32)
+          -1i32
+          (if (i32.ge-s p cap)
+              -1i32
+              (if (ws-sleb-i32-done val)
+                  (ws-wbyte buf cap p (i32.and val 127i32))
+                  (recur (ws-wbyte buf cap p
+                                   (i32.or (i32.and val 127i32) 128i32))
+                         (i32.shr-s val 7i32)))))))
+
+  (def-fn ws-sleb-i64-done ((val i64)) -> bool ! (pure)
+    (let [(nextv i64 (i64.shr-s val 7i64))]
+      (bool.or (bool.and (i64.eq nextv 0i64)
+                         (i64.eq (i64.and val 64i64) 0i64))
+               (bool.and (i64.eq nextv -1i64)
+                         (i64.ne (i64.and val 64i64) 0i64)))))
+
+  (def-fn ws-sleb-i64 ((buf i32) (cap i32) (pos i32) (v i64)) -> i32 ! (alloc)
+    (loop [(p i32 pos) (val i64 v)]
+      (if (i32.lt-s p 0i32)
+          -1i32
+          (if (i32.ge-s p cap)
+              -1i32
+              (if (ws-sleb-i64-done val)
+                  (ws-wbyte buf cap p (i64.to-i32-wrap (i64.and val 127i64)))
+                  (recur (ws-wbyte buf cap p
+                                   (i64.to-i32-wrap
+                                    (i64.or (i64.and val 127i64) 128i64)))
+                         (i64.shr-s val 7i64)))))))
+
+  (def-fn ws-put-bytes ((buf i32) (cap i32) (pos i32) (ptr i32) (len i32)) -> i32 ! (alloc)
+    (loop [(i i32 0i32) (p i32 pos)]
+      (if (i32.lt-s p 0i32)
+          -1i32
+          (if (i32.ge-s i len)
+              p
+              (recur (i32.add i 1i32)
+                     (ws-wbyte buf cap p (ws-pbyte ptr i)))))))
+
+  (def-fn ws-copy-bytes ((dst i32) (cap i32) (pos i32) (src i32) (len i32)) -> i32 ! (alloc)
+    (loop [(i i32 0i32) (p i32 pos)]
+      (if (i32.lt-s p 0i32)
+          -1i32
+          (if (i32.ge-s i len)
+              p
+              (recur (i32.add i 1i32)
+                     (ws-wbyte dst cap p (u32.to-i32 (mem-load-u8 (i32.add src i)))))))))
+
+  (def-fn ws-parse-u32-loop ((ptr i32) (i i32) (end i32) (acc u32)) -> u32 ! (alloc)
+    (loop [(k i32 i) (a u32 acc)]
+      (if (i32.ge-s k end)
+          a
+          (recur (i32.add k 1i32)
+                 (u32.add (u32.mul a 10u32)
+                          (u32.sub (i32.to-u32 (ws-pbyte ptr k)) 48u32))))))
+
+  (def-fn ws-parse-i32 ((node i32)) -> i32 ! (alloc)
+    (let [(p i32 (ws-pp node))
+          (len i32 (ws-pl node))]
+      (if (i32.eq (ws-pbyte p 0i32) 45i32)
+          (let [(mag u32 (ws-parse-u32-loop p 1i32 (i32.sub len 3i32) 0u32))]
+            (if (u32.eq mag 2147483648u32)
+                -2147483648i32
+                (i32.sub 0i32 (u32.to-i32 mag))))
+          (u32.to-i32 (ws-parse-u32-loop p 0i32 (i32.sub len 3i32) 0u32)))))
+
+  (def-fn ws-parse-i64-loop ((ptr i32) (i i32) (end i32) (acc i64)) -> i64 ! (alloc)
+    (loop [(k i32 i) (a i64 acc)]
+      (if (i32.ge-s k end)
+          a
+          (recur (i32.add k 1i32)
+                 (i64.add (i64.mul a 10i64)
+                          (i32.to-i64-s (i32.sub (ws-pbyte ptr k) 48i32)))))))
+
+  (def-fn ws-parse-i64 ((node i32)) -> i64 ! (alloc)
+    (let [(p i32 (ws-pp node))
+          (len i32 (ws-pl node))]
+      (if (i32.eq (ws-pbyte p 0i32) 45i32)
+          (i64.sub 0i64 (ws-parse-i64-loop p 1i32 (i32.sub len 3i32) 0i64))
+          (ws-parse-i64-loop p 0i32 (i32.sub len 3i32) 0i64))))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Local slots and opcode table
+  ;; ------------------------------------------------------------------------------------
+
+  (def-fn ws-name-eq-node ((a i32) (b i32)) -> bool ! (alloc)
+    (if (bool.or (i32.lt-s a 0i32) (i32.lt-s b 0i32))
+        #f
+        (ws-streq (ws-pp a) (ws-pl a) (ws-pp b) (ws-pl b))))
+
+  (def-fn ws-entry-unit-p ((entry i32)) -> bool ! (alloc)
+    (i32.eq (ws-param-entry-code entry) 1i32))
+
+  (def-fn ws-slot-inc ((entry i32) (slot i32)) -> i32 ! (alloc)
+    (if (ws-entry-unit-p entry) slot (i32.add slot 1i32)))
+
+  (def-fn ws-find-local-loop ((namenode i32) (cur i32) (slot i32)) -> i32 ! (alloc)
+    (loop [(c i32 cur) (s i32 slot)]
+      (if (i32.lt-s c 0i32)
+          -1i32
+          (if (ws-name-eq-node namenode (ws-child c))
+              (if (ws-entry-unit-p c) -2i32 s)
+              (recur (ws-next c) (ws-slot-inc c s))))))
+
+  (def-fn ws-count-slots-loop ((cur i32) (slot i32)) -> i32 ! (alloc)
+    (loop [(c i32 cur) (s i32 slot)]
+      (if (i32.lt-s c 0i32)
+          s
+          (recur (ws-next c) (ws-slot-inc c s)))))
+
+  (def-fn ws-local-index ((namenode i32)) -> i32 ! (alloc)
+    (let [(idx i32 (ws-cur-fn))
+          (pnode i32 (ws-fn-get idx 12i32))]
+      (let [(pfirst i32 (ws-next (ws-child pnode)))]
+        (let [(r i32 (ws-find-local-loop namenode pfirst 0i32))]
+          (if (i32.ne r -1i32)
+              r
+              (let [(pcount i32 (ws-count-slots-loop pfirst 0i32))
+                    (lnode i32 (ws-fn-get idx 16i32))]
+                (ws-find-local-loop namenode (ws-next (ws-child lnode)) pcount)))))))
+
+  (def-fn ws-fn-find-ptr ((ptr i32) (len i32)) -> i32 ! (alloc)
+    (loop [(i i32 0i32)]
+      (if (i32.ge-s i (ws-fn-count))
+          -1i32
+          (if (bool.and (i32.eq (ws-fn-get i 4i32) len)
+                        (ws-streq (ws-fn-get i 0i32) len ptr len))
+              i
+              (recur (i32.add i 1i32))))))
+
+  (def-fn ws-fn-find-node ((namenode i32)) -> i32 ! (alloc)
+    (ws-fn-find-ptr (ws-pp namenode) (ws-pl namenode)))
+
+  (def-fn ws-find-byte ((ptr i32) (len i32) (want i32)) -> i32 ! (alloc)
+    (loop [(i i32 0i32)]
+      (if (i32.ge-s i len)
+          -1i32
+          (if (i32.eq (ws-pbyte ptr i) want)
+              i
+              (recur (i32.add i 1i32))))))
+
+  (def-fn ws-op-i32 ((opid i32)) -> i32 ! (pure)
+    (if (i32.eq opid 201i32) 106i32
+     (if (i32.eq opid 202i32) 107i32
+      (if (i32.eq opid 203i32) 108i32
+       (if (i32.eq opid 204i32) 109i32
+        (if (i32.eq opid 205i32) 109i32
+         (if (i32.eq opid 206i32) 110i32
+          (if (i32.eq opid 207i32) 111i32
+           (if (i32.eq opid 208i32) 111i32
+            (if (i32.eq opid 209i32) 112i32
+             (if (i32.eq opid 210i32) 113i32
+              (if (i32.eq opid 211i32) 114i32
+               (if (i32.eq opid 212i32) 115i32
+                (if (i32.eq opid 213i32) 116i32
+                 (if (i32.eq opid 214i32) 117i32
+                  (if (i32.eq opid 215i32) 117i32
+                   (if (i32.eq opid 216i32) 118i32
+                    (if (i32.eq opid 217i32) 70i32
+                     (if (i32.eq opid 218i32) 71i32
+                      (if (i32.eq opid 219i32) 72i32
+                       (if (i32.eq opid 220i32) 74i32
+                        (if (i32.eq opid 221i32) 76i32
+                         (if (i32.eq opid 222i32) 78i32
+                          (if (i32.eq opid 223i32) 72i32
+                           (if (i32.eq opid 224i32) 76i32
+                            (if (i32.eq opid 225i32) 74i32
+                             (if (i32.eq opid 226i32) 78i32
+                              (if (i32.eq opid 227i32) 73i32
+                               (if (i32.eq opid 228i32) 77i32
+                                (if (i32.eq opid 229i32) 75i32
+                                 (if (i32.eq opid 230i32) 79i32
+                                  (if (i32.eq opid 231i32) 69i32
+                                   (if (i32.eq opid 232i32) 103i32
+                                    (if (i32.eq opid 233i32) 104i32
+                                     0i32)))))))))))))))))))))))))))))))))
+  )
+
+  (def-fn ws-op-i64 ((opid i32)) -> i32 ! (pure)
+    (if (i32.eq opid 201i32) 124i32
+     (if (i32.eq opid 202i32) 125i32
+      (if (i32.eq opid 203i32) 126i32
+       (if (i32.eq opid 204i32) 127i32
+        (if (i32.eq opid 205i32) 127i32
+         (if (i32.eq opid 206i32) 128i32
+          (if (i32.eq opid 207i32) 129i32
+           (if (i32.eq opid 208i32) 129i32
+            (if (i32.eq opid 209i32) 130i32
+             (if (i32.eq opid 210i32) 131i32
+              (if (i32.eq opid 211i32) 132i32
+               (if (i32.eq opid 212i32) 133i32
+                (if (i32.eq opid 213i32) 134i32
+                 (if (i32.eq opid 214i32) 135i32
+                  (if (i32.eq opid 215i32) 135i32
+                   (if (i32.eq opid 216i32) 136i32
+                    (if (i32.eq opid 217i32) 81i32
+                     (if (i32.eq opid 218i32) 82i32
+                      (if (i32.eq opid 219i32) 83i32
+                       (if (i32.eq opid 220i32) 85i32
+                        (if (i32.eq opid 221i32) 87i32
+                         (if (i32.eq opid 222i32) 89i32
+                          (if (i32.eq opid 223i32) 83i32
+                           (if (i32.eq opid 224i32) 87i32
+                            (if (i32.eq opid 225i32) 85i32
+                             (if (i32.eq opid 226i32) 89i32
+                              (if (i32.eq opid 227i32) 84i32
+                               (if (i32.eq opid 228i32) 88i32
+                                (if (i32.eq opid 229i32) 86i32
+                                 (if (i32.eq opid 230i32) 90i32
+                                  (if (i32.eq opid 231i32) 80i32
+                                   (if (i32.eq opid 232i32) 121i32
+                                    (if (i32.eq opid 233i32) 122i32
+                                     0i32)))))))))))))))))))))))))))))))))
+  )
+
+  (def-fn ws-op-f32 ((opid i32)) -> i32 ! (pure)
+    (if (i32.eq opid 201i32) 146i32
+     (if (i32.eq opid 202i32) 147i32
+      (if (i32.eq opid 203i32) 148i32
+       (if (i32.eq opid 204i32) 149i32
+        (if (i32.eq opid 217i32) 91i32
+         (if (i32.eq opid 218i32) 92i32
+          (if (i32.eq opid 219i32) 93i32
+           (if (i32.eq opid 220i32) 94i32
+            (if (i32.eq opid 221i32) 95i32
+             (if (i32.eq opid 222i32) 96i32
+              (if (i32.eq opid 234i32) 140i32
+               (if (i32.eq opid 235i32) 139i32
+                0i32))))))))))))
+  )
+
+  (def-fn ws-op-f64 ((opid i32)) -> i32 ! (pure)
+    (if (i32.eq opid 201i32) 160i32
+     (if (i32.eq opid 202i32) 161i32
+      (if (i32.eq opid 203i32) 162i32
+       (if (i32.eq opid 204i32) 163i32
+        (if (i32.eq opid 217i32) 97i32
+         (if (i32.eq opid 218i32) 98i32
+          (if (i32.eq opid 219i32) 99i32
+           (if (i32.eq opid 220i32) 100i32
+            (if (i32.eq opid 221i32) 101i32
+             (if (i32.eq opid 222i32) 102i32
+              (if (i32.eq opid 234i32) 154i32
+               (if (i32.eq opid 235i32) 153i32
+                0i32))))))))))))
+  )
+
+  (def-fn ws-op-bool ((opid i32)) -> i32 ! (pure)
+    (if (i32.eq opid 210i32) 113i32
+     (if (i32.eq opid 211i32) 114i32
+      (if (i32.eq opid 212i32) 115i32
+       (if (i32.eq opid 217i32) 70i32
+        (if (i32.eq opid 218i32) 71i32
+         (if (i32.eq opid 236i32) 69i32
+          0i32))))))
+  )
+
+  (def-fn ws-opcode ((pcode i32) (opid i32)) -> i32 ! (pure)
+    (if (bool.or (i32.eq pcode 4i32) (i32.eq pcode 6i32))
+        (ws-op-i64 opid)
+        (if (i32.eq pcode 7i32)
+            (ws-op-f32 opid)
+            (if (i32.eq pcode 8i32)
+                (ws-op-f64 opid)
+                (if (i32.eq pcode 2i32)
+                    (ws-op-bool opid)
+                    (ws-op-i32 opid))))))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Value and instruction lowering into scratch2 (0xFA00, 512 bytes)
+  ;; ------------------------------------------------------------------------------------
+
+  (def-fn ws-ev-args-loop ((cur i32) (pos i32)) -> i32 ! (alloc)
+    (loop [(a i32 cur) (p i32 pos)]
+      (if (i32.lt-s p 0i32)
+          -1i32
+          (if (i32.lt-s a 0i32)
+              p
+              (recur (ws-next a) (ws-ev a p))))))
+
+  (def-fn ws-ev-symbol ((node i32) (pos i32)) -> i32 ! (alloc)
+    (let [(idx i32 (ws-local-index node))]
+      (if (i32.lt-s idx -1i32)
+          pos
+          (if (i32.lt-s idx 0i32)
+              (ws-err-put -3i32)
+              (ws-leb-u32 64000i32 512i32
+                          (ws-wbyte 64000i32 512i32 pos 32i32) idx)))))
+
+  (def-fn ws-ev-int ((node i32) (pos i32)) -> i32 ! (alloc)
+    (let [(code i32 (ws-lit-code node))]
+      (if (bool.or (i32.eq code 3i32) (i32.eq code 5i32))
+          (ws-sleb-i32 64000i32 512i32
+                       (ws-wbyte 64000i32 512i32 pos 65i32)
+                       (ws-parse-i32 node))
+          (if (bool.or (i32.eq code 4i32) (i32.eq code 6i32))
+              (ws-sleb-i64 64000i32 512i32
+                           (ws-wbyte 64000i32 512i32 pos 66i32)
+                           (ws-parse-i64 node))
+              (ws-err-put -3i32)))))
+
+  (def-fn ws-ev-bool ((node i32) (pos i32)) -> i32 ! (alloc)
+    (ws-sleb-i32 64000i32 512i32
+                 (ws-wbyte 64000i32 512i32 pos 65i32)
+                 (ws-pl node)))
+
+  (def-fn ws-ev-call ((node i32) (pos i32)) -> i32 ! (alloc)
+    (let [(target i32 (ws-next (ws-child node)))]
+      (if (bool.or (i32.lt-s target 0i32) (i32.ne (ws-kind target) 3i32))
+          (ws-err-put -3i32)
+          (let [(idx i32 (ws-fn-find-node target))]
+            (if (i32.lt-s idx 0i32)
+                (ws-err-put -3i32)
+                (let [(p1 i32 (ws-ev-args-loop (ws-next target) pos))]
+                  (ws-leb-u32 64000i32 512i32
+                              (ws-wbyte 64000i32 512i32 p1 16i32) idx)))))))
+
+  (def-fn ws-ev-op ((head i32) (node i32) (pos i32)) -> i32 ! (alloc)
+    (let [(pp i32 (ws-pp head))
+          (pl i32 (ws-pl head))]
+      (let [(dot i32 (ws-find-byte pp pl 46i32))]
+        (if (bool.or (i32.le-s dot 0i32) (i32.ge-s dot (i32.sub pl 1i32)))
+            (ws-err-put -3i32)
+            (let [(pcode i32 (ws-type-id-code (ws-name-id (ws-hash pp dot))))
+                  (opid i32 (ws-op-id (ws-hash (i32.add pp (i32.add dot 1i32))
+                                               (i32.sub (i32.sub pl dot) 1i32))))]
+              (let [(byte i32 (ws-opcode pcode opid))]
+                (if (i32.eq byte 0i32)
+                    (ws-err-put -3i32)
+                    (let [(p1 i32 (ws-ev-args-loop (ws-next head) pos))]
+                      (ws-wbyte 64000i32 512i32 p1 byte)))))))))
+
+  (def-fn ws-ev-list ((node i32) (pos i32)) -> i32 ! (alloc)
+    (let [(head i32 (ws-child node))]
+      (if (bool.or (i32.lt-s head 0i32) (i32.ne (ws-kind head) 3i32))
+          (ws-err-put -3i32)
+          (let [(id i32 (ws-sym-id head))]
+            (if (i32.eq id 19i32)
+                (ws-ev-call node pos)
+                (if (i32.gt-s (ws-find-byte (ws-pp head) (ws-pl head) 46i32) 0i32)
+                    (ws-ev-op head node pos)
+                    (ws-err-put -3i32)))))))
+
+  (def-fn ws-ev ((node i32) (pos i32)) -> i32 ! (alloc)
+    (if (i32.lt-s pos 0i32)
+        -1i32
+        (if (i32.lt-s node 0i32)
+            (ws-err-put -3i32)
+            (let [(k i32 (ws-kind node))]
+              (if (i32.eq k 3i32)
+                  (ws-ev-symbol node pos)
+                  (if (i32.eq k 7i32)
+                      (ws-ev-int node pos)
+                      (if (i32.eq k 5i32)
+                          (ws-ev-bool node pos)
+                          (if (i32.eq k 6i32)
+                              pos
+                              (if (i32.eq k 1i32)
+                                  (ws-ev-list node pos)
+                                  (ws-err-put -3i32))))))))))
+
+  (def-fn ws-ei-let ((node i32) (pos i32)) -> i32 ! (alloc)
+    (let [(head i32 (ws-child node))
+          (name i32 (ws-next head))]
+      (let [(s2 i32 (ws-next name))]
+        (if (bool.or (i32.lt-s name 0i32) (i32.lt-s s2 0i32))
+            (ws-err-put -3i32)
+            (let [(s3 i32 (ws-next s2))]
+              (let [(val i32 (if (i32.lt-s s3 0i32) s2 s3))]
+                (let [(p1 i32 (ws-ev val pos))]
+                  (if (i32.lt-s p1 0i32)
+                      -1i32
+                      (let [(idx i32 (ws-local-index name))]
+                        (if (i32.eq idx -2i32)
+                            p1
+                            (if (i32.lt-s idx 0i32)
+                                (ws-err-put -3i32)
+                                (ws-leb-u32 64000i32 512i32
+                                            (ws-wbyte 64000i32 512i32 p1 33i32)
+                                            idx))))))))))))
+
+  (def-fn ws-ei-return ((node i32) (pos i32)) -> i32 ! (alloc)
+    (let [(head i32 (ws-child node))
+          (val i32 (ws-next head))
+          (ret i32 (ws-fn-get (ws-cur-fn) 24i32))]
+      (if (i32.lt-s val 0i32)
+          (if (i32.eq ret 1i32)
+              (ws-wbyte 64000i32 512i32 pos 15i32)
+              (ws-err-put -3i32))
+          (let [(p1 i32 (ws-ev val pos))]
+            (ws-wbyte 64000i32 512i32 p1 15i32)))))
+
+  (def-fn ws-ei-call ((node i32) (pos i32)) -> i32 ! (alloc)
+    (let [(target i32 (ws-next (ws-child node)))]
+      (if (bool.or (i32.lt-s target 0i32) (i32.ne (ws-kind target) 3i32))
+          (ws-err-put -3i32)
+          (let [(idx i32 (ws-fn-find-node target))]
+            (if (i32.lt-s idx 0i32)
+                (ws-err-put -3i32)
+                (let [(ret i32 (ws-fn-get idx 24i32))
+                      (p1 i32 (ws-ev node pos))]
+                  (if (i32.lt-s p1 0i32)
+                      -1i32
+                      (if (i32.eq ret 1i32)
+                          p1
+                          (ws-wbyte 64000i32 512i32 p1 26i32)))))))))
+
+  (def-fn ws-ei-op ((node i32) (pos i32)) -> i32 ! (alloc)
+    (let [(p1 i32 (ws-ev-list node pos))]
+      (if (i32.lt-s p1 0i32)
+          -1i32
+          (ws-wbyte 64000i32 512i32 p1 26i32))))
+
+  (def-fn ws-ei-unreachable ((pos i32)) -> i32 ! (alloc)
+    (ws-wbyte 64000i32 512i32 pos 0i32))
+
+  (def-fn ws-ei-atom ((node i32) (pos i32)) -> i32 ! (alloc)
+    (let [(p1 i32 (ws-ev node pos))]
+      (if (i32.lt-s p1 0i32)
+          -1i32
+          (if (i32.eq (ws-kind node) 6i32)
+              p1
+              (ws-wbyte 64000i32 512i32 p1 26i32)))))
+
+  (def-fn ws-ei-list ((node i32) (pos i32)) -> i32 ! (alloc)
+    (let [(head i32 (ws-child node))]
+      (if (bool.or (i32.lt-s head 0i32) (i32.ne (ws-kind head) 3i32))
+          (ws-err-put -3i32)
+          (let [(id i32 (ws-sym-id head))]
+            (if (i32.eq id 14i32)
+                (ws-ei-let node pos)
+                (if (i32.eq id 15i32)
+                    (ws-ei-if node pos)
+                    (if (i32.eq id 18i32)
+                        (ws-ei-return node pos)
+                        (if (i32.eq id 19i32)
+                            (ws-ei-call node pos)
+                            (if (bool.or (i32.eq id 21i32) (i32.eq id 22i32))
+                                (ws-ei-unreachable pos)
+                                (if (i32.gt-s (ws-find-byte (ws-pp head) (ws-pl head) 46i32)
+                                              0i32)
+                                    (ws-ei-op node pos)
+                                    (ws-err-put -3i32)))))))))))
+
+  (def-fn ws-ei ((node i32) (pos i32)) -> i32 ! (alloc)
+    (if (i32.lt-s pos 0i32)
+        -1i32
+        (if (i32.lt-s node 0i32)
+            (ws-err-put -3i32)
+            (if (i32.eq (ws-kind node) 1i32)
+                (ws-ei-list node pos)
+                (ws-ei-atom node pos)))))
+
+  (def-fn ws-emit-arm ((arm i32) (pos i32)) -> i32 ! (alloc)
+    (if (i32.lt-s arm 0i32)
+        (ws-err-put -3i32)
+        (if (i32.eq (ws-kind arm) 1i32)
+            (let [(hid i32 (ws-sym-id (ws-child arm)))]
+              (if (bool.or (i32.eq hid 16i32) (i32.eq hid 17i32))
+                  (ws-emit-body (ws-next (ws-child arm)) pos)
+                  (ws-ei arm pos)))
+            (ws-ei arm pos))))
+
+  (def-fn ws-emit-body ((cur i32) (pos i32)) -> i32 ! (alloc)
+    (loop [(c i32 cur) (p i32 pos)]
+      (if (i32.lt-s p 0i32)
+          -1i32
+          (if (i32.lt-s c 0i32)
+              p
+              (recur (ws-next c) (ws-ei c p))))))
+
+  (def-fn ws-ei-if ((node i32) (pos i32)) -> i32 ! (alloc)
+    (let [(head i32 (ws-child node))
+          (condn i32 (ws-next head))]
+      (let [(thenn i32 (ws-next condn))]
+        (let [(elsen i32 (ws-next thenn))]
+          (if (bool.or (i32.lt-s condn 0i32)
+                       (bool.or (i32.lt-s thenn 0i32) (i32.lt-s elsen 0i32)))
+              (ws-err-put -3i32)
+              (let [(p1 i32 (ws-ev condn pos))]
+                (if (i32.lt-s p1 0i32)
+                    -1i32
+                    (let [(p2 i32 (ws-wbyte 64000i32 512i32 p1 4i32))]
+                      (let [(p3 i32 (ws-wbyte 64000i32 512i32 p2 64i32))]
+                        (let [(p4 i32 (ws-emit-arm thenn p3))]
+                          (if (i32.lt-s p4 0i32)
+                              -1i32
+                              (let [(p5 i32 (ws-wbyte 64000i32 512i32 p4 5i32))]
+                                (let [(p6 i32 (ws-emit-arm elsen p5))]
+                                  (ws-wbyte 64000i32 512i32 p6 11i32))))))))))))))
+
+  (def-fn ws-last-form ((cur i32)) -> i32 ! (alloc)
+    (loop [(c i32 cur) (last i32 -1i32)]
+      (if (i32.lt-s c 0i32)
+          last
+          (recur (ws-next c) c))))
+
+  (def-fn ws-terminator-p ((node i32)) -> bool ! (alloc)
+    (if (i32.lt-s node 0i32)
+        #f
+        (if (i32.ne (ws-kind node) 1i32)
+            #f
+            (let [(id i32 (ws-sym-id (ws-child node)))]
+              (bool.or (i32.eq id 18i32)
+                       (bool.or (i32.eq id 21i32) (i32.eq id 22i32)))))))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Function body and section builders
+  ;; ------------------------------------------------------------------------------------
+
+  (def-fn ws-count-locals-loop ((cur i32) (n i32)) -> i32 ! (alloc)
+    (loop [(c i32 cur) (k i32 n)]
+      (if (i32.lt-s c 0i32)
+          k
+          (recur (ws-next c) (if (ws-entry-unit-p c) k (i32.add k 1i32))))))
+
+  (def-fn ws-emit-local-decls-loop ((cur i32) (pos i32)) -> i32 ! (alloc)
+    (loop [(c i32 cur) (p i32 pos)]
+      (if (i32.lt-s p 0i32)
+          -1i32
+          (if (i32.lt-s c 0i32)
+              p
+              (if (ws-entry-unit-p c)
+                  (recur (ws-next c) p)
+                  (recur (ws-next c)
+                         (ws-wbyte 64000i32 512i32
+                                   (ws-leb-u32 64000i32 512i32 p 1i32)
+                                   (ws-valtype (ws-param-entry-code c)))))))))
+
+  (def-fn ws-build-fn-body ((idx i32)) -> i32 ! (alloc)
+    (let [(lnode i32 (ws-fn-get idx 16i32))
+          (bnode i32 (ws-fn-get idx 20i32))
+          (ret i32 (ws-fn-get idx 24i32))]
+      (let [(lfirst i32 (ws-next (ws-child lnode)))
+            (nloc i32 (ws-count-locals-loop lfirst 0i32))]
+        (let [(p0 i32 (ws-leb-u32 64000i32 512i32 0i32 nloc))]
+          (let [(p1 i32 (ws-emit-local-decls-loop lfirst p0))
+                (bfirst i32 (ws-next (ws-child bnode)))]
+            (let [(p2 i32 (ws-emit-body bfirst p1))]
+              (let [(last i32 (ws-last-form bfirst))]
+                (let [(p3 i32 (if (bool.and (i32.ne ret 1i32)
+                                             (bool.not (ws-terminator-p last)))
+                                     (ws-wbyte 64000i32 512i32 p2 0i32)
+                                     p2))]
+                  (ws-wbyte 64000i32 512i32 p3 11i32)))))))))
+
+  (def-fn ws-find-type-fn ((tid i32) (i i32)) -> i32 ! (alloc)
+    (loop [(k i32 i)]
+      (if (i32.ge-s k (ws-fn-count))
+          -1i32
+          (if (i32.eq (ws-fn-get k 28i32) tid)
+              k
+              (recur (i32.add k 1i32))))))
+
+  (def-fn ws-emit-param-types-loop ((cur i32) (pos i32)) -> i32 ! (alloc)
+    (loop [(c i32 cur) (p i32 pos)]
+      (if (i32.lt-s p 0i32)
+          -1i32
+          (if (i32.lt-s c 0i32)
+              p
+              (recur (ws-next c)
+                     (ws-wbyte 62976i32 1024i32 p
+                               (ws-valtype (ws-param-entry-code c))))))))
+
+  (def-fn ws-emit-one-type ((tid i32) (pos i32)) -> i32 ! (alloc)
+    (let [(fn i32 (ws-find-type-fn tid 0i32))]
+      (if (i32.lt-s fn 0i32)
+          (ws-err-put -3i32)
+          (let [(pnode i32 (ws-fn-get fn 12i32))
+                (ret i32 (ws-fn-get fn 24i32))]
+            (let [(p1 i32 (ws-wbyte 62976i32 1024i32 pos 96i32))]
+              (let [(p2 i32 (ws-leb-u32 62976i32 1024i32 p1
+                                      (ws-fn-get fn 32i32)))]
+                (let [(p3 i32 (ws-emit-param-types-loop
+                               (ws-next (ws-child pnode)) p2))]
+                  (let [(p4 i32 (ws-wbyte 62976i32 1024i32 p3
+                                         (if (i32.eq ret 1i32) 0i32 1i32)))]
+                    (if (i32.eq ret 1i32)
+                        p4
+                        (ws-wbyte 62976i32 1024i32 p4
+                                  (ws-valtype ret)))))))))))
+
+  (def-fn ws-type-section-loop ((tid i32) (pos i32)) -> i32 ! (alloc)
+    (loop [(t i32 tid) (p i32 pos)]
+      (if (i32.lt-s p 0i32)
+          -1i32
+          (if (i32.ge-s t (ws-type-count))
+              p
+              (recur (i32.add t 1i32) (ws-emit-one-type t p))))))
+
+  (def-fn ws-build-type-section () -> i32 ! (alloc)
+    (let [(p0 i32 (ws-leb-u32 62976i32 1024i32 0i32 (ws-type-count)))]
+      (ws-type-section-loop 0i32 p0)))
+
+  (def-fn ws-func-section-loop ((idx i32) (pos i32)) -> i32 ! (alloc)
+    (loop [(i i32 idx) (p i32 pos)]
+      (if (i32.lt-s p 0i32)
+          -1i32
+          (if (i32.ge-s i (ws-fn-count))
+              p
+              (recur (i32.add i 1i32)
+                     (ws-leb-u32 62976i32 1024i32 p (ws-fn-get i 28i32)))))))
+
+  (def-fn ws-build-func-section () -> i32 ! (alloc)
+    (let [(p0 i32 (ws-leb-u32 62976i32 1024i32 0i32 (ws-fn-count)))]
+      (ws-func-section-loop 0i32 p0)))
+
+  (def-fn ws-export-step ((entry i32) (pos i32)) -> i32 ! (alloc)
+    (let [(name i32 (ws-child entry))]
+      (if (bool.or (i32.lt-s name 0i32) (i32.ne (ws-kind name) 3i32))
+          (ws-err-put -3i32)
+          (let [(fidx i32 (ws-fn-find-node name))]
+            (if (i32.lt-s fidx 0i32)
+                (ws-err-put -3i32)
+                (let [(p1 i32 (ws-leb-u32 62976i32 1024i32 pos (ws-pl name)))]
+                  (let [(p2 i32 (ws-put-bytes 62976i32 1024i32 p1
+                                              (ws-pp name) (ws-pl name)))]
+                    (let [(p3 i32 (ws-wbyte 62976i32 1024i32 p2 0i32))]
+                      (let [(p4 i32 (ws-leb-u32 62976i32 1024i32 p3 fidx))]
+                        (let [(u unit (ws-put 84i32 p4))] p4))))))))))
+
+  (def-fn ws-export-loop ((cur i32) (pos i32)) -> i32 ! (alloc)
+    (loop [(c i32 cur) (p i32 pos)]
+      (if (i32.lt-s p 0i32)
+          -1i32
+          (if (i32.lt-s c 0i32)
+              p
+              (if (i32.lt-s (ws-export-step c p) 0i32)
+                  -1i32
+                  (recur (ws-next c) (ws-get 84i32)))))))
+
+  (def-fn ws-build-export-section () -> i32 ! (alloc)
+    (let [(enode i32 (ws-find-module-member 7i32))]
+      (if (i32.lt-s enode 0i32)
+          (ws-leb-u32 62976i32 1024i32 0i32 0i32)
+          (let [(first i32 (ws-next (ws-child enode)))]
+            (let [(p0 i32 (ws-leb-u32 62976i32 1024i32 0i32
+                                     (ws-count-from first)))]
+              (ws-export-loop first p0))))))
+
+  (def-fn ws-code-step ((idx i32) (pos i32)) -> i32 ! (alloc)
+    (let [(u0 unit (ws-put 68i32 idx))]
+      (let [(len i32 (ws-build-fn-body idx))]
+        (if (i32.lt-s len 0i32)
+            (let [(u1 unit (ws-put 88i32 len))] len)
+            (let [(p1 i32 (ws-leb-u32 62976i32 1024i32 pos len))]
+              (let [(p2 i32 (ws-copy-bytes 62976i32 1024i32 p1 64000i32 len))]
+                (let [(u2 unit (ws-put 88i32 p2))] p2)))))))
+
+  (def-fn ws-code-loop ((idx i32) (pos i32)) -> i32 ! (alloc)
+    (loop [(i i32 idx) (p i32 pos)]
+      (if (i32.lt-s p 0i32)
+          -1i32
+          (if (i32.ge-s i (ws-fn-count))
+              p
+              (if (i32.lt-s (ws-code-step i p) 0i32)
+                  -1i32
+                  (recur (i32.add i 1i32) (ws-get 88i32)))))))
+
+  (def-fn ws-build-code-section () -> i32 ! (alloc)
+    (let [(p0 i32 (ws-leb-u32 62976i32 1024i32 0i32 (ws-fn-count)))]
+      (ws-code-loop 0i32 p0)))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Module assembly and entry points
+  ;; ------------------------------------------------------------------------------------
+
+  (def-fn ws-write-magic ((out i32) (cap i32) (pos i32)) -> i32 ! (alloc)
+    (let [(p0 i32 (ws-wbyte out cap pos 0i32))]
+      (let [(p1 i32 (ws-wbyte out cap p0 97i32))]
+        (let [(p2 i32 (ws-wbyte out cap p1 115i32))]
+          (let [(p3 i32 (ws-wbyte out cap p2 109i32))]
+            (let [(p4 i32 (ws-wbyte out cap p3 1i32))]
+              (let [(p5 i32 (ws-wbyte out cap p4 0i32))]
+                (let [(p6 i32 (ws-wbyte out cap p5 0i32))]
+                  (ws-wbyte out cap p6 0i32)))))))))
+
+  (def-fn ws-append-section ((out i32) (cap i32) (pos i32) (id i32) (len i32)) -> i32 ! (alloc)
+    (let [(p1 i32 (ws-wbyte out cap pos id))]
+      (let [(p2 i32 (ws-leb-u32 out cap p1 len))]
+        (ws-copy-bytes out cap p2 62976i32 len))))
+
+  (def-fn ws-emit-fail () -> i32 ! (alloc)
+    (if (i32.ne (ws-get 32i32) 0i32) -3i32 -1i32))
+
+  (def-fn sh-wasm-emit ((out i32) (cap i32)) -> i32 ! (alloc)
+    (if (i32.ne (ws-get 12i32) 1i32)
+        -2i32
+        (let [(u0 unit (ws-put 16i32 0i32))
+              (u1 unit (ws-put 20i32 0i32))
+              (u2 unit (ws-put 32i32 0i32))
+              (u3 unit (ws-put 24i32 out))
+              (u4 unit (ws-put 28i32 cap))]
+          (let [(root i32 (ws-get 4i32))]
+            (if (bool.or (i32.lt-s root 0i32)
+                         (bool.or (i32.ne (ws-kind root) 1i32)
+                                  (i32.ne (ws-sym-id (ws-child root)) 1i32)))
+                (ws-err-put -3i32)
+                (let [(fnode i32 (ws-find-module-member 6i32))]
+                  (if (i32.lt-s fnode 0i32)
+                      (ws-err-put -3i32)
+                      (if (bool.not (ws-collect-loop (ws-next (ws-child fnode))))
+                          -3i32
+                          (if (bool.not (ws-assign-loop 0i32))
+                              -3i32
+                              (let [(q0 i32 (ws-write-magic out cap 0i32))]
+                                (if (i32.lt-s q0 0i32)
+                                    -1i32
+                                    (let [(l1 i32 (ws-build-type-section))]
+                                      (if (i32.lt-s l1 0i32)
+                                          (ws-emit-fail)
+                                          (let [(q1 i32 (ws-append-section out cap q0 1i32 l1))]
+                                            (if (i32.lt-s q1 0i32)
+                                                -1i32
+                                                (let [(l3 i32 (ws-build-func-section))]
+                                                  (if (i32.lt-s l3 0i32)
+                                                      (ws-emit-fail)
+                                                      (let [(q3 i32 (ws-append-section out cap q1 3i32 l3))]
+                                                        (if (i32.lt-s q3 0i32)
+                                                            -1i32
+                                                            (let [(l7 i32 (ws-build-export-section))]
+                                                              (if (i32.lt-s l7 0i32)
+                                                                  (ws-emit-fail)
+                                                                  (let [(q7 i32 (ws-append-section out cap q3 7i32 l7))]
+                                                                    (if (i32.lt-s q7 0i32)
+                                                                        -1i32
+                                                                        (let [(l10 i32 (ws-build-code-section))]
+                                                                          (if (i32.lt-s l10 0i32)
+                                                                              (ws-emit-fail)
+                                                                              (ws-append-section out cap q7 10i32 l10))))))))))))))))))))))))))
+
+  (def-fn sh-wasm-peek ((addr i32)) -> u32 ! (alloc)
+    (mem-load-u8 addr))
+
+  (def-fn sh-wasm-poke ((addr i32) (b u32)) -> unit ! (alloc)
+    (mem-store-u8 addr b))
+)
