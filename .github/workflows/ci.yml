@@ -89,7 +89,7 @@ jobs:
               --eval '(push (truename ".") asdf:*central-registry*)' \
               --eval '(asdf:load-system "drogen")' \
               --eval "(drogen:main (list \"build\" \"$f\" \"--target\" \"wasm\" \"-o\" \"/tmp/$name.wasm\"))"
-            node -e 'const fs=require("fs"); const b=fs.readFileSync(process.argv[1]); if(!WebAssembly.validate(b)){console.error("Invalid WASM:", process.argv[1]); process.exit(1);} console.log("Valid WASM:", process.argv[1], b.length, "bytes");' "/tmp/$name.wasm"
+            node -e 'const fs=require("fs"); const b=fs.readFileSync(process.argv[1]); try { new WebAssembly.Module(b); console.log("Valid WASM:", process.argv[1], b.length, "bytes"); } catch (e) { console.error("Invalid WASM:", process.argv[1], e.message); process.exit(1); }' "/tmp/$name.wasm"
             sbcl --non-interactive \
               --eval '(require :asdf)' \
               --eval '(push (truename ".") asdf:*central-registry*)' \

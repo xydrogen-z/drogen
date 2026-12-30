@@ -1002,13 +1002,30 @@
     (wasm-type-fail fn "return" (wasm-function-return-type fn)))
   nil)
 
+(defun wasm-terminator-p (instruction)
+  "True when a lowered instruction never falls through to the next one."
+  (and (consp instruction)
+       (member (first instruction) '("return" "unreachable" "br") :test #'string=)
+       t))
+
+(defun wasm-guard-fallthrough (instructions return-type)
+  "Append an unreachable guard when a non unit body can fall off its end.
+   An if form whose arms all return leaves the stack empty but reachable for the
+   validator, so a function that must produce a value needs an explicit terminator."
+  (cond
+    ((string= return-type "unit") instructions)
+    ((wasm-terminator-p (car (last instructions))) instructions)
+    (t (append instructions (list (list "unreachable"))))))
+
 (defun wasm-lower-function (fn)
   "Lower the body of one function record into lowered instructions."
   (let ((*wasm-local-table* (wasm-local-table fn))
         (*wasm-labels* nil)
         (*wasm-current-return* (wasm-function-return-type fn)))
     (setf (wasm-function-instructions fn)
-          (wasm-lower-body (wasm-function-body-nodes fn))))
+          (wasm-guard-fallthrough
+           (wasm-lower-body (wasm-function-body-nodes fn))
+           (wasm-function-return-type fn))))
   fn)
 
 (defun wasm-collect-exports (members functions)
