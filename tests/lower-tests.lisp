@@ -94,7 +94,7 @@
                  (exports bigger)
                  (imports)
                  (def-fn bigger ((a i32) (b i32)) -> i32 ! (pure)
-                   (let [(less bool (i32.lt a b)) (one i32 (:int "i32" 1))]
+                   (let ((less bool (i32.lt a b)) (one i32 (:int "i32" 1)))
                      (if less b one))))))
     (multiple-value-bind (ir diags) (lt-lower-ast form)
       (expect-equal "lower: let with a comparison reports no diagnostics" 0 (length diags))
