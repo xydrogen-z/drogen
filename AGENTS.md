@@ -69,10 +69,19 @@ sbcl --non-interactive --eval '(require :asdf)' --eval '(push (truename ".") asd
 - `(main &optional (args (uiop:command-line-arguments)))` calls `(uiop:quit (cli-run args))`.
 
 Subcommands: `version`, `format <file>`, `check <file> [--diag-format json|sexp]`,
-`expand <file> [--trace] [--trace-format json|sexp]`, `build <file> --target wasm|c|wat -o <out> [--diag-format
-json|sexp] [--no-cache] [--cache-dir <dir>]`, `query <file> [--format json|sexp]`, `pkg verify
-[<dir>] [--format json|sexp]`, `mcp`, and `run <file> [--target wasm|c] [--fn <name>] [--args
-<v1,v2,...>] [--diag-format json|sexp]`.
+`fix <file> [--apply] [--format json|sexp|text]`, `expand <file> [--trace]
+[--trace-format json|sexp]`, `build <file> --target wasm|c|wat -o <out> [--diag-format
+json|sexp] [--no-cache] [--cache-dir <dir>]`, `query <file> [--format json|sexp]`, `pkg
+verify [<dir>] [--format json|sexp]`, `mcp`, and `run <file> [--target wasm|c] [--fn
+<name>] [--args <v1,v2,...>] [--diag-format json|sexp]`.
+
+`fix` drives the repair engine of `src/fix.lisp`. `drogen:apply-text-edits` applies a list
+of `(:span ... :replacement ...)` edits in reverse offset order and rejects every overlap,
+and `drogen:fix-source` repairs one source text and returns the fixed text, the applied
+edits, the remaining diagnostics, and whether the text changed. A `--apply` run writes the
+repaired text back and exits `0` only when the unit then checks clean; a dry run never
+writes. DRG-E1005 bare literals, DRG-E3004 missing effect tags, and canonical formatting
+drift are the repairs the engine computes today.
 
 `build` consults the content addressed build cache of `src/cache.lisp` unless `--no-cache` is
 given. The key of one build is

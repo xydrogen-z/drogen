@@ -138,6 +138,37 @@ Each element of `edits` has exactly two members:
 Edits within one `repair_hint` are non-overlapping and are applied simultaneously
 against the original source, not sequentially.
 
+#### 2.4.1 Edits populated in v0.1
+
+The `edits` member is optional, and a stage fills it only when a mechanical repair is
+known. Today three repairs carry concrete edits. The repair engine of `src/fix.lisp`
+consumes them and is driven by the `drogen fix <file> [--apply] [--format json|sexp|text]`
+subcommand, which prints the diagnostic envelope of section 2 in `json` mode and applies
+the edits of one record only when they do not overlap any other edit.
+
+- `DRG-E1005`, a numeric literal without a width suffix. The reader attaches one
+  `insert` edit whose zero width span sits at the end of the literal and whose
+  `replacement` is the suffix that makes it valid: `i32` for an integer body and `f64`
+  for a float body. A literal that no single suffix repairs carries no edit.
+- `DRG-E3004`, an effect that a function does not declare. The checker record carries a
+  prose hint; `src/fix.lisp` computes the one edit that adds the missing tag to the
+  effect set of the innermost function form covering the span of the record.
+  `drogen fix` reports that record with a structured `insert` or `replace` hint whose
+  `edits` member holds the computed edit. A `pure` clause is repaired by replacing the
+  `pure` tag with the missing tags, since `pure` may not be combined with another tag;
+  any other clause receives the tags after its last declared tag. The repairs of one
+  effect set are merged into one edit, and the tags are written in the canonical order
+  `alloc`, `io`, `ffi`, `panic`.
+- Canonical formatting drift. When a unit reads and checks clean and the canonical
+  printing of its AST differs from the source text, `drogen fix` offers one `rewrite`
+  edit that replaces the whole unit with the canonical printing used by `drogen format`.
+  The canonical printing drops comments, so the rewrite is offered only for a unit that
+  is already clean.
+
+A source is never partly rewritten. An edit whose span does not resolve, two edits whose
+ranges intersect, and two zero width insertions at one point are all rejected, and the
+input text is returned unchanged.
+
 ### 2.5 Formal JSON Schema (draft 2020-12)
 
 ```json

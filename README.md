@@ -139,6 +139,7 @@ The driver lives in `src/cli.lisp`. `drogen:cli-run` is a pure function of its a
 | `version` | Print compiler version. |
 | `format <file>` | Emit canonical formatted surface source from `print-program`. |
 | `check <file> [--diag-format json\|sexp]` | Parse, expand, lower, and validate a module; print diagnostic envelope. |
+| `fix <file> [--apply] [--format json\|sexp\|text]` | Propose the safe repairs of a module, and write them with `--apply`. |
 | `expand <file> [--trace] [--trace-format json\|sexp]` | Expand macros and print canonical output, preceded by the expansion trace when `--trace` is given. |
 | `build <file> --target wasm\|c\|wat -o <out> [--diag-format json\|sexp] [--no-cache] [--cache-dir <dir>]` | Compile a surface `(module ...)` or Core IR `(ir-module ...)` unit. |
 | `run <file> [--target wasm\|c] [--fn <name>] [--args <v1,v2,...>] [--diag-format json\|sexp]` | Compile the unit and print the value one exported function returns for the given arguments. |
@@ -158,6 +159,21 @@ drogen run examples/math_utils.drg --target c --fn square --args 7
 ```
 
 `check` and `build` automatically detect whether the top-level form is a surface `(module ...)` program (optionally preceded by `def-macro` forms) or a Core IR `(ir-module ...)` unit.
+
+`fix` applies the concrete edits that the structured repair hints of a diagnostic carry
+(`src/fix.lisp`). Without `--apply` it prints the proposal and leaves the file alone;
+with `--apply` it writes the repaired text back and exits `0` only when the repaired unit
+reads and checks clean, `1` when a diagnostic no repair covers remains, and `2` on invalid
+usage. The repaired text is either written completely or not at all: an edit that
+overlaps another is rejected, and the input file is never partly rewritten. `--format
+json` and `--format sexp` write the diagnostic envelope of
+[docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md) with the concrete edits in place of the text
+report.
+
+```
+drogen fix examples/math_utils.drg
+drogen fix examples/math_utils.drg --apply
+```
 
 ### Build cache
 

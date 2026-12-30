@@ -244,13 +244,29 @@
                (has-code-p (nth-value 1 (drogen:read-source "42")) "DRG-E1005"))
   (expect-true "unknown escape reports DRG-E1006"
                (has-code-p (nth-value 1 (drogen:read-source "\"\\q\"")) "DRG-E1006"))
-  (let ((diags (nth-value 1 (drogen:read-source "42" :file "n.drg"))))
+  (let* ((diags (nth-value 1 (drogen:read-source "42" :file "n.drg")))
+         (hint (drogen:diagnostic-repair-hint (first diags)))
+         (edit (first (getf hint :edits))))
     (expect-equal "diagnostic stage" "reader" (drogen:diagnostic-stage (first diags)))
     (expect-equal "diagnostic severity" :error (drogen:diagnostic-severity (first diags)))
     (expect-equal "diagnostic file" "n.drg"
                   (drogen:source-span-file (drogen:diagnostic-span (first diags))))
-    (expect-true "diagnostic carries a repair hint"
-                 (stringp (drogen:diagnostic-repair-hint (first diags))))))
+    (expect-true "diagnostic carries a structured repair hint" (listp hint))
+    (expect-equal "repair hint kind" "insert" (getf hint :kind))
+    (expect-equal "repair edit appends i32" "i32" (getf edit :replacement))
+    (expect-equal "repair edit is an insertion at the end of the literal"
+                  2 (drogen:source-span-byte-start (getf edit :span)))
+    (expect-equal "repair edit ends where it starts"
+                  2 (drogen:source-span-byte-end (getf edit :span)))))
+
+(defun test-bare-float-repair-hint ()
+  (let* ((diags (nth-value 1 (drogen:read-source "3.5" :file "n.drg")))
+         (edit (first (getf (drogen:diagnostic-repair-hint (first diags)) :edits))))
+    (expect-equal "a bare float appends f64" "f64" (getf edit :replacement)))
+  (let* ((diags (nth-value 1 (drogen:read-source "99999999999" :file "n.drg")))
+         (edit (first (getf (drogen:diagnostic-repair-hint (first diags)) :edits))))
+    (expect-equal "a bare literal past the i32 range appends i64"
+                  "i64" (getf edit :replacement))))
 
 (defun run-reader-printer-tests ()
   (let ((*check-count* 0))
@@ -265,4 +281,5 @@
     (test-spans)
     (test-round-trip)
     (test-error-diagnostics)
+    (test-bare-float-repair-hint)
     *check-count*))
