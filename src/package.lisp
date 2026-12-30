@@ -80,6 +80,10 @@
            ;; Content addressed AST hashing and module queries
            #:query-source
            #:query-sha256-hex
+           ;; Deterministic source maps and trap backtraces (#104)
+           #:build-sourcemap
+           #:emit-sourcemap-json
+           #:resolve-trap-location
            ;; Content addressed package manifest and lockfile verification
            #:verify-package
            #:pkg-package-digest

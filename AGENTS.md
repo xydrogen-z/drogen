@@ -102,7 +102,8 @@ sbcl --non-interactive --eval '(require :asdf)' --eval '(push (truename ".") asd
 Subcommands: `version`, `format <file>`, `check <file> [--diag-format json|sexp]`,
 `fix <file> [--apply] [--format json|sexp|text]`, `expand <file> [--trace]
 [--trace-format json|sexp]`, `build <file> --target wasm|c|wat -o <out> [--max-mem <pages>] [--max-fuel <ticks>]
-[--diag-format json|sexp] [--contracts check|strip] [--no-cache] [--cache-dir <dir>]`, `query <file>
+[--diag-format json|sexp] [--contracts check|strip] [--emit-sourcemap <path>] [--no-cache]
+[--cache-dir <dir>]`, `query <file>
 [--format json|sexp]`, `pkg verify [<dir>] [--format json|sexp]`, `mcp`, `run <file>
 [--target wasm|c] [--fn <name>] [--args <v1,v2,...>] [--max-mem <pages>]
 [--max-fuel <ticks>] [--diag-format json|sexp] [--contracts check|strip]`, and `test <file> [--target wasm|c] [--format
@@ -127,6 +128,15 @@ of ceiling, fuel budget, or contract mode produces a new key and a cache hit cop
 are `cache-key`, `cache-lookup`, `cache-store`, `cache-clear`, and `cache-default-directory`.
 `scripts/bench_cache.py` measures cold and warm build latency over the example set and checks
 that every cold and warm artifact is byte identical.
+
+`build --emit-sourcemap <path>` writes the deterministic v0.1 JSON source map of
+`src/sourcemap.lisp` (docs/DIAGNOSTICS.md section 8) beside the artifact and bypasses the
+build cache, so a build without the flag keeps its output byte identical. `build-sourcemap`
+records one sorted mapping per function with the `def-fn` span and the Wasm Code section
+body offset or the C99 or WAT definition line, `emit-sourcemap-json` serializes it, and
+`resolve-trap-location` maps a Wasm trap offset or a C99 line back to `{ file, fn, line,
+col }`. `tests/sourcemap-tests.lisp` pins all three targets, trap localization,
+determinism, and the unchanged default build.
 
 `run` compiles the source, invokes the named export (`--fn`, default `main`) with the
 comma separated integer `--args` values, and prints the returned value on stdout. The wasm

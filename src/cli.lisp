@@ -32,7 +32,8 @@
                "  expand <file> [--trace] [--trace-format json|sexp]" (string #\Newline)
                "  build <file> --target wasm|c|wat -o <out> [--max-mem <pages>]"
                " [--max-fuel <ticks>] [--diag-format json|sexp]" (string #\Newline)
-               "        [--contracts check|strip] [--no-cache] [--cache-dir <dir>]"
+               "        [--contracts check|strip] [--emit-sourcemap <path>]"
+               " [--no-cache] [--cache-dir <dir>]"
                (string #\Newline)
                "  query <file> [--format json|sexp]" (string #\Newline)
                "  pkg verify [<dir>] [--format json|sexp]" (string #\Newline)
@@ -61,7 +62,8 @@
 (defun cli-value-option-p (token)
   "True when TOKEN is an option that consumes the next token as its value."
   (member token '("--diag-format" "--trace-format" "--target" "-o" "--format" "--fn"
-                  "--args" "--max-mem" "--max-fuel" "--cache-dir" "--contracts")
+                  "--args" "--max-mem" "--max-fuel" "--cache-dir" "--contracts"
+                  "--emit-sourcemap")
           :test #'string=))
 
 (defun cli-positionals (args)
@@ -575,6 +577,22 @@ run, and the envelope of the repaired text after --apply."
     (and (null diagnostics)
          (not (null (cli-surface-module-imports nodes))))))
 
+(defun cli-write-sourcemap (source file target output path)
+  "Build the deterministic source map of the emitted OUTPUT and write it to PATH.
+   SOURCE is the source text, FILE its path, and TARGET wasm, c, or wat. Returns PATH,
+   or NIL when the emitted artifact could not be read or the source was rejected."
+  (let* ((wasm-p (string= target "wasm"))
+         (wasm-bytes (and wasm-p (cache-read-bytes output)))
+         (text (and (not wasm-p) (cli-read-file output)))
+         (map (build-sourcemap source
+                               :file file
+                               :target target
+                               :output-file output
+                               :wasm-bytes wasm-bytes
+                               :text text)))
+    (when map
+      (cli-write-text-file (emit-sourcemap-json map) path))))
+
 (defun cli-build (args out err)
   "Build the source in ARGS for the requested target into the requested output file.
    The build consults the content addressed build cache of src/cache.lisp unless
@@ -591,7 +609,9 @@ run, and the envelope of the repaired text after --apply."
          (target (cli-option-value args "--target"))
          (output (cli-option-value args "-o"))
          (diag-format (or (cli-option-value args "--diag-format") "json"))
-         (cache-p (not (cli-flag-p args "--no-cache")))
+         (emit-map-p (cli-flag-p args "--emit-sourcemap"))
+         (emit-map-path (cli-option-value args "--emit-sourcemap"))
+         (cache-p (and (not emit-map-p) (not (cli-flag-p args "--no-cache"))))
          (cache-dir (cli-build-cache-directory args)))
     (multiple-value-bind (contracts-ok contracts) (cli-contracts-option args)
       (cond
@@ -604,6 +624,8 @@ run, and the envelope of the repaired text after --apply."
          (cli-usage-error err "build: --diag-format must be json or sexp"))
         ((not contracts-ok)
          (cli-usage-error err "build: --contracts must be check or strip"))
+        ((and emit-map-p (null emit-map-path))
+         (cli-usage-error err "build: --emit-sourcemap requires a path"))
         (t
          (multiple-value-bind (max-mem-ok max-mem-pages)
              (cli-max-mem-pages args "build" err)
@@ -631,6 +653,9 @@ run, and the envelope of the repaired text after --apply."
                                                           diag-format max-mem-pages
                                                           max-fuel
                                                           :contracts contracts)))
+                             (when (and emit-map-p (= code 0))
+                               (cli-write-sourcemap source file target output
+                                                    emit-map-path))
                              (when (and key (= code 0))
                                (let ((bytes (cache-read-bytes output)))
                                  (when bytes
