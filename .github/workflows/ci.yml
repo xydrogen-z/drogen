@@ -788,6 +788,75 @@ jobs:
           set -euo pipefail
           python3 -c 'import jsonschema' || true
           python3 tests/conformance/validate_diagnostics.py --cli /tmp/drogen
+      - name: Compile the stdlib collections, codecs, and string modules
+        run: |
+          set -euo pipefail
+          for module in collections hash json sexp str; do
+            /tmp/drogen build "stdlib/$module.drg" --target wasm -o "/tmp/$module.wasm"
+            /tmp/drogen build "stdlib/$module.drg" --target c -o "/tmp/$module.c"
+          done
+      - name: Execute the stdlib collections Wasm module
+        run: |
+          set -euo pipefail
+          node tests/conformance/run_stdlib_collections_wasm.mjs /tmp
+      - name: Execute the stdlib collections C99 harness
+        run: |
+          set -euo pipefail
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_UNIT='"/tmp/collections.c"' tests/conformance/run_stdlib_collections_c99.c -o /tmp/run_stdlib_collections_c99
+          /tmp/run_stdlib_collections_c99
+      - name: Execute the stdlib codecs Wasm modules
+        run: |
+          set -euo pipefail
+          node tests/conformance/run_stdlib_codecs_wasm.mjs /tmp
+      - name: Execute the stdlib codecs C99 harness
+        run: |
+          set -euo pipefail
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_HASH_UNIT='"/tmp/hash.c"' -DDRG_JSON_UNIT='"/tmp/json.c"' -DDRG_SEXP_UNIT='"/tmp/sexp.c"' tests/conformance/run_stdlib_codecs_c99.c -o /tmp/run_stdlib_codecs_c99
+          /tmp/run_stdlib_codecs_c99
+      - name: Execute the stdlib str Wasm module
+        run: |
+          set -euo pipefail
+          node tests/conformance/run_stdlib_str_wasm.mjs /tmp
+      - name: Execute the stdlib str C99 harness
+        run: |
+          set -euo pipefail
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_STR_UNIT='"/tmp/str.c"' tests/conformance/run_stdlib_str_c99.c -o /tmp/run_stdlib_str_c99
+          /tmp/run_stdlib_str_c99
+      - name: Build the differential Wasm-vs-C99 runners
+        run: |
+          set -euo pipefail
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_DIFF_MODE=1 -DDRG_UNIT='"/tmp/math_utils.c"' tests/conformance/run_differential_c99.c -o /tmp/run_differential_1
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_DIFF_MODE=2 -DDRG_UNIT='"/tmp/bitwise_ops.c"' tests/conformance/run_differential_c99.c -o /tmp/run_differential_2
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_DIFF_MODE=3 -DDRG_UNIT='"/tmp/casts.c"' tests/conformance/run_differential_c99.c -o /tmp/run_differential_3
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_DIFF_MODE=4 -DDRG_UNIT='"/tmp/core.c"' tests/conformance/run_differential_c99.c -o /tmp/run_differential_4
+      - name: Run the differential Wasm-vs-C99 oracle
+        run: |
+          set -euo pipefail
+          node tests/conformance/run_differential.mjs /tmp /tmp/run_differential_1 /tmp/run_differential_2 /tmp/run_differential_3 /tmp/run_differential_4
+      - name: Compile and run the stage-1 self-host reader and printer conformance harness
+        run: |
+          set -euo pipefail
+          /tmp/drogen build selfhost/reader.drg --target wasm -o /tmp/reader.wasm
+          /tmp/drogen build selfhost/printer.drg --target wasm -o /tmp/printer.wasm
+          /tmp/drogen build selfhost/reader.drg --target c -o /tmp/reader.c
+          /tmp/drogen build selfhost/printer.drg --target c -o /tmp/printer.c
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_READER_UNIT='"/tmp/reader.c"' -DDRG_PRINTER_UNIT='"/tmp/printer.c"' tests/conformance/run_selfhost_reader_printer_c99.c -o /tmp/run_selfhost_c99
+          timeout 30 node tests/conformance/run_selfhost_reader_printer.mjs /tmp /tmp/run_selfhost_c99 --cli /tmp/drogen
+      - name: Smoke-test the CLI feature commands
+        run: |
+          set -euo pipefail
+          /tmp/drogen test examples/tested_math.drg --target wasm
+          /tmp/drogen test examples/tested_math.drg --target c
+          /tmp/drogen check examples/generics_demo.drg
+          /tmp/drogen build examples/generics_demo.drg --target wasm -o /tmp/generics_demo.wasm
+          /tmp/drogen build examples/generics_demo.drg --target c -o /tmp/generics_demo.c
+          /tmp/drogen check examples/contracts_demo.drg
+          /tmp/drogen build examples/contracts_demo.drg --contracts strip --target wasm -o /tmp/contracts_strip.wasm
+          /tmp/drogen build examples/math_utils.drg --target wasm -o /tmp/smap.wasm --emit-sourcemap /tmp/smap.json
+      - name: Benchmark the content-addressed build cache
+        run: |
+          set -euo pipefail
+          python3 scripts/bench_cache.py --drogen /tmp/drogen
       - name: Execute emitted Wasm modules
         run: |
           set -euo pipefail
@@ -867,6 +936,16 @@ jobs:
           rm -f /tmp/crc32.wasm /tmp/crc32.c /tmp/crc32.o
           rm -f /tmp/mini_vm.wasm /tmp/mini_vm.c /tmp/mini_vm.o
           rm -f /tmp/run_stdlib_core_c99 /tmp/run_stdlib_math_c99 /tmp/run_benchmarks_c99
+          rm -f /tmp/collections.wasm /tmp/collections.c /tmp/run_stdlib_collections_c99
+          rm -f /tmp/hash.wasm /tmp/hash.c /tmp/json.wasm /tmp/json.c
+          rm -f /tmp/sexp.wasm /tmp/sexp.c /tmp/run_stdlib_codecs_c99
+          rm -f /tmp/str.wasm /tmp/str.c /tmp/run_stdlib_str_c99
+          rm -f /tmp/run_differential_1 /tmp/run_differential_2
+          rm -f /tmp/run_differential_3 /tmp/run_differential_4
+          rm -f /tmp/reader.wasm /tmp/printer.wasm /tmp/reader.c /tmp/printer.c
+          rm -f /tmp/run_selfhost_c99
+          rm -f /tmp/generics_demo.wasm /tmp/generics_demo.c /tmp/contracts_strip.wasm
+          rm -f /tmp/smap.wasm /tmp/smap.json
           rm -f /tmp/drogen /tmp/loops_bin.wasm
 
   reproducible-builds:
