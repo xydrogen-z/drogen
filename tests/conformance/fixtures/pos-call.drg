@@ -1,0 +1,24 @@
+;; Positive conformance fixture: entry calls helper, which is declared later in the
+;; module. The fixture pins the multi-function type table, the function index table, and
+;; the forward call lookup of the WebAssembly MVP emitter.
+(ir-module example/call
+  (version "0.1")
+  (imports)
+  (globals)
+  (types)
+  (fns
+    (ir-fn entry
+      (params (n i32))
+      (ret i32)
+      (effects pure)
+      (locals)
+      (body
+        (return (call helper n))))
+    (ir-fn helper
+      (params (v i32))
+      (ret i32)
+      (effects pure)
+      (locals)
+      (body
+        (return v))))
+  (exports (entry)))

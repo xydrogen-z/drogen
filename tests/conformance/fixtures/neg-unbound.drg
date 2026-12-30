@@ -1,0 +1,13 @@
+;; Negative conformance fixture: the returned symbol names no parameter, local, or global
+;; in scope. The checker must reject the module with DRG-E3001.
+(ir-module example/unbound
+  (version "0.1")
+  (fns
+    (ir-fn main
+      (params)
+      (ret i32)
+      (effects pure)
+      (locals)
+      (body
+        (return missing))))
+  (exports))

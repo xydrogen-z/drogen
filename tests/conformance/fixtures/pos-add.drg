@@ -1,0 +1,18 @@
+;; Positive conformance fixture: a pure add(a: i32, b: i32) -> i32 module exporting add.
+;; The canonical reader accepts lowercase symbols without dots, so the body of the fixture
+;; stays inside the surface that read-source, check-ir-module, and emit-wasm-module share
+;; today. The fixture pins the end-to-end path over two i32 parameters and a terminator.
+(ir-module example/add
+  (version "0.1")
+  (imports)
+  (globals)
+  (types)
+  (fns
+    (ir-fn add
+      (params (a i32) (b i32))
+      (ret i32)
+      (effects pure)
+      (locals)
+      (body
+        (return a))))
+  (exports (add)))

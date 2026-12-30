@@ -9,5 +9,6 @@
   (let ((count (+ (run-reader-printer-tests)
                   (run-checker-tests)
                   (run-wasm-backend-tests))))
+    (run-conformance-tests)
     (format t "drogen tests passed: ~D checks, version ~A~%" count (drogen:version))
     t))
