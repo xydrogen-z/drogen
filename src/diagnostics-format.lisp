@@ -191,7 +191,7 @@ the text and which has no mechanical edits."
 ;;; -------------------------------------------------------------------------------------
 
 (defun write-spaces (stream count)
-  (dotimes (i count) (declare (ignore i)) (write-char #\Space stream)))
+  (loop repeat count do (write-char #\Space stream)))
 
 (defun write-json-value (value indent stream)
   "Write VALUE as canonical JSON at INDENT nesting levels, two spaces per level."
