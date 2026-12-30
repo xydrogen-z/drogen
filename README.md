@@ -100,9 +100,9 @@ Linux / macOS:
 curl -fsSL https://raw.githubusercontent.com/xydrogen-z/drogen/main/scripts/install.sh | sh
 ```
 
-Both installers download the release asset, `drogen_rt.h` and `SHA256SUMS.txt`, verify the SHA-256 checksums of both files, and refuse to install anything that does not match. Set `DROGEN_VERSION` to pin a release tag (for example `DROGEN_VERSION=v0.2.0`) and `DROGEN_INSTALL_DIR` to choose a custom prefix; the Linux and macOS script also accepts `--version` and `--prefix`.
+Both installers download the release asset, `drogen_rt.h` and `SHA256SUMS.txt`, verify the SHA-256 checksums of both files, and refuse to install anything that does not match. Set `DROGEN_VERSION` to pin a release tag (for example `DROGEN_VERSION=v0.3.0`) and `DROGEN_INSTALL_DIR` to choose a custom prefix; the Linux and macOS script also accepts `--version` and `--prefix`.
 
-Prebuilt binaries are published for `linux-x64`, `macos-arm64` and `windows-x64`, with the Windows and macOS binaries shipping starting with `v0.2.0`. Every other platform builds from source with SBCL, as described below.
+Prebuilt binaries are published for `linux-x64` and `windows-x64` starting with `v0.2.0` (`macos-arm64` is built when the GitHub Actions macOS runner is available). Every other platform builds from source with SBCL, as described below.
 
 ### Run from source (requires SBCL)
 

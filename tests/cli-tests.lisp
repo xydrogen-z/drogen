@@ -56,7 +56,7 @@
     (declare (ignore err))
     (+ (cli-test-expect "version code" 0 code)
        (cli-test-expect "version line" (format nil "drogen ~A~%" (drogen:version)) out)
-       (cli-test-expect-true "version text" (search "drogen 0.2.0" out)))))
+       (cli-test-expect-true "version text" (search "drogen 0.3.0" out)))))
 
 (defun cli-test-check-json ()
   (multiple-value-bind (code out err)

@@ -6,7 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 semantic versioning once it reaches 1.0.0. Until then the minor line tracks the language scope
 released from `docs/SPEC.md`.
 
-## [Unreleased]
+## [0.3.0] - 2026-12-30
 
 ### Added
 
@@ -295,5 +295,6 @@ plus a command line driver and a conformance suite that executes both emitted ar
 - Aggregate types (`struct`, `enum`, `slice`), multi-module imports, and garbage collection or
   allocator strategies beyond the bump and static arena are planned for future releases.
 
+[0.3.0]: https://github.com/xydrogen-z/drogen/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/xydrogen-z/drogen/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/xydrogen-z/drogen/releases/tag/v0.1.0
