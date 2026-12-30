@@ -119,6 +119,15 @@ jobs:
             --eval '(drogen:main (list "build" "examples/math_utils.drg" "--target" "c" "-o" "/tmp/math_utils.c"))'
           gcc -std=c99 -Wall -Wextra -Werror -Iinclude -c /tmp/math_utils.c -o /tmp/math_utils.o
           rm -f /tmp/math_utils.o
+      - name: Execute the emitted math_utils Wasm module
+        run: |
+          set -euo pipefail
+          node tests/conformance/run_math_utils_wasm.mjs /tmp
+      - name: Execute the emitted math_utils C99 unit
+        run: |
+          set -euo pipefail
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_UNIT='"/tmp/math_utils.c"' tests/conformance/run_math_utils_c99.c -o /tmp/run_math_utils_c99
+          /tmp/run_math_utils_c99
       - name: Execute emitted Wasm modules
         run: |
           set -euo pipefail
@@ -139,3 +148,4 @@ jobs:
           rm -f /tmp/pos-add.c /tmp/pos-branch.c /tmp/pos-call.c
           rm -f /tmp/math_utils.wasm /tmp/math_utils.c
           rm -f /tmp/run_pos_add /tmp/run_pos_branch /tmp/run_pos_call
+          rm -f /tmp/run_math_utils_c99
