@@ -64,6 +64,8 @@ checker diagnostics, so a rejected module never produces a partial `.wasm` file.
 | `br`, `br-if` | `br`, `br_if` |
 | `global-get` | the literal initializer of the global |
 | `print-i32`, `call print-i32` | the argument, then `call 0` of the `env.print_i32` import |
+| `mem-store-i32`, `call mem-store-i32` | the address, the value, then `i32.store` with align 2 and offset 0 |
+| `mem-load-i32`, `call mem-load-i32` | the address, then `i32.load` with align 2 and offset 0 |
 | `binop`, `unop`, and bare opcode forms | the matching numeric opcode |
 
 Supported integer and bool operations, for the `i32`, `u32`, `i64`, `u64`, and `bool`
@@ -146,6 +148,28 @@ function that writes the `i32` to a port or to standard output. The import is th
 boundary crossing the MVP binary can name, and it exists only when the module declared the
 `io` effect and exported the function with `(capability io)`.
 
+### 2.5 Linear memory primitives
+
+Issue #54 adds two linear memory primitives to the v0.1 built-in surface. Both address
+linear memory with an `i32` byte offset, access four bytes, and require the `alloc` effect
+on the calling function: the checker reports `DRG-E3004` for a `pure` caller,
+`DRG-E3002` for a wrong argument count, and `DRG-E3003` for an argument that is not an
+`i32`.
+
+| Core IR form | Result | WebAssembly |
+| --- | --- | --- |
+| `(mem-store-i32 addr value)` | `unit` | address, value, `#x36 #x02 #x00` |
+| `(mem-load-i32 addr)` | `i32` | address, `#x28 #x02 #x00` |
+
+The two trailing bytes of each instruction are the alignment exponent `2`, that is four
+bytes, and the static offset `0`. Both spellings, the bare one and `(call mem-load-i32
+addr)`, lower the same way.
+
+When a validated module uses either primitive the emitter writes section 5 with one
+memory whose minimum is one page of 64 KiB, and the WAT text declares `(memory 1)`. A
+module that never touches linear memory writes no Memory section at all and declares no
+memory, so every pure, io, and loop module emitted before issue #54 stays byte identical.
+
 ## 3. Binary Layout
 
 The emitter writes the eight byte header first: the magic bytes `#x00 #x61 #x73 #x6D`
@@ -156,7 +180,7 @@ followed by the version `#x01 #x00 #x00 #x00`. Sections follow in ascending id o
 | Type | 1 | the module declares at least one function, or uses `print-i32` |
 | Import | 2 | the module uses the capability gated `print-i32` shim |
 | Function | 3 | the module declares at least one function |
-| Memory | 5 | the caller passes `:memory t` to `emit-wasm-module` |
+| Memory | 5 | the caller passes `:memory t` to `emit-wasm-module`, or the module uses `mem-load-i32` or `mem-store-i32` |
 | Export | 7 | the module exports at least one function |
 | Code | 10 | the module declares at least one function |
 
@@ -183,9 +207,11 @@ The emitter is a pure function of the input AST node.
 
 ## 5. Limitations of the MVP Subset
 
-- No module written imports, no linear memory instructions, and no data segments. The
-  only import the emitter writes is the capability gated `env.print_i32` shim of
-  section 2.4.
+- No module written imports and no data segments. The only import the emitter writes is
+  the capability gated `env.print_i32` shim of section 2.4.
+- Linear memory is reachable only through the two primitives of section 2.5. The typed
+  `load`, `store`, `alloc`, and aggregate instructions of `docs/CORE_IR.md` section 3.5
+  are still refused.
 - No GC, no reference types, no SIMD, no threads, no atomics, no exceptions.
 - No `call_indirect`, no tables, no multiple return values.
 - Aggregates are refused until the layout and region model of `docs/CORE_IR.md` section 3.5
@@ -225,6 +251,8 @@ that the section lengths sum exactly to the length of the module.
 | source entry point | `emit-wasm-source` reads, validates, and emits |
 | invalid IR | no bytes for a type mismatch and for a `pure` function calling an `io` import |
 | loop and recur | a void `loop` frame, the stores of the loop variables, and a branch to the header |
+| memory primitives | `mem-store-i32` and `mem-load-i32` emit section 5 between the function and export sections, encode `i32.store` and `i32.load` with align 2 and offset 0, render `(memory 1)` in the WAT text, and stay deterministic |
+| pure module without memory | no section 5 and no `(memory ...)` declaration, so the section order stays `1 3 7 10` |
 | unsupported type | `DRG-E4001` at stage `backend-wasm`, no bytes emitted |
 | encoders | unsigned and signed LEB128 boundary values, names, IEEE-754 bytes |
 

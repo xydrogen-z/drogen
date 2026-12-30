@@ -11,9 +11,10 @@
 ;;; leaks into the text, so identical modules always produce byte identical C source.
 ;;;
 ;;; The supported Core IR subset is the one of the WebAssembly MVP backend: const, let,
-;;; binop, unop, call, global-get, if/else, return, and unreachable. Anything else becomes
-;;; a structured DRG-E4001 diagnostic at stage "backend-native" and no partial translation
-;;; unit is returned.
+;;; binop, unop, call, global-get, if/else, return, unreachable, print-i32, and the two
+;;; linear memory primitives mem-load-i32 and mem-store-i32 of issue #54. Anything else
+;;; becomes a structured DRG-E4001 diagnostic at stage "backend-native" and no partial
+;;; translation unit is returned.
 ;;;
 ;;; Signed arithmetic is never emitted as a bare C operator. Every wrapping operation goes
 ;;; through the drg_i32_* and drg_i64_* helpers of include/drogen_rt.h, which perform the
@@ -212,6 +213,7 @@
       ((string= head "binop") (c99-operator-expression (ir-symbol-name (second kids)) (cddr kids) node))
       ((string= head "unop") (c99-operator-expression (ir-symbol-name (second kids)) (cddr kids) node))
       ((string= head "call") (c99-call-expression node))
+      ((c99-memory-builtin-p head) (c99-memory-expression head (rest kids) node))
       ((string= head "const") (c99-const-expression node))
       ((string= head "global-get") (c99-global-expression node))
       ((string= head "if") (c99-if-expression node))
@@ -230,6 +232,7 @@
       ((null name)
        (c99-fail (ir-span node) "a call without a callee name")
        "0")
+      ((c99-memory-builtin-p name) (c99-memory-expression name args node))
       ((null callee)
        (c99-diag "DRG-E4001" (ir-span node)
                  :expected "a function declared in this module"
@@ -458,6 +461,46 @@
   "True when name is the Core IR name of the capability gated print shim."
   (and (stringp name) (string= name *c99-io-builtin-name*)))
 
+(defparameter *c99-memory-store-builtin-name* "mem-store-i32"
+  "The Core IR name of the linear memory store primitive of issue #54.")
+
+(defparameter *c99-memory-load-builtin-name* "mem-load-i32"
+  "The Core IR name of the linear memory load primitive of issue #54.")
+
+(defun c99-memory-builtin-p (name)
+  "True when name is one of the two linear memory primitives of issue #54."
+  (and (stringp name)
+       (or (string= name *c99-memory-store-builtin-name*)
+           (string= name *c99-memory-load-builtin-name*))))
+
+(defun c99-memory-store-p (name)
+  "True when name is the linear memory store primitive."
+  (and (stringp name) (string= name *c99-memory-store-builtin-name*)))
+
+(defun c99-memory-expression (name args node)
+  "The C99 expression text of one linear memory primitive call.
+   A store reaches the drg_mem_store_i32 helper of include/drogen_rt.h and a load reaches
+   drg_mem_load_i32. Both helpers bounds check the address against the 64 KiB page and
+   transfer through memcpy, so the generated unit never performs an unaligned access."
+  (let ((head (if (c99-memory-store-p name) "drg_mem_store_i32" "drg_mem_load_i32"))
+        (expected (if (c99-memory-store-p name) 2 1)))
+    (cond
+      ((/= (length args) expected)
+       (c99-fail (ir-span node)
+                 (format nil "~A with ~D arguments" name (length args)))
+       "0")
+      (t
+       (format nil "~A(~{~A~^, ~})" head (mapcar #'c99-expression args))))))
+
+(defun c99-memory-statement-lines (name args node level)
+  "The C99 statement line of one linear memory primitive used as an instruction.
+   A store becomes the helper call with a semicolon, and a load becomes the same helper
+   call discarded by a void cast, which keeps the -Wall -Wextra -Werror build clean."
+  (let ((text (c99-memory-expression name args node)))
+    (if (c99-memory-store-p name)
+        (list (format nil "~A~A;" (c99-indent level) text))
+        (list (format nil "~A(void)(~A);" (c99-indent level) text)))))
+
 (defun c99-io-print-line (value-node level)
   "The C99 statement line of one call to the capability gated print-i32 shim.
    The line is the only place a generated unit reaches the io hook drg_io_print_i32, so
@@ -501,11 +544,17 @@
            ((member head '("then" "else") :test #'string=)
             (c99-body-lines (rest kids) level))
            ((string= head "call")
-            (if (c99-io-builtin-p (ir-symbol-name (second kids)))
-                (list (c99-io-print-line (third kids) level))
-                (list (format nil "~A(void)(~A);" indent (c99-call-expression node)))))
+            (let ((callee (ir-symbol-name (second kids))))
+              (cond
+                ((c99-io-builtin-p callee)
+                 (list (c99-io-print-line (third kids) level)))
+                ((c99-memory-builtin-p callee)
+                 (c99-memory-statement-lines callee (cddr kids) node level))
+                (t (list (format nil "~A(void)(~A);" indent (c99-call-expression node)))))))
            ((c99-io-builtin-p head)
             (list (c99-io-print-line (second kids) level)))
+           ((c99-memory-builtin-p head)
+            (c99-memory-statement-lines head (rest kids) node level))
            ((or (string= head "binop") (string= head "unop")
                 (string= head "global-get") (find #\. head))
             (list (format nil "~A(void)(~A);" indent (c99-instruction-expression node))))

@@ -341,6 +341,75 @@
                     first-source second-source))))
 
 ;;; -------------------------------------------------------------------------------------
+;;; linear memory (issue #54)
+;;; -------------------------------------------------------------------------------------
+
+(defun c99-memory-primitive-module ()
+  "A module that stores a value into linear memory and loads it back."
+  '(ir-module example/mem-round-trip
+     (version "0.1")
+     (imports)
+     (globals)
+     (types)
+     (fns
+       (ir-fn round-trip
+         (params (addr i32) (n i32))
+         (ret i32)
+         (effects alloc)
+         (locals (%t0 i32))
+         (body
+           (mem-store-i32 addr n)
+           (let %t0 i32 (mem-load-i32 addr))
+           (return %t0))))
+     (exports (round-trip))))
+
+(defun test-c99-memory-primitives ()
+  (multiple-value-bind (source diagnostics) (c99-emit (c99-memory-primitive-module))
+    (expect-equal "c99 mem: no diagnostics" 0 (length diagnostics))
+    (expect-true "c99 mem: emits a translation unit"
+                 (and (stringp source) (> (length source) 0)))
+    (expect-true "c99 mem: lowers the store to the runtime helper"
+                 (c99-contains-p "drg_mem_store_i32(drg_v_addr, drg_v_n);" source))
+    (expect-true "c99 mem: lowers the load to the runtime helper"
+                 (c99-contains-p "drg_mem_load_i32(drg_v_addr)" source))
+    (expect-true "c99 mem: keeps the return of the loaded value"
+                 (c99-contains-p "return drg_v__x0025t0;" source))
+    (expect-true "c99 mem: includes the runtime header that defines the helpers"
+                 (c99-contains-p "#include \"drogen_rt.h\"" source))
+    (multiple-value-bind (again again-diagnostics)
+        (c99-emit (c99-memory-primitive-module))
+      (expect-equal "c99 mem: second run diagnostics" 0 (length again-diagnostics))
+      (expect-true "c99 mem: byte identical across runs" (string= source again))))
+  (multiple-value-bind (source diagnostics)
+      (c99-emit
+       '(ir-module example/mem-call-form
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn round-trip
+              (params (addr i32) (n i32))
+              (ret i32)
+              (effects alloc)
+              (locals (%t0 i32))
+              (body
+                (call mem-store-i32 addr n)
+                (let %t0 i32 (call mem-load-i32 addr))
+                (return %t0))))
+          (exports (round-trip))))
+    (expect-equal "c99 mem call form: no diagnostics" 0 (length diagnostics))
+    (expect-true "c99 mem call form: lowers to the same store helper"
+                 (c99-contains-p "drg_mem_store_i32(drg_v_addr, drg_v_n);" source))
+    (expect-true "c99 mem call form: lowers to the same load helper"
+                 (c99-contains-p "drg_mem_load_i32(drg_v_addr)" source)))
+  (multiple-value-bind (source diagnostics) (c99-emit (c99-add-module))
+    (expect-equal "c99 mem pure: no diagnostics" 0 (length diagnostics))
+    (expect-true "c99 mem pure: a pure module never reaches the memory helpers"
+                 (and (not (c99-contains-p "drg_mem_store_i32" source))
+                      (not (c99-contains-p "drg_mem_load_i32" source))))))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Entry point
 ;;; -------------------------------------------------------------------------------------
 
@@ -354,5 +423,6 @@
     (test-c99-io-print-i32)
     (test-c99-rejects-invalid-ir)
     (test-c99-loop-recur)
+    (test-c99-memory-primitives)
     (test-c99-source-api)
     *check-count*))

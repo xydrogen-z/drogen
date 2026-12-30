@@ -24,6 +24,7 @@
 ;;;   literals and symbol references
 ;;;   nested typed operators such as (i32.add (i32.mul x y) 1i32)
 ;;;   calls (f a1 ... aN)
+;;;   the linear memory primitives (mem-load-i32 addr) and (mem-store-i32 addr value)
 ;;;   (let [(x T e) ...] body)
 ;;;   the two armed conditional (if c t e)
 ;;;   (loop [(var T init) ...] body) with (recur e1 ...) inside body (issue #46)
@@ -70,6 +71,13 @@
 (defparameter *lower-unsupported-expression-heads*
   '("match" "do" "try")
   "Surface expression heads that are outside the v0.1 lowering subset.")
+
+(defparameter *lower-memory-primitives*
+  '(("mem-load-i32" "i32" "i32")
+    ("mem-store-i32" "unit" "i32" "i32"))
+  "The linear memory primitives of issue #54: the name, the result type, and the ordered
+  argument types of each one. They are provided by the language instead of being declared
+  by def-fn, so the lowerer recognises them by name.")
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Diagnostics and node helpers
@@ -248,6 +256,7 @@
                                        head)
                       :repair-hint "use literals, symbol references, typed operators, calls, let, and if")
           (values '() nil nil))
+         ((lower-memory-primitive-p head) (lower-memory-primitive node env))
          ((lower-operator-name-p head) (lower-operator node env))
          (t (lower-call node env)))))))
 
@@ -285,6 +294,47 @@
                              (list (lower-bind (ast-node-value temp) type instruction node)))
                      temp
                      type))))))))
+
+(defun lower-memory-primitive-p (name)
+  "True when name is the linear memory primitive head of issue #54."
+  (and (stringp name)
+       (not (null (assoc name *lower-memory-primitives* :test #'string=)))))
+
+(defun lower-memory-primitive (node env)
+  "Lower a nested (mem-load-i32 addr) or (mem-store-i32 addr value) into ANF.
+   The arguments are flattened left to right into their own instructions and atoms, so a
+   nested address expression such as (i32.add p 4i32) becomes its own temporary first and
+   the primitive itself is the only nesting that remains. A store returns unit and becomes
+   a bare instruction; a load returns i32 and is bound to a fresh temporary."
+  (let* ((kids (node-children node))
+         (head (node-symbol-name (first kids)))
+         (args (rest kids))
+         (entry (assoc head *lower-memory-primitives* :test #'string=))
+         (ret (second entry))
+         (argument-types (cddr entry)))
+    (multiple-value-bind (instructions atoms) (lower-argument-atoms args env)
+      (cond
+        ((null entry) (values instructions nil nil))
+        ((/= (length args) (length argument-types))
+         (lower-diag node
+                     :expected (format nil "~D arguments" (length argument-types))
+                     :found (format nil "~D arguments" (length args))
+                     :message (format nil "The memory primitive ~A requires ~D arguments."
+                                      head (length argument-types))
+                     :repair-hint (if (= (length argument-types) 1)
+                                      "write (mem-load-i32 addr)"
+                                      "write (mem-store-i32 addr value)"))
+         (values instructions nil nil))
+        ((some #'null atoms) (values instructions nil nil))
+        (t
+         (let ((instruction (lower-form (cons (lower-sym head node) atoms) node)))
+           (if (equal ret "unit")
+               (values (append instructions (list instruction)) (lower-unit node) "unit")
+               (let ((temp (lower-fresh-temp ret node)))
+                 (values (append instructions
+                                 (list (lower-bind (ast-node-value temp) ret instruction node)))
+                         temp
+                         ret)))))))))
 
 (defun lower-call (node env)
   "Lower a surface call (name arg ...) into ANF."

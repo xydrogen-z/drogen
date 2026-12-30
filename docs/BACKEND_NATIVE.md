@@ -35,8 +35,9 @@ function.
 
 The supported Core IR subset is the same one the WebAssembly MVP backend renders: `const`,
 `let`, `binop`, `unop`, `call`, `global-get`, `if` with an else arm, `loop` with a
-`(var T init)` header, `recur`, `return`, `unreachable`, and the capability gated
-`print-i32` shim. Every other node becomes a structured `DRG-E4001` diagnostic at stage
+`(var T init)` header, `recur`, `return`, `unreachable`, the capability gated `print-i32`
+shim, and the two linear memory primitives `mem-store-i32` and `mem-load-i32` of issue
+#54. Every other node becomes a structured `DRG-E4001` diagnostic at stage
 `backend-native`. Mapping of Core IR types to C99 types: `i32` to `int32_t`, `i64` to
 `int64_t`, `u32` to `uint32_t`, `u64` to `uint64_t`, `f32` to `float`, `f64` to `double`,
 `bool` to `int32_t`, and `unit` to `void`.
@@ -80,6 +81,15 @@ the block `continue;` selects the enclosing loop. Because every new value is eva
 its temporary before the first assignment, a simultaneous update such as
 `(recur b (i32.add a b))` can never alias. The generated unit compiles clean under
 `gcc -std=c99 -Wall -Wextra -Werror`.
+
+The two linear memory primitives of issue #54 reach the default 64 KiB page that
+`include/drogen_rt.h` declares. `(mem-store-i32 addr value)` lowers to the single statement
+`drg_mem_store_i32(addr, value);` and `(mem-load-i32 addr)` lowers to the expression
+`drg_mem_load_i32(addr)`. Both helpers bounds check the address against the page, trap
+through `drg_trap` when the four bytes are not inside it, and transfer through `memcpy`,
+so the generated unit never performs an unaligned access and never violates strict
+aliasing. The pair is the only way a generated unit reaches linear memory until the arena
+and region passes land.
 
 Still planned: the arena and region emission passes of `alloc`, `load`, `store`, `field-get`,
 `field-set`, and `tag-get`, the labelled control flow of `block`, `loop` with a label, `br`,
@@ -453,7 +463,10 @@ typedef struct drg_host {
 ```
 
 - `alloc`: satisfied entirely by the arena of section 5.2. No host callback. The emitter
-  records no capability token because `alloc` is not a boundary-crossing effect.
+  records no capability token because `alloc` is not a boundary-crossing effect. The two
+  linear memory primitives of issue #54 also carry the `alloc` effect: they address the
+  default 64 KiB page of `include/drogen_rt.h` through `drg_mem_store_i32` and
+  `drg_mem_load_i32`, which trap on an out of bounds access instead of reaching the host.
 - `io`: satisfied only through the io hook of the runtime header. The v0.1 hook is
   `drg_io_print_i32(int32_t v)` of `include/drogen_rt.h`, which writes one line to standard
   output; the emitter emits it only for a module that declares the `io` effect, and the

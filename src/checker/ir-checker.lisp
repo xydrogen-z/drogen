@@ -382,9 +382,16 @@
 ;;;
 ;;; A built-in is a Core IR function the language provides instead of the module. The v0.1
 ;;; built-in surface is one capability gated shim, print-i32, which writes one i32 value
-;;; under the io effect. A module may call it as (print-i32 value) or as
-;;; (call print-i32 value); both spellings check identically, return unit, and require the
-;;; io effect on the calling function.
+;;; under the io effect, plus the two linear memory primitives of issue #54,
+;;; mem-store-i32 and mem-load-i32, which read and write four bytes under the alloc
+;;; effect. A module may call any of them bare, as (print-i32 value), or through the call
+;;; form, as (call print-i32 value); both spellings check identically through the built-in
+;;; signature, so the arity, the argument types, and the required effect are the same.
+
+;;; The two linear memory primitives of issue #54 are built-ins as well. Both address the
+;;; linear memory with an i32 byte offset and both require the alloc effect on the caller:
+;;; (mem-store-i32 addr value) writes four bytes and returns unit, and (mem-load-i32 addr)
+;;; reads four bytes and returns i32. A module may spell either one bare or through call.
 
 (defparameter *ir-builtins*
   (list (cons "print-i32"
@@ -392,6 +399,18 @@
                                  :params '(("value" . "i32"))
                                  :ret "unit"
                                  :effects '("io")
+                                 :import-p t))
+        (cons "mem-store-i32"
+              (make-ir-signature :name "mem-store-i32"
+                                 :params '(("addr" . "i32") ("value" . "i32"))
+                                 :ret "unit"
+                                 :effects '("alloc")
+                                 :import-p t))
+        (cons "mem-load-i32"
+              (make-ir-signature :name "mem-load-i32"
+                                 :params '(("addr" . "i32"))
+                                 :ret "i32"
+                                 :effects '("alloc")
                                  :import-p t)))
   "The built-in functions of v0.1 Core IR, keyed by name.")
 
@@ -854,6 +873,10 @@
       ((string= head "if") (values (ir-check-if node scope labels sig) scope))
       ((string= head "call") (values (ir-check-call node scope labels sig) scope))
       ((string= head "print-i32") (values (ir-check-builtin-form head node scope labels sig) scope))
+      ((string= head "mem-store-i32")
+       (values (ir-check-builtin-form head node scope labels sig) scope))
+      ((string= head "mem-load-i32")
+       (values (ir-check-builtin-form head node scope labels sig) scope))
       ((string= head "binop")
        (values (ir-check-binop (ir-symbol-name (second kids)) (cddr kids) node scope labels sig)
                scope))
