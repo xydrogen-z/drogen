@@ -1916,6 +1916,36 @@
        (wasm-fail (ir-span node) "a const form in value position")
        '()))))
 
+(defun wasm-lower-fuel-tick (node)
+  "Lower (fuel-tick) of issue #96 into a decrement of the fuel global and a deterministic
+   trap when the new value is negative.
+   The sequence is global.get, i64.const 1, i64.sub, global.set for the charge and then
+   global.get, i64.const 0, i64.lt_s and an if with unreachable for the guard, so a
+   metered module that runs out of budget traps through the WebAssembly unreachable
+   instruction instead of running forever. The tick names the global by the index the
+   Global section gave it, which keeps the arena bump pointer at index zero."
+  (let* ((name *fuel-global-name*)
+         (entry (and name (assoc name *wasm-globals* :test #'string=))))
+    (if (null entry)
+        (progn
+          (wasm-diag "DRG-E4001" (ir-span node)
+                     :expected "a declared fuel global"
+                     :found (or name "nothing")
+                     :message "The fuel global is not available to the WebAssembly emitter."
+                     :repair-hint "instrument the module with instrument-ir-fuel")
+          '())
+        (let ((index (wasm-global-index (cdr entry))))
+          (list (list "global.get" index)
+                (list "i64.const" 1)
+                (list "i64.sub")
+                (list "global.set" index)
+                (list "global.get" index)
+                (list "i64.const" 0)
+                (list "i64.lt_s")
+                (list "if" :void)
+                (list "unreachable")
+                (list "end"))))))
+
 (defun wasm-lower-global-get (node)
   "Lower (global-get Name) to the global.get of the global index the Global section of
    issue #89 gave the named global."
@@ -2038,6 +2068,7 @@
          ((string= head "br-if") (wasm-lower-br-if node))
          ((string= head "unreachable") (list (list "unreachable")))
          ((string= head "trap") (list (list "unreachable")))
+         ((string= head "fuel-tick") (wasm-lower-fuel-tick node))
          ((string= head "call")
           (let ((instructions (wasm-lower-call node))
                 (ret (wasm-call-return-type node)))
@@ -3200,28 +3231,34 @@
 ;;; Public API
 ;;; -------------------------------------------------------------------------------------
 
-(defun emit-wasm-module (node &key memory (max-mem-pages *wasm-max-mem-pages*))
+(defun emit-wasm-module (node &key memory (max-mem-pages *wasm-max-mem-pages*) max-fuel)
   "Emit the deterministic WebAssembly MVP binary of one validated Core IR module node.
    Returns (values bytes diagnostics). bytes is nil when any diagnostic was recorded, so
    a failed emission never yields a partial module. memory requests one 64 KiB page of
    linear memory in the Memory section. max-mem-pages is the page ceiling the Memory
-   section declares as its maximum, sixteen pages unless --max-mem changes it."
-  (let ((*wasm-max-mem-pages* max-mem-pages))
+   section declares as its maximum, sixteen pages unless --max-mem changes it. max-fuel
+   meters the module with instrument-ir-fuel of issue #96 before emission, so a metered
+   module traps deterministically when its budget is spent; a NIL max-fuel emits the
+   module exactly as it was handed in."
+  (let* ((*wasm-max-mem-pages* max-mem-pages)
+         (ir (if max-fuel (instrument-ir-fuel node max-fuel) node)))
     (multiple-value-bind (functions exports ok diagnostics memory-used io-import arena-used
                           data-blob globals)
-        (wasm-compile-module node :memory memory)
+        (wasm-compile-module ir :memory memory)
       (if (not ok)
           (values nil diagnostics)
           (values (wasm-assemble-module functions exports memory-used io-import arena-used
                                          data-blob globals)
                   nil)))))
 
-(defun emit-wat-module (node)
+(defun emit-wat-module (node &key max-fuel)
   "Emit deterministic WebAssembly text for one validated Core IR module node.
-   Returns (values text diagnostics). text is nil when any diagnostic was recorded."
+   Returns (values text diagnostics). text is nil when any diagnostic was recorded.
+   max-fuel meters the module with instrument-ir-fuel of issue #96 before emission, and a
+   NIL max-fuel emits the module exactly as it was handed in."
   (multiple-value-bind (functions exports ok diagnostics memory-used io-import arena-used
                         data-blob globals)
-      (wasm-compile-module node)
+      (wasm-compile-module (if max-fuel (instrument-ir-fuel node max-fuel) node))
     (if (not ok)
         (values nil diagnostics)
         (let ((*wasm-functions* functions)
@@ -3235,10 +3272,12 @@
                                   data-blob globals)
                   nil)))))
 
-(defun emit-wasm-source (source &key (file "<input>") (max-mem-pages *wasm-max-mem-pages*))
+(defun emit-wasm-source (source &key (file "<input>") (max-mem-pages *wasm-max-mem-pages*)
+                                   max-fuel)
   "Read, validate, and emit WebAssembly MVP bytes for Core IR source text.
    Returns (values bytes diagnostics). max-mem-pages is the page ceiling the Memory
-   section declares as its maximum."
+   section declares as its maximum, and max-fuel meters the module as emit-wasm-module
+   does."
   (multiple-value-bind (nodes reader-diagnostics) (read-source source :file file)
     (cond
       (reader-diagnostics (values nil reader-diagnostics))
@@ -3252,7 +3291,8 @@
                       :found (format nil "~D top level forms" (length nodes))
                       :message "The WebAssembly MVP backend emits exactly one ir-module per source unit."
                       :repair-hint "write exactly one ir-module in the source text"))))
-      (t (emit-wasm-module (first nodes) :max-mem-pages max-mem-pages)))))
+      (t (emit-wasm-module (first nodes) :max-mem-pages max-mem-pages
+                                          :max-fuel max-fuel)))))
 
 (defun write-wasm-file (bytes path)
   "Write the wasm byte vector bytes to path as a binary file and return path."

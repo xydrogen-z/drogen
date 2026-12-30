@@ -1,0 +1,44 @@
+;; fuel_demo.drg: deterministic fuel metering via --max-fuel (issue #96).
+;;
+;; This example is the surface dogfood of the fuel meter. It mixes programs that end on
+;; their own with a loop that never ends, so one build proves both halves of the
+;; contract:
+;;
+;;   sum-loop   a finite loop that adds the numbers from n down to 1
+;;   sum-calls  the same sum written as a recursion that reaches its base case
+;;   spin       a loop that recurs with the state it was given, so it never ends
+;;
+;; Built without --max-fuel every function keeps exactly the bytes it had, and spin would
+;; hang. Built with --max-fuel N the meter appends one mutable i64 global
+;; that starts at N and charges one tick at the entry of every function body and at the
+;; head of every loop body, so the same infinite program now traps deterministically once
+;; the budget is spent: WebAssembly unreachable on the wasm target, drg_trap on the C
+;; target. A budget large enough for the work still returns the exact same answers.
+;;
+;; Compile it straight from the command line:
+;;   drogen check examples/fuel_demo.drg
+;;   drogen build examples/fuel_demo.drg --target wasm --max-fuel 1000 -o fuel_demo.wasm
+;;   drogen build examples/fuel_demo.drg --target c --max-fuel 1000 -o fuel_demo.c
+;;
+;; tests/conformance/run_fuel_demo_wasm.mjs and tests/conformance/run_fuel_demo_c99.c
+;; execute the metered builds and pin both backends to the same behavior.
+
+(module fuel_demo
+  (version "0.1")
+  (exports sum-loop sum-calls spin)
+  (imports)
+  ;; A loop that finishes after n iterations.
+  (def-fn sum-loop ((n i32)) -> i32 ! (pure)
+    (loop [(acc i32 0i32) (i i32 n)]
+      (if (i32.lt 0i32 i)
+          (recur (i32.add acc i) (i32.sub i 1i32))
+          acc)))
+  ;; The same sum by recursion: every call charges one tick except the base case entry.
+  (def-fn sum-calls ((n i32)) -> i32 ! (pure)
+    (if (i32.lt 0i32 n)
+        (i32.add n (sum-calls (i32.sub n 1i32)))
+        0i32))
+  ;; A loop whose recur restores the state it was given, so it never ends.
+  (def-fn spin ((n i32)) -> i32 ! (pure)
+    (loop [(x i32 n)]
+      (recur x))))

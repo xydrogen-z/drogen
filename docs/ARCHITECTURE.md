@@ -49,6 +49,7 @@ every machine.
 | Deterministic memory layout and ABI specification | none (documents) | Specification (v0.1 draft), see [ABI.md](ABI.md) | #68 |
 | Package manifest and lockfile verification | `src/pkg.lisp` | Implemented (v0.1), see [PACKAGES.md](PACKAGES.md) | #102 |
 | Deterministic multi-module loader and linker | `src/modules/loader.lisp` | Implemented (v0.1 subset), see SPEC.md section 4.6 | #69 |
+| Deterministic fuel metering | `src/opt/fuel.lisp` | Implemented (v0.1), see SPEC.md section 8.1 | #96 |
 
 Implemented today: the ASDF scaffold (`src/package.lisp`, `tests/package.lisp`, `tests/suite.lisp`),
 the structured diagnostics runtime (`src/diagnostics.lisp`), the canonical diagnostic
@@ -92,8 +93,16 @@ construct with a structured DRG-E4001 diagnostic. The command line driver of #26
 manifest `drogen.pkg.drg` and lockfile `drogen.lock` with the same canonical reader and
 recomputes every SHA-256 digest with the implementation of `src/query.lisp`, so
 `drogen pkg verify` fails deterministically on any changed byte. Its tests live in
-`tests/pkg-tests.lisp`. The multi-module loader of #69 (`src/modules/loader.lisp`)
-resolves the `(imports (alias "relative/path.drg") ...)` entries of a surface module,
+`tests/pkg-tests.lisp`. The fuel meter of #96 (`src/opt/fuel.lisp`, specified in SPEC.md section 8.1) is a pure Core
+IR pass that appends one mutable i64 global to the module and charges it at the entry of every
+function body and at the head of every loop body, so `drogen build --max-fuel <N>` and `drogen
+run --max-fuel <N>` emit artifacts that trap deterministically instead of hanging. A build
+without the flag never runs the pass, so its bytes are unchanged. Its tests live in
+`tests/fuel-tests.lisp`, and `tests/conformance/run_fuel_demo_wasm.mjs` and
+`tests/conformance/run_fuel_demo_c99.c` execute the metered build of
+`examples/fuel_demo.drg` under `timeout 5`. The multi-module loader of #69
+(`src/modules/loader.lisp`) resolves the `(imports (alias "relative/path.drg") ...)` entries
+of a surface module,
 loads every reachable file once, orders the graph deterministically by Kahn's algorithm
 with lexicographic tie breaks, rejects import cycles with `DRG-E6002` and missing files
 with `DRG-E6001`, and links the lowered modules into one flat Core IR module where the

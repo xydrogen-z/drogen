@@ -31,14 +31,15 @@
                "  fix <file> [--apply] [--format json|sexp|text]" (string #\Newline)
                "  expand <file> [--trace] [--trace-format json|sexp]" (string #\Newline)
                "  build <file> --target wasm|c|wat -o <out> [--max-mem <pages>]"
-               " [--diag-format json|sexp]" (string #\Newline)
+               " [--max-fuel <ticks>] [--diag-format json|sexp]" (string #\Newline)
                "        [--no-cache] [--cache-dir <dir>]"
                (string #\Newline)
                "  query <file> [--format json|sexp]" (string #\Newline)
                "  pkg verify [<dir>] [--format json|sexp]" (string #\Newline)
                "  mcp" (string #\Newline)
                "  run <file> [--target wasm|c] [--fn <name>] [--args <v1,v2,...>]"
-               " [--max-mem <pages>] [--diag-format json|sexp]" (string #\Newline)
+               " [--max-mem <pages>] [--max-fuel <ticks>] [--diag-format json|sexp]"
+               (string #\Newline)
                "  test <file> [--target wasm|c] [--format json|sexp|text]"
                " [--max-mem <pages>]" (string #\Newline))
   "The one line per command usage summary written to ERR on a usage error.")
@@ -60,7 +61,7 @@
 (defun cli-value-option-p (token)
   "True when TOKEN is an option that consumes the next token as its value."
   (member token '("--diag-format" "--trace-format" "--target" "-o" "--format" "--fn"
-                  "--args" "--max-mem" "--cache-dir")
+                  "--args" "--max-mem" "--max-fuel" "--cache-dir")
           :test #'string=))
 
 (defun cli-positionals (args)
@@ -116,6 +117,19 @@
                     (values nil nil)
                     (values t pages))))))))
 
+(defun cli-parse-max-fuel (text)
+  "Parse one --max-fuel value into a fuel budget of ticks (#96).
+   The value has to be a positive decimal integer: the meter charges one tick per function
+   entry and per loop iteration, so a budget of zero would trap before the program could
+   do any work and is rejected like any other invalid value. Returns (values ok ticks)."
+  (let ((trimmed (and (stringp text) (string-trim " " text))))
+    (if (or (null trimmed) (= (length trimmed) 0))
+        (values nil nil)
+        (let ((count (handler-case (parse-integer trimmed) (error () nil))))
+          (if (and (integerp count) (plusp count))
+              (values t count)
+              (values nil nil))))))
+
 ;;; -------------------------------------------------------------------------------------
 ;;; Stream helpers
 ;;; -------------------------------------------------------------------------------------
@@ -158,6 +172,13 @@
     (cond
       ((null value) (values t *cli-default-max-mem-pages*))
       (t (cli-parse-max-mem value)))))
+
+(defun cli-max-fuel (args)
+  "The fuel budget the --max-fuel option of ARGS names, or NIL when it is absent.
+   Returns (values ok ticks), where ok is nil for a value cli-parse-max-fuel rejected and
+   ticks is NIL for a build that is not metered."
+  (let ((value (cli-option-value args "--max-fuel")))
+    (if (null value) (values t nil) (cli-parse-max-fuel value))))
 
 (defun cli-read-file (path)
   "The UTF-8 text of PATH, or NIL when PATH is missing or unreadable."
@@ -417,25 +438,26 @@ run, and the envelope of the repaired text after --apply."
 ;;; -------------------------------------------------------------------------------------
 
 (defun cli-build-wasm (source file output err diag-format &optional
-                       (max-mem-pages *cli-default-max-mem-pages*))
-  "Emit the WebAssembly MVP binary of SOURCE into OUTPUT."
+                       (max-mem-pages *cli-default-max-mem-pages*) max-fuel)
+  "Emit the WebAssembly MVP binary of SOURCE into OUTPUT, metered at MAX-FUEL when given."
   (multiple-value-bind (bytes diagnostics)
-      (emit-wasm-source source :file file :max-mem-pages max-mem-pages)
+      (emit-wasm-source source :file file :max-mem-pages max-mem-pages :max-fuel max-fuel)
     (if diagnostics
         (progn (cli-emit-diagnostics diagnostics err diag-format) 1)
         (progn (write-wasm-file bytes output) 0))))
 
 (defun cli-build-c99 (source file output err diag-format &optional
-                      (max-mem-pages *cli-default-max-mem-pages*))
-  "Emit the C99 translation unit of SOURCE into OUTPUT."
+                      (max-mem-pages *cli-default-max-mem-pages*) max-fuel)
+  "Emit the C99 translation unit of SOURCE into OUTPUT, metered at MAX-FUEL when given."
   (multiple-value-bind (text diagnostics)
-      (emit-c99-source source :file file :max-mem-pages max-mem-pages)
+      (emit-c99-source source :file file :max-mem-pages max-mem-pages :max-fuel max-fuel)
     (if diagnostics
         (progn (cli-emit-diagnostics diagnostics err diag-format) 1)
         (progn (write-c99-file text output) 0))))
 
-(defun cli-build-wat (source file output err diag-format)
-  "Read, validate, and emit the WebAssembly text of SOURCE into OUTPUT."
+(defun cli-build-wat (source file output err diag-format &optional max-fuel)
+  "Read, validate, and emit the WebAssembly text of SOURCE into OUTPUT, metered at
+   MAX-FUEL when given."
   (multiple-value-bind (nodes read-diagnostics)
       (read-source source :file file)
     (cond
@@ -454,7 +476,7 @@ run, and the envelope of the repaired text after --apply."
          (if (not ok)
              (progn (cli-emit-diagnostics check-diagnostics err diag-format) 1)
              (multiple-value-bind (text wat-diagnostics)
-                 (emit-wat-module (first nodes))
+                 (emit-wat-module (first nodes) :max-fuel max-fuel)
                (if wat-diagnostics
                    (progn
                      (cli-emit-diagnostics wat-diagnostics err diag-format)
@@ -462,47 +484,51 @@ run, and the envelope of the repaired text after --apply."
                    (progn (cli-write-text-file text output) 0)))))))))
 
 (defun cli-build-ir (ir output target err diag-format &optional
-                     (max-mem-pages *cli-default-max-mem-pages*))
-  "Validate the lowered Core IR node IR and emit TARGET into OUTPUT."
+                     (max-mem-pages *cli-default-max-mem-pages*) max-fuel)
+  "Validate the lowered Core IR node IR and emit TARGET into OUTPUT, metered at MAX-FUEL
+   when given."
   (multiple-value-bind (ok diagnostics) (check-ir-module ir)
     (if (not ok)
         (progn (cli-emit-diagnostics diagnostics err diag-format) 1)
         (cond
           ((string= target "wasm")
            (multiple-value-bind (bytes emit-diagnostics)
-               (emit-wasm-module ir :max-mem-pages max-mem-pages)
+               (emit-wasm-module ir :max-mem-pages max-mem-pages :max-fuel max-fuel)
              (if emit-diagnostics
                  (progn (cli-emit-diagnostics emit-diagnostics err diag-format) 1)
                  (progn (write-wasm-file bytes output) 0))))
           ((string= target "c")
            (multiple-value-bind (text emit-diagnostics)
-               (emit-c99-module ir :max-mem-pages max-mem-pages)
+               (emit-c99-module ir :max-mem-pages max-mem-pages :max-fuel max-fuel)
              (if emit-diagnostics
                  (progn (cli-emit-diagnostics emit-diagnostics err diag-format) 1)
                  (progn (write-c99-file text output) 0))))
           (t
-           (multiple-value-bind (text emit-diagnostics) (emit-wat-module ir)
+           (multiple-value-bind (text emit-diagnostics)
+               (emit-wat-module ir :max-fuel max-fuel)
              (if emit-diagnostics
                  (progn (cli-emit-diagnostics emit-diagnostics err diag-format) 1)
                  (progn (cli-write-text-file text output) 0))))))))
 
-(defun cli-build-compile (source file target output err diag-format max-mem-pages)
+(defun cli-build-compile (source file target output err diag-format max-mem-pages
+                          &optional max-fuel)
   "Compile SOURCE for TARGET into OUTPUT without consulting the build cache, with
-   MAX-MEM-PAGES as the linear memory page ceiling of the emitted artifact."
+   MAX-MEM-PAGES as the linear memory page ceiling of the emitted artifact and MAX-FUEL as
+   the deterministic fuel budget when it is given."
   (multiple-value-bind (surface-p ir lower-diagnostics)
       (cli-lower-surface source file)
     (cond
       ((not surface-p)
        (cond
          ((string= target "wasm")
-          (cli-build-wasm source file output err diag-format max-mem-pages))
+          (cli-build-wasm source file output err diag-format max-mem-pages max-fuel))
          ((string= target "c")
-          (cli-build-c99 source file output err diag-format max-mem-pages))
-         (t (cli-build-wat source file output err diag-format))))
+          (cli-build-c99 source file output err diag-format max-mem-pages max-fuel))
+         (t (cli-build-wat source file output err diag-format max-fuel))))
       (lower-diagnostics
        (cli-emit-diagnostics lower-diagnostics err diag-format)
        1)
-      (t (cli-build-ir ir output target err diag-format max-mem-pages)))))
+      (t (cli-build-ir ir output target err diag-format max-mem-pages max-fuel)))))
 
 (defun cli-build-cache-directory (args)
   "The build cache directory of one invocation: the value of --cache-dir when it is
@@ -531,8 +557,9 @@ run, and the envelope of the repaired text after --apply."
    The build consults the content addressed build cache of src/cache.lisp unless
    --no-cache is given: a cache hit copies the stored artifact onto -o, and a cache miss
    compiles and then stores the emitted bytes under the key of this build. The key
-   covers the source, the target, the compiler version, and the --max-mem page ceiling,
-   so a different ceiling is always a different key. A rejected build is never stored,
+   covers the source, the target, the compiler version, the --max-mem page ceiling, and
+   the --max-fuel metering budget, so a different ceiling or a different budget is always
+   a different key. A rejected build is never stored,
    and the bytes of a hit are the bytes of the miss, so caching never changes the
    output of drogen build. A multi-module program with a non-empty (imports ...) member
    is compiled without the cache, because its key would not cover the imported files."
@@ -554,27 +581,34 @@ run, and the envelope of the repaired text after --apply."
       (t
        (multiple-value-bind (max-mem-ok max-mem-pages)
            (cli-max-mem-pages args "build" err)
-         (if (not max-mem-ok)
-             (cli-usage-error err "build: --max-mem must be a positive page count")
-             (let ((source (cli-read-file file)))
-               (cond
-                 ((null source) (cli-no-file err "build" file))
-                 (t
-                  (let* ((key (and cache-p
-                                   (not (cli-source-multi-module-p source file))
-                                   (cache-key source target
-                                              :max-mem max-mem-pages)))
-                         (hit (and key (cache-lookup cache-dir key target))))
-                    (if (and hit (cli-copy-bytes-file hit output))
-                        0
-                        (let ((code (cli-build-compile source file target output err
-                                                       diag-format max-mem-pages)))
-                          (when (and key (= code 0))
-                            (let ((bytes (cache-read-bytes output)))
-                              (when bytes
-                                (ignore-errors
-                                 (cache-store cache-dir key target bytes)))))
-                          code))))))))))))
+         (multiple-value-bind (max-fuel-ok max-fuel) (cli-max-fuel args)
+           (cond
+             ((not max-mem-ok)
+              (cli-usage-error err "build: --max-mem must be a positive page count"))
+             ((not max-fuel-ok)
+              (cli-usage-error err "build: --max-fuel must be a positive tick count"))
+             (t
+              (let ((source (cli-read-file file)))
+                (cond
+                  ((null source) (cli-no-file err "build" file))
+                  (t
+                   (let* ((key (and cache-p
+                                    (not (cli-source-multi-module-p source file))
+                                    (cache-key source target
+                                               :max-mem max-mem-pages
+                                               :max-fuel max-fuel)))
+                          (hit (and key (cache-lookup cache-dir key target))))
+                     (if (and hit (cli-copy-bytes-file hit output))
+                         0
+                         (let ((code (cli-build-compile source file target output err
+                                                        diag-format max-mem-pages
+                                                        max-fuel)))
+                           (when (and key (= code 0))
+                             (let ((bytes (cache-read-bytes output)))
+                               (when bytes
+                                 (ignore-errors
+                                  (cache-store cache-dir key target bytes)))))
+                          code))))))))))))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; query (#78)
@@ -811,10 +845,12 @@ and 2 on invalid usage."
           (uiop:ensure-directory-pathname directory))))))
 
 (defun cli-run-wasm (ir fn-name arg-values out err &optional
-                     (max-mem-pages *cli-default-max-mem-pages*))
-  "Emit IR as WebAssembly, run FN-NAME on ARG-VALUES with node, and write the result."
+                     (max-mem-pages *cli-default-max-mem-pages*) max-fuel)
+  "Emit IR as WebAssembly, run FN-NAME on ARG-VALUES with node, and write the result.
+   MAX-FUEL meters the module before emission when it is given, so a metered program that
+   runs out of budget traps instead of hanging."
   (multiple-value-bind (bytes emit-diagnostics)
-      (emit-wasm-module ir :max-mem-pages max-mem-pages)
+      (emit-wasm-module ir :max-mem-pages max-mem-pages :max-fuel max-fuel)
     (if emit-diagnostics
         (progn (cli-emit-diagnostics emit-diagnostics err "json") 1)
         (let ((directory (cli-run-make-temp-directory)))
@@ -915,10 +951,11 @@ and 2 on invalid usage."
        1))))
 
 (defun cli-run-native (ir fn-name arg-values return-type out err &optional
-                       (max-mem-pages *cli-default-max-mem-pages*))
-  "Emit IR as C99, compile it with a tiny driver, and execute FN-NAME."
+                       (max-mem-pages *cli-default-max-mem-pages*) max-fuel)
+  "Emit IR as C99, compile it with a tiny driver, and execute FN-NAME. MAX-FUEL meters the
+   module before emission when it is given."
   (multiple-value-bind (text emit-diagnostics)
-      (emit-c99-module ir :max-mem-pages max-mem-pages)
+      (emit-c99-module ir :max-mem-pages max-mem-pages :max-fuel max-fuel)
     (if emit-diagnostics
         (progn (cli-emit-diagnostics emit-diagnostics err "json") 1)
         (let ((directory (cli-run-make-temp-directory)))
@@ -949,9 +986,12 @@ and 2 on invalid usage."
            (cli-run-parse-args (cli-option-value args "--args"))
          (multiple-value-bind (max-mem-ok max-mem-pages)
              (cli-max-mem-pages args "run" err)
+         (multiple-value-bind (max-fuel-ok max-fuel) (cli-max-fuel args)
          (cond
            ((not max-mem-ok)
             (cli-usage-error err "run: --max-mem must be a positive page count"))
+           ((not max-fuel-ok)
+            (cli-usage-error err "run: --max-fuel must be a positive tick count"))
            ((not args-ok)
             (cli-usage-error err "run: --args must be a comma separated integer list"))
            (t
@@ -982,9 +1022,9 @@ and 2 on invalid usage."
                                      fn-name (length params) (length arg-values))))
                            ((string= target "c")
                             (cli-run-native ir fn-name arg-values return-type out err
-                                            max-mem-pages))
+                                            max-mem-pages max-fuel))
                            (t (cli-run-wasm ir fn-name arg-values out err
-                                            max-mem-pages)))))))))))))))))
+                                            max-mem-pages max-fuel))))))))))))))))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; test (#80)

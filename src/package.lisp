@@ -62,6 +62,9 @@
            #:check-ir-source
            ;; Core IR optimizer
            #:optimize-ir-module
+           ;; Deterministic fuel metering (#96)
+           #:instrument-ir-fuel
+           #:fuel-remaining
            ;; WebAssembly MVP backend
            #:emit-wasm-module
            #:emit-wasm-source
