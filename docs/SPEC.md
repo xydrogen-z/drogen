@@ -113,11 +113,15 @@ apply to the whole language, the specification, and any future IR.
     qualified-name = name "/" name ;
     name           = name-start { name-char } ;
     name-start     = lower | "_" ;
-    name-char      = lower | digit | "-" | "_" ;
+    name-char      = lower | digit | "-" | "_" | "." ;
 
 - `lower` is `a` to `z`, `digit` is `0` to `9`.
 - Uppercase ASCII letters and non-ASCII characters MUST NOT appear in symbols.
 - `-` MUST NOT start or end a `name`, and two `-` MUST NOT be adjacent.
+- `.` MAY appear inside a `name` to join segments, so `i32.add`, `i32.mul`, `u32.lt`,
+  `f64.sub`, and `a.b.c` are valid canonical symbols.
+- `.` MUST NOT start a `name` (`.foo`), MUST NOT end a `name` (`foo.`), and MUST NOT be
+  adjacent to another `.` (`a..b`). Each of those forms is a lexical error.
 - `/` appears at most once per symbol and only as the module qualifier separator.
 - No case folding is applied anywhere. `Foo` is a lexical error, not the symbol `foo`.
 - Reserved symbols are listed in Section 4.1 and MUST NOT be used as user-defined function,
