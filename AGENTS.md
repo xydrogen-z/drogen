@@ -69,8 +69,15 @@ sbcl --non-interactive --eval '(require :asdf)' --eval '(push (truename ".") asd
 - `(main &optional (args (uiop:command-line-arguments)))` calls `(uiop:quit (cli-run args))`.
 
 Subcommands: `version`, `format <file>`, `check <file> [--diag-format json|sexp]`,
-`expand <file> [--trace]`, and `build <file> --target wasm|c|wat -o <out> [--diag-format
-json|sexp]`.
+`expand <file> [--trace]`, `build <file> --target wasm|c|wat -o <out> [--diag-format
+json|sexp]`, `query <file> [--format json|sexp]`, and `run <file> [--target wasm|c] [--fn
+<name>] [--args <v1,v2,...>] [--diag-format json|sexp]`.
+
+`run` compiles the source, invokes the named export (`--fn`, default `main`) with the
+comma separated integer `--args` values, and prints the returned value on stdout. The wasm
+target instantiates the module with `node`, and the C target compiles a small driver with
+`cc`, `gcc`, or `clang`. Every artifact of one invocation lives in a scratch directory
+under `/tmp` (`TMPDIR`, `TEMP`) that is removed again before the command returns.
 
 `check` and `build` accept two source surfaces and detect them from the parsed top level forms.
 A source whose top level form is `(module ...)`, optionally preceded by `def-macro` definitions,

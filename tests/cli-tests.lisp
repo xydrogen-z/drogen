@@ -404,6 +404,136 @@
      (cli-test-query-usage)))
 
 ;;; -------------------------------------------------------------------------------------
+;;; run (#81)
+;;; -------------------------------------------------------------------------------------
+;;; The usage and invalid source tests stay in process, because they never reach node or a
+;;; C compiler. The live execution tests are the only ones that spawn a process, and each
+;;; is guarded by checking that the tool it needs is on PATH, so the suite still passes on
+;;; a machine without node or without a C compiler.
+
+(defun cli-test-program-on-path-p (name)
+  "True when an executable called NAME can be found on PATH."
+  (let ((path (uiop:getenv "PATH")))
+    (when (and path (> (length path) 0))
+      (not (null
+            (some (lambda (directory)
+                    (let ((base (merge-pathnames (make-pathname :name name :type nil)
+                                                 (uiop:ensure-directory-pathname directory))))
+                      (or (probe-file (namestring base))
+                          (probe-file (concatenate 'string (namestring base) ".exe")))))
+                  (uiop:split-string path
+                                     :separator (if (uiop:os-windows-p) ";" ":"))))))))
+
+(defun cli-test-c-compiler ()
+  "The name of the first C compiler available on PATH, or nil when there is none."
+  (find-if #'cli-test-program-on-path-p '("cc" "gcc" "clang")))
+
+(defun cli-test-run-usage ()
+  "Run usage errors must exit 2 without writing to the standard output stream."
+  (+ (multiple-value-bind (code out err)
+         (cli-test-invoke (list "run"))
+       (declare (ignore err))
+       (+ (cli-test-expect "run without file code" 2 code)
+          (cli-test-expect "run without file output" "" out)))
+     (multiple-value-bind (code out err)
+         (cli-test-invoke (list "run"
+                                (namestring (cli-test-example "math_utils"))
+                                "--target"
+                                "wat"))
+       (declare (ignore out))
+       (+ (cli-test-expect "run bad target code" 2 code)
+          (cli-test-expect-true "run bad target message" (search "--target" err))))
+     (multiple-value-bind (code out err)
+         (cli-test-invoke (list "run" "tests/cli-test-no-such-file.drg"))
+       (declare (ignore out err))
+       (cli-test-expect "run missing file code" 2 code))
+     (multiple-value-bind (code out err)
+         (cli-test-invoke (list "run"
+                                (namestring (cli-test-example "math_utils"))
+                                "--fn"
+                                "no-such-export"))
+       (declare (ignore out))
+       (+ (cli-test-expect "run missing export code" 2 code)
+          (cli-test-expect-true "run missing export message" (search "no-such-export" err))))
+     (multiple-value-bind (code out err)
+         (cli-test-invoke (list "run"
+                                (namestring (cli-test-example "math_utils"))
+                                "--fn"
+                                "square"
+                                "--args"
+                                "1,2"))
+       (declare (ignore out))
+       (+ (cli-test-expect "run wrong arity code" 2 code)
+          (cli-test-expect-true "run wrong arity message" (search "square" err))))))
+
+(defun cli-test-run-invalid-source ()
+  "A rejected source must exit 1 with a structured diagnostic and no execution."
+  (let ((path (cli-test-write-temp "drogen-run-invalid.drg" "(module broken")))
+    (unwind-protect
+         (multiple-value-bind (code out err)
+             (cli-test-invoke (list "run" path "--fn" "square"))
+           (declare (ignore out))
+           (+ (cli-test-expect "run invalid source code" 1 code)
+              (cli-test-expect-true "run invalid source diagnostic" (search "DRG-E" err))))
+      (when (probe-file path)
+        (ignore-errors (delete-file path))))))
+
+(defun cli-test-run-invalid-source-sexp ()
+  "The diagnostic of a rejected source honours --diag-format sexp."
+  (multiple-value-bind (code out err)
+      (cli-test-invoke (list "run"
+                             (namestring (cli-test-fixture "neg-type-mismatch"))
+                             "--diag-format"
+                             "sexp"))
+    (declare (ignore out))
+    (+ (cli-test-expect "run sexp invalid code" 1 code)
+       (cli-test-expect-true "run sexp invalid diagnostic" (search "(status error)" err)))))
+
+(defun cli-test-run-wasm ()
+  "Execute the math_utils sum-of-squares through the wasm target when node is present."
+  (if (cli-test-program-on-path-p "node")
+      (multiple-value-bind (code out err)
+          (cli-test-invoke (list "run"
+                                 (namestring (cli-test-example "math_utils"))
+                                 "--target"
+                                 "wasm"
+                                 "--fn"
+                                 "sum-of-squares"
+                                 "--args"
+                                 "3,4"))
+        (+ (cli-test-expect "run wasm code" 0 code)
+           (cli-test-expect "run wasm stderr" "" err)
+           (cli-test-expect "run wasm value" (format nil "25~%") out)))
+      (cli-test-expect-true "run wasm skipped without node" t)))
+
+(defun cli-test-run-native ()
+  "Execute the math_utils square through the C target when a C compiler is present."
+  (if (cli-test-c-compiler)
+      (multiple-value-bind (code out err)
+          (cli-test-invoke (list "run"
+                                 (namestring (cli-test-example "math_utils"))
+                                 "--target"
+                                 "c"
+                                 "--fn"
+                                 "square"
+                                 "--args"
+                                 "7"))
+        (+ (cli-test-expect "run c code" 0 code)
+           (cli-test-expect "run c stderr" "" err)
+           (cli-test-expect "run c value"
+                            "49"
+                            (string-trim '(#\Space #\Tab #\Newline #\Return) out))))
+      (cli-test-expect-true "run c skipped without a compiler" t)))
+
+(defun cli-test-run ()
+  "Run the run subcommand tests and return the checks performed."
+  (+ (cli-test-run-usage)
+     (cli-test-run-invalid-source)
+     (cli-test-run-invalid-source-sexp)
+     (cli-test-run-wasm)
+     (cli-test-run-native)))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Suite entry point
 ;;; -------------------------------------------------------------------------------------
 
@@ -417,4 +547,5 @@
      (cli-test-build)
      (cli-test-surface-example)
      (cli-test-query)
-     (cli-test-usage)))
+     (cli-test-usage)
+     (cli-test-run)))
