@@ -8,12 +8,15 @@ Common Lisp (SBCL) and targets deterministic WebAssembly and native compilation.
 
 ## Current status
 
-- Version: `v0.1.0-dev`
-- Scaffolding is complete: the ASDF system definition, source and test package layout, repository
-  CI, and PR template are in place.
-- No compiler passes are implemented yet. Specifications and compiler passes are tracked via
-  GitHub issues, and each stage is listed in [docs/ROADMAP.md](docs/ROADMAP.md).
-- What exists today: `src/package.lisp`, `tests/package.lisp`, and `tests/suite.lisp`.
+- Version: `v0.1.0`, see [CHANGELOG.md](CHANGELOG.md) for the release notes.
+- The v0.1.0 compiler pipeline is implemented and tested: canonical reader and printer, structured
+  diagnostics with JSON and S-expression serializers, hygienic macro expander, surface to Core IR
+  lowering, Typed Core IR validator and static type/effect checker, WebAssembly MVP emitter, and
+  portable C99 emitter with `include/drogen_rt.h`.
+- The command line driver of `src/cli.lisp` exercises the whole pipeline, and
+  `scripts/build-cli.lisp` builds a standalone `drogen` executable image.
+- Known limitations of this release are listed in [CHANGELOG.md](CHANGELOG.md); remaining stages
+  are tracked in [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Quick start
 
@@ -101,6 +104,7 @@ canonical surface form from `print-program`.
 - [docs/CLEANROOM.md](docs/CLEANROOM.md): cleanroom policy and documentation provenance rules.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): compiler pipeline overview and component status.
 - [docs/ROADMAP.md](docs/ROADMAP.md): staged milestones linked to GitHub issues.
+- [CHANGELOG.md](CHANGELOG.md): release notes.
 
 ## License
 
