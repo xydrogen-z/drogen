@@ -163,7 +163,7 @@
 (defun mcp-test-tool-version ()
   (let ((line (drogen:mcp-handle-line (mcp-test-call 3 "drogen_version"))))
     (list
-     (mcp-test-expect-true "version text" (search "drogen 0.2.0" line))
+     (mcp-test-expect-true "version text" (search "drogen 0.3.0" line))
      (mcp-test-expect-true "version content"
                            (search "\"content\":[{\"type\":\"text\",\"text\":" line))
      (mcp-test-expect-true "version not an error" (search "\"isError\":false" line)))))
@@ -308,7 +308,7 @@
                         "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}"
                         (second lines))
        (mcp-test-expect-true "serve version"
-                             (search "drogen 0.2.0" (third lines)))))))
+                             (search "drogen 0.3.0" (third lines)))))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Entry point
