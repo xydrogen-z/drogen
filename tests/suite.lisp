@@ -9,6 +9,7 @@
   (let ((count (+ (run-reader-printer-tests)
                   (run-checker-tests)
                   (run-wasm-backend-tests)
+                  (run-c99-backend-tests)
                   (run-diagnostics-format-tests)
                   (run-expander-tests))))
     (run-conformance-tests)

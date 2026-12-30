@@ -38,7 +38,7 @@ every machine.
 | Typed Core IR | `src/ir/` | Planned | #7 |
 | IR validator and type/effect checker | `src/checker/` | Implemented (v0.1) | #8 |
 | WebAssembly MVP backend emitter | `src/backend/wasm/` | Implemented (v0.1 MVP) | #9 |
-| Native backend strategy | `src/backend/native/` | Planned | #10 |
+| C99 native backend emitter and runtime header | `src/backend/native/`, `include/` | Implemented (v0.1 MVP) | #25 |
 | End-to-end conformance test harness | `tests/conformance/` | Implemented (v0.1) | #11 |
 
 Implemented today: the ASDF scaffold (`src/package.lisp`, `tests/package.lisp`, `tests/suite.lisp`),
@@ -50,16 +50,20 @@ canonical reader (`src/reader/ast.lisp`, `src/reader/reader.lisp`), the canonica
 (`src/expander/expander.lisp`, specified in [MACROS.md](MACROS.md)), the Core IR validator
 and type/effect checker
 (`src/checker/ir-checker.lisp`), and the WebAssembly MVP backend emitter
-(`src/backend/wasm/wasm-emitter.lisp`, described in [BACKEND_WASM.md](BACKEND_WASM.md)) with
-their tests in `tests/reader-printer-tests.lisp`, `tests/checker-tests.lisp`, and
-`tests/wasm-backend-tests.lisp`; the diagnostic serializers are covered by
+(`src/backend/wasm/wasm-emitter.lisp`, described in [BACKEND_WASM.md](BACKEND_WASM.md)), and the
+cleanroom C99 emitter (`src/backend/native/c99-emitter.lisp`) with its runtime header
+(`include/drogen_rt.h`), described in [BACKEND_NATIVE.md](BACKEND_NATIVE.md), with their tests in
+`tests/reader-printer-tests.lisp`, `tests/checker-tests.lisp`, `tests/wasm-backend-tests.lisp`,
+and `tests/c99-backend-tests.lisp`; the diagnostic serializers are covered by
 `tests/diagnostics-format-tests.lisp` and the macro expander by
 `tests/expander-tests.lisp`. The end-to-end conformance harness of #11 lives in
 `tests/conformance-tests.lisp` and drives the fixtures under `tests/conformance/fixtures/`
 through the public pipeline. The expander implements the subset of
-[MACROS.md](MACROS.md) listed in its status section; the IR builder and the native backend
-are still planned. The WebAssembly backend implements the MVP subset of
-[BACKEND_WASM.md](BACKEND_WASM.md) only.
+[MACROS.md](MACROS.md) listed in its status section; the IR builder is still planned. The
+WebAssembly backend implements the MVP subset of [BACKEND_WASM.md](BACKEND_WASM.md) only, and
+the C99 backend implements the MVP subset of [BACKEND_NATIVE.md](BACKEND_NATIVE.md) only. Both
+backends share the same supported Core IR instruction set, and each rejects every other
+construct with a structured DRG-E4001 diagnostic.
 
 ## Design constraints
 
