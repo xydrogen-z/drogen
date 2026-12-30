@@ -65,7 +65,11 @@ refused with `DRG-E4001`.
 | `recur` | the new values, then `local.set` for every loop variable, then `br` |
 | `br`, `br-if` | `br`, `br_if` |
 | `global-get` | the literal initializer of the global |
-| `print-i32`, `call print-i32` | the argument, then `call 0` of the `env.print_i32` import |
+| `print-i32`, `call print-i32` | the argument, then `call` of the `env.print_i32` import |
+| `print-str`, `call print-str` | the fat pointer into a scratch i32 local, then the payload offset at byte 0 and the length at byte 4, then `call` of the `env.print_str` import |
+| `print-i64`, `call print-i64` | the argument, then `call` of the `env.print_i64` import |
+| `print-f64`, `call print-f64` | the argument, then `call` of the `env.print_f64` import |
+| `proc-exit`, `call proc-exit` | the code argument, then `call` of the `env.proc_exit` import |
 | every `mem-store-*` of `*ir-memory-ops*`, bare or through `call` | the address, the value, then the store opcode with the alignment exponent of the table and offset 0 |
 | every `mem-load-*` of `*ir-memory-ops*`, bare or through `call` | the address, then the load opcode with the alignment exponent of the table and offset 0 |
 | `binop`, `unop`, and bare opcode forms | the matching numeric opcode |
@@ -109,9 +113,9 @@ its own arms.
 
 ### 2.3 Constructs refused with `DRG-E4001`
 
-- Import declarations written by the module. The only import the emitter ever writes is
-  the capability gated `env.print_i32` shim of section 2.4, so a module with
-  `(imports ...)` entries is still refused.
+- Import declarations written by the module. The only imports the emitter ever writes are
+  the capability gated io hooks of section 2.4, so a module with `(imports ...)` entries is
+  still refused.
 - `alloc`, `region-push`, `region-pop`, `load`, `store`, `field-get`, `field-set`, and
   `tag-get`. These need the linear memory model of `docs/CORE_IR.md` section 3.5, which
   the MVP subset does not cover yet.
@@ -122,126 +126,66 @@ its own arms.
 Every refusal is a `DRG-E4001` diagnostic at stage `backend-wasm` carrying the span of the
 offending node, an `expected` field, a `found` field, a message, and a repair hint.
 
-### 2.4 Capability gated io shim
+### 2.4 Capability gated io hooks
 
-`print-i32` is the one built-in of v0.1 Core IR. It takes exactly one `i32` argument,
-returns `unit`, and requires the `io` effect on the calling function: the checker reports
-`DRG-E3004` for a `pure` caller, `DRG-E3002` for a wrong argument count, and `DRG-E3003`
-for an argument that is not an `i32`. Both spellings, `(print-i32 v)` and
-`(call print-i32 v)`, lower the same way.
+The io capability of issue #74 is the shared table of five built-in primitives. Every one
+of them returns `unit`, requires the `io` effect on the calling function, and takes exactly
+one argument, so the checker reports `DRG-E3004` for a `pure` caller, `DRG-E3002` for a
+wrong argument count, and `DRG-E3003` for an argument of the wrong type. Both spellings,
+`(print-str s)` and `(call print-str s)`, lower the same way.
 
-When a validated module uses the shim the emitter writes:
-
-- Type section entry 0 as the signature `(i32) -> ()`.
-- Import section 2 with one function import: module `env`, field `print_i32`, function
-  kind `#x00`, type index 0.
-- Function indices shifted by one, because the import is function index 0 and the defined
-  functions of `(fns ...)` start at index 1. The shift applies to the Export section and
-  to every `call` instruction.
-- WAT text that declares
-  `(import "env" "print_i32" (func $print_i32 (param i32)))` and calls `$print_i32`.
-
-When a module does not use the shim, no Import section is written, the first defined
-function keeps index 0, and every emitted byte is unchanged, so a pure or alloc module
-from before this hook stays byte identical.
-
-A host that instantiates such a module provides the matching import, for example a host
-function that writes the `i32` to a port or to standard output. The import is the only
-boundary crossing the MVP binary can name, and it exists only when the module declared the
-`io` effect and exported the function with `(capability io)`.
-
-### 2.5 Linear memory primitives
-
-Issue #54 added the first two linear memory primitives to the v0.1 built-in surface, and
-issue #65 generalized the pair to every scalar width. Every primitive addresses linear
-memory with an `i32` byte offset and requires the `alloc` effect on the calling function:
-the checker reports `DRG-E3004` for a `pure` caller, `DRG-E3002` for a wrong argument
-count, and `DRG-E3003` for an argument of the wrong type. The fourteen primitives are the
-single table `*ir-memory-ops*` of `src/checker/ir-checker.lisp`, which this backend reads:
-
-| Core IR form | Result | WebAssembly | Opcode bytes |
+| Core IR | Argument | WebAssembly import | Signature |
 | --- | --- | --- | --- |
-| `(mem-store-i32 addr value)` | `unit` | address, value, `i32.store` | `#x36 #x02 #x00` |
-| `(mem-load-i32 addr)` | `i32` | address, `i32.load` | `#x28 #x02 #x00` |
-| `(mem-store-u32 addr value)` | `unit` | address, value, `i32.store` | `#x36 #x02 #x00` |
-| `(mem-load-u32 addr)` | `u32` | address, `i32.load` | `#x28 #x02 #x00` |
-| `(mem-store-i64 addr value)` | `unit` | address, value, `i64.store` | `#x37 #x03 #x00` |
-| `(mem-load-i64 addr)` | `i64` | address, `i64.load` | `#x29 #x03 #x00` |
-| `(mem-store-u64 addr value)` | `unit` | address, value, `i64.store` | `#x37 #x03 #x00` |
-| `(mem-load-u64 addr)` | `u64` | address, `i64.load` | `#x29 #x03 #x00` |
-| `(mem-store-f32 addr value)` | `unit` | address, value, `f32.store` | `#x38 #x02 #x00` |
-| `(mem-load-f32 addr)` | `f32` | address, `f32.load` | `#x2A #x02 #x00` |
-| `(mem-store-f64 addr value)` | `unit` | address, value, `f64.store` | `#x39 #x03 #x00` |
-| `(mem-load-f64 addr)` | `f64` | address, `f64.load` | `#x2B #x03 #x00` |
-| `(mem-store-u8 addr value)` | `unit` | address, value, `i32.store8` | `#x3A #x00 #x00` |
-| `(mem-load-u8 addr)` | `u32` | address, `i32.load8_u` | `#x2D #x00 #x00` |
+| `print-i32` | `i32` | `env.print_i32` | `(i32) -> ()` |
+| `print-str` | `str` fat pointer | `env.print_str` | `(i32 i32) -> ()` |
+| `print-i64` | `i64` | `env.print_i64` | `(i64) -> ()` |
+| `print-f64` | `f64` | `env.print_f64` | `(f64) -> ()` |
+| `proc-exit` | `i32` | `env.proc_exit` | `(i32) -> ()` |
 
-The two trailing bytes of each instruction are the alignment exponent of the table, that
-is the base two logarithm of the access width (`0` for one byte, `2` for four bytes, `3`
-for eight bytes), and the static offset `0`. Every primitive lowers the same way through
-the bare form and through `(call mem-load-u64 addr)`. The single byte pair carries `u32`
-at the v0.1 surface, because `u8` is not yet a standalone surface scalar type: the store
-writes the low eight bits and the load zero extends into `0..255`.
+The emitter writes an import only when the module actually references that primitive, so
+the Import section holds exactly the used subset, always in the canonical table order
+above, and every unused primitive contributes no byte at all:
 
-When a validated module uses any of the fourteen primitives the emitter writes section 5
-with one memory whose minimum is one page of 64 KiB, and the WAT text declares
-`(memory 1)`. A module that never touches linear memory writes no Memory section at all
-and declares no memory, so every pure, io, and loop module emitted before issue #54 stays
-byte identical.
+- The Type section lists the signature of each used import first, in table order, and the
+  signature of each defined function after them, deduplicated in first appearance order.
+- Import section 2 holds one function import per used primitive: module `env`, the import
+  field of the table row, function kind `#x00`, and the type index the signature took.
+- Imported functions take indices `0` and up in table order, so every defined function
+  index shifts by the number of used imports. The shift applies to the Export section and
+  to every `call` instruction.
+- The WAT text declares one `(import "env" "<field>" (func $<field> ...))` per used
+  primitive and calls `$<field>`.
 
-### 2.6 Deterministic arena primitives
+`print-str` takes a `str` value, which is the i32 address of the eight byte fat pointer
+descriptor of `docs/ABI.md` section 5. The lowered code stores that address in a scratch
+i32 local once, loads the payload offset at byte 0 with `i32.load align=2`, loads the byte
+length at byte 4 the same way, and calls `env.print_str(ptr, len)`. The import therefore
+receives the raw byte offset and byte count of the UTF-8 payload in linear memory, and the
+convention matches `print-i32`: the hook writes those exact bytes and then one newline
+(`0x0A`) to standard output. Because the host has to read the bytes of linear memory, a
+module that uses `print-str` also exports its memory under the name `memory`; a module that
+does not use `print-str` exports no memory, so every other module keeps its bytes unchanged.
 
-Issue #66 added the deterministic arena bump allocator on top of that page. Per
-`docs/ABI.md`, addresses `0..7` are the null sentinel, so the bump pointer starts at
-`DRG_HEAP_BASE` `8` and every allocation is eight byte aligned inside the 64 KiB page. All
-three primitives require the `alloc` effect on the calling function, so the checker reports
-`DRG-E3004` for a `pure` caller, `DRG-E3002` for a wrong argument count, and `DRG-E3003`
-for an argument of the wrong type:
+`print-i64` passes the value as a WebAssembly `i64` and the host writes its decimal digits
+followed by one newline. `print-f64` passes the value as a WebAssembly `f64` and the host
+writes it with exactly six digits after the decimal point followed by one newline (the
+JavaScript `toFixed(6)` rendering), which is the same deterministic rendering the C99
+backend writes with `printf("%.6f
+")`.
 
-| Core IR form | Result | WebAssembly |
-| --- | --- | --- |
-| `(alloc-bytes size)` | `i32` | the size, then `call $__drg_alloc_bytes` |
-| `(arena-mark)` | `i32` | `global.get 0` |
-| `(arena-reset mark)` | `unit` | the mark, then `call $__drg_arena_reset` |
+`proc-exit` passes the `i32` code to `env.proc_exit`. The import never returns control to
+the module: the host terminates its process with that exact code, which is how a harness
+observes the requested exit status. Both backends document the same convention.
 
-The bump pointer is the single mutable `i32` global at index 0, initialized by
-`i32.const 8`. `alloc-bytes` and `arena-reset` need scratch space that is not a caller
-local, so each is lowered to one internal helper function appended after the user
-functions: `$__drg_alloc_bytes (param i32) (result i32)` with one `i32` local for the
-aligned mark, and `$__drg_arena_reset (param i32)`. `arena-mark` needs no scratch space
-and is a bare `global.get`. The helpers use `global.get` (`#x23`) and `global.set`
-(`#x24`), and both trap through `unreachable`: `alloc-bytes` on a negative size, on an
-aligned mark above the page, and on a size that does not fit in the page, and
-`arena-reset` on a mark below `8` or above the current bump pointer.
+When a module uses none of these primitives, no Import section is written, the first
+defined function keeps index 0, and every emitted byte is unchanged, so a pure or alloc
+module from before this hook, and every module that only uses `print-i32`, stays byte
+identical.
 
-A module that calls any arena primitive writes section 5 with the same single page of 64
-KiB and section 6 with the one mutable global, so its section order stays Type, Function,
-Memory, Global, Export, Code. A module that never calls one writes neither section 6 nor
-any helper, so every module emitted before issue #66 stays byte identical and a memory
-only module still writes only section 5.
-
-### 2.7 Static data region and view primitives (issue #67)
-
-Every distinct string literal (encoded as UTF-8) and bytes literal is interned once in the
-static data region of docs/ABI.md section 5. The region starts at byte offset 8 and holds,
-for each literal in first occurrence order, its payload bytes followed by the eight byte
-fat pointer descriptor (ptr: u32, len: u32). The bump heap base is align-up(end of the
-region, 8), so an arena allocation can never overwrite a literal. A module with literals
-writes Data section 11 with one active segment, flags 0, placing the whole blob at byte
-offset 8, and the Global section of the bump pointer is initialized to the same heap base.
-
-The literal expression yields the i32 address of its descriptor. The view primitives of
-issue #67 load it:
-
-| Core IR form | WebAssembly opcodes emitted |
-| --- | --- |
-| `(str-len s)`, `(bytes-len b)`, `(slice-len s)` | the address, `i32.const 4`, `i32.add`, `i32.load` align 2 |
-| `(bytes-get b i)` | `i`, the length load, `i32.ge_u`, a void `if` with `unreachable`, then the payload offset, `i32.add`, `i32.load8_u` align 0 |
-| `(slice-get s i)` | the same unsigned bounds check against the length, then the payload offset plus `i * stride`, then the element `i32.load` of its type |
-
-The unsigned `i32.ge_u` catches both a negative index and an index at or past the length,
-and the guarded branch traps through `unreachable` before any address arithmetic reaches
-memory.
+A host that instantiates such a module provides the matching imports, for example
+functions that write the value or the bytes to a port or to standard output. An import is
+the only boundary crossing the MVP binary can name, and it exists only when the module
+declared the `io` effect and exported the function with `(capability io)`.
 
 ## 3. Binary Layout
 
@@ -250,12 +194,12 @@ followed by the version `#x01 #x00 #x00 #x00`. Sections follow in ascending id o
 
 | Section | Id | Emitted when |
 | --- | --- | --- |
-| Type | 1 | the module declares at least one function, or uses `print-i32` |
-| Import | 2 | the module uses the capability gated `print-i32` shim |
+| Type | 1 | the module declares at least one function, or uses any io primitive of section 2.4 |
+| Import | 2 | the module uses any capability gated io primitive of section 2.4 |
 | Function | 3 | the module declares at least one function |
 | Memory | 5 | the caller passes `:memory t` to `emit-wasm-module`, the module uses any load or store of `*ir-memory-ops*`, uses a view primitive or literal of section 2.7, or calls any arena primitive of section 2.6 |
 | Global | 6 | the module calls any arena primitive of section 2.6, which declares the one mutable bump pointer global initialized to the heap base |
-| Export | 7 | the module exports at least one function |
+| Export | 7 | the module exports at least one function, or the module uses `print-str` and therefore exports its memory under the name `memory` |
 | Code | 10 | the module declares at least one function |
 | Data | 11 | the module carries at least one string or bytes literal of section 2.7, which writes one active segment at byte offset 8 |
 
@@ -273,8 +217,9 @@ The emitter is a pure function of the input AST node.
 - No hash tables, timestamps, host names, process ids, absolute paths, or file system order
   influence the output. Every collection is a list processed in declaration order.
 - Type indices are assigned in first appearance order, and function indices follow the
-  `(fns ...)` declaration order. The io import, when it exists, always takes function
-  index 0 and the `(i32) -> ()` type index 0, and nothing else shifts.
+  `(fns ...)` declaration order. The used io imports take indices 0 and up in the canonical
+  table order of section 2.4, and their signatures come first in the Type section, so the
+  same set of io primitives always yields the same indices.
 - Floats are encoded by a portable IEEE-754 encoder that does not print and re-read text.
 - Two calls to `emit-wasm-module` on the same module return byte identical vectors, and
   two calls to `emit-wat-module` return identical text. Both properties are covered by
@@ -282,8 +227,8 @@ The emitter is a pure function of the input AST node.
 
 ## 5. Limitations of the MVP Subset
 
-- No module written imports and no data segments. The only import the emitter writes is
-  the capability gated `env.print_i32` shim of section 2.4.
+- No module written imports and no data segments. The only imports the emitter writes are
+  the capability gated io hooks of section 2.4.
 - Linear memory is reachable only through the two primitives of section 2.5. The typed
   `load`, `store`, `alloc`, and aggregate instructions of `docs/CORE_IR.md` section 3.5
   are still refused.
@@ -321,6 +266,7 @@ that the section lengths sum exactly to the length of the module.
 | branch and call module | `if` with two arms, `i32.lt`, `call`, `global-get`, framing |
 | memory section | `:memory t` places section 5 between the function and export sections |
 | io print shim | an `io` module using `print-i32` emits section 2 with `env.print_i32`, shifts the export index past the import, calls import index 0, and stays deterministic |
+| io primitives | `print-str`, `print-i64`, `print-f64`, and `proc-exit` emit their exact import fields and signatures, declare the imports only when used, export memory only for `print-str`, and stay deterministic |
 | pure module without the shim | no section 2, section order `1 3 7 10`, and the exported function keeps index 0 |
 | WAT emitter | non-empty `(module ...)` text, identical across runs |
 | source entry point | `emit-wasm-source` reads, validates, and emits |

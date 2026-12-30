@@ -1,0 +1,52 @@
+;; io_demo.drg: the io host capability primitives of issue #74.
+;;
+;; This is the dogfood example of issue #74. The io capability of the language is the
+;; table of capability gated primitives below, each one requiring the io effect on its
+;; caller and returning unit:
+;;
+;;   (print-i32 v)   (v i32) -> unit ! (io)  one i32 value and a newline
+;;   (print-str s)   (s str) -> unit ! (io)  the UTF-8 bytes of the str and a newline
+;;   (print-i64 v)   (v i64) -> unit ! (io)  one i64 value and a newline
+;;   (print-f64 v)   (v f64) -> unit ! (io)  one f64 value with six decimals and a newline
+;;   (proc-exit c)   (c i32) -> unit ! (io)  terminate the host with exit code c
+;;
+;; A pure caller of any one of them is rejected with DRG-E3004, so the io surface is
+;; explicit in the source. A surface module reaches the four new primitives directly; the
+;; older print-i32 stays Core IR only and is not used here.
+;;
+;; The Wasm backend emits an env.print_str, env.print_i64, env.print_f64, or env.proc_exit
+;; import only when the module actually references it, so a module that uses no io hook
+;; keeps no Import section at all. The C99 backend reaches the matching helpers of
+;; include/drogen_rt.h. Both backends write the same deterministic bytes:
+;;
+;;   (print-str)  the exact UTF-8 bytes, then one newline (LF)
+;;   (print-i64)  the decimal digits of the value, then one newline
+;;   (print-f64)  exactly six digits after the decimal point, then one newline
+;;   (print-i32)  the decimal digits of the value, then one newline
+;;
+;; tests/conformance/run_io_demo_wasm.mjs and tests/conformance/run_io_demo_c99.c execute
+;; both emitted artifacts and assert the same output lines and the same exit code.
+;;
+;; Compile it straight from the command line:
+;;   drogen check examples/io_demo.drg
+;;   drogen build examples/io_demo.drg --target wasm -o io_demo.wasm
+;;   drogen build examples/io_demo.drg --target c -o io_demo.c
+
+(module io-demo
+  (version "0.1")
+  (exports hello world numbers exit-demo)
+  (imports)
+  ;; Print the ASCII literal "hello".
+  (def-fn hello ((n i32)) -> unit ! (io)
+    (print-str "hello"))
+  ;; Print the five UTF-8 bytes of "caf\u{00e9}" (63 61 66 c3 a9).
+  (def-fn world ((n i32)) -> unit ! (io)
+    (print-str "caf\u{00e9}"))
+  ;; Print one i64 value, one f64 value with six decimals, and the word "done".
+  (def-fn numbers ((n i64) (x f64)) -> unit ! (io)
+    (let [(a unit (print-i64 n))
+          (b unit (print-f64 x))]
+      (print-str "done")))
+  ;; Terminate the host with the i32 exit code it was handed.
+  (def-fn exit-demo ((code i32)) -> unit ! (io)
+    (proc-exit code)))

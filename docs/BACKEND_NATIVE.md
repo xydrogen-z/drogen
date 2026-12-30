@@ -35,8 +35,8 @@ function.
 
 The supported Core IR subset is the same one the WebAssembly MVP backend renders: `const`,
 `let`, `binop`, `unop`, `call`, `global-get`, `if` with an else arm, `loop` with a
-`(var T init)` header, `recur`, `return`, `unreachable`, the capability gated `print-i32`
-shim, and the fourteen linear memory primitives of the shared `*ir-memory-ops*` table of
+`(var T init)` header, `recur`, `return`, `unreachable`, the five capability gated io
+primitives of issue #74, and the fourteen linear memory primitives of the shared `*ir-memory-ops*` table of
 the checker, which issue #54 opened for `i32` and issue #65 generalized to every scalar
 width. Every other node becomes a structured `DRG-E4001` diagnostic at stage
 `backend-native`. Mapping of Core IR types to C99 types: `i32` to `int32_t`, `i64` to
@@ -67,14 +67,38 @@ Names are mapped to C identifiers by a fixed escape table: a letter or digit is 
 lower case and every other character becomes `_xNNNN`, so hyphens, dots, slashes, percent
 signs, question marks, and exclamation marks are safe and no name can spell a C keyword.
 
-The one capability gated io hook of v0.1 is `print-i32`, a built-in that takes exactly one
-`i32`, returns `unit`, and requires the `io` effect. The checker reports `DRG-E3004` for a
-`pure` caller, `DRG-E3002` for a wrong argument count, and `DRG-E3003` for an argument that
-is not an `i32`. The emitter lowers `(print-i32 v)` and `(call print-i32 v)` to the single
-statement `drg_io_print_i32(<expr>);`, which calls the `drg_io_print_i32` helper of
-`include/drogen_rt.h`. That helper is the only place a generated unit reaches `stdio`, and
-it appears in the generated text only when the module declares the `io` effect, so the io
-surface of a translation unit can be enumerated by scanning for the hook name.
+The capability gated io surface of issue #74 is the shared table of five built-in
+primitives. Every one of them returns `unit`, requires the `io` effect on the calling
+function, and takes exactly one argument, so the checker reports `DRG-E3004` for a `pure`
+caller, `DRG-E3002` for a wrong argument count, and `DRG-E3003` for an argument of the
+wrong type. The emitter lowers each spelling, bare or through `call`, to one statement
+that reaches exactly one helper of `include/drogen_rt.h`:
+
+| Core IR | Argument | Emitted statement | Helper and output |
+| --- | --- | --- | --- |
+| `print-i32` | `i32` | `drg_io_print_i32(<expr>);` | `printf("%d
+")` of the value |
+| `print-str` | `str` fat pointer | `drg_print_str(drg_mem_load_i32(<expr>), (int32_t)drg_fat_len(<expr>));` | the exact UTF-8 bytes at the payload offset, then one newline |
+| `print-i64` | `i64` | `drg_print_i64(<expr>);` | `printf("%" PRId64 "
+")` of the value |
+| `print-f64` | `f64` | `drg_print_f64(<expr>);` | `printf("%.6f
+")` of the value |
+| `proc-exit` | `i32` | `drg_proc_exit(<expr>);` | `exit((int)code)` with the exact code |
+
+`print-str` takes a `str` value, which is the i32 address of the eight byte fat pointer
+descriptor of `docs/ABI.md` section 5. The emitted statement loads the payload offset at
+byte 0 and the byte length at byte 4 of the descriptor through the memory helpers and hands
+both to `drg_print_str`, the exact pair the WebAssembly backend passes to `env.print_str`.
+The helper writes the exact bytes with no re-encoding and then one newline (`0x0A`), so the
+output of the two backends is byte for byte identical. `print-f64` always writes exactly
+six digits after the decimal point, matching the `toFixed(6)` rendering of the WebAssembly
+harness. `proc-exit` terminates the host process through `exit`, so a harness observes the
+exact code the module passed.
+
+Every helper is `static inline` in `include/drogen_rt.h` and carries `DRG_MAYBE_UNUSED`, so
+`clang -std=c99 -Wall -Wextra -Werror` stays clean. A helper name appears in the generated
+text only when the module calls the matching primitive, so the io surface of a translation
+unit can be enumerated by scanning for those names.
 
 The `loop` and `recur` contract of issue #46 lowers to a plain C99 loop with no undefined
 behaviour. A `(loop [(var T init) ...] body ...)` form assigns every loop variable its

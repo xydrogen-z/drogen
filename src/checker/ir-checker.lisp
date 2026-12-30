@@ -447,12 +447,13 @@
 ;;; Built-in boundary functions
 ;;; -------------------------------------------------------------------------------------
 ;;;
-;;; A built-in is a Core IR function the language provides instead of the module. The v0.1
-;;; built-in surface is one capability gated shim, print-i32, which writes one i32 value
-;;; under the io effect, plus the linear memory primitives of issue #54 and issue #65,
-;;; which read and write the widths of *ir-memory-ops* under the alloc effect. A module
-;;; may call any of them bare, as (print-i32 value), or through the call form, as
-;;; (call print-i32 value); both spellings check identically through the built-in
+;;; A built-in is a Core IR function the language provides instead of the module. The io
+;;; surface is the capability gated table *ir-io-builtins* of issue #74: print-i32,
+;;; print-str, print-i64, print-f64, and proc-exit, each one writing to the host or
+;;; terminating the host process under the io effect. The linear memory primitives of
+;;; issue #54 and issue #65 read and write the widths of *ir-memory-ops* under the alloc
+;;; effect. A module may call any of them bare, as (print-i32 value), or through the call
+;;; form, as (call print-i32 value); both spellings check identically through the built-in
 ;;; signature, so the arity, the argument types, and the required effect are the same.
 
 ;;; -------------------------------------------------------------------------------------
@@ -573,14 +574,48 @@
                      :effects '("alloc")
                      :import-p t))
 
+(defparameter *ir-io-builtins*
+  '(;; name parameters return type wasm import field wasm parameter types
+    ("print-i32" (("value" . "i32")) "unit" "print_i32" ("i32"))
+    ("print-str" (("value" . "str")) "unit" "print_str" ("i32" "i32"))
+    ("print-i64" (("value" . "i64")) "unit" "print_i64" ("i64"))
+    ("print-f64" (("value" . "f64")) "unit" "print_f64" ("f64"))
+    ("proc-exit" (("code" . "i32")) "unit" "proc_exit" ("i32")))
+  "The capability gated io primitives of v0.1 Core IR, keyed by Core IR name.
+   Each entry is (name parameters return-type wasm-import-field wasm-parameter-types).
+   Every one of them returns unit, requires the io effect on the caller, and is the single
+   source both backends read, so the checked signature and the host import never disagree.")
+
+(defun ir-io-builtin-p (name)
+  "True when name is one of the capability gated io primitives."
+  (and (stringp name)
+       (not (null (assoc name *ir-io-builtins* :test #'string=)))))
+
+(defun ir-io-builtin-entry (name)
+  "The *ir-io-builtins* entry of name, or nil."
+  (and (stringp name) (assoc name *ir-io-builtins* :test #'string=)))
+
+(defun ir-io-import-field (name)
+  "The WebAssembly import field of the io primitive name, or nil."
+  (fourth (ir-io-builtin-entry name)))
+
+(defun ir-io-wasm-param-types (name)
+  "The WebAssembly parameter types of the io primitive name, or nil."
+  (fifth (ir-io-builtin-entry name)))
+
+(defun ir-io-builtin-signature (entry)
+  "The built-in signature of one *ir-io-builtins* entry."
+  (make-ir-signature :name (first entry)
+                     :params (second entry)
+                     :ret (third entry)
+                     :effects '("io")
+                     :import-p t))
+
 (defparameter *ir-builtins*
   (append
-   (list (cons "print-i32"
-               (make-ir-signature :name "print-i32"
-                                  :params '(("value" . "i32"))
-                                  :ret "unit"
-                                  :effects '("io")
-                                  :import-p t)))
+   ;; every capability gated io primitive, generated from the shared io table
+   (mapcar (lambda (entry) (cons (first entry) (ir-io-builtin-signature entry)))
+           *ir-io-builtins*)
    ;; every linear memory primitive of issue #54 and issue #65, generated from the
    ;; single shared table, so a new width is registered in exactly one place
    (mapcar (lambda (spec) (cons (first spec) (ir-memory-op-signature spec)))
@@ -671,7 +706,7 @@
                 :expected "a unique function name"
                 :found name
                 :message (format nil "The name ~A is reserved for a built-in function." name)
-                :repair-hint "rename the function; print-i32 is provided by the language")
+                :repair-hint (format nil "rename the function; ~A is provided by the language" name))
        nil)
       ((or (null params-node) (null ret-node) (null effects-node)
            (null locals-node) (null body-node))
@@ -742,7 +777,7 @@
                 :expected "a unique import name"
                 :found name
                 :message (format nil "The name ~A is reserved for a built-in function." name)
-                :repair-hint "rename the import; print-i32 is provided by the language")
+                :repair-hint (format nil "rename the import; ~A is provided by the language" name))
        nil)
       ((or (null params-node) (null ret-node) (null effects-node))
        (ir-diag "DRG-E3003" (ir-span node)
@@ -1521,7 +1556,8 @@
       ((string= head "return") (values (ir-check-return node scope labels sig) scope))
       ((string= head "if") (values (ir-check-if node scope labels sig) scope))
       ((string= head "call") (values (ir-check-call node scope labels sig) scope))
-      ((string= head "print-i32") (values (ir-check-builtin-form head node scope labels sig) scope))
+      ((ir-io-builtin-p head)
+       (values (ir-check-builtin-form head node scope labels sig) scope))
       ((ir-memory-op-spec head)
        (values (ir-check-builtin-form head node scope labels sig) scope))
       ((ir-arena-builtin-p head)
@@ -1861,7 +1897,7 @@
                 :found (or name "nothing")
                 :message (format nil "The built-in function ~A is not provided by v0.1 Core IR."
                                  (or name "in this position"))
-                :repair-hint "call print-i32, or declare the callee in (fns ...)")
+                :repair-hint "call a built-in such as print-i32, or declare the callee in (fns ...)")
        nil)
       (t
        (ir-check-call-arguments name args (ir-signature-param-types callee)
@@ -1891,7 +1927,7 @@
                         :expected "a declared function or import"
                         :found name
                         :message (format nil "Call target ~A is not declared in this module." name)
-                        :repair-hint (format nil "declare a function named ~A in (fns ...) or (imports ...), or call the built-in print-i32"
+                        :repair-hint (format nil "declare a function named ~A in (fns ...) or (imports ...), or call a built-in such as print-i32"
                                              name))
                nil)
              (progn

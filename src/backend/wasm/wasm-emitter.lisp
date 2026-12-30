@@ -453,7 +453,17 @@
   calls arena-reset.")
 
 (defvar *wasm-io-import-p* nil
-  "True when the module being emitted calls the capability gated print_i32 shim.")
+  "True when the module being emitted calls any capability gated io primitive of issue #74.")
+
+(defvar *wasm-io-imports* nil
+  "The *ir-io-builtins* entries the module being emitted uses, in table order. The order
+  is canonical, so the Import section and the function import indices of every module are
+  deterministic and two modules using the same io primitives emit them in the same order.")
+
+(defvar *wasm-io-import-indexes* nil
+  "An alist of Core IR io primitive name to its WebAssembly function import index. A used
+  import takes the index of its position in the used table, so the defined functions start
+  right after the last import.")
 
 (defvar *wasm-types* nil
   "An alist of struct type name to its field alist for the module being emitted.")
@@ -489,18 +499,36 @@
 (defparameter *wasm-io-import-module* "env"
   "The WebAssembly import module name of the capability gated io shim.")
 
-(defparameter *wasm-io-import-name* "print_i32"
-  "The WebAssembly import field name of the capability gated io shim.")
+(defun wasm-io-import-count ()
+  "The number of io function imports the module being emitted declares."
+  (length *wasm-io-imports*))
 
-(defparameter *wasm-io-import-index* 0
-  "The function index of the imported io shim. Defined functions start after it.")
+(defun wasm-io-import-index-of (name)
+  "The function import index of the io primitive name, or nil when it is not imported."
+  (cdr (assoc name *wasm-io-import-indexes* :test #'string=)))
 
-(defparameter *wasm-io-builtin-name* "print-i32"
-  "The Core IR name of the capability gated print shim.")
+(defun wasm-io-import-entry (name)
+  "The *ir-io-builtins* entry of the io primitive name, or nil."
+  (ir-io-builtin-entry name))
 
-(defun wasm-io-builtin-p (name)
-  "True when name is the Core IR name of the capability gated print shim."
-  (and (stringp name) (string= name *wasm-io-builtin-name*)))
+(defun wasm-io-entry-field (entry)
+  "The WebAssembly import field name of one *ir-io-builtins* entry."
+  (fourth entry))
+
+(defun wasm-io-entry-wasm-params (entry)
+  "The WebAssembly parameter types of one *ir-io-builtins* entry."
+  (fifth entry))
+
+(defun wasm-io-entry-core-param (entry)
+  "The single Core IR parameter type of one *ir-io-builtins* entry."
+  (cdr (first (second entry))))
+
+(defun wasm-io-export-memory-p (io-imports)
+  "True when the module uses print-str, whose host import reads the bytes of a str from
+  linear memory, so the module exports its memory as the name memory for the host."
+  (and io-imports
+       (not (null (find "print-str" io-imports :key #'first :test #'string=)))
+       t))
 
 (defparameter *wasm-memory-offset* 0
   "The static offset immediate of every memory access this backend emits.")
@@ -603,22 +631,33 @@
       (wasm-module-calls-p node *wasm-arena-mark-name*)
       (wasm-module-calls-p node *wasm-arena-reset-name*)))
 
-(defun wasm-node-references-io-p (node)
-  "True when node is or contains a reference to the capability gated print shim."
+(defun wasm-node-references-io-p (node name)
+  "True when node is or contains a reference to the io primitive called name."
   (cond
     ((null node) nil)
     ((not (ast-node-p node)) nil)
-    ((wasm-io-builtin-p (ir-symbol-name node)) t)
-    ((ir-node-list-p node) (some #'wasm-node-references-io-p (ir-children node)))
+    ((and (ir-symbol-name node) (string= (ir-symbol-name node) name)) t)
+    ((ir-node-list-p node)
+     (some (lambda (kid) (wasm-node-references-io-p kid name)) (ir-children node)))
     (t nil)))
 
-(defun wasm-module-uses-io-p (node)
-  "True when the module node calls the capability gated print shim.
-   A module that never calls it emits no Import section and keeps its defined function
-   indices starting at zero, so every pure module stays byte identical."
+(defun wasm-module-io-imports (node)
+  "The *ir-io-builtins* entries the module node actually references, in table order.
+   A module that never calls an io primitive gets the empty list, so it emits no Import
+   section and keeps its defined function indices starting at zero."
   (let* ((members (if (ir-node-list-p node) (cddr (ir-children node)) '()))
          (fns-node (ir-member members "fns")))
-    (and fns-node (wasm-node-references-io-p fns-node) t)))
+    (if fns-node
+        (remove-if-not (lambda (entry)
+                         (wasm-node-references-io-p fns-node (first entry)))
+                       *ir-io-builtins*)
+        '())))
+
+(defun wasm-module-uses-io-p (node)
+  "True when the module node calls any capability gated io primitive of issue #74.
+   A module that never calls one emits no Import section and keeps its defined function
+   indices starting at zero, so every pure module stays byte identical."
+  (and (wasm-module-io-imports node) t))
 
 (defun wasm-diag (code span &key expected found message repair-hint)
   "Record one backend diagnostic and return nil."
@@ -978,6 +1017,7 @@
       ((string= head "binop") (wasm-lower-operator (ir-symbol-name (second kids)) (cddr kids) node))
       ((string= head "unop") (wasm-lower-operator (ir-symbol-name (second kids)) (cddr kids) node))
       ((string= head "call") (wasm-lower-call node))
+      ((ir-io-builtin-p head) (wasm-lower-io-call head (rest kids)))
       ((wasm-memory-builtin-p head) (wasm-lower-memory-primitive head (rest kids)))
       ((string= head "field-get") (wasm-lower-field-access node :load))
       ((string= head "struct-size") (wasm-lower-struct-size node))
@@ -1023,14 +1063,38 @@
              instructions
              (append instructions (list (list mnemonic)))))))))
 
-(defun wasm-lower-io-print (args)
-  "Lower a call to the capability gated print-i32 shim from its argument nodes.
-   The shim is the function import at index zero, so the lowered form is the argument
-   followed by a call of the import index and no drop, because the shim returns unit."
-  (let ((instructions '()))
-    (dolist (arg args)
-      (setf instructions (append instructions (wasm-lower-atom arg "i32"))))
-    (append instructions (list (list "call" *wasm-io-import-index*)))))
+(defun wasm-lower-io-call (name args)
+  "Lower a call to one capability gated io primitive of issue #74 from its arguments.
+   Every io primitive returns unit and is one function import at the index the used
+   import table assigned it, so the lowered form is the arguments followed by a call of
+   that index and no drop. print-str takes a str fat pointer, so it loads the payload
+   offset at byte 0 and the byte length at byte 4 through a scratch i32 temporary and
+   passes both words to env.print_str, which reads the bytes from linear memory."
+  (let ((entry (wasm-io-import-entry name))
+        (index (wasm-io-import-index-of name)))
+    (cond
+      ((or (null entry) (null index))
+       (wasm-fail nil (format nil "the io primitive ~A without an import index" name))
+       '())
+      ((string= name "print-str")
+       (setf *wasm-memory-used* t)
+       (let ((temp (wasm-fresh-temp))
+             (arg (first args)))
+         (append (wasm-lower-atom arg "i32")
+                 (list (list "local.set" temp)
+                       (list "local.get" temp)
+                       (list "i32.load" 2)
+                       (list "local.get" temp)
+                       (list "i32.const" 4)
+                       (list "i32.add")
+                       (list "i32.load" 2)
+                       (list "call" index)))))
+      (t
+       (let ((wanted (wasm-io-entry-core-param entry))
+             (instructions '()))
+         (dolist (arg args)
+           (setf instructions (append instructions (wasm-lower-atom arg wanted))))
+         (append instructions (list (list "call" index))))))))
 
 (defun wasm-lower-memory-primitive (name args)
   "Lower one linear memory primitive from its argument nodes.
@@ -1618,7 +1682,7 @@
       ((null name)
        (wasm-fail (ir-span node) "a call without a callee name")
        '())
-      ((wasm-io-builtin-p name) (wasm-lower-io-print args))
+      ((ir-io-builtin-p name) (wasm-lower-io-call name args))
       ((wasm-memory-builtin-p name) (wasm-lower-memory-primitive name args))
       ((wasm-arena-builtin-p name) (wasm-lower-arena-primitive name args node))
       ((null callee)
@@ -1639,7 +1703,7 @@
   (let* ((name (ir-symbol-name (second (ir-children node))))
          (callee (and name (wasm-find-function name))))
     (cond
-      ((wasm-io-builtin-p name) "unit")
+      ((ir-io-builtin-p name) "unit")
       ((wasm-arena-builtin-p name) (wasm-arena-builtin-return-type name))
       ((wasm-memory-builtin-p name)
        (let ((spec (ir-memory-op-spec name)))
@@ -1753,7 +1817,7 @@
             (if (equal ret "unit")
                 instructions
                 (append instructions (list (list "drop"))))))
-         ((wasm-io-builtin-p head) (wasm-lower-io-print (rest kids)))
+         ((ir-io-builtin-p head) (wasm-lower-io-call head (rest kids)))
          ((wasm-memory-builtin-p head)
           (let ((instructions (wasm-lower-memory-primitive head (rest kids))))
             (if (wasm-memory-builtin-store-p head)
@@ -2299,6 +2363,8 @@
         (*wasm-data-entries* nil)
         (*wasm-data-blob* nil)
         (*wasm-io-import-p* nil)
+        (*wasm-io-imports* nil)
+        (*wasm-io-import-indexes* nil)
         (*wasm-arena-used* nil)
         (*wasm-arena-alloc-index* nil)
         (*wasm-arena-reset-index* nil))
@@ -2320,7 +2386,12 @@
           (setf *wasm-data-entries* entries)
           (setf *wasm-data-blob* (if (plusp (length blob)) blob nil))
           (let ((*wasm-heap-base* heap-base))
-            (setf *wasm-io-import-p* (wasm-module-uses-io-p node))
+            (setf *wasm-io-imports* (wasm-module-io-imports node))
+            (setf *wasm-io-import-p* (and *wasm-io-imports* t))
+            (setf *wasm-io-import-indexes*
+                  (loop for entry in *wasm-io-imports*
+                        for index from 0
+                        collect (cons (first entry) index)))
             (setf *wasm-arena-used* (wasm-module-uses-arena-p node))
             (when (or *wasm-arena-used* *wasm-data-blob*)
               (setf *wasm-memory-used* t))
@@ -2331,7 +2402,7 @@
             (let* ((functions (wasm-collect-functions members))
                    (helpers nil))
               (setf *wasm-functions* functions)
-              (let ((index (if *wasm-io-import-p* (1+ *wasm-io-import-index*) 0)))
+              (let ((index (wasm-io-import-count)))
                 (dolist (fn functions)
                   (setf (wasm-function-index fn) index)
                   (setf index (1+ index)))
@@ -2347,9 +2418,9 @@
                 (setf *wasm-functions* all)
                 (if *wasm-diagnostics*
                     (values nil nil nil (ir-sort-diagnostics *wasm-diagnostics*)
-                            *wasm-memory-used* *wasm-io-import-p* *wasm-arena-used*
+                            *wasm-memory-used* *wasm-io-imports* *wasm-arena-used*
                             *wasm-data-blob*)
-                    (values all exports t nil *wasm-memory-used* *wasm-io-import-p*
+                    (values all exports t nil *wasm-memory-used* *wasm-io-imports*
                             *wasm-arena-used* *wasm-data-blob*))))))))))
 
 ;;; -------------------------------------------------------------------------------------
@@ -2443,16 +2514,26 @@
               (wasm-push-byte payload (wasm-value-type ret))))))
     (wasm-finish payload)))
 
-(defun wasm-import-section ()
-  "The Import section payload: one function import of the io print_i32 shim.
-   The shim carries type index zero, which is the (i32) -> () signature the Type section
-   places first when the shim is used."
+(defun wasm-io-signature (entry)
+  "The Type section signature key of one *ir-io-builtins* entry: its WebAssembly
+   parameter types and the unit return type."
+  (list (wasm-io-entry-wasm-params entry) "unit"))
+
+(defun wasm-import-section (io-imports types)
+  "The Import section payload: one function import per used io primitive of issue #74,
+   in the canonical table order of io-imports. Every import is one function of module env
+   named by the import field of its entry, and it carries the type index its signature key
+   takes in types, so the Import section and the Type section always agree."
   (let ((payload (wasm-buffer 32)))
-    (wasm-append-bytes payload (encode-u32-leb128 1))
-    (wasm-append-bytes payload (encode-name *wasm-io-import-module*))
-    (wasm-append-bytes payload (encode-name *wasm-io-import-name*))
-    (wasm-push-byte payload #x00)
-    (wasm-append-bytes payload (encode-u32-leb128 0))
+    (wasm-append-bytes payload (encode-u32-leb128 (length io-imports)))
+    (dolist (entry io-imports)
+      (wasm-append-bytes payload (encode-name *wasm-io-import-module*))
+      (wasm-append-bytes payload (encode-name (wasm-io-entry-field entry)))
+      (wasm-push-byte payload #x00)
+      (wasm-append-bytes payload
+                         (encode-u32-leb128
+                          (or (position (wasm-io-signature entry) types :test #'equal)
+                              0))))
     (wasm-finish payload)))
 
 (defun wasm-function-section (type-indices)
@@ -2484,14 +2565,23 @@
     (wasm-append-bytes payload blob)
     (wasm-finish payload)))
 
-(defun wasm-export-section (exports)
-  "The Export section payload: the exported functions in declaration order."
+(defun wasm-export-section (exports &optional memory-export)
+  "The Export section payload: the exported functions in declaration order, followed by
+   the memory export named memory when memory-export is true. The memory export is only
+   written for a module that uses print-str, whose host import reads the bytes of a str
+   from linear memory, so every other module keeps its bytes unchanged."
   (let ((payload (wasm-buffer 32)))
-    (wasm-append-bytes payload (encode-u32-leb128 (length exports)))
+    (wasm-append-bytes payload
+                       (encode-u32-leb128 (+ (length exports)
+                                             (if memory-export 1 0))))
     (dolist (entry exports)
       (wasm-append-bytes payload (encode-name (car entry)))
       (wasm-push-byte payload #x00)
       (wasm-append-bytes payload (encode-u32-leb128 (cdr entry))))
+    (when memory-export
+      (wasm-append-bytes payload (encode-name "memory"))
+      (wasm-push-byte payload #x02)
+      (wasm-append-bytes payload (encode-u32-leb128 0)))
     (wasm-finish payload)))
 
 (defun wasm-code-section (functions)
@@ -2504,17 +2594,19 @@
         (wasm-append-bytes payload body)))
     (wasm-finish payload)))
 
-(defun wasm-assemble-module (functions exports memory io-import &optional arena data)
+(defun wasm-assemble-module (functions exports memory io-imports &optional arena data)
   "Assemble the complete WebAssembly MVP binary of one lowered module.
-   io-import is true when the module calls the capability gated print_i32 shim. It adds
-   Import section 2 and puts the (i32) -> () signature first in the Type section, so the
-   import takes index zero and every defined function index shifts by one. When it is nil
-   no Import section is written and defined function indices start at zero. arena is true
-   when the module calls an arena primitive of issue #66, which adds the mutable bump
-   pointer global of Global section 6 between the Memory and Export sections."
+   io-imports is the list of used *ir-io-builtins* entries of issue #74. When it is not
+   empty the module adds Import section 2 and puts the signature of every used import first
+   in the Type section in table order, so the imports take indices 0 and up and every
+   defined function index shifts by the number of imports. When it is nil no Import section
+   is written and defined function indices start at zero. arena is true when the module
+   calls an arena primitive of issue #66, which adds the mutable bump pointer global of
+   Global section 6 between the Memory and Export sections."
   (let ((out (wasm-buffer 128))
-        (types (if io-import (list (list (list "i32") "unit")) '()))
-        (type-indices '()))
+        (types (mapcar #'wasm-io-signature io-imports))
+        (type-indices '())
+        (memory-export (wasm-io-export-memory-p io-imports)))
     (wasm-append-bytes out *wasm-magic*)
     (wasm-append-bytes out *wasm-version*)
     (dolist (fn functions)
@@ -2527,8 +2619,8 @@
     (setf type-indices (nreverse type-indices))
     (when types
       (wasm-append-bytes out (encode-section 1 (wasm-type-section types))))
-    (when io-import
-      (wasm-append-bytes out (encode-section 2 (wasm-import-section))))
+    (when io-imports
+      (wasm-append-bytes out (encode-section 2 (wasm-import-section io-imports types))))
     (when functions
       (wasm-append-bytes out (encode-section 3 (wasm-function-section type-indices))))
     (when memory
@@ -2536,8 +2628,9 @@
     (when arena
       (let ((*wasm-heap-base* (if data (+ 8 (length data)) 8)))
         (wasm-append-bytes out (encode-section 6 (wasm-global-section)))))
-    (when exports
-      (wasm-append-bytes out (encode-section 7 (wasm-export-section exports))))
+    (when (or exports memory-export)
+      (wasm-append-bytes out
+                         (encode-section 7 (wasm-export-section exports memory-export))))
     (when functions
       (wasm-append-bytes out (encode-section 10 (wasm-code-section functions))))
     (when data
@@ -2603,12 +2696,13 @@
              (format nil "~A $~A" mnemonic (wasm-wat-id name))
              (format nil "~A ~D" mnemonic operand))))
       ((string= mnemonic "call")
-       (let ((offset (if *wasm-io-import-p* (1+ *wasm-io-import-index*) 0)))
+       (let* ((import-count (length *wasm-io-imports*))
+              (import (and (< operand import-count) (nth operand *wasm-io-imports*))))
          (cond
-           ((and *wasm-io-import-p* (= operand *wasm-io-import-index*))
-            (format nil "call $~A" (wasm-wat-id *wasm-io-import-name*)))
+           (import
+            (format nil "call $~A" (wasm-wat-id (wasm-io-entry-field import))))
            (t
-            (let ((callee (nth (- operand offset) *wasm-functions*)))
+            (let ((callee (nth (- operand import-count) *wasm-functions*)))
               (if callee
                   (format nil "call $~A" (wasm-wat-id (wasm-function-name callee)))
                   (format nil "call ~D" operand)))))))
@@ -2661,25 +2755,33 @@
     (push "  )" lines)
     (nreverse lines)))
 
-(defun wasm-wat-text (functions exports io-import memory &optional arena data)
+(defun wasm-wat-io-import (entry)
+  "The WAT line of one env import of an io primitive of issue #74."
+  (let ((field (wasm-io-entry-field entry)))
+    (format nil "  (import ~S ~S (func $~A~A))"
+            *wasm-io-import-module*
+            field
+            (wasm-wat-id field)
+            (if (wasm-io-entry-wasm-params entry)
+                (format nil " (param ~{~A~^ ~})"
+                        (mapcar #'wasm-wat-value-type (wasm-io-entry-wasm-params entry)))
+                ""))))
+
+(defun wasm-wat-text (functions exports io-imports memory &optional arena data)
   "The deterministic WebAssembly text of one lowered module.
-   io-import declares the capability gated env.print_i32 import, and the defined function
-   type and call indices of the module then follow the import at index zero. memory
-   declares the single 64 KiB page of linear memory the memory primitives of issue #54
-   address, and is nil for every module that never touches linear memory."
+   io-imports is the list of used io primitives of issue #74: each one declares an env
+   import, and the defined function type and call indices of the module then follow the
+   imports. memory declares the single 64 KiB page of linear memory the memory primitives
+   of issue #54 address, and is nil for every module that never touches linear memory."
   (let ((lines '())
-        (types (if io-import (list (list (list "i32") "unit")) '())))
+        (types (mapcar #'wasm-io-signature io-imports)))
     (dolist (fn functions)
       (let ((key (wasm-function-type fn)))
         (unless (member key types :test #'equal)
           (setf types (append types (list key))))))
     (push "(module" lines)
-    (when io-import
-      (push (format nil "  (import ~S ~S (func $~A (param i32)))"
-                    *wasm-io-import-module*
-                    *wasm-io-import-name*
-                    (wasm-wat-id *wasm-io-import-name*))
-            lines))
+    (dolist (entry io-imports)
+      (push (wasm-wat-io-import entry) lines))
     (let ((index 0))
       (dolist (type types)
         (push (format nil "  (type $t~D (func~A~A))"
@@ -2703,13 +2805,15 @@
       (let ((type-index (position (wasm-function-type fn) types :test #'equal)))
         (dolist (line (wasm-wat-function fn type-index))
           (push line lines))))
-    (let ((offset (if io-import (1+ *wasm-io-import-index*) 0)))
+    (let ((offset (length io-imports)))
       (dolist (entry exports)
         (let ((fn (nth (- (cdr entry) offset) functions)))
           (when fn
             (push (format nil "  (export ~S (func $~A))" (car entry)
                           (wasm-wat-id (wasm-function-name fn)))
                   lines)))))
+    (when (wasm-io-export-memory-p io-imports)
+      (push "  (export \"memory\" (memory 0))" lines))
     (push ")" lines)
     (format nil "~{~A~%~}" (nreverse lines))))
 
@@ -2740,7 +2844,8 @@
     (if (not ok)
         (values nil diagnostics)
         (let ((*wasm-functions* functions)
-              (*wasm-io-import-p* io-import)
+              (*wasm-io-imports* io-import)
+              (*wasm-io-import-p* (and io-import t))
               (*wasm-heap-base* (if data-blob (+ 8 (length data-blob)) 8)))
           (values (wasm-wat-text functions exports io-import memory-used arena-used
                                   data-blob)

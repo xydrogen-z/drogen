@@ -19,6 +19,7 @@
 #define DROGEN_RT_H
 
 #include <stdint.h>
+#include <inttypes.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -190,16 +191,49 @@ DRG_MAYBE_UNUSED static inline uint32_t drg_mem_load_u8(int32_t addr) {
 }
 
 /* ---------------------------------------------------------------------------------------
- * Capability gated io hooks
+ * Capability gated io hooks (issue #74)
  *
- * The print_i32 shim is the only io hook the v0.1 backends lower. The emitted
- * translation unit reaches it only when the module declares the io effect and carries the
- * io capability token, so the set of hooks a unit touches can be enumerated by scanning
- * the generated text.
+ * The emitted translation unit reaches these five hooks only when the module declares the
+ * io effect and carries the io capability token, so the set of hooks a unit touches can be
+ * enumerated by scanning the generated text. Every hook writes one line to stdout and
+ * returns, except drg_proc_exit, which terminates the host process with the exact code it
+ * was handed:
+ *
+ *   drg_io_print_i32(v)   printf("%d\n") of the i32 value          (print-i32)
+ *   drg_print_str(p, l)   the l bytes at offset p, then a newline  (print-str)
+ *   drg_print_i64(v)      printf("%" PRId64 "\n") of the value     (print-i64)
+ *   drg_print_f64(v)      printf("%.6f\n") of the value            (print-f64)
+ *   drg_proc_exit(code)   exit((int)code)                          (proc-exit)
+ *
+ * drg_print_f64 always writes exactly six digits after the decimal point, which is the
+ * same deterministic rendering the WebAssembly harness produces with toFixed(6).
  * ------------------------------------------------------------------------------------- */
 
 DRG_MAYBE_UNUSED static inline void drg_io_print_i32(int32_t v) {
   printf("%d\n", (int)v);
+}
+
+DRG_MAYBE_UNUSED static inline void drg_print_str(int32_t ptr, int32_t len) {
+  int32_t i;
+  if (ptr < 0 || len < 0 || (size_t)ptr + (size_t)len > (size_t)DRG_MEM_SIZE) {
+    drg_trap("print-str OOB");
+  }
+  for (i = 0; i < len; i += 1) {
+    fputc((int)drg_mem[(size_t)(ptr + i)], stdout);
+  }
+  fputc('\n', stdout);
+}
+
+DRG_MAYBE_UNUSED static inline void drg_print_i64(int64_t v) {
+  printf("%" PRId64 "\n", v);
+}
+
+DRG_MAYBE_UNUSED static inline void drg_print_f64(double v) {
+  printf("%.6f\n", v);
+}
+
+DRG_MAYBE_UNUSED static inline void drg_proc_exit(int32_t code) {
+  exit((int)code);
 }
 
 /* ---------------------------------------------------------------------------------------

@@ -1344,6 +1344,7 @@
     (test-wasm-wat)
     (test-wasm-source-api)
     (test-wasm-io-print-i32)
+    (test-wasm-io-primitives)
     (test-wasm-pure-module-has-no-import)
     (test-wasm-rejects-invalid-ir)
     (test-wasm-loop-recur)
@@ -1429,3 +1430,142 @@
       (expect-equal "wasm views wat: no diagnostics" 0 (length text-diagnostics))
       (expect-true "wasm views wat: the data segment is rendered"
                    (and (search "(data (i32.const 8)" text) t)))))
+
+;;; -------------------------------------------------------------------------------------
+;;; io primitives (issue #74)
+;;; -------------------------------------------------------------------------------------
+
+(defun wasm-io-all-module ()
+  "An io module using print-str, print-i64, print-f64, and proc-exit."
+  '(ir-module example/io-all
+     (version "0.1")
+     (imports)
+     (globals)
+     (types)
+     (fns
+       (ir-fn shout
+         (params (s str) (a i64) (b f64) (c i32))
+         (ret unit)
+         (effects io)
+         (locals)
+         (body
+           (print-str s)
+           (print-i64 a)
+           (print-f64 b)
+           (proc-exit c)
+           (return (:unit)))))
+     (exports (shout (capability io)))))
+
+(defun wasm-io-i64-module ()
+  "An io module that only uses print-i64, so the Import section holds one entry."
+  '(ir-module example/io-i64
+     (version "0.1")
+     (imports)
+     (globals)
+     (types)
+     (fns
+       (ir-fn shout
+         (params (a i64))
+         (ret unit)
+         (effects io)
+         (locals)
+         (body
+           (call print-i64 a)
+           (return (:unit)))))
+     (exports (shout (capability io)))))
+
+(defun test-wasm-io-primitives ()
+  ;; The full io module emits the four used imports in canonical table order and exports
+  ;; its memory under the name memory, because print-str hands the host a byte range.
+  (let ((form (wasm-io-all-module)))
+    (multiple-value-bind (bytes diagnostics) (wasm-emit form)
+      (expect-equal "wasm io primitives: no diagnostics" 0 (length diagnostics))
+      (expect-true "wasm io primitives: magic and version" (wasm-magic-p bytes))
+      (multiple-value-bind (sections ok) (wasm-sections bytes)
+        (expect-true "wasm io primitives: framing holds" ok)
+        (expect-equal "wasm io primitives: section order"
+                      (list 1 2 3 5 7 10)
+                      (wasm-section-ids sections))
+        (let* ((import-section (find 2 sections :key #'first))
+               (export-section (find 7 sections :key #'first))
+               (import-payload (wasm-section-payload bytes import-section))
+               (export-payload (wasm-section-payload bytes export-section)))
+          ;; Four imports in the canonical order print-str, print-i64, print-f64, proc-exit.
+          (expect-equal "wasm io primitives: four imports" 4 (aref import-payload 0))
+          (expect-true "wasm io primitives: env.print_str import name"
+                       (and (search "print_str" (map 'string #'code-char import-payload))
+                            t))
+          (expect-true "wasm io primitives: env.print_i64 import name"
+                       (and (search "print_i64" (map 'string #'code-char import-payload))
+                            t))
+          (expect-true "wasm io primitives: env.print_f64 import name"
+                       (and (search "print_f64" (map 'string #'code-char import-payload))
+                            t))
+          (expect-true "wasm io primitives: env.proc_exit import name"
+                       (and (search "proc_exit" (map 'string #'code-char import-payload))
+                            t))
+          (expect-true "wasm io primitives: no unused print_i32 import"
+                       (not (search "print_i32" (map 'string #'code-char import-payload))))
+          ;; The memory export named memory is the last export entry: name, kind 2, index 0.
+          (expect-true "wasm io primitives: exports its memory for print-str"
+                       (wasm-find-bytes export-payload
+                                        (vector 6 109 101 109 111 114 121 2 0)
+                                        0 (length export-payload))))
+        ;; The defined function index shifts past the four imports: the shout export
+        ;; entry is the name shout, kind 0, function index 4.
+        (let ((shout-export (wasm-section-payload bytes (find 7 sections :key #'first))))
+          (expect-true "wasm io primitives: export index shifts past four imports"
+                       (wasm-find-bytes shout-export
+                                        (vector 5 115 104 111 117 116 0 4)
+                                        0 (length shout-export)))))
+      (multiple-value-bind (again again-diagnostics) (wasm-emit form)
+        (expect-equal "wasm io primitives: second run diagnostics" 0
+                      (length again-diagnostics))
+        (expect-true "wasm io primitives: byte identical across runs"
+                     (equalp bytes again))))
+    (multiple-value-bind (text diagnostics) (drogen:emit-wat-module (ast form))
+      (expect-equal "wasm io primitives wat: no diagnostics" 0 (length diagnostics))
+      (expect-true "wasm io primitives wat: import print_str"
+                   (and (search "(import \"env\" \"print_str\" (func $print_str (param i32 i32)))"
+                                text)
+                        t))
+      (expect-true "wasm io primitives wat: import print_i64"
+                   (and (search "(import \"env\" \"print_i64\" (func $print_i64 (param i64)))"
+                                text)
+                        t))
+      (expect-true "wasm io primitives wat: import print_f64"
+                   (and (search "(import \"env\" \"print_f64\" (func $print_f64 (param f64)))"
+                                text)
+                        t))
+      (expect-true "wasm io primitives wat: import proc_exit"
+                   (and (search "(import \"env\" \"proc_exit\" (func $proc_exit (param i32)))"
+                                text)
+                        t))
+      (expect-true "wasm io primitives wat: export memory"
+                   (and (search "(export \"memory\" (memory 0))" text) t))))
+  ;; A module that uses only print-i64 emits exactly one import and no memory export.
+  (let ((form (wasm-io-i64-module)))
+    (multiple-value-bind (bytes diagnostics) (wasm-emit form)
+      (expect-equal "wasm io one import: no diagnostics" 0 (length diagnostics))
+      (multiple-value-bind (sections ok) (wasm-sections bytes)
+        (expect-true "wasm io one import: framing holds" ok)
+        (expect-equal "wasm io one import: section order"
+                      (list 1 2 3 7 10)
+                      (wasm-section-ids sections))
+        (let* ((import-payload (wasm-section-payload bytes (find 2 sections :key #'first)))
+               (export-payload (wasm-section-payload bytes (find 7 sections :key #'first))))
+          (expect-equal "wasm io one import: count is one" 1 (aref import-payload 0))
+          (expect-true "wasm io one import: no memory export"
+                       (not (search "memory" (map 'string #'code-char export-payload))))))))
+  ;; The print-i32 only module is unchanged: one import, no memory export, whole bytes stay
+  ;; identical to the pre issue #74 expectation of test-wasm-io-print-i32.
+  (multiple-value-bind (bytes diagnostics) (wasm-emit (wasm-io-module))
+    (expect-equal "wasm io legacy print-i32: no diagnostics" 0 (length diagnostics))
+    (multiple-value-bind (sections ok) (wasm-sections bytes)
+      (expect-true "wasm io legacy print-i32: framing holds" ok)
+      (expect-equal "wasm io legacy print-i32: section order"
+                    (list 1 2 3 7 10)
+                    (wasm-section-ids sections))
+      (let ((export-payload (wasm-section-payload bytes (find 7 sections :key #'first))))
+        (expect-true "wasm io legacy print-i32: no memory export appears"
+                     (not (search "memory" (map 'string #'code-char export-payload))))))))

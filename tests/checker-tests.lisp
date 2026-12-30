@@ -2591,6 +2591,7 @@
     (test-checker-opt-res-match)
     (test-checker-try)
     (test-checker-view-primitives)
+    (test-checker-io-primitives)
     *check-count*))
 
 ;;; -------------------------------------------------------------------------------------
@@ -2679,3 +2680,130 @@
           (exports (bad))))
     (expect-rejected "view undeclared alloc effect" diagnostics ok "DRG-E3004")
     (expect-diagnostic-fields "view undeclared alloc effect" diagnostics)))
+
+;;; -------------------------------------------------------------------------------------
+;;; io primitives (issue #74)
+;;; -------------------------------------------------------------------------------------
+
+;; The four new io primitives of issue #74 join print-i32 in the io capability table. Each
+;; one takes one argument of its own type, returns unit, and requires the io effect on the
+;; caller. A pure caller is DRG-E3004, a wrong argument count is DRG-E3002, and an
+;; argument of the wrong type is DRG-E3003.
+(defun test-checker-io-primitives ()
+  (expect-clean
+   "io caller of the four new io primitives"
+   '(ir-module example/io-all
+      (version "0.1")
+      (imports)
+      (globals)
+      (types)
+      (fns
+        (ir-fn shout
+          (params (s str) (a i64) (b f64) (c i32))
+          (ret unit)
+          (effects io)
+          (locals)
+          (body
+            (print-str s)
+            (print-i64 a)
+            (print-f64 b)
+            (proc-exit c)
+            (return (:unit)))))
+      (exports (shout (capability io)))))
+  (expect-clean
+   "io caller through the call form"
+   '(ir-module example/io-call-all
+      (version "0.1")
+      (imports)
+      (globals)
+      (types)
+      (fns
+        (ir-fn shout
+          (params (s str) (a i64) (b f64) (c i32))
+          (ret unit)
+          (effects io)
+          (locals)
+          (body
+            (call print-str s)
+            (call print-i64 a)
+            (call print-f64 b)
+            (call proc-exit c)
+            (return (:unit)))))
+      (exports (shout (capability io)))))
+  (dolist (primitive '(print-str print-i64 print-f64 proc-exit))
+    (let ((argument (case primitive
+                      (print-str "hi")
+                      (print-i64 '(:int "i64" 1))
+                      (print-f64 '(:float "f64" "1.5"))
+                      (proc-exit '(:int "i32" 0)))))
+      (multiple-value-bind (ok diagnostics)
+          (check-module-form
+           `(ir-module example/io-pure
+              (version "0.1")
+              (imports)
+              (globals)
+              (types)
+              (fns
+                (ir-fn shout
+                  (params)
+                  (ret unit)
+                  (effects pure)
+                  (locals)
+                  (body (,primitive ,argument) (return (:unit)))))
+              (exports)))
+        (expect-rejected (format nil "pure caller of ~A" primitive)
+                         diagnostics ok "DRG-E3004")
+        (expect-diagnostic-fields (format nil "pure caller of ~A" primitive) diagnostics))
+      (multiple-value-bind (ok diagnostics)
+          (check-module-form
+           `(ir-module example/io-arity
+              (version "0.1")
+              (imports)
+              (globals)
+              (types)
+              (fns
+                (ir-fn shout
+                  (params)
+                  (ret unit)
+                  (effects io)
+                  (locals)
+                  (body (,primitive) (return (:unit)))))
+              (exports)))
+        (expect-rejected (format nil "~A with no argument" primitive)
+                         diagnostics ok "DRG-E3002"))
+      (let ((wrong (case primitive
+                     (print-str '(:int "i32" 1))
+                     (print-i64 '(:int "i32" 1))
+                     (print-f64 '(:int "i32" 1))
+                     (proc-exit '(:float "f64" "1.5")))))
+        (multiple-value-bind (ok diagnostics)
+            (check-module-form
+             `(ir-module example/io-type
+                (version "0.1")
+                (imports)
+                (globals)
+                (types)
+                (fns
+                  (ir-fn shout
+                    (params)
+                    (ret unit)
+                    (effects io)
+                    (locals)
+                    (body (,primitive ,wrong) (return (:unit)))))
+                (exports)))
+          (expect-rejected (format nil "~A with the wrong argument type" primitive)
+                           diagnostics ok "DRG-E3003")))))
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/shadow-print-str
+          (version "0.1")
+          (fns
+            (ir-fn print-str
+              (params (n i32))
+              (ret unit)
+              (effects pure)
+              (locals)
+              (body (return (:unit)))))
+          (exports)))
+    (expect-rejected "a function may not shadow the print-str built-in" diagnostics ok
+                     "DRG-E3001")))

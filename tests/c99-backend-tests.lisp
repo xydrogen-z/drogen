@@ -1111,6 +1111,7 @@
     (test-c99-identifier-sanitization)
     (test-c99-params-not-redeclared)
     (test-c99-io-print-i32)
+    (test-c99-io-primitives)
     (test-c99-rejects-invalid-ir)
     (test-c99-loop-recur)
     (test-c99-memory-primitives)
@@ -1180,3 +1181,84 @@
       (expect-equal "c99 views: second run diagnostics" 0 (length again-diagnostics))
       (expect-true "c99 views: byte identical across runs"
                    (string= source again)))))
+
+;;; -------------------------------------------------------------------------------------
+;;; io primitives (issue #74)
+;;; -------------------------------------------------------------------------------------
+
+(defun c99-io-all-module ()
+  "An io module using print-str, print-i64, print-f64, and proc-exit."
+  '(ir-module example/io-all
+     (version "0.1")
+     (imports)
+     (globals)
+     (types)
+     (fns
+       (ir-fn shout
+         (params (s str) (a i64) (b f64) (c i32))
+         (ret unit)
+         (effects io)
+         (locals)
+         (body
+           (print-str s)
+           (print-i64 a)
+           (print-f64 b)
+           (proc-exit c)
+           (return (:unit)))))
+     (exports (shout (capability io)))))
+
+(defun test-c99-io-primitives ()
+  (multiple-value-bind (source diagnostics) (c99-emit (c99-io-all-module))
+    (expect-equal "c99 io primitives: no diagnostics" 0 (length diagnostics))
+    (expect-true "c99 io primitives: print-str loads the fat pointer words"
+                 (c99-contains-p
+                  "drg_print_str(drg_mem_load_i32(drg_v_s), (int32_t)drg_fat_len(drg_v_s));"
+                  source))
+    (expect-true "c99 io primitives: print-i64 reaches drg_print_i64"
+                 (c99-contains-p "drg_print_i64(drg_v_a);" source))
+    (expect-true "c99 io primitives: print-f64 reaches drg_print_f64"
+                 (c99-contains-p "drg_print_f64(drg_v_b);" source))
+    (expect-true "c99 io primitives: proc-exit reaches drg_proc_exit"
+                 (c99-contains-p "drg_proc_exit(drg_v_c);" source))
+    (expect-true "c99 io primitives: the header defines the new hooks"
+                 (c99-contains-p "#include \"drogen_rt.h\"" source))
+    (multiple-value-bind (again again-diagnostics) (c99-emit (c99-io-all-module))
+      (expect-equal "c99 io primitives: second run diagnostics" 0
+                    (length again-diagnostics))
+      (expect-true "c99 io primitives: byte identical across runs"
+                   (string= source again))))
+  ;; The call spelling lowers to the same statements.
+  (multiple-value-bind (source diagnostics)
+      (c99-emit
+       '(ir-module example/io-call-all
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn shout
+              (params (s str) (a i64) (b f64) (c i32))
+              (ret unit)
+              (effects io)
+              (locals)
+              (body
+                (call print-str s)
+                (call print-i64 a)
+                (call print-f64 b)
+                (call proc-exit c)
+                (return (:unit)))))
+          (exports (shout (capability io)))))
+    (expect-equal "c99 io call primitives: no diagnostics" 0 (length diagnostics))
+    (expect-true "c99 io call primitives: print-i64 reaches the same hook"
+                 (c99-contains-p "drg_print_i64(drg_v_a);" source)))
+  ;; A pure module never reaches any io hook.
+  (multiple-value-bind (source diagnostics) (c99-emit (c99-add-module))
+    (expect-equal "c99 io pure: no diagnostics" 0 (length diagnostics))
+    (expect-true "c99 io pure: no print-str hook"
+                 (not (c99-contains-p "drg_print_str" source)))
+    (expect-true "c99 io pure: no print-i64 hook"
+                 (not (c99-contains-p "drg_print_i64" source)))
+    (expect-true "c99 io pure: no print-f64 hook"
+                 (not (c99-contains-p "drg_print_f64" source)))
+    (expect-true "c99 io pure: no proc-exit hook"
+                 (not (c99-contains-p "drg_proc_exit" source)))))

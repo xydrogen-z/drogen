@@ -326,6 +326,15 @@ jobs:
           sbcl --non-interactive             --eval '(require :asdf)'             --eval '(push (truename ".") asdf:*central-registry*)'             --eval '(asdf:load-system "drogen")'             --eval '(drogen:main (list "build" "examples/strings_demo.drg" "--target" "c" "-o" "/tmp/strings_demo.c"))'
           gcc -std=c99 -Wall -Wextra -Werror -Iinclude -c /tmp/strings_demo.c -o /tmp/strings_demo.o
           rm -f /tmp/strings_demo.o
+      - name: Compile the io_demo example
+        run: |
+          set -euo pipefail
+          sbcl --non-interactive             --eval '(require :asdf)'             --eval '(push (truename ".") asdf:*central-registry*)'             --eval '(asdf:load-system "drogen")'             --eval '(drogen:main (list "check" "examples/io_demo.drg"))'
+          sbcl --non-interactive             --eval '(require :asdf)'             --eval '(push (truename ".") asdf:*central-registry*)'             --eval '(asdf:load-system "drogen")'             --eval '(drogen:main (list "build" "examples/io_demo.drg" "--target" "wasm" "-o" "/tmp/io_demo.wasm"))'
+          node -e 'const fs=require("fs"); const b=fs.readFileSync(process.argv[1]); try { new WebAssembly.Module(b); console.log("Valid WASM:", process.argv[1], b.length, "bytes"); } catch (e) { console.error("Invalid WASM:", process.argv[1], e.message); process.exit(1); }' /tmp/io_demo.wasm
+          sbcl --non-interactive             --eval '(require :asdf)'             --eval '(push (truename ".") asdf:*central-registry*)'             --eval '(asdf:load-system "drogen")'             --eval '(drogen:main (list "build" "examples/io_demo.drg" "--target" "c" "-o" "/tmp/io_demo.c"))'
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -c /tmp/io_demo.c -o /tmp/io_demo.o
+          rm -f /tmp/io_demo.o
       - name: Compile the stdlib core module
         run: |
           set -euo pipefail
@@ -518,6 +527,27 @@ jobs:
           set -euo pipefail
           gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_UNIT='"/tmp/strings_demo.c"' tests/conformance/run_strings_demo_c99.c -o /tmp/run_strings_demo_c99
           /tmp/run_strings_demo_c99
+      - name: Execute the emitted io_demo Wasm module
+        run: |
+          set -euo pipefail
+          node tests/conformance/run_io_demo_wasm.mjs /tmp
+      - name: Execute the emitted io_demo C99 unit
+        run: |
+          set -euo pipefail
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_UNIT='"/tmp/io_demo.c"' tests/conformance/run_io_demo_c99.c -o /tmp/run_io_demo_c99
+          /tmp/run_io_demo_c99 > /tmp/io_demo_c99.out
+          printf 'hello\ncaf\303\251\n42\n3.500000\ndone\n-1\n-2.250000\ndone\n9007199254740993\n1.500000\ndone\n-9223372036854775808\n0.500000\ndone\n' > /tmp/io_demo_c99.expected
+          diff -u /tmp/io_demo_c99.expected /tmp/io_demo_c99.out
+          set +e
+          /tmp/run_io_demo_c99 exit 7
+          code=$?
+          set -e
+          test "$code" -eq 7
+          set +e
+          /tmp/run_io_demo_c99 exit 42
+          code=$?
+          set -e
+          test "$code" -eq 42
       - name: Execute the stdlib core Wasm module
         run: |
           set -euo pipefail
@@ -595,6 +625,8 @@ jobs:
           rm -f /tmp/run_errors_demo_c99
           rm -f /tmp/strings_demo.wasm /tmp/strings_demo.c /tmp/strings_demo.o
           rm -f /tmp/run_strings_demo_c99
+          rm -f /tmp/io_demo.wasm /tmp/io_demo.c /tmp/io_demo.o
+          rm -f /tmp/run_io_demo_c99 /tmp/io_demo_c99.out /tmp/io_demo_c99.expected
           rm -f /tmp/run_pos_add /tmp/run_pos_branch /tmp/run_pos_call
           rm -f /tmp/run_math_utils_c99 /tmp/run_loops_c99 /tmp/run_float_math_c99
           rm -f /tmp/run_bitwise_ops_c99 /tmp/run_casts_c99
