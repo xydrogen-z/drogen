@@ -252,6 +252,27 @@
   t)
 
 ;;; -------------------------------------------------------------------------------------
+;;; Default code
+;;;
+;;; A diagnostic built without an explicit code carries the unspecified fallback code
+;;; DRG-E0000 of docs/DIAGNOSTICS.md section 4.0, in the record and in both encodings.
+;;; -------------------------------------------------------------------------------------
+
+(defun df-check-default-code ()
+  (let* ((diag (drogen::make-diagnostic))
+         (json (drogen:format-diagnostics-json (list diag)))
+         (sexp (drogen:format-diagnostics-sexp (list diag))))
+    (expect-equal "default diagnostic: code is DRG-E0000"
+                  "DRG-E0000"
+                  (drogen:diagnostic-code diag))
+    (expect-true "default diagnostic: json carries the DRG-E0000 code"
+                 (df-contains-p json "\"code\": \"DRG-E0000\""))
+    (expect-true "default diagnostic: sexp carries the DRG-E0000 code"
+                 (df-contains-p sexp "(code \"DRG-E0000\")"))
+    (expect-equal "default diagnostic: sexp parens balance" 0 (df-paren-balance sexp)))
+  t)
+
+;;; -------------------------------------------------------------------------------------
 ;;; Entry point
 ;;; -------------------------------------------------------------------------------------
 
@@ -263,6 +284,7 @@
     (df-check-escaping)
     (df-check-ordering)
     (df-check-sexp-shape)
+    (df-check-default-code)
     (when (zerop *check-count*)
       (error "diagnostic serializer checks produced no checks"))
     *check-count*))
