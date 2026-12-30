@@ -101,7 +101,7 @@ Each element of `diagnostics` is an object with exactly the following members.
 | --- | --- | --- | --- |
 | `severity` | `"error" \| "warning" \| "info"` | yes | Severity class. |
 | `code` | string | yes | Stable identifier, see section 4. |
-| `stage` | `"reader" \| "expander" \| "ir" \| "checker" \| "backend-wasm" \| "backend-native"` | yes | Emitting stage. |
+| `stage` | `"reader" \| "expander" \| "generics" \| "ir" \| "checker" \| "backend-wasm" \| "backend-native"` | yes | Emitting stage. |
 | `span` | object | yes | Source location, see 2.3. |
 | `expected` | string \| array of string \| `null` | yes | What the compiler required, or `null` when not applicable. |
 | `found` | string \| array of string \| `null` | yes | What the compiler observed, or `null` when not applicable. |
@@ -541,6 +541,16 @@ about the subsystem.
 | `DRG-E6004` | `ambiguous-import` | An unqualified call matches exports of several imported modules. |
 | `DRG-E6005` | `malformed-import` | A file is not one module, or an import entry is malformed. |
 | `DRG-E6006` | `link-collision` | Two linked modules declare the same type, function, or global name. |
+
+### 4.6.1 Generics (`stage`: `generics`)
+
+The monomorphization pass of `src/generics.lisp` emits its diagnostics with the stage
+`generics` and the shared checker codes of a malformed surface form:
+
+| Code | Condition |
+| --- | --- |
+| `DRG-E3002` | A generic instantiation names a number of type arguments other than the number of type parameters of the declaration. |
+| `DRG-E3003` | A generic declaration is malformed, declares a repeated type parameter, or redeclares a name; a type argument list is empty or holds a non symbol; a type argument is not a concrete type name of the module; or an instantiation names a declaration that is not generic. |
 
 ### 4.7 Stability rules
 

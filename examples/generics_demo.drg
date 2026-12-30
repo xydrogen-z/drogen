@@ -1,0 +1,73 @@
+;; generics_demo.drg: parametric generics and their deterministic monomorphization
+;; (issue #87).
+;;
+;; This is the dogfood example of issue #87. A generic declaration names its type
+;; parameters explicitly in square brackets right after the declared name, and an
+;; instantiation names its type arguments the same way:
+;;
+;;   (def-fn identity [t] ((x t)) -> t ! (pure) x)
+;;   (identity [i32] 42i32)
+;;
+;; Nothing is inferred. The pass of src/generics.lisp runs on the surface AST before
+;; lowering and turns every instantiation into one concrete specialization whose mangled
+;; name is the declared name, two underscores, and the type arguments joined by
+;; underscores:
+;;
+;;   (identity [i32])      -> identity__i32
+;;   (identity [i64])      -> identity__i64
+;;   (pair [i32 i64])      -> pair__i32_i64
+;;
+;; The specializations are deduplicated and emitted in lexicographic order of their
+;; mangled names, so the output does not depend on the order of the call sites. The
+;; generic declarations themselves are stripped, so the lowerer, the checker, both
+;; backends, and both runtimes see only concrete monomorphic functions and structs.
+;;
+;; The exports member below names the generic identity directly: the pass replaces that
+;; entry with one entry per concrete specialization, in the same lexicographic order.
+;;
+;; Compile it straight from the command line:
+;;   drogen check examples/generics_demo.drg
+;;   drogen build examples/generics_demo.drg --target wasm -o generics_demo.wasm
+;;   drogen build examples/generics_demo.drg --target c -o generics_demo.c
+
+(module generics-demo
+  (version "0.1")
+  (exports identity id-i32 id-i64 doubled pick-i32 pair-size pair-sum)
+  (imports)
+  ;; One type parameter used once as the parameter type and once as the return type.
+  (def-fn identity [t] ((x t)) -> t ! (pure)
+    x)
+  ;; A generic that calls another generic at its own type parameter. The pass resolves
+  ;; the instantiation transitively, so double-id__i64 calls identity__i64.
+  (def-fn double-id [t] ((x t)) -> t ! (pure)
+    (identity [t] x))
+  ;; Two type parameters. Only the first one is returned, so an instantiation at
+  ;; [i32 i64] and one at [i64 i32] are two distinct specializations.
+  (def-fn pick-first [a b] ((x a) (y b)) -> a ! (pure)
+    x)
+  ;; A generic struct: (pair [i32 i64]) is the struct type pair__i32_i64, with the
+  ;; layout of docs/ABI.md section 4.1, so first is at offset 0, second at offset 8, and
+  ;; the size is 16.
+  (def-struct pair [a b]
+    (first a)
+    (second b))
+  ;; Concrete entry points: every instantiation below is reachable from an exported
+  ;; function, so every specialization is emitted.
+  (def-fn id-i32 ((n i32)) -> i32 ! (pure)
+    (identity [i32] n))
+  (def-fn id-i64 ((n i64)) -> i64 ! (pure)
+    (identity [i64] n))
+  (def-fn doubled ((n i64)) -> i64 ! (pure)
+    (i64.add (double-id [i64] n) n))
+  (def-fn pick-i32 ((n i32)) -> i32 ! (pure)
+    (pick-first [i32 i64] n 5000000000i64))
+  (def-fn pair-size () -> i32 ! (pure)
+    (struct-size (pair [i32 i64])))
+  (def-fn pair-sum ((a i32) (b i64)) -> i32 ! (alloc)
+    (let [(size i32 (struct-size (pair [i32 i64])))
+          (p i32 (alloc-bytes size))
+          (wrote-a unit (field-set p (pair [i32 i64]) first a))
+          (wrote-b unit (field-set p (pair [i32 i64]) second b))
+          (back-a i32 (field-get p (pair [i32 i64]) first))
+          (back-b i64 (field-get p (pair [i32 i64]) second))]
+      (i32.add back-a (i64.to-i32-wrap back-b)))))

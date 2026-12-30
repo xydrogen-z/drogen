@@ -22,6 +22,9 @@
                ;; honour, and the driver threads its budget into both backends, so it
                ;; loads after the checker and before the backends
                (:file "src/opt/fuel")
+               ;; deterministic monomorphization of issue #87 runs on the surface AST before
+               ;; the lowerer, so it loads after the reader it reuses and before lower
+               (:file "src/generics")
                (:file "src/lower/lower")
                (:file "src/backend/wasm/wasm-emitter")
                (:file "src/backend/native/c99-emitter")
@@ -72,6 +75,7 @@
                (:file "tests/test-runner-tests")
                (:file "tests/fuel-tests")
                (:file "tests/contracts-tests")
+               (:file "tests/generics-tests")
                (:file "tests/suite"))
   :perform (test-op (o s)
              (uiop:symbol-call :drogen/tests :run)))

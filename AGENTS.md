@@ -32,6 +32,37 @@ export instead of re-deriving it, and keep any change to it pinned by
 Every helper is `! (pure)`. `i32-abs` of `INT32_MIN` and `i64-abs` of `INT64_MIN` wrap
 back to the input, and the bit helpers mask `pos` with `31` per the WebAssembly shift rule.
 
+## Parametric generics
+
+`src/generics.lisp` is a pure surface to surface pass that runs in `lower-module` right
+after macro expansion and before lowering. A `def-fn` or a `def-struct` declares its type
+parameters in a square bracket list after its name, and an instantiation names its type
+arguments the same way, with no inference:
+
+```
+(def-fn identity [t] ((x t)) -> t ! (pure) x)
+(identity [i32] 42i32)
+(def-struct pair [a b] (first a) (second b))
+(struct-size (pair [i32 i64]))
+```
+
+- The mangled name of one specialization is the declared name, two underscores, and the
+  type arguments joined by underscores: `identity__i32`, `pair__i32_i64`.
+- Identical instantiations are deduplicated and emitted in lexicographic order of their
+  mangled names, so the output does not depend on the order of the call sites.
+- Generic to generic calls are resolved transitively with a bounded fixpoint.
+- Every generic declaration is removed, and an `(exports ...)` entry that names a generic
+  is replaced by the sorted list of its concrete specializations, so the lowerer, the
+  checker, and both backends only see concrete declarations.
+- A wrong type argument count is `DRG-E3002`; an unknown generic, an unknown type
+  argument, or a repeated type parameter is `DRG-E3003`.
+- `drogen:monomorphize-module` and `drogen:monomorphize-source` are the public entry
+  points, and a module without generics comes back node for node.
+
+`examples/generics_demo.drg` is the surface example and `tests/generics-tests.lisp` covers
+the specializations, the deduplication, the emission order, the rejections, the untouched
+non generic modules, and the demo values on Wasm and C99.
+
 ## Language invariants
 
 Any code, specification, or IR proposal for Drogen must preserve these invariants:

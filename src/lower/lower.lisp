@@ -3342,34 +3342,48 @@
       (declare (ignore trace))
       (if expander-diagnostics
           (values nil expander-diagnostics)
-          (let ((modules (remove-if-not #'lower-module-form-p expanded))
-                (others (remove-if #'lower-module-form-p expanded)))
-            (cond
-              ((null modules)
-               (lower-diag nil
-                           :expected "one (module ...) form"
-                           :found "no surface module form"
-                           :message "Lowering requires exactly one surface module form."
-                           :repair-hint "wrap the program in (module name (version \"0.1\") ...)")
-               (values nil (nreverse *lower-diagnostics*)))
-              ((rest modules)
-               (lower-diag (second modules)
-                           :expected "one (module ...) form"
-                           :found "more than one surface module form"
-                           :message "Lowering accepts exactly one surface module form."
-                           :repair-hint "remove the extra module form")
-               (values nil (nreverse *lower-diagnostics*)))
-              (t
-               (dolist (other others)
-                 (lower-diag other
-                             :expected "a surface module form"
-                             :found (lower-describe other)
-                             :message "A top level form outside the module is not lowered."
-                             :repair-hint "remove the form or move it inside the module"))
-               (let ((ir (lower-module-node (first modules))))
-                 (if *lower-diagnostics*
-                     (values nil (nreverse *lower-diagnostics*))
-                     (values ir nil))))))))))
+          ;; the deterministic monomorphization of issue #87 is a surface to surface pass,
+          ;; so it runs on the expanded tree right before lowering. A program without a
+          ;; generic declaration and without an instantiation site comes back node for
+          ;; node, so a non generic module is lowered exactly as it was before.
+          (multiple-value-bind (monomorphic generic-diagnostics)
+              (monomorphize-module expanded)
+            (if generic-diagnostics
+                (values nil generic-diagnostics)
+                (lower-monomorphic-module monomorphic)))))))
+
+(defun lower-monomorphic-module (expanded)
+  "Lower the monomorphized surface AST EXPANDED into one Core IR (ir-module ...) node.
+   Returns (values ir-node diagnostics). It is the second half of lower-module, split out
+   so the generic pass of issue #87 sits between the expander and the lowering."
+  (let ((modules (remove-if-not #'lower-module-form-p expanded))
+        (others (remove-if #'lower-module-form-p expanded)))
+    (cond
+      ((null modules)
+       (lower-diag nil
+                   :expected "one (module ...) form"
+                   :found "no surface module form"
+                   :message "Lowering requires exactly one surface module form."
+                   :repair-hint "wrap the program in (module name (version \"0.1\") ...)")
+       (values nil (nreverse *lower-diagnostics*)))
+      ((rest modules)
+       (lower-diag (second modules)
+                   :expected "one (module ...) form"
+                   :found "more than one surface module form"
+                   :message "Lowering accepts exactly one surface module form."
+                   :repair-hint "remove the extra module form")
+       (values nil (nreverse *lower-diagnostics*)))
+      (t
+       (dolist (other others)
+         (lower-diag other
+                     :expected "a surface module form"
+                     :found (lower-describe other)
+                     :message "A top level form outside the module is not lowered."
+                     :repair-hint "remove the form or move it inside the module"))
+       (let ((ir (lower-module-node (first modules))))
+         (if *lower-diagnostics*
+             (values nil (nreverse *lower-diagnostics*))
+             (values ir nil)))))))
 
 (defun lower-source (source &key (file "<input>") (contracts *lower-contracts-mode*))
   "Read surface SOURCE text, expand its macros, and lower it to Core IR.

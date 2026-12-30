@@ -10,6 +10,26 @@ released from `docs/SPEC.md`.
 
 ### Added
 
+- Parametric generics and their deterministic monomorphization (`#87`):
+  - A `def-fn` or a `def-struct` may declare type parameters in a square bracket list
+    right after its name, and an instantiation names its type arguments the same way, with
+    no inference: `(def-fn identity [t] ((x t)) -> t ! (pure) x)` is called as
+    `(identity [i32] 42i32)`, and `(def-struct pair [a b] (first a) (second b))` is
+    instantiated where a type name is expected as `(struct-size (pair [i32 i64]))`.
+  - The surface to surface pass of `src/generics.lisp` runs before lowering and turns
+    every instantiation into one concrete specialization whose mangled name is the
+    declared name, two underscores, and the type arguments joined by underscores
+    (`identity__i32`, `pair__i32_i64`). It deduplicates identical instantiations, emits
+    the specializations in lexicographic order of their mangled names, resolves generic
+    to generic calls transitively, and removes every generic declaration, so the lowerer,
+    the checker, both backends, and both runtimes only see concrete declarations
+    (`examples/generics_demo.drg`).
+  - A call of a non generic name with type arguments, a type argument that is not a
+    concrete type name, and a repeated type parameter are `DRG-E3003`; a wrong type
+    argument count is `DRG-E3002`; a type error inside an instantiation is the ordinary
+    `DRG-E3003` of the checker once the specialization is concrete.
+  - A module without a generic declaration and without an instantiation passes through the
+    pass node for node, so a non generic module keeps its byte identical output.
 - Built-in `(def-test name expr)` blocks and the `drogen test` command (`#80`):
   - A surface module may carry `(def-test name expr)` members whose body is a `bool`
     expression over the functions of the same module; a repeated test name is `DRG-E3003`
