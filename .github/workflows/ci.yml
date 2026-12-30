@@ -842,6 +842,15 @@ jobs:
           /tmp/drogen build selfhost/printer.drg --target c -o /tmp/printer.c
           gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_READER_UNIT='"/tmp/reader.c"' -DDRG_PRINTER_UNIT='"/tmp/printer.c"' tests/conformance/run_selfhost_reader_printer_c99.c -o /tmp/run_selfhost_c99
           timeout 30 node tests/conformance/run_selfhost_reader_printer.mjs /tmp /tmp/run_selfhost_c99 --cli /tmp/drogen
+      - name: Compile and run the stage-1/2 self-host checker and Wasm emitter harness
+        run: |
+          set -euo pipefail
+          /tmp/drogen build selfhost/checker.drg --target wasm -o /tmp/checker.wasm
+          /tmp/drogen build selfhost/wasm.drg --target wasm -o /tmp/wasm.wasm
+          /tmp/drogen build selfhost/checker.drg --target c -o /tmp/checker.c
+          /tmp/drogen build selfhost/wasm.drg --target c -o /tmp/wasm.c
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_READER_UNIT='"/tmp/reader.c"' -DDRG_CHECKER_UNIT='"/tmp/checker.c"' -DDRG_WASM_UNIT='"/tmp/wasm.c"' tests/conformance/run_selfhost_stage2_c99.c -o /tmp/run_selfhost_stage2_c99
+          timeout 30 node tests/conformance/run_selfhost_stage2.mjs /tmp /tmp/run_selfhost_stage2_c99 --cli /tmp/drogen
       - name: Smoke-test the CLI feature commands
         run: |
           set -euo pipefail
@@ -943,7 +952,8 @@ jobs:
           rm -f /tmp/run_differential_1 /tmp/run_differential_2
           rm -f /tmp/run_differential_3 /tmp/run_differential_4
           rm -f /tmp/reader.wasm /tmp/printer.wasm /tmp/reader.c /tmp/printer.c
-          rm -f /tmp/run_selfhost_c99
+          rm -f /tmp/checker.wasm /tmp/wasm.wasm /tmp/checker.c /tmp/wasm.c
+          rm -f /tmp/run_selfhost_c99 /tmp/run_selfhost_stage2_c99
           rm -f /tmp/generics_demo.wasm /tmp/generics_demo.c /tmp/contracts_strip.wasm
           rm -f /tmp/smap.wasm /tmp/smap.json
           rm -f /tmp/drogen /tmp/loops_bin.wasm

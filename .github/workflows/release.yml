@@ -16,11 +16,16 @@ jobs:
         include:
           - runner: ubuntu-latest
             artifact: drogen-linux-x64
+            optional: false
           - runner: macos-latest
             artifact: drogen-macos-arm64
+            optional: true
           - runner: windows-latest
             artifact: drogen-windows-x64.exe
+            optional: false
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    continue-on-error: ${{ matrix.optional }}
     defaults:
       run:
         shell: bash

@@ -1,7 +1,7 @@
 ;;;; SPDX-License-Identifier: AGPL-3.0-or-later
 
 (asdf:defsystem "drogen"
-  :version "0.2.0"
+  :version "0.3.0"
   :license "AGPL-3.0-or-later"
   :serial t
   :components ((:file "src/package")
