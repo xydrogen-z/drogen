@@ -80,7 +80,7 @@
 
 (in-package #:drogen)
 
-(defparameter *version* "0.1.0")
+(defparameter *version* "0.2.0")
 
 (defun version ()
   *version*)
