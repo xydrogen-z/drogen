@@ -2,7 +2,7 @@
 
 | Field | Value |
 | --- | --- |
-| Status | Specification with milestone M1 implemented (#108); milestones M2 and M3 are planned |
+| Status | Specification with milestone M1 implemented (#108) and stage-1 scalar M2/M3 subset implemented (#109); full M2/M3 gates are planned |
 | Version | 0.1 |
 | License | `AGPL-3.0-or-later` |
 | Provenance | Cleanroom, original work. No third-party source, compiler tables, or emitter tables. |
@@ -20,11 +20,16 @@ produces the stage-1 artifacts. Milestone M1 landed in issue #108: `selfhost/rea
 and `selfhost/printer.drg` read and print the canonical surface language, verified byte for
 byte against the stage-0 reader and printer by
 `tests/conformance/run_selfhost_reader_printer.mjs` and
-`tests/conformance/run_selfhost_reader_printer_c99.c`. No stage-1 binary, no `selfhost/`
-module beyond the reader and printer, and no fixed-point build exists in this repository
-yet. Every remaining item below is a roadmap plan until the corresponding tracking issue
-lands with tests. Nothing in this document MAY be read as a claim that a fixed-point build
-or any later milestone is implemented.
+`tests/conformance/run_selfhost_reader_printer_c99.c`. Issue #109 landed the stage-1
+scalar Core IR checker `selfhost/checker.drg` and the stage-1 WebAssembly MVP emitter
+`selfhost/wasm.drg`, verified over the 40 byte reader node table by
+`tests/conformance/run_selfhost_stage2.mjs` and
+`tests/conformance/run_selfhost_stage2_c99.c`. That is a v0.1 scalar subset only: there is
+still no `selfhost/cli.drg`, no full Stage 1 binary, no `selfhost/diag.drg`, and no full
+Stage 2 to Stage 3 fixed-point build in this repository yet. Every remaining item below is
+a roadmap plan until the corresponding tracking issue lands with tests. Nothing in this
+document MAY be read as a claim that the full fixed-point build or any later milestone is
+implemented.
 
 The key words MUST, MUST NOT, SHOULD, and MAY are normative and carry the meaning given in
 `docs/CORE_IR.md`.
@@ -168,8 +173,8 @@ state outside the arena tree of its caller.
 | `selfhost/reader.drg` | Canonical reader: UTF-8 bytes in linear memory to a flat arena node table with spans and structured diagnostics (section 4.1). | Implemented | #108 |
 | `selfhost/printer.drg` | Canonical printer: the reader node table back to canonical UTF-8 bytes, byte-identical to `src/printer/printer.lisp` (section 4.1). | Implemented | #108 |
 | `selfhost/ast.drg` | Surface AST and Core IR node types as `struct` and `enum` declarations, with the canonical layout from `docs/ABI.md`. | Planned | Follow-up under #84 |
-| `selfhost/checker.drg` | Core IR validator and static type/effect checker, producing structured diagnostics. | Planned | Follow-up under #84 |
-| `selfhost/wasm.drg` | Core IR to WebAssembly MVP emitter and the native C99 emitter driver. | Planned | #109 |
+| `selfhost/checker.drg` | Core IR validator and static type/effect checker over the reader node table (v0.1 scalar subset), producing structured diagnostics. | Implemented (v0.1 scalar subset) | #109 |
+| `selfhost/wasm.drg` | Core IR to WebAssembly MVP binary emitter over the reader node table (v0.1 scalar subset). | Implemented (v0.1 scalar subset) | #109 |
 | `selfhost/diag.drg` | Diagnostic records, codes, and the JSON and S-expression serializers matching `docs/DIAGNOSTICS.md`. | Planned | Follow-up under #84 |
 | `selfhost/cli.drg` | Subcommand dispatch matching `src/cli.lisp`: `version`, `format`, `check`, `expand`, `build`, returning an integer exit code. | Planned | Follow-up under #84 |
 
@@ -258,6 +263,82 @@ node tests/conformance/run_selfhost_reader_printer.mjs /tmp /tmp/run_selfhost_c9
 The JavaScript harness takes the artifact directory as its first argument (default
 `build/selfhost`) and the compiled C99 runner as its second, and it finds the stage-0 CLI
 through `--cli <path>`, `$DROGEN_CLI`, `build/drogen.exe`, `build/drogen`, or `/tmp/drogen`.
+
+### 4.2 Stage-1 Core IR Checker and Wasm Emitter (issue #109)
+
+The milestone M2/M3 stage-1 files are `selfhost/checker.drg`, `selfhost/wasm.drg`,
+`tests/conformance/run_selfhost_stage2.mjs`, and
+`tests/conformance/run_selfhost_stage2_c99.c`. Both modules are pure v0.1 surface modules
+with an empty import list and consume the exact 40 byte node table of `selfhost/reader.drg`
+through an explicit binding. Neither module allocates from the reader arena.
+
+`selfhost/checker.drg` keeps its context at `0xFD00`, a function table at `0xE000`, and a
+scope table at `0xE800`. Its exported entry points are:
+
+| Entry point | Signature | Result |
+| --- | --- | --- |
+| `sh-check-bind` | `(nodes i32) (root i32) (src i32) -> i32` | binds the node table base, the first root index, and the source address; returns `0` |
+| `sh-check-module` | `() -> i32` | `0` on a valid module, numeric `3001` .. `3004` on rejection, `-2` before a bind |
+| `sh-check-diag-code` | `() -> i32` | numeric diagnostic code of the first rejection |
+| `sh-check-diag-line`, `sh-check-diag-col` | `() -> i32` | 1-based line and column of the diagnostic span start |
+| `sh-check-peek`, `sh-check-poke` | `(addr i32) -> u32`, `(addr i32) (b i32) -> unit` | one byte read and one byte write for a host harness |
+
+The checker subset covers the scalar types `i32`, `i64`, `u32`, `u64`, `f32`, `f64`,
+`bool`, and `unit` (plus `str` and `bytes` as data types), the `ir-module` and `ir-fn`
+members `params`, `ret`, `effects`, `locals`, and `body`, simple `let` and `const`
+bindings, `if` with `then` and `else` arms, `return`, `call` with forward function lookup,
+typed operators and explicit conversions, and the io, linear memory, and arena built-ins.
+It reports `DRG-E3001` for an unbound symbol, unknown function, duplicate name, or unknown
+export, `DRG-E3002` for a call or operator arity mismatch, `DRG-E3003` for a type mismatch
+or malformed form, and `DRG-E3004` for an undeclared effect or malformed effect set,
+including `print-i32` without `io`, `i32.div-s` without `panic`, and `mem-load-i32` without
+`alloc`. Aggregates, loops, globals, types, imports, and the diagnostic JSON serializers
+are not part of this stage-1 checker subset yet.
+
+`selfhost/wasm.drg` keeps its context at `0xFC00`, its function table at `0xF000`, and its
+section and body scratch buffers at `0xF600` and `0xFA00`. Its exported entry points are:
+
+| Entry point | Signature | Result |
+| --- | --- | --- |
+| `sh-wasm-bind` | `(nodes i32) (root i32) (src i32) -> i32` | binds the node table base, the first root index, and the source address; returns `0` |
+| `sh-wasm-emit` | `(out i32) (cap i32) -> i32` | exact emitted byte count, `-1` on output or scratch overflow, `-2` before a bind, `-3` on an unsupported or malformed node |
+| `sh-wasm-peek`, `sh-wasm-poke` | `(addr i32) -> u32`, `(addr i32) (b i32) -> unit` | one byte read and one byte write for a host harness |
+
+The emitter writes a cleanroom WebAssembly MVP binary with the magic and version, the Type
+section (1), the Function section (3), the Export section (7), and the Code section (10),
+using unsigned and signed LEB128 encoding. It lowers the scalar `i32`, `i64`, `u32`,
+`u64`, `bool`, and `unit` function subset: parameters, locals, `let`, `if`/`else` with the
+fallthrough `unreachable` guard, `call`, `return`, and the core integer, bitwise,
+comparison, and boolean opcodes. Float literals, conversions, memory instructions, globals,
+and aggregates are rejected by this stage-1 emitter subset.
+
+The stage2 harness drives the three WebAssembly modules in order and is pinned to the C99
+build of the same modules:
+
+```
+drogen build selfhost/reader.drg --target wasm -o build/selfhost/reader.wasm
+drogen build selfhost/checker.drg --target wasm -o build/selfhost/checker.wasm
+drogen build selfhost/wasm.drg --target wasm -o build/selfhost/wasm.wasm
+drogen build selfhost/reader.drg --target c -o build/selfhost/reader.c
+drogen build selfhost/checker.drg --target c -o build/selfhost/checker.c
+drogen build selfhost/wasm.drg --target c -o build/selfhost/wasm.c
+clang -std=c99 -Wall -Wextra -Werror -Iinclude \
+  -DDRG_READER_UNIT='"build/selfhost/reader.c"' \
+  -DDRG_CHECKER_UNIT='"build/selfhost/checker.c"' \
+  -DDRG_WASM_UNIT='"build/selfhost/wasm.c"' \
+  tests/conformance/run_selfhost_stage2_c99.c -o build/selfhost/run_selfhost_stage2_c99
+node tests/conformance/run_selfhost_stage2.mjs build/selfhost \
+  build/selfhost/run_selfhost_stage2_c99 --cli build/drogen
+```
+
+For every positive fixture (`pos-add`, `pos-branch`, `pos-call`) and the inline `let`,
+comparison/`if`, and `i64` cases the harness requires a zero checker status, a module
+accepted by `WebAssembly.validate`, execution results equal to the stage-0 SBCL-compiled
+module on the same arguments, and byte-identical and SHA-256-identical emitted `.wasm`
+bytes across two independent runs and between the Wasm and C99 paths. For every negative
+fixture (`neg-type-mismatch`, `neg-pure-io`, `neg-unbound`) and the inline `print-i32`
+without `io`, `i32.div-s` without `panic`, `mem-load-i32` without `alloc`, and arity
+mismatch cases it requires the same diagnostic code, line, and column as stage 0.
 
 ## 5. Fixed-Point Verification Protocol and CI Gate
 
@@ -369,6 +450,13 @@ into CI are follow-up work.
 
 ### 6.2 Self-Host M2: Checker (#84 follow-up)
 
+**State:** the stage-1 scalar checker of issue #109 landed in `selfhost/checker.drg`. It
+accepts the positive fixtures and rejects the negative fixtures with the same diagnostic
+code, line, and column as the Stage 0 checker, and its effect checks cover `print-i32`
+without `io`, `i32.div-s` without `panic`, and `mem-load-i32` without `alloc`. The full M2
+gate below, including diagnostic JSON byte parity and the remaining Core IR forms, is
+still planned.
+
 - `selfhost/checker.drg` accepts every positive fixture and rejects every negative fixture
   with the same stable diagnostic code as the Stage 0 checker.
 - **Diagnostic JSON parity:** for every negative fixture, the serialized diagnostic JSON
@@ -377,6 +465,13 @@ into CI are follow-up work.
   `DRG-E3004` violation cases.
 
 ### 6.3 Self-Host M3: Wasm Emitter Fixed Point (#109)
+
+**State:** the stage-1 scalar Wasm emitter of issue #109 landed in `selfhost/wasm.drg`. It
+emits valid WebAssembly for the positive fixtures and the inline scalar cases, the emitted
+modules execute with the same results as the stage-0 modules, and the Wasm and C99
+pipeline runs produce byte-identical `.wasm` binaries with identical SHA-256 digests. The
+Stage 2 to Stage 3 fixed point through `selfhost/cli.drg` and the full fixture coverage of
+the gate below remain planned.
 
 - `selfhost/wasm.drg` emits WebAssembly for every conformance fixture that passes Stage 0
   type validation, with a valid module per `WebAssembly.validate`.
