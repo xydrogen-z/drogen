@@ -77,6 +77,9 @@
            ;; Content addressed package manifest and lockfile verification
            #:verify-package
            #:pkg-package-digest
+           ;; Model Context Protocol tool server
+           #:mcp-serve
+           #:mcp-handle-line
            ;; Command line driver
            #:cli-run
            #:main))
