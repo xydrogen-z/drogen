@@ -257,11 +257,11 @@
 
 (defun cli-build (args out err)
   "Build the source in ARGS for the requested target into the requested output file."
+  (declare (ignore out))
   (let* ((file (first (cli-positionals args)))
          (target (cli-option-value args "--target"))
          (output (cli-option-value args "-o"))
          (diag-format (or (cli-option-value args "--diag-format") "json")))
-    (declare (ignore out))
     (cond
       ((null file) (cli-usage-error err "build: missing input file"))
       ((null target) (cli-usage-error err "build: missing --target wasm|c|wat"))
