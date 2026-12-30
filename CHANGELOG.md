@@ -10,6 +10,64 @@ released from `docs/SPEC.md`.
 
 ### Added
 
+- Type surface completed (`#64`, `#67`, `#89`):
+  - `(opt T)` and `(res T E)` with the `opt/none`, `opt/some`, `res/ok`, and `res/err`
+    constructors, an explicit `(try expr (x T) (er E) body)` propagation, and exhaustive
+    `match` over both (`examples/errors_demo.drg`). A `try` whose enclosing function does not
+    return the matching `(opt R)` or `(res R E)` is `DRG-E3003`.
+  - UTF-8 `str` and byte `slice` fat pointers over a static data region written into linear
+    memory at a fixed offset, with the `str-len`, `bytes-len`, `bytes-get`, `slice-len`, and
+    `slice-get` primitives (`examples/strings_demo.drg`).
+  - `(def-const name T literal)` immutable module constants and `(def-global name T literal)`
+    mutable module globals read with a bare symbol and written with `(global-set name value)`,
+    lowered through every pass and emitted by both backends (`examples/globals_demo.drg`).
+    Writing a `def-const` is `DRG-E3003` and a name declared twice across `def-fn`,
+    `def-const`, and `def-global` is `DRG-E3003`.
+- Multi-module imports and first-class functions (`#69`, `#70`):
+  - `(imports (alias "relative/path.drg") ...)` loads each reachable file once, orders the
+    graph by Kahn's algorithm with lexicographic tie breaks, rejects a cycle with `DRG-E6002`
+    and a missing file with `DRG-E6001`, and flattens the graph into one Core IR module whose
+    imported declarations are mangled to `<module>__<name>` (`src/modules/loader.lisp`,
+    `tests/conformance/multimod/`). A call of an unexported name is `DRG-E6003`, an ambiguous
+    call is `DRG-E6004`, a malformed entry is `DRG-E6005`, and a link collision is
+    `DRG-E6006`.
+  - `(fn-ref name)` takes a first-class function reference and `(call-indirect callee arg ...)`
+    calls through it. Both backends number the referenced functions from zero in `(fns ...)`
+    declaration order, so one module uses the same slot numbers everywhere
+    (`examples/higher_order_demo.drg`).
+- Capabilities, FFI, and contracts (`#74`, `#75`, `#76`, `#77`):
+  - The io capability grows to five hooks: `print-i32`, `print-str`, `print-i64`, `print-f64`,
+    and `proc-exit` (`examples/io_demo.drg`).
+  - The capability-gated `fs` and `env` host shims `fs-read-file`, `fs-write-file`,
+    `env-argc`, `env-get-arg`, and `env-get-var`, each returning the byte count it transferred
+    or `-1i32`, with the `fs` and `env` effect tags and `(capability fs)` /
+    `(capability env)` on an export (`examples/fs_env_demo.drg`, `docs/CAPABILITIES.md`).
+  - `(def-extern name ((p T) ...) -> R ! (ffi) "c_symbol")` deterministic foreign declarations
+    and their C ABI binding, with the `ffi` effect required at every call site
+    (`docs/FFI.md`).
+  - Executable `(pre expr)`, `(post expr)`, and loop `(invariant expr)` contract clauses that
+    lower to deterministic traps under `--contracts check` and are removed under
+    `--contracts strip` (`examples/contracts_demo.drg`).
+- Standard library (`#91`, `#92`, `#93`):
+  - `stdlib/str.drg` UTF-8 string and formatting helpers.
+  - `stdlib/collections.drg` arena-backed `vec`, ring buffer, and `hash-map`.
+  - `stdlib/hash.drg`, `stdlib/json.drg`, and `stdlib/sexp.drg` codecs.
+  - Each module is pinned by a live Wasm and C99 conformance harness under
+    `tests/conformance/`.
+- Tooling (`#79`, `#102`, `#103`, `#110`):
+  - `drogen fix <file> [--apply] [--format json|sexp|text]` computes the machine actionable
+    repair edits the structured hints of a diagnostic carry, applies them in reverse offset
+    order, and rejects every overlap (`src/fix.lisp`).
+  - `drogen pkg verify [<dir>] [--format json|sexp]` recomputes the SHA-256 digest of every
+    declared entrypoint and dependency of a content addressed `drogen.pkg.drg` manifest and
+    `drogen.lock` lockfile (`src/pkg.lisp`, `docs/PACKAGES.md`).
+  - `drogen mcp` serves newline delimited JSON-RPC 2.0 (Model Context Protocol) over stdin and
+    stdout and exposes `drogen_version`, `drogen_check`, `drogen_format`, `drogen_expand`,
+    `drogen_query`, `drogen_build`, and `drogen_pkg_verify` (`src/mcp/server.lisp`).
+  - The incremental content addressed build cache of `src/cache.lisp`, keyed by
+    `SHA-256(version + target + max-mem + max-fuel + contracts + source text)`, with
+    `--no-cache` and `--cache-dir` and the `DROGEN_CACHE_DIR` environment variable.
+
 - Deterministic source maps and structured runtime trap backtraces (`#104`):
   - `drogen build <file> --target wasm|c|wat -o <out> --emit-sourcemap <path>` writes a
     v0.1 JSON source map beside the artifact, with the source file, its SHA-256 digest,
@@ -157,11 +215,12 @@ Wasm-vs-C99 oracle, reproducible builds, and the start of the standard library.
 
 ### Known Limitations
 
-- Single-module compilation only; multi-module imports (`#69`) and `call-indirect` (`#70`) are
-  planned next.
+- Single-module compilation only; multi-module imports (`#69`) and `call-indirect` (`#70`) land
+  in the next release.
 - Built-in `opt`/`res`/`try` error propagation (`#64`), UTF-8 `str`/`slice` literals (`#67`),
-  and package manifests (`#102`) are in progress or queued for the next release.
-- Linear memory is a fixed 64 KiB region; dynamic `memory.grow` (`#107`) is planned.
+  and package manifests (`#102`) land in the next release.
+- Linear memory starts at a fixed 64 KiB page; dynamic `memory.grow` (`#107`) lands in the next
+  release.
 
 ## [0.1.0] - 2026-12-30
 

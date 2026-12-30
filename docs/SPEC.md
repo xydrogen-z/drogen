@@ -4,15 +4,16 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 
 | Field | Value |
 | --- | --- |
-| Status | Draft (pre-implementation) |
-| Version | 0.1 |
+| Status | Implemented (v0.1 surface, plus the v0.2 extensions listed in sections 4 and 8) |
+| Version | 0.2 |
 | License | `AGPL-3.0-or-later` |
 | Provenance | Cleanroom, original work. No third-party source, grammar tables, or emitter tables. |
-| Implementation state | Not implemented. Only the ASDF scaffold and CI exist today. The reader, type checker, and code generators are planned. |
+| Implementation state | Implemented. `src/reader/`, `src/printer/`, `src/expander/`, `src/generics.lisp`, `src/lower/lower.lisp`, `src/checker/ir-checker.lisp`, `src/backend/wasm/`, and `src/backend/native/` implement this specification on `main` and are covered by the SBCL test suite. Constructs of section 7 that are specified but not implemented are refused with `DRG-E4001`. |
 
-This document is the normative surface-language specification for Drogen v0.1. It defines what a
-conforming source file must look like and what a conforming compiler must accept or reject. It does
-not define any implementation.
+This document is the normative surface-language specification for Drogen. It defines what a
+conforming source file must look like and what a conforming compiler must accept or reject. The
+implementation section of the table above names the code that implements it; the specification
+itself is written so that a second implementation can be checked against it.
 
 The key words MUST, MUST NOT, SHOULD, and MAY are normative.
 
@@ -78,17 +79,22 @@ apply to the whole language, the specification, and any future IR.
 - Every diagnostic MUST carry the canonical AST span (byte offset, line, column, and the canonical
   text of the node) of the offending node.
 - Diagnostic codes MUST be stable across releases; a code MUST NOT be reused with a new meaning.
-- The full diagnostic catalog is a planned specification in `docs/DIAGNOSTICS.md` (issue #4). This
-  document only references the code prefix families `DRG-LEX-*`, `DRG-PARSE-*`, `DRG-NAME-*`,
-  `DRG-TYPE-*`, `DRG-EFF-*` and reserves them for that catalog.
+- The full diagnostic catalog is the registry and coverage matrix of `docs/DIAGNOSTICS.md`
+  section 4, with section 4.8 as the per-code implementation audit.
+  Codes are spelled `DRG-E<stage><nnn>`, where the stage digit is `1` for the reader, `2` for the
+  expander, `3` for lowering and checking, `4` for the backends, `5` for packaging, and `6` for the
+  multi-module loader. This document only references those families and reserves them for that
+  catalog.
 
 ## 2. Source Encoding and Lexical Rules
 
 ### 2.1 Encoding
 
 - Source files MUST be valid UTF-8.
-- A UTF-8 byte order mark MUST NOT be present. Its presence is an error (`DRG-LEX-001`).
-- Line endings MUST be LF (`U+000A`). A carriage return is an error (`DRG-LEX-002`).
+- A UTF-8 byte order mark MUST NOT be present. Bytes that are not well-formed UTF-8 are
+  `DRG-E1001`.
+- Line endings MUST be LF (`U+000A`) in committed source. The reader treats `U+000D` as
+  whitespace, so a CRLF file reads identically to its LF form.
 - A source file is a sequence of tokens separated by optional whitespace and comments.
 
 ### 2.2 Token categories
@@ -133,7 +139,8 @@ apply to the whole language, the specification, and any future IR.
 
 Keywords are never evaluated and never bound. In v0.1 their only legal use is as field labels in
 `struct` type declarations and as variant labels in `enum` type declarations. Any other position is
-an error (`DRG-PARSE-004`).
+an error (`DRG-E4001` from the surface lowerer, which rejects a keyword outside those two
+labels).
 
 ### 2.5 Integers
 
@@ -141,9 +148,9 @@ an error (`DRG-PARSE-004`).
     digit-run     = "0" | non-zero-digit, { digit } ;
     int-suffix    = "i32" | "i64" | "u32" | "u64" ;
 
-- The suffix is mandatory. A bare numeral such as `42` is an error (`DRG-LEX-003`).
-- Leading zeros are errors (`DRG-LEX-004`). Octal literals MUST NOT exist.
-- A literal whose value does not fit its declared width is an error (`DRG-LEX-005`). For example
+- The suffix is mandatory. A bare numeral such as `42` is an error (`DRG-E1005`).
+- Leading zeros are errors (`DRG-E1005`). Octal literals MUST NOT exist.
+- A literal whose value does not fit its declared width is an error (`DRG-E1005`). For example
   `-1u32` does not exist as a literal; negation is a function, not a sign on the literal.
 - Hex and binary integer literals MUST NOT exist in v0.1.
 
@@ -153,7 +160,7 @@ an error (`DRG-PARSE-004`).
     exponent      = ("e" | "E"), [ "+" | "-" ], digit-run ;
     float-suffix  = "f32" | "f64" ;
 
-- The suffix is mandatory. `3.14` is an error (`DRG-LEX-003`).
+- The suffix is mandatory. `3.14` is an error (`DRG-E1005`).
 - Both sides of the decimal point MUST be present. `.5f64` and `5.f64` are errors.
 
 ### 2.7 Canonical formatting
@@ -223,7 +230,7 @@ The following MUST NOT exist and MUST each produce a lexical or parse error:
 - `(fn [T1 T2 ...] -> R ! (eff ...))` is the function type. `R` is the return type, `eff` is the
   effect set. An empty parameter list is written `[]`.
 - `(tuple T1 T2 ...)` has at least two elements. A one-element tuple is an error
-  (`DRG-PARSE-010`).
+  (`DRG-E3003`).
 - `(struct (field1 T1) ...)` declares a product type. Field labels are keywords. Field labels MUST
   be distinct within a struct.
 - `(enum (variant1) (variant2 T1) ...)` declares a sum type. A variant carries zero or one payload
@@ -235,7 +242,7 @@ The following MUST NOT exist and MUST each produce a lexical or parse error:
 - Types are structural. Two types are equal if and only if their canonical forms are identical after
   replacing field and variant labels with their declaration order. No nominative subtyping exists.
 - Recursive types MUST NOT exist in v0.1. A type referring to itself directly or indirectly is an
-  error (`DRG-TYPE-012`).
+  error (`DRG-E3003`).
 
 ### 3.3 Effect tags
 
@@ -253,7 +260,8 @@ The following MUST NOT exist and MUST each produce a lexical or parse error:
 | `env` | May read the host argument vector or environment through the `env` host shim. |
 
 - `pure` is exclusive. If `pure` is present it MUST be the only tag in the set.
-- The empty effect set `! ()` is an error (`DRG-EFF-001`). Write `! (pure)` instead.
+- The empty effect set `! ()` is an error (`DRG-E4001` from the surface lowerer,
+  `DRG-E3004` from the checker). Write `! (pure)` instead.
 - Effect tags MUST be distinct within one set.
 - The effect set of a call is a subset of the declared effect set of the enclosing function. A
   function that calls an `io` function MUST declare `io`.
@@ -289,7 +297,7 @@ Because these symbols are reserved, every form is unambiguously classified by it
       decl ...)
 
 - The file contains exactly one `module` form and nothing else. Any other top-level form is an error
-  (`DRG-PARSE-001`).
+  (`DRG-E4001`).
 - `name` is a `symbol`. It does not need to match the file name in v0.1.
 - `(version "0.1")` is mandatory and MUST be the first element after the module name. The string
   MUST be `"0.1"` for this version of the specification.
@@ -298,7 +306,7 @@ Because these symbols are reserved, every form is unambiguously classified by it
 - Every exported name MUST be declared by a `def-type`, `def-const`, or `def-fn` in this module.
 - Every imported module name MUST be distinct and MUST NOT equal this module's own name.
 - Declarations follow in any order. Duplicate declaration names in one module are an error
-  (`DRG-NAME-002`).
+  (`DRG-E3003`).
 
 ### 4.3 Declarations
 
@@ -313,7 +321,7 @@ Because these symbols are reserved, every form is unambiguously classified by it
   single parenthesized compound type.
 - `def-const` binds a value of the declared type. The initializer MUST be type-correct and its
   effects MUST be empty, except `pure`. A `def-const` whose initializer has `io`, `ffi`, `alloc`,
-  or `panic` is an error (`DRG-EFF-003`).
+  or `panic` is an error (`DRG-E3004`).
 - `def-global` binds a mutable module-level global of the declared type, with the same
   initializer rules as a `def-const`, so the initializer MUST be a constant literal of that
   type. A `def-const` and a `def-global` share one module-level namespace: two declarations
@@ -332,7 +340,7 @@ Because these symbols are reserved, every form is unambiguously classified by it
   table, ownership rules, Core IR lowering, and the prototypes and imports both backends emit.
 - The body of a `def-fn` is a single expression. There is no implicit `do`, no implicit `let`, and
   no implicit return. The type of the body MUST equal the declared return type
-  (`DRG-TYPE-020`).
+  (`DRG-E3003`).
 - A `def-fn` may carry any number of leading `(pre expr)` and `(post expr)` contract clauses
   before its body (section 4.8). Every predicate MUST have type `bool`; a non-bool predicate
   is rejected as `DRG-E3003`. In `(post expr)` the name `result` is bound to the returned
@@ -345,14 +353,14 @@ Every expression has exactly one type. The table below is normative.
 | Form | Type rule |
 | --- | --- |
 | literal | `#unit` is `unit`, `#t`/`#f` are `bool`, `42i32` is `i32`, `3.0f64` is `f64`, `"s"` is `str`, `#b[7f]` is `bytes`. |
-| `symbol` | A reference. It MUST resolve to a `let` binding, a parameter, or a module-level constant. Unbound names are an error (`DRG-NAME-001`). There is no implicit global scope. |
+| `symbol` | A reference. It MUST resolve to a `let` binding, a parameter, or a module-level constant. Unbound names are an error (`DRG-E3001`). There is no implicit global scope. |
 | `(let [(x T e) ...] body)` | Bindings are sequential: binding `i` may refer to bindings `1 .. i-1`. `e` MUST have type `T`. `x` MUST be distinct within the same `let`. The type is the type of `body`. |
 | `(if c t e)` | Exactly three arms. `c` MUST have type `bool`. `t` and `e` MUST have the same type, which is the type of the form. There is no one-armed `if`. |
-| `(match s [(p b) ...])` | The scrutinee MUST be an `enum`, `opt`, `res`, `bool`, or integer type. Arms are checked in source order, the first match wins, and the set of arms MUST be exhaustive (`DRG-TYPE-030`). Every arm body MUST have the same type. |
+| `(match s [(p b) ...])` | The scrutinee MUST be an `enum`, `opt`, `res`, `bool`, or integer type. Arms are checked in source order, the first match wins, and the set of arms MUST be exhaustive (`DRG-E3005`). Every arm body MUST have the same type. |
 | `(loop [(x T init) ...] body)` | Loop bindings MUST be distinct. `init` MUST have type `T`. The type of the form is the type of `body`, and `recur` is legal only in tail position of `body`. Leading `(invariant expr)` clauses (section 4.8) MUST have type `bool`. |
 | `(recur e1 ...)` | Legal only in tail position inside `loop`. Arity MUST equal the number of loop bindings and each argument MUST have the binding's type. The type of `recur` is the type of its enclosing `loop`. |
 | `(do e1 ... en)` | At least one subexpression. `e1 .. e(n-1)` MUST have type `unit`, so that sequencing is always explicit. The type is the type of `en`. The effect set is the union of the effect sets of every subexpression. |
-| `(try e (x T) (er E) body)` | `e` MUST have type `(res T E)`. `x` is bound to `T` and `er` to `E` inside `body`. On `res/err`, the error is propagated to the enclosing function, which MUST have return type `(res R E)` with the identical `E`. Otherwise the enclosing function MUST NOT use `try` (`DRG-TYPE-031`). The type of the form is the type of `body`. |
+| `(try e (x T) (er E) body)` | `e` MUST have type `(res T E)`. `x` is bound to `T` and `er` to `E` inside `body`. On `res/err`, the error is propagated to the enclosing function, which MUST have return type `(res R E)` with the identical `E`. Otherwise the enclosing function MUST NOT use `try` (`DRG-E3003`). The type of the form is the type of `body`. |
 | `(f a1 ... an)` | A call. `f` MUST be a symbol naming a `def-fn`, an imported function, or a `let`/parameter binding of function type. Arguments MUST be evaluated left to right. Effects of the call are the declared effects of `f`. |
 | `(global-set name value)` | `name` MUST be a `def-global` of this module and `value` MUST have the declared type. The type of the form is `unit` and its effect set is `alloc`. A write to a `def-const` is an error, because a constant is immutable. |
 
@@ -361,10 +369,10 @@ Additional rules:
 - The only module-level bindings are the explicit `def-const` and `def-global`
   declarations of section 4.3. There are no implicit globals of any kind.
 - No implicit return exists. A `def-fn` body MUST be an expression of the declared return type; a
-  body consisting only of side-effecting statements is an error (`DRG-TYPE-021`).
+  body consisting only of side-effecting statements is an error (`DRG-E3003`).
 - A `let` binding MUST NOT be self-referential.
 - Shadowing an outer binding with a new `let` MUST use a distinct name; shadowing is an error
-  (`DRG-NAME-003`) in v0.1.
+  (`DRG-E3001`) in v0.1.
 - Pattern syntax:
 
     pattern   = "_"
@@ -481,11 +489,12 @@ every float opcode of the section 4.5 operator table.
 - Float to integer truncation: a truncating conversion truncates toward zero and traps when
   the operand is NaN or when the truncated value does not fit the destination type (issue
   #86). It therefore carries the `panic` effect of section 4.5.1 on both backends.
-- Planned follow-up opcodes: `sqrt`, `floor`, `ceil`, `trunc`, and `copysign` are not
-  opcodes of the v0.1 Core IR operator table and MUST be rejected as unknown opcodes. They
-  have no Core IR spelling, no backend mnemonic, and no helper until a later issue specifies
-  them and covers them by conformance tests; no module, including `stdlib/math.drg`, may
-  invent a spelling for them in v0.1.
+- Not yet implemented opcodes: `sqrt`, `floor`, `ceil`, `trunc`, and `copysign` are not
+  opcodes of the Core IR operator table and MUST be rejected as unknown opcodes. They have no
+  Core IR spelling, no backend mnemonic, and no helper until a later issue specifies them and
+  covers them by conformance tests; no module, including `stdlib/math.drg`, may invent a
+  spelling for them. `stdlib/math.drg` works around the gap with its own deterministic integer
+  and fixed-point helpers.
 
 ### 4.6 Multi-module imports and cross-module references
 
@@ -776,26 +785,43 @@ This example has not been executed by any tool, because no reader or type checke
 
 ## 7. Non-Goals in v0.1 and Related Specifications
 
-Deferred to other issues:
+Specified in other documents:
 
-- `#4`: the stable diagnostic catalog, code list, and structured diagnostic encoding
-  (`docs/DIAGNOSTICS.md`).
-- `#6`: hygienic macros (`macro`, `mac` namespaces) and expansion rules.
-- `#7`: Typed Core IR, its invariants, and the lowering from surface syntax.
-- `#9`: the WebAssembly MVP backend.
-- `#10`: the native backend.
+- The stable diagnostic catalog, code list, and structured diagnostic encoding
+  (`docs/DIAGNOSTICS.md`, issue #4).
+- Hygienic macros (`macro`, `mac` namespaces) and expansion rules (`docs/MACROS.md`,
+  issue #6).
+- Typed Core IR, its invariants, and the lowering from surface syntax (`docs/CORE_IR.md`,
+  issue #7).
+- The WebAssembly backend (`docs/BACKEND_WASM.md`, issue #9).
+- The native C99 backend (`docs/BACKEND_NATIVE.md`, issue #10).
+- The deterministic memory layout and ABI (`docs/ABI.md`, issue #68).
+- The effect lattice and the `fs` and `env` host shims (`docs/CAPABILITIES.md`,
+  issues #74 and #75).
+- Deterministic foreign declarations (`docs/FFI.md`, issue #76).
+- Package manifests and lockfiles (`docs/PACKAGES.md`, issue #102).
+- The self-hosting bootstrap (`docs/SELF_HOSTING.md`, issue #84).
+- Deterministic structured concurrency (`docs/CONCURRENCY.md`, issue #95).
 
-Not in v0.1 at all:
+Not in this version at all:
 
 - Recursive and mutually recursive types.
-- Generics and type parameters.
 - Trait or interface dispatch, dynamic dispatch, and subtyping.
 - Modules as first-class values, and module-private visibility beyond `exports`.
 - Arithmetic, comparison, and conversion core functions. These are required by any real program and
   are specified separately; v0.1 defines only the surface grammar, the type and effect system, and
   the elimination forms above.
-- Concurrency, closures, and reference types.
+- Concurrency, closures, and reference types. Concurrency is specified in
+  [CONCURRENCY.md](CONCURRENCY.md) and is not implemented; closures are tracked by issue #88
+  and are not merged.
 - Any incremental or streaming evaluation model.
+- `i8` and `u8` as scalar types, and the `region`, `region-push`, and `region-pop` arenas of
+  `docs/ABI.md` section 3.3.
+
+Implemented beyond the v0.1 surface: parametric generics with deterministic monomorphization
+(`src/generics.lisp`, issue #87), the aggregate types `struct`, `array`, `enum`, `opt`, and
+`res`, the `str` and byte `slice` views, first-class function references, `def-extern`,
+`def-const` and `def-global`, executable contract clauses, and multi-module `imports`.
 
 ## 8. Conformance
 

@@ -2,13 +2,13 @@
 
 | Field | Value |
 | --- | --- |
-| Status | Specification (v0.1 draft) |
+| Status | Specification and implementation (v0.1) |
 | Version | 0.1 |
 | License | `AGPL-3.0-or-later` |
 | Provenance | Cleanroom, original work. No third-party source, compiler tables, or emitter tables. |
 | Issue | #68 (Specify deterministic memory layout and ABI) |
-| Implementation state | Partially implemented. The scalar carriers, the io hooks `print-i32`, `print-str`, `print-i64`, `print-f64`, and `proc-exit`, the fs and env host shims `fs-read-file`, `fs-write-file`, `env-argc`, `env-get-arg`, and `env-get-var` of [CAPABILITIES.md](CAPABILITIES.md), the 64 KiB linear memory primitives, the deterministic arena, the C99 identifier escaping, the `drg_trap` path, the struct layout of section 4.1 with its `field-get`, `field-set`, and `struct-size` instructions, the fixed-size array layout of section 4.2 with its `array-get`, `array-set`, `array-size`, and `array-len` instructions, and the tagged union layout of section 4.3 with its `enum-set`, `enum-is`, `enum-payload`, `enum-size`, `enum-tag`, and exhaustive `match` instructions, and the fat pointer view layout of section 5 with its static data region and the `str-len`, `bytes-len`, `bytes-get`, `slice-len`, and `slice-get` primitives of issue #67 exist today. Aggregate values and multi-module imports named below are planned. |
-| Depends on | `docs/CORE_IR.md` (v0.1 draft), `docs/BACKEND_WASM.md` (v0.1), `docs/BACKEND_NATIVE.md` (v0.1 draft) |
+| Implementation state | Implemented for every feature of section 0.1; section 0.2 is the exhaustive list of what is still planned. The scalar carriers, the io hooks `print-i32`, `print-str`, `print-i64`, `print-f64`, and `proc-exit`, the fs and env host shims `fs-read-file`, `fs-write-file`, `env-argc`, `env-get-arg`, and `env-get-var` of [CAPABILITIES.md](CAPABILITIES.md), the 64 KiB linear memory primitives, the deterministic arena, the C99 identifier escaping, the `drg_trap` path, the struct layout of section 4.1 with its `field-get`, `field-set`, and `struct-size` instructions, the fixed-size array layout of section 4.2 with its `array-get`, `array-set`, `array-size`, and `array-len` instructions, and the tagged union layout of section 4.3 with its `enum-set`, `enum-is`, `enum-payload`, `enum-size`, `enum-tag`, and exhaustive `match` instructions, and the fat pointer view layout of section 5 with its static data region and the `str-len`, `bytes-len`, `bytes-get`, `slice-len`, and `slice-get` primitives of issue #67 exist today. Multi-module linking is done at compile time by flattening the import graph into one Core IR module with `<module>__<name>` mangled names (`src/modules/loader.lisp`, issue #69), so no cross-module Wasm import exists. Aggregate **values** as function operands and aggregate passing (section 6.5) remain planned. |
+| Depends on | `docs/CORE_IR.md`, `docs/BACKEND_WASM.md`, `docs/BACKEND_NATIVE.md` |
 
 This document is the normative application binary interface of Drogen. It fixes how every
 Core IR type is represented in linear memory and in a machine word, how a value crosses a
@@ -48,7 +48,7 @@ of both backends and covered by the test suite, or it is planned and refused.
 | --- | --- | --- |
 | Aggregate values as operands, and `tuple`, `opt`, `res` (a fixed-size array, a struct, and an enum of scalar payloads are addressed only through the instructions of section 0.1) | Planned (sections 4 and 5) | `DRG-E4001` |
 | Fat pointer passing and aggregate passing rules | Planned (section 6.5) | `DRG-E4001` |
-| Multi-module imports and export naming convention | Planned (section 6.3) | `DRG-E4001` |
+| Multi-module imports are resolved at compile time, not through a Wasm import (section 6.3) | Implemented (issue #69) | n/a |
 | Arena and region allocation beyond the implemented bump arena, and the `region-push` and `region-pop` instructions | Planned (sections 3.3 and 4) | `DRG-E4001` |
 | Capability namespaces beyond `io`, `fs`, and `env` | Planned (section 7.2) | `DRG-E4001` |
 | `i8` and `u8` byte lanes | Planned (section 2) | `DRG-E4001` |
@@ -95,8 +95,8 @@ convention detail, or a trap, the backend that disagrees with this document is d
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `unit` | 0 | 1 | none | empty block result | `void` | no value | Implemented (v0.1) |
 | `bool` | 4 | 4 | `i32` | `#x7F` | `int32_t` | `0` or `1` only | Implemented (v0.1) |
-| `i8` | 1 | 1 | `i32`, sign extended at access | `#x7F` | `int8_t` | two's complement byte | Planned |
-| `u8` | 1 | 1 | `i32`, zero extended at access | `#x7F` | `uint8_t` | unsigned byte | Planned |
+| `i8` | 1 | 1 | `i32`, sign extended at access | `#x7F` | `int8_t` | two's complement byte | Planned (no scalar type) |
+| `u8` | 1 | 1 | `i32`, zero extended at access | `#x7F` | `uint8_t` | unsigned byte | Planned (no scalar type; `mem-load-u8` and `mem-store-u8` exist) |
 | `i32` | 4 | 4 | `i32` | `#x7F` | `int32_t` | `0` | Implemented (v0.1) |
 | `u32` | 4 | 4 | `i32` | `#x7F` | `uint32_t` | `0` | Implemented (v0.1) |
 | `i64` | 8 | 8 | `i64` | `#x7E` | `int64_t` | `0` | Implemented (v0.1) |
@@ -113,7 +113,9 @@ Rules:
   other than `0` or `1` is invalid; the planned checker treats it as a trap.
 - `i8` and `u8` are planned byte lanes. In WebAssembly they are carried as `i32` with sign
   or zero extension applied at the access boundary, and in C99 as `int8_t` and `uint8_t`.
-  Until they land, both backends refuse them.
+  Until they land, both backends refuse them. The single byte linear memory primitives
+  `mem-load-u8` and `mem-store-u8` of issue #65 are implemented and carry their value as
+  `u32`: a byte store keeps the low eight bits and a byte load zero extends them.
 - Signed integers wrap in two's complement, matching the WebAssembly integer semantics. The
   C99 backend reaches that behaviour through the `drg_i32_*` and `drg_i64_*` helpers of
   `include/drogen_rt.h`, which compute on the matching unsigned carrier and convert the bit
@@ -237,7 +239,7 @@ violates strict aliasing, and an unaligned address is accepted rather than trapp
 planned typed `load` and `store` instructions carry their alignment explicitly and MUST NOT
 exceed the natural alignment of the accessed type; a violation is `DRG-E4002`.
 
-## 4. Aggregate Layouts (Planned)
+## 4. Aggregate Layouts (Implemented)
 
 Every aggregate of this section is a byte range inside linear memory. The algorithm is the
 one of `docs/CORE_IR.md` section 3.3 and is restated here in the terms the backends need.
@@ -431,11 +433,13 @@ The header also defines `DRG_MEM_SIZE` (`65536u`), the buffer `drg_mem`, the typ
   the `(exports ...)` member, and takes the index computed by `docs/BACKEND_WASM.md`
   section 3. Exports are never escaped or lower-cased.
 - The one import of v0.1 is module `env`, field `print_i32`, signature `(i32) -> ()`.
-- Planned host capability imports keep the module `env` and use the field spelling
-  `<capability>_<name>`, which is already satisfied by `print_i32` under the `io` capability.
-- Planned cross module imports use module `drogen` and field `<module-path>/<fn>`, spelled
-  with the canonical Core IR characters, so two imports from different modules never
-  collide.
+- Host capability imports keep the module `env` and use the field spelling
+  `<capability>_<name>`, which is already satisfied by `print_i32` under the `io` capability;
+  the `fs` and `env` shims of issue #75 follow the same spelling.
+- Cross module calls are **not** Wasm imports. The loader of issue #69 (`src/modules/loader.lisp`)
+  flattens the whole import graph into one Core IR module before either backend runs, and
+  mangles every imported declaration to `<module>__<fn>`, so two imports from different
+  modules can never collide and both backends see one ordinary flat module.
 
 ### 6.4 Parameter order and the `unit` return
 
