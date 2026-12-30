@@ -461,6 +461,14 @@
          (body
            (let %t0 i32 (binop i32.shl a b))
            (return %t0)))
+       (ir-fn shl-i64
+         (params (a i64) (b i64))
+         (ret i64)
+         (effects pure)
+         (locals (%t0 i64))
+         (body
+           (let %t0 i64 (binop i64.shl a b))
+           (return %t0)))
        (ir-fn rem-signed-i64
          (params (a i64) (b i64))
          (ret i64)
@@ -488,7 +496,7 @@
            (let %t2 bool (unop bool.not %t1))
            (return %t2))))
      (exports (rem-signed-i32 rem-unsigned-i32 shr-signed-i32 shr-unsigned-i32
-               shl-i32 rem-signed-i64 shr-signed-i64 bool-combo))))
+               shl-i32 shl-i64 rem-signed-i64 shr-signed-i64 bool-combo))))
 
 (defun test-c99-bitwise-remainder-shift ()
   (multiple-value-bind (source diagnostics) (c99-emit (c99-bitwise-module))
