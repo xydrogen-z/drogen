@@ -114,5 +114,6 @@ builds and executes the surface examples `examples/math_utils.drg` (#44) and
 - [ROADMAP.md](ROADMAP.md)
 - [BACKEND_WASM.md](BACKEND_WASM.md)
 - [ABI.md](ABI.md)
+- [CONCURRENCY.md](CONCURRENCY.md)
 - [CLEANROOM.md](CLEANROOM.md)
 - [CONTRIBUTING.md](../CONTRIBUTING.md)
