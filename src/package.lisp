@@ -54,6 +54,9 @@
            #:trace-module-name
            #:format-expansion-trace-json
            #:format-expansion-trace-sexp
+           ;; Deterministic monomorphization of parametric generics (#87)
+           #:monomorphize-module
+           #:monomorphize-source
            ;; Surface to Core IR lowering
            #:lower-module
            #:lower-source

@@ -581,6 +581,55 @@ on `build`, `run`, and `test`, with `check` as the default:
 A module without contract clauses lowers identically in either mode. An invalid
 `--contracts` value exits `2`.
 
+### 4.9 Parametric generics
+
+A `def-fn` or a `def-struct` MAY declare type parameters. The parameter list is a square
+bracket list of `symbol` names written right after the declared name:
+
+    (def-fn identity [t] ((x t)) -> t ! (pure)
+      x)
+
+    (def-struct pair [a b]
+      (first a)
+      (second b))
+
+An instantiation names its type arguments with the same bracket list. A generic function
+is instantiated at the call site, and a generic struct is instantiated where a type name
+is expected:
+
+    (identity [i32] 42i32)
+    (identity [f64] 3.5f64)
+    (struct-size (pair [i32 i64]))
+
+Nothing is inferred. A call of a generic function without a type argument list, a type
+argument list of the wrong length (`DRG-E3002`), a repeated type parameter, a type
+argument that is not a concrete type name of the module, and an instantiation of a name
+that is not a generic declaration are all `DRG-E3003`. The type argument names are the
+scalar type names of Section 3.1 and the names of the structs the module declares.
+
+Monomorphization is a surface to surface pass that runs before lowering, so the lowerer,
+the checker, and both backends only ever see concrete monomorphic declarations. It is
+deterministic in three ways:
+
+- The mangled name of one specialization is the declared name, two underscores, and the
+  type arguments joined by underscores: `identity__i32`, `identity__f64`,
+  `pair__i32_i64`.
+- Every mangled name is emitted once, however many call sites instantiate it.
+- The specializations are emitted in lexicographic order of their mangled names, in the
+  position of the first generic declaration, so the order of the call sites cannot
+  reorder the emitted program.
+
+A generic that instantiates another generic at one of its own type parameters is
+resolved transitively, so `(def-fn double-id [t] ((x t)) -> t ! (pure) (identity [t] x))`
+instantiated at `i64` emits `double-id__i64`, which calls `identity__i64`. Every type
+argument is a concrete type name, so the reachable set of specializations is finite. The
+generic declarations themselves are removed, and an `(exports ...)` entry that names a
+generic function is replaced by the sorted list of its concrete specializations. A module
+that declares no generic and instantiates nothing passes through the pass unchanged.
+
+Canonical spelling note: the type parameter names follow Section 2.3 like every other
+symbol, so they are lowercase (`[t]`, `[a b]`), not `[T]`.
+
 ## 5. Formal EBNF Grammar (v0.1)
 
 Tokens are the categories of Section 2. `Digit`, `Lower` are ASCII classes. `{ x }` is repetition

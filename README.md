@@ -195,6 +195,29 @@ drogen run examples/contracts_demo.drg --fn safe-sub --args 10,3
 drogen build examples/contracts_demo.drg --target wasm -o contracts.wasm --contracts strip
 ```
 
+A `def-fn` or a `def-struct` may declare type parameters in a square bracket list right
+after its name, and an instantiation names its type arguments the same way, with no
+inference anywhere. `src/generics.lisp` monomorphizes the surface AST before lowering:
+every instantiation becomes one concrete specialization whose mangled name is the
+declared name, two underscores, and the type arguments joined by underscores, so the
+lowerer, the checker, and both backends only see ordinary monomorphic declarations. The
+specializations are deduplicated and emitted in lexicographic order, so the output is
+byte identical whatever the order of the call sites, and a module without generics passes
+through untouched. A wrong type argument count is `DRG-E3002` and an unknown generic, an
+unknown type argument, or a repeated type parameter is `DRG-E3003`. See
+[examples/generics_demo.drg](examples/generics_demo.drg) and
+[docs/SPEC.md](docs/SPEC.md) section 4.9.
+
+```lisp
+(def-fn identity [t] ((x t)) -> t ! (pure) x)
+(def-fn call-it ((n i32)) -> i32 ! (pure) (identity [i32] n))
+```
+
+```
+drogen check examples/generics_demo.drg
+drogen run examples/generics_demo.drg --fn pair-size
+```
+
 `check` and `build` automatically detect whether the top-level form is a surface `(module ...)` program (optionally preceded by `def-macro` forms) or a Core IR `(ir-module ...)` unit.
 
 `fix` applies the concrete edits that the structured repair hints of a diagnostic carry
