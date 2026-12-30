@@ -1069,8 +1069,8 @@
                    (not (null callee)))
       (expect-true (format nil "arena built-in ~A requires the alloc effect" name)
                    (and (member "alloc" (drogen::ir-signature-effects callee) :test #'string=) t))))
-  (expect-true "the arena table holds three primitives"
-               (= 3 (length drogen::*ir-arena-builtins*)))
+  (expect-true "the arena table holds the three arena and the two growth primitives"
+               (= 5 (length drogen::*ir-arena-builtins*)))
   ;; A pure caller of any of them is rejected with the missing alloc effect.
   (multiple-value-bind (ok diagnostics)
       (check-module-form
@@ -1213,6 +1213,146 @@
           (exports)))
     (expect-rejected "arena-reset with an i64 mark" diagnostics ok "DRG-E3003")
     (expect-diagnostic-fields "arena-reset with an i64 mark" diagnostics)))
+
+;; The dynamic linear memory primitives of issue #107 are checked from the same shared
+;; table: mem-pages takes no argument, mem-grow takes one i32 delta, both return i32, and
+;; both require the alloc effect on the caller.
+(defun test-checker-mem-grow-primitives ()
+  (dolist (name '("mem-pages" "mem-grow"))
+    (let ((callee (drogen::ir-builtin-signature name)))
+      (expect-true (format nil "growth built-in ~A is registered" name)
+                   (not (null callee)))
+      (expect-true (format nil "growth built-in ~A returns i32" name)
+                   (string= "i32" (drogen::ir-signature-ret callee)))
+      (expect-true (format nil "growth built-in ~A requires the alloc effect" name)
+                   (and (member "alloc" (drogen::ir-signature-effects callee)
+                                :test #'string=)
+                        t))))
+  (expect-true "mem-pages takes no argument"
+               (null (drogen::ir-signature-param-types
+                      (drogen::ir-builtin-signature "mem-pages"))))
+  (expect-true "mem-grow takes one i32 delta"
+               (equal '("i32")
+                      (drogen::ir-signature-param-types
+                       (drogen::ir-builtin-signature "mem-grow"))))
+  ;; An alloc caller of both primitives is accepted.
+  (expect-clean
+   "alloc caller of mem-pages and mem-grow"
+   '(ir-module example/alloc-mem-grow
+      (version "0.1")
+      (imports)
+      (globals)
+      (types)
+      (fns
+        (ir-fn grow-and-count
+          (params (delta i32))
+          (ret i32)
+          (effects alloc)
+          (locals (prev i32) (pages i32) (s i32))
+          (body
+            (let prev i32 (mem-grow delta))
+            (let pages i32 (mem-pages))
+            (let s i32 (i32.add prev pages))
+            (return s))))
+      (exports)))
+  ;; A missing alloc effect is DRG-E3004.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/pure-mem-pages
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn count
+              (params)
+              (ret i32)
+              (effects pure)
+              (locals (n i32))
+              (body
+                (let n i32 (mem-pages))
+                (return n))))
+          (exports)))
+    (expect-rejected "pure caller of mem-pages" diagnostics ok "DRG-E3004")
+    (expect-diagnostic-fields "pure caller of mem-pages" diagnostics))
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/pure-mem-grow
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn grow
+              (params (delta i32))
+              (ret i32)
+              (effects pure)
+              (locals (prev i32))
+              (body
+                (let prev i32 (mem-grow delta))
+                (return prev))))
+          (exports)))
+    (expect-rejected "pure caller of mem-grow" diagnostics ok "DRG-E3004")
+    (expect-diagnostic-fields "pure caller of mem-grow" diagnostics))
+  ;; A wrong argument count is DRG-E3002.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/mem-pages-arity
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn bad-count
+              (params (extra i32))
+              (ret i32)
+              (effects alloc)
+              (locals (n i32))
+              (body
+                (let n i32 (mem-pages extra))
+                (return n))))
+          (exports)))
+    (expect-rejected "mem-pages with one argument" diagnostics ok "DRG-E3002")
+    (expect-diagnostic-fields "mem-pages with one argument" diagnostics))
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/mem-grow-arity
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn bad-grow
+              (params)
+              (ret i32)
+              (effects alloc)
+              (locals (prev i32))
+              (body
+                (let prev i32 (mem-grow))
+                (return prev))))
+          (exports)))
+    (expect-rejected "mem-grow with no argument" diagnostics ok "DRG-E3002")
+    (expect-diagnostic-fields "mem-grow with no argument" diagnostics))
+  ;; A delta of the wrong type is DRG-E3003.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/mem-grow-type
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn bad-grow
+              (params (delta i64))
+              (ret i32)
+              (effects alloc)
+              (locals (prev i32))
+              (body
+                (let prev i32 (mem-grow delta))
+                (return prev))))
+          (exports)))
+    (expect-rejected "mem-grow with an i64 delta" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "mem-grow with an i64 delta" diagnostics)))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Struct types, deterministic layout, and field access (issue #61)
@@ -2582,6 +2722,7 @@
     (test-checker-numeric-conversions)
     (test-checker-memory-widths)
     (test-checker-arena-primitives)
+    (test-checker-mem-grow-primitives)
     (test-checker-struct-layout)
     (test-checker-struct-access)
     (test-checker-array-layout)

@@ -32,6 +32,7 @@ of both backends and covered by the test suite, or it is planned and refused.
 | Scalar carriers of section 2 | Implemented (v0.1) | Implemented (v0.1) | `docs/BACKEND_WASM.md` section 2.1, `docs/BACKEND_NATIVE.md` section 0 |
 | io hooks of section 7.1 | Implemented (v0.1) | Implemented (v0.1) | `docs/BACKEND_WASM.md` section 2.4, `docs/BACKEND_NATIVE.md` section 0 |
 | 64 KiB page, `mem-load-i32`, `mem-store-i32` | Implemented (v0.1) | Implemented (v0.1) | `docs/BACKEND_WASM.md` section 2.5, `include/drogen_rt.h` |
+| `mem-pages` and `mem-grow` page growth | Implemented | Implemented | section 3.1, `docs/BACKEND_WASM.md`, `include/drogen_rt.h` |
 | C99 identifier escaping of section 6.1 | Not applicable, Wasm names are exported verbatim | Implemented (v0.1) | `docs/BACKEND_NATIVE.md` section 0 |
 | Trap reporting of section 6.6 | Implemented (v0.1) | Implemented (v0.1) | `docs/BACKEND_WASM.md` section 2.2, `include/drogen_rt.h` |
 | `unit` return convention | Implemented (v0.1) | Implemented (v0.1) | section 6.4 |
@@ -150,13 +151,31 @@ consequences are:
 
 ## 3. Linear Memory Layout
 
-### 3.1 The single page
+### 3.1 The page sequence
 
-Linear memory is one contiguous byte array of 64 KiB. `include/drogen_rt.h` declares
-`DRG_MEM_SIZE 65536u` and the buffer `drg_mem`, and the WebAssembly emitter writes a Memory
-section with a minimum of one page, which is the same 65536 bytes. A module that never
-touches linear memory declares no memory at all, so a pure module stays byte identical to
-its earlier emission.
+Linear memory is a contiguous byte array of 64 KiB pages, the page size of the WebAssembly
+specification. `include/drogen_rt.h` declares `DRG_PAGE_SIZE 65536u` and the buffer
+`drg_mem`, and the WebAssembly emitter writes a Memory section with a minimum of one page,
+which is the same 65536 bytes. `DRG_MEM_SIZE` keeps its original meaning of one page, so
+every unit and every harness written against the single page of issue #54 keeps compiling.
+A module that never touches linear memory declares no memory at all, so a pure module
+stays byte identical to its earlier emission.
+
+Issue #107 makes the page count dynamic. Two primitives, both with the `alloc` effect, act
+on it:
+
+| Core IR | Signature | Meaning |
+| --- | --- | --- |
+| `(mem-pages)` | `() -> i32 ! (alloc)` | the page count of the linear memory in 64 KiB units |
+| `(mem-grow delta)` | `(delta i32) -> i32 ! (alloc)` | grow by `delta` pages, return the previous page count, or `-1i32` when the request would pass the maximum |
+
+A growth that succeeds exposes new pages that are zero filled, and a growth that fails
+changes nothing. The maximum is a deterministic ceiling of sixteen pages, one MiB: it is
+the maximum the WebAssembly Memory section declares and the `DRG_MEM_MAX_PAGES` default of
+`include/drogen_rt.h`, and `drogen build --max-mem <pages>` sets both. The `alloc-bytes`
+primitive of the arena grows the memory by itself for exactly the pages an allocation
+needs, so an allocation crosses the 64 KiB boundary without losing a byte and traps only
+when the growth would pass the ceiling.
 
 ### 3.2 Reserved address 0 guard
 

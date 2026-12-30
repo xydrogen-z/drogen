@@ -241,6 +241,9 @@
     ("f32.store" . #x38)
     ("f64.store" . #x39)
     ("i32.store8" . #x3A)
+    ;; dynamic linear memory growth (issue #107)
+    ("memory.size" . #x3F)
+    ("memory.grow" . #x40)
     ("i32.const" . #x41)
     ("i64.const" . #x42)
     ("f32.const" . #x43)
@@ -572,7 +575,19 @@
   "The initial value of the bump pointer has to be the null sentinel of docs/ABI.md.")
 
 (defparameter *wasm-mem-size* 65536
-  "The byte size of the single 64 KiB page the Memory section declares.")
+  "The byte size of one 64 KiB page of linear memory.")
+
+(defparameter *wasm-max-mem-pages* 16
+  "The page ceiling the Memory section declares as its maximum, sixteen pages or one MiB.
+  It is the default ceiling every build uses unless --max-mem lowers or raises it, and the
+  same default the C99 runtime header keeps in DRG_MEM_MAX_PAGES, so both backends refuse
+  the same growth requests.")
+
+(defparameter *wasm-mem-pages-name* "mem-pages"
+  "The Core IR name of the linear memory page count primitive of issue #107.")
+
+(defparameter *wasm-mem-grow-name* "mem-grow"
+  "The Core IR name of the linear memory growth primitive of issue #107.")
 
 (defparameter *wasm-arena-alloc-name* "alloc-bytes"
   "The Core IR name of the arena allocation primitive.")
@@ -593,11 +608,20 @@
   "The WebAssembly name of the arena bump pointer global.")
 
 (defun wasm-arena-builtin-p (name)
-  "True when name is one of the three arena primitives of issue #66."
+  "True when name is one of the three arena primitives of issue #66 or one of the two
+   dynamic linear memory primitives of issue #107."
   (and (stringp name)
        (or (string= name *wasm-arena-alloc-name*)
            (string= name *wasm-arena-mark-name*)
-           (string= name *wasm-arena-reset-name*))))
+           (string= name *wasm-arena-reset-name*)
+           (string= name *wasm-mem-pages-name*)
+           (string= name *wasm-mem-grow-name*))))
+
+(defun wasm-memory-growth-builtin-p (name)
+  "True when name is one of the dynamic linear memory primitives of issue #107."
+  (and (stringp name)
+       (or (string= name *wasm-mem-pages-name*)
+           (string= name *wasm-mem-grow-name*))))
 
 (defun wasm-node-references-name-p (node name)
   "True when node is or contains a call of the named primitive."
@@ -1574,34 +1598,57 @@
     (t "i32")))
 
 (defun wasm-lower-arena-primitive (name args node)
-  "Lower one arena primitive of issue #66 to Wasm instructions.
+  "Lower one arena primitive of issue #66 or one dynamic linear memory primitive of
+   issue #107 to Wasm instructions.
    arena-mark is a single global.get of the bump pointer. alloc-bytes pushes its size then
    calls the internal alloc-bytes helper, and arena-reset pushes its mark then calls the
    internal reset helper, because both need scratch space that a caller local cannot
    supply. Every one of them marks the module as using the arena, so the Memory and Global
-   sections of the bump allocator are written."
-  (setf *wasm-arena-used* t)
-  (setf *wasm-memory-used* t)
+   sections of the bump allocator are written.
+   mem-pages lowers to memory.size, which pushes the page count of the linear memory, and
+   mem-grow lowers to memory.grow, which pushes the delta and leaves the previous page
+   count on the stack, or -1 when the request would pass the maximum of the Memory
+   section. Neither of the two needs the bump pointer global, so they only set the memory
+   flag."
   (cond
-    ((string= name *wasm-arena-mark-name*)
+    ((string= name *wasm-mem-pages-name*)
+     (setf *wasm-memory-used* t)
      (if args
          (progn
-           (wasm-fail (ir-span node) "an arena-mark without arguments")
+           (wasm-fail (ir-span node) "a mem-pages with arguments")
            '())
-         (list (list "global.get" *wasm-arena-global-index*))))
+         (list (list "memory.size" 0))))
+    ((string= name *wasm-mem-grow-name*)
+     (setf *wasm-memory-used* t)
+     (if (or (null args) (cdr args))
+         (progn
+           (wasm-fail (ir-span node) "a mem-grow without exactly one argument")
+           '())
+         (append (wasm-lower-atom (first args) "i32")
+                 (list (list "memory.grow" 0)))))
     (t
-     (let ((index (if (string= name *wasm-arena-reset-name*)
-                      *wasm-arena-reset-index*
-                      *wasm-arena-alloc-index*))
-           (instructions '()))
-       (cond
-         ((null index)
-          (wasm-fail (ir-span node) "an arena helper the module did not reserve")
-          '())
-         (t
-          (dolist (arg args)
-            (setf instructions (append instructions (wasm-lower-atom arg "i32"))))
-          (append instructions (list (list "call" index)))))))))
+     (setf *wasm-arena-used* t)
+     (setf *wasm-memory-used* t)
+     (cond
+       ((string= name *wasm-arena-mark-name*)
+        (if args
+            (progn
+              (wasm-fail (ir-span node) "an arena-mark without arguments")
+              '())
+            (list (list "global.get" *wasm-arena-global-index*))))
+       (t
+        (let ((index (if (string= name *wasm-arena-reset-name*)
+                         *wasm-arena-reset-index*
+                         *wasm-arena-alloc-index*))
+              (instructions '()))
+          (cond
+            ((null index)
+             (wasm-fail (ir-span node) "an arena helper the module did not reserve")
+             '())
+            (t
+             (dolist (arg args)
+               (setf instructions (append instructions (wasm-lower-atom arg "i32"))))
+             (append instructions (list (list "call" index)))))))))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; View primitives (issue #67)
@@ -2286,12 +2333,21 @@
 
 (defun wasm-arena-alloc-helper-instructions ()
   "The lowered Wasm body of the internal alloc-bytes helper.
-   Local 0 is the requested size and local 1 is the eight byte aligned mark. A negative
-   size traps, an aligned mark above the 64 KiB page traps, a size that does not fit in the
-   page traps, and otherwise the bump pointer advances by the unaligned size while the
-   aligned mark is returned, so every allocation the primitive hands back is eight byte
-   aligned and never zero. The final local.get leaves the result on the stack. The unsigned
-   comparisons keep the check free of signed overflow."
+   Local 0 is the requested size, local 1 is the eight byte aligned mark, local 2 is the
+   first byte past the allocation, and local 3 is the page count the allocation needs. A
+   negative size traps, and so does an allocation whose end wraps the address space, and
+   otherwise the bump pointer advances by the unaligned size while the aligned mark is
+   returned, so every allocation the primitive hands back is eight byte aligned and never
+   zero. The final local.get leaves the result on the stack. The unsigned comparisons keep
+   the check free of signed overflow.
+
+   Issue #107 lifts the fixed 64 KiB page: the helper computes the page count the end of
+   the allocation needs, and when that count is above memory.size it calls memory.grow for
+   exactly the missing pages. memory.grow returns -1 when the request would pass the
+   maximum of the Memory section, and that -1 becomes an unreachable trap, so a request
+   past the configured ceiling is a deterministic trap and never a silent failure. A
+   request inside the ceiling crosses the page boundary without losing a byte, and every
+   page memory.grow adds is zero filled, the rule the WebAssembly specification fixes."
   (list
    (list "local.get" 0)
    (list "i32.const" 0)
@@ -2305,23 +2361,40 @@
    (list "i32.const" -8)
    (list "i32.and")
    (list "local.set" 1)
-   (list "local.get" 1)
-   (list "i32.const" *wasm-mem-size*)
-   (list "i32.gt_u")
-   (list "if" :void)
-   (list "unreachable")
-   (list "end")
-   (list "local.get" 0)
-   (list "i32.const" *wasm-mem-size*)
-   (list "local.get" 1)
-   (list "i32.sub")
-   (list "i32.gt_u")
-   (list "if" :void)
-   (list "unreachable")
-   (list "end")
+   ;; local 2 = first byte past the allocation, trapping when the sum wrapped.
    (list "local.get" 1)
    (list "local.get" 0)
    (list "i32.add")
+   (list "local.set" 2)
+   (list "local.get" 2)
+   (list "local.get" 1)
+   (list "i32.lt_u")
+   (list "if" :void)
+   (list "unreachable")
+   (list "end")
+   ;; local 3 = (end + 65535) >>> 16, the page count the whole allocation needs.
+   (list "local.get" 2)
+   (list "i32.const" (1- *wasm-mem-size*))
+   (list "i32.add")
+   (list "i32.const" 16)
+   (list "i32.shr_u")
+   (list "local.set" 3)
+   ;; Grow only when the allocation needs more pages than the memory holds.
+   (list "local.get" 3)
+   (list "memory.size" 0)
+   (list "i32.gt_u")
+   (list "if" :void)
+   (list "local.get" 3)
+   (list "memory.size" 0)
+   (list "i32.sub")
+   (list "memory.grow" 0)
+   (list "i32.const" -1)
+   (list "i32.eq")
+   (list "if" :void)
+   (list "unreachable")
+   (list "end")
+   (list "end")
+   (list "local.get" 2)
    (list "global.set" *wasm-arena-global-index*)
    (list "local.get" 1)))
 
@@ -2362,7 +2435,9 @@
              :name *wasm-arena-alloc-helper-name*
              :node nil
              :params (list (cons "size" "i32"))
-             :locals (list (cons "aligned" "i32"))
+             :locals (list (cons "aligned" "i32")
+                           (cons "end" "i32")
+                           (cons "pages" "i32"))
              :return-type "i32"
              :body-nodes '()
              :instructions (wasm-arena-alloc-helper-instructions)
@@ -2506,6 +2581,10 @@
     ((string= mnemonic "f64.const") (wasm-append-bytes buffer (encode-f64-le (float operand 1.0d0))))
     ((member mnemonic '("block" "loop" "if") :test #'string=)
      (wasm-push-byte buffer (wasm-block-type-byte operand)))
+    ((member mnemonic '("memory.size" "memory.grow") :test #'string=)
+     ;; Both carry the memory index of the single linear memory of the module as one zero
+     ;; byte, which is the encoding of the reserved zero immediate.
+     (wasm-push-byte buffer #x00))
     ((wasm-memory-opcode-p mnemonic)
      ;; A memory access carries two immediates: the alignment exponent and the static
      ;; offset, both unsigned LEB128.
@@ -2615,11 +2694,16 @@
     (wasm-finish payload)))
 
 (defun wasm-memory-section ()
-  "The Memory section payload: one memory of at least one 64 KiB page."
+  "The Memory section payload: one memory of at least one 64 KiB page.
+   Issue #107 gives the memory a declared maximum of *wasm-max-mem-pages* pages, sixteen
+   pages or one MiB unless --max-mem changes it, so the memory.grow instructions of the
+   module are bounded deterministically: a growth request past the maximum leaves -1 on
+   the stack instead of consuming all the memory the host has."
   (let ((payload (wasm-buffer 8)))
     (wasm-append-bytes payload (encode-u32-leb128 1))
-    (wasm-push-byte payload #x00)
+    (wasm-push-byte payload #x01)
     (wasm-append-bytes payload (encode-u32-leb128 1))
+    (wasm-append-bytes payload (encode-u32-leb128 *wasm-max-mem-pages*))
     (wasm-finish payload)))
 
 (defun wasm-data-section (blob)
@@ -2894,7 +2978,7 @@
               lines)
         (setf index (1+ index))))
     (when memory
-      (push "  (memory 1)" lines))
+      (push (format nil "  (memory 1 ~D)" *wasm-max-mem-pages*) lines))
     (when data
       (push (format nil "  (data (i32.const 8) \"~{~2,'0x~}\")"
                     (coerce data 'list))
@@ -2932,19 +3016,21 @@
 ;;; Public API
 ;;; -------------------------------------------------------------------------------------
 
-(defun emit-wasm-module (node &key memory)
+(defun emit-wasm-module (node &key memory (max-mem-pages *wasm-max-mem-pages*))
   "Emit the deterministic WebAssembly MVP binary of one validated Core IR module node.
    Returns (values bytes diagnostics). bytes is nil when any diagnostic was recorded, so
    a failed emission never yields a partial module. memory requests one 64 KiB page of
-   linear memory in the Memory section."
-  (multiple-value-bind (functions exports ok diagnostics memory-used io-import arena-used
-                        data-blob globals)
-      (wasm-compile-module node :memory memory)
-    (if (not ok)
-        (values nil diagnostics)
-        (values (wasm-assemble-module functions exports memory-used io-import arena-used
-                                       data-blob globals)
-                nil))))
+   linear memory in the Memory section. max-mem-pages is the page ceiling the Memory
+   section declares as its maximum, sixteen pages unless --max-mem changes it."
+  (let ((*wasm-max-mem-pages* max-mem-pages))
+    (multiple-value-bind (functions exports ok diagnostics memory-used io-import arena-used
+                          data-blob globals)
+        (wasm-compile-module node :memory memory)
+      (if (not ok)
+          (values nil diagnostics)
+          (values (wasm-assemble-module functions exports memory-used io-import arena-used
+                                         data-blob globals)
+                  nil)))))
 
 (defun emit-wat-module (node)
   "Emit deterministic WebAssembly text for one validated Core IR module node.
@@ -2965,9 +3051,10 @@
                                   data-blob globals)
                   nil)))))
 
-(defun emit-wasm-source (source &key (file "<input>"))
+(defun emit-wasm-source (source &key (file "<input>") (max-mem-pages *wasm-max-mem-pages*))
   "Read, validate, and emit WebAssembly MVP bytes for Core IR source text.
-   Returns (values bytes diagnostics)."
+   Returns (values bytes diagnostics). max-mem-pages is the page ceiling the Memory
+   section declares as its maximum."
   (multiple-value-bind (nodes reader-diagnostics) (read-source source :file file)
     (cond
       (reader-diagnostics (values nil reader-diagnostics))
@@ -2981,7 +3068,7 @@
                       :found (format nil "~D top level forms" (length nodes))
                       :message "The WebAssembly MVP backend emits exactly one ir-module per source unit."
                       :repair-hint "write exactly one ir-module in the source text"))))
-      (t (emit-wasm-module (first nodes))))))
+      (t (emit-wasm-module (first nodes) :max-mem-pages max-mem-pages)))))
 
 (defun write-wasm-file (bytes path)
   "Write the wasm byte vector bytes to path as a binary file and return path."

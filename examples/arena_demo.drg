@@ -8,19 +8,22 @@
 ;;   (arena-reset mark)  (mark i32) -> unit ! (alloc)
 ;;
 ;; Per docs/ABI.md, addresses 0..7 are the null sentinel, so the heap pointer starts at
-;; DRG_HEAP_BASE 8 and every allocation is eight byte aligned inside the single 64 KiB
-;; linear memory page. An allocation therefore never returns 0 and always returns an
-;; address a mem-load or a mem-store can use directly.
+;; DRG_HEAP_BASE 8 and every allocation is eight byte aligned inside the linear memory.
+;; An allocation therefore never returns 0 and always returns an address a mem-load or a
+;; mem-store can use directly. Since issue #107 the linear memory is no longer a fixed
+;; 64 KiB page: alloc-bytes grows it, up to the sixteen page ceiling of
+;; examples/mem_grow_demo.drg, so an allocation of 70000 bytes is no longer a trap and the
+;; trap path below is an allocation past that ceiling.
 ;;
 ;; Three properties are pinned by the conformance harnesses:
 ;;   - a pair of four byte allocations is eight bytes apart, because the second one is
 ;;     aligned up before it is handed out;
-;;   - arena-reset hands a whole suffix of the page back, so the same allocation sequence
-;;     run twice after a reset yields the same addresses;
+;;   - arena-reset hands a whole suffix of the memory back, so the same allocation
+;;     sequence run twice after a reset yields the same addresses;
 ;;   - the mark of a fresh arena is the base 8, and it is the base again after a reset.
 ;;
-;; A negative size and a request that does not fit in the page are deterministic traps in
-;; both backends: Wasm traps through unreachable and the C99 runtime through drg_trap. Both
+;; A negative size and a request past the page ceiling are deterministic traps in both
+;; backends: Wasm traps through unreachable and the C99 runtime through drg_trap. Both
 ;; conformance harnesses assert that the negative size and the oversized request trap.
 ;;
 ;; The module is written directly in the canonical Core IR surface of docs/CORE_IR.md, so
@@ -110,14 +113,16 @@
       (body
         (let p i32 (alloc-bytes -1i32))
         (return p)))
-    ;; The trap path: a size larger than the whole 64 KiB page is a deterministic trap.
+    ;; The trap path: two million bytes is thirty one pages, past the sixteen page
+    ;; ceiling of issue #107, so the growth the allocation needs fails and the allocation
+    ;; is a deterministic trap.
     (ir-fn alloc-too-big
       (params)
       (ret i32)
       (effects alloc)
       (locals (p i32))
       (body
-        (let p i32 (alloc-bytes 70000i32))
+        (let p i32 (alloc-bytes 2000000i32))
         (return p))))
   (exports (alloc-pair-sum) (check-alignment) (check-reset-reuse) (cur-mark)
            (alloc-negative) (alloc-too-big)))

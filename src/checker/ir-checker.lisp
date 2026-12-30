@@ -554,16 +554,31 @@
 ;;;
 ;;; All three require the alloc effect on the caller, exactly like the linear memory
 ;;; primitives of *ir-memory-ops*, because they mutate the shared heap pointer.
+;;;
+;;; Issue #107 adds the two dynamic linear memory primitives, which live in the same table
+;;; because they act on the very memory the arena allocates from and need the same effect:
+;;;
+;;;   (mem-pages)           () -> i32          ! (alloc)
+;;;   (mem-grow delta)      (delta i32) -> i32 ! (alloc)
+;;;
+;;; mem-pages is the page count of the linear memory in 64 KiB units, and mem-grow grows it
+;;; by delta pages and returns the previous page count, or -1i32 when the module would pass
+;;; its configured maximum. The alloc-bytes primitive grows memory by itself, so a caller
+;;; never has to grow it before an allocation.
 
 (defparameter *ir-arena-builtins*
   '(;; name param-types return-type
     ("alloc-bytes" (("size" . "i32")) "i32")
     ("arena-mark" () "i32")
-    ("arena-reset" (("mark" . "i32")) "unit"))
-  "The arena primitives of issue #66: the name, the ordered parameters, and the return type.")
+    ("arena-reset" (("mark" . "i32")) "unit")
+    ("mem-pages" () "i32")
+    ("mem-grow" (("delta" . "i32")) "i32"))
+  "The arena primitives of issue #66 and the dynamic linear memory primitives of issue #107:
+  the name, the ordered parameters, and the return type.")
 
 (defun ir-arena-builtin-p (name)
-  "True when name is one of the arena primitives of issue #66."
+  "True when name is one of the arena primitives of issue #66 or the dynamic linear
+   memory primitives of issue #107."
   (and (stringp name)
        (not (null (assoc name *ir-arena-builtins* :test #'string=)))))
 

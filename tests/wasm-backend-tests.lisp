@@ -453,9 +453,9 @@
         (let ((memory-section (find 5 sections :key #'first))
               (code-section (find 10 sections :key #'first)))
           (expect-true "wasm mem: a memory section is present" (not (null memory-section)))
-          (expect-true "wasm mem: the memory declares one page of at least one"
+          (expect-true "wasm mem: the memory declares one page and a ceiling of 16"
                        (equalp (wasm-section-payload bytes memory-section)
-                               (vector 1 0 1)))
+                               (vector 1 1 1 16)))
           (let ((body (wasm-section-payload bytes code-section)))
             (expect-true "wasm mem: the body carries i32.store with align 2 and offset 0"
                          (and (wasm-find-bytes body (vector #x36 #x02 #x00) 0 (length body))
@@ -469,7 +469,7 @@
     (multiple-value-bind (text text-diagnostics) (drogen:emit-wat-module (ast form))
       (expect-equal "wasm mem wat: no diagnostics" 0 (length text-diagnostics))
       (expect-true "wasm mem wat: declares one page of linear memory"
-                   (and (search "  (memory 1)" text) t))
+                   (and (search "  (memory 1 16)" text) t))
       (expect-true "wasm mem wat: renders the store" (and (search "i32.store" text) t))
       (expect-true "wasm mem wat: renders the load" (and (search "i32.load" text) t)))))
 
@@ -733,7 +733,7 @@
     (multiple-value-bind (text text-diagnostics) (drogen:emit-wat-module (ast form))
       (expect-equal "wasm memory widths wat: no diagnostics" 0 (length text-diagnostics))
       (expect-true "wasm memory widths wat: declares one page of linear memory"
-                   (and (search "  (memory 1)" text) t))
+                   (and (search "  (memory 1 16)" text) t))
       (expect-true "wasm memory widths wat: renders the wide store"
                    (and (search "i64.store" text) t))
       (expect-true "wasm memory widths wat: renders the single byte store"
@@ -860,6 +860,120 @@
                (= #x24 (cdr (assoc "global.set" drogen::*wasm-opcodes* :test #'string=)))))
 
 ;;; -------------------------------------------------------------------------------------
+;;; Dynamic linear memory growth (issue #107)
+;;; -------------------------------------------------------------------------------------
+
+(defun wasm-mem-grow-module ()
+  "A module that reads the page count and grows the linear memory."
+  '(ir-module example/wasm-mem-grow
+     (version "0.1")
+     (imports)
+     (globals)
+     (types)
+     (fns
+       (ir-fn pages
+         (params)
+         (ret i32)
+         (effects alloc)
+         (locals (%n i32))
+         (body
+           (let %n i32 (mem-pages))
+           (return %n)))
+       (ir-fn grow
+         (params (delta i32))
+         (ret i32)
+         (effects alloc)
+         (locals (%prev i32))
+         (body
+           (let %prev i32 (mem-grow delta))
+           (return %prev))))
+     (exports (pages) (grow))))
+
+(defun wasm-mem-grow-alloc-module ()
+  "A module that calls alloc-bytes, so the internal helper with its memory.grow is
+   written."
+  '(ir-module example/wasm-mem-grow-alloc
+     (version "0.1")
+     (imports)
+     (globals)
+     (types)
+     (fns
+       (ir-fn bump
+         (params (n i32))
+         (ret i32)
+         (effects alloc)
+         (locals (%p i32))
+         (body
+           (let %p i32 (alloc-bytes n))
+           (return %p))))
+     (exports (bump))))
+
+(defun test-wasm-mem-grow ()
+  ;; The two growth opcodes are in the shared opcode table with their MVP bytes.
+  (expect-true "wasm growth: memory.size is in the opcode table"
+               (= #x3F (cdr (assoc "memory.size" drogen::*wasm-opcodes* :test #'string=))))
+  (expect-true "wasm growth: memory.grow is in the opcode table"
+               (= #x40 (cdr (assoc "memory.grow" drogen::*wasm-opcodes* :test #'string=))))
+  (let ((form (wasm-mem-grow-module)))
+    (multiple-value-bind (bytes diagnostics) (wasm-emit form)
+      (expect-equal "wasm growth: no diagnostics" 0 (length diagnostics))
+      (expect-true "wasm growth: starts with the wasm magic and version 1"
+                   (wasm-magic-p bytes))
+      (multiple-value-bind (sections ok) (wasm-sections bytes)
+        (expect-true "wasm growth: section lengths sum to the module length" ok)
+        ;; A module that only reads and grows the memory writes no Global section, because
+        ;; neither primitive needs the bump pointer.
+        (expect-equal "wasm growth: the memory section is written and no Global section"
+                      (list 1 3 5 7 10)
+                      (wasm-section-ids sections))
+        (let ((memory-section (find 5 sections :key #'first))
+              (code-section (find 10 sections :key #'first)))
+          (expect-true "wasm growth: the memory declares one page and a ceiling of 16"
+                       (equalp (wasm-section-payload bytes memory-section)
+                               (vector 1 1 1 16)))
+          (let ((body (wasm-section-payload bytes code-section)))
+            (expect-true "wasm growth: the body carries memory.size with its zero immediate"
+                         (and (wasm-find-bytes body (vector #x3F #x00) 0 (length body))
+                              t))
+            (expect-true "wasm growth: the body carries memory.grow with its zero immediate"
+                         (and (wasm-find-bytes body (vector #x40 #x00) 0 (length body))
+                              t)))))
+      (multiple-value-bind (again again-diagnostics) (wasm-emit form)
+        (expect-equal "wasm growth: second run diagnostics" 0 (length again-diagnostics))
+        (expect-true "wasm growth: byte identical across runs" (equalp bytes again))))
+    (multiple-value-bind (text text-diagnostics) (drogen:emit-wat-module (ast form))
+      (expect-equal "wasm growth wat: no diagnostics" 0 (length text-diagnostics))
+      (expect-true "wasm growth wat: declares a bounded memory"
+                   (and (search "  (memory 1 16)" text) t))
+      (expect-true "wasm growth wat: reads the page count"
+                   (and (search "memory.size" text) t))
+      (expect-true "wasm growth wat: grows the memory"
+                   (and (search "memory.grow" text) t))))
+  ;; --max-mem lowers the ceiling the Memory section declares.
+  (multiple-value-bind (bytes diagnostics)
+      (drogen:emit-wasm-module (ast (wasm-mem-grow-module)) :max-mem-pages 4)
+    (expect-equal "wasm growth: max-mem diagnostics" 0 (length diagnostics))
+    (multiple-value-bind (sections ok) (wasm-sections bytes)
+      (expect-true "wasm growth: max-mem framing holds" ok)
+      (let ((memory-section (find 5 sections :key #'first)))
+        (expect-true "wasm growth: max-mem 4 declares a ceiling of 4"
+                     (equalp (wasm-section-payload bytes memory-section)
+                             (vector 1 1 1 4))))))
+  ;; The internal alloc-bytes helper grows the memory: its body carries memory.size and a
+  ;; memory.grow whose -1 result is an unreachable trap.
+  (multiple-value-bind (bytes diagnostics) (wasm-emit (wasm-mem-grow-alloc-module))
+    (expect-equal "wasm growth: alloc helper diagnostics" 0 (length diagnostics))
+    (multiple-value-bind (sections ok) (wasm-sections bytes)
+      (expect-true "wasm growth: alloc helper framing holds" ok)
+      (let ((body (wasm-section-payload bytes (find 10 sections :key #'first))))
+        (expect-true "wasm growth: the alloc helper calls memory.size"
+                     (and (wasm-find-bytes body (vector #x3F #x00) 0 (length body)) t))
+        (expect-true "wasm growth: the alloc helper calls memory.grow"
+                     (and (wasm-find-bytes body (vector #x40 #x00) 0 (length body)) t))
+        (expect-true "wasm growth: the alloc helper compares the memory.grow result"
+                     (and (wasm-find-bytes body (vector #x41 #x7F) 0 (length body)) t))))))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Struct layout and field access (issue #61)
 ;;; -------------------------------------------------------------------------------------
 
@@ -920,7 +1034,7 @@
     (multiple-value-bind (text text-diagnostics) (drogen:emit-wat-module (ast form))
       (expect-equal "wasm structs wat: no diagnostics" 0 (length text-diagnostics))
       (expect-true "wasm structs wat: declares one page of linear memory"
-                   (and (search "  (memory 1)" text) t))
+                   (and (search "  (memory 1 16)" text) t))
       (expect-true "wasm structs wat: renders the field offset constant"
                    (and (search "i32.const 4" text) t))
       (expect-true "wasm structs wat: renders the address addition"
@@ -1027,7 +1141,7 @@
     (multiple-value-bind (text text-diagnostics) (drogen:emit-wat-module (ast form))
       (expect-equal "wasm arrays wat: no diagnostics" 0 (length text-diagnostics))
       (expect-true "wasm arrays wat: declares one page of linear memory"
-                   (and (search "  (memory 1)" text) t))
+                   (and (search "  (memory 1 16)" text) t))
       (expect-true "wasm arrays wat: renders the unsigned bound check"
                    (and (search "i32.ge_u" text) t))
       (expect-true "wasm arrays wat: renders the unreachable trap"
@@ -1356,6 +1470,7 @@
     (test-wasm-numeric-conversions)
     (test-wasm-memory-widths)
     (test-wasm-arena-primitives)
+    (test-wasm-mem-grow)
     (test-wasm-globals)
     (test-wasm-unit-let-binding)
     (test-wasm-struct-field-access)

@@ -29,13 +29,13 @@
                "  format <file>" (string #\Newline)
                "  check <file> [--diag-format json|sexp]" (string #\Newline)
                "  expand <file> [--trace] [--trace-format json|sexp]" (string #\Newline)
-               "  build <file> --target wasm|c|wat -o <out> [--diag-format json|sexp]"
-               (string #\Newline)
+               "  build <file> --target wasm|c|wat -o <out> [--max-mem <pages>]"
+               " [--diag-format json|sexp]" (string #\Newline)
                "  query <file> [--format json|sexp]" (string #\Newline)
                "  pkg verify [<dir>] [--format json|sexp]" (string #\Newline)
                "  mcp" (string #\Newline)
                "  run <file> [--target wasm|c] [--fn <name>] [--args <v1,v2,...>]"
-               " [--diag-format json|sexp]" (string #\Newline))
+               " [--max-mem <pages>] [--diag-format json|sexp]" (string #\Newline))
   "The one line per command usage summary written to ERR on a usage error.")
 
 ;;; -------------------------------------------------------------------------------------
@@ -55,7 +55,7 @@
 (defun cli-value-option-p (token)
   "True when TOKEN is an option that consumes the next token as its value."
   (member token '("--diag-format" "--trace-format" "--target" "-o" "--format" "--fn"
-                  "--args")
+                  "--args" "--max-mem")
           :test #'string=))
 
 (defun cli-positionals (args)
@@ -73,6 +73,43 @@
 
 (defun cli-diag-format-ok-p (value)
   (or (string= value "json") (string= value "sexp")))
+
+(defparameter *cli-default-max-mem-pages* 16
+  "The linear memory page ceiling a build uses when --max-mem is absent: sixteen 64 KiB
+  pages, one MiB. It is the same default the WebAssembly Memory section and the C99 runtime
+  header declare, so a build without the flag reads the same on both backends.")
+
+(defparameter *cli-max-mem-page-limit* 65536
+  "The largest page ceiling a linear memory can declare, which is the 65536 page limit the
+  WebAssembly specification puts on a 32 bit memory, four GiB.")
+
+(defun cli-parse-max-mem (text)
+  "Parse one --max-mem value into a linear memory page count.
+   A plain integer is a count of 64 KiB pages, a value that ends in k is a size in KiB,
+   and a value that ends in m is a size in MiB. A size that is not a whole number of pages
+   is rounded up, so the ceiling is never lower than the size that was asked for, every
+   value has to be a positive number, and a value past the 65536 page limit of a 32 bit
+   linear memory is rejected. Returns (values ok pages)."
+  (let* ((trimmed (and (stringp text) (string-trim " " text)))
+         (length (and trimmed (length trimmed))))
+    (if (or (null trimmed) (= length 0))
+        (values nil nil)
+        (let* ((last (char trimmed (1- length)))
+               (unit (cond ((char-equal last #\k) :k)
+                           ((char-equal last #\m) :m)
+                           (t nil)))
+               (digits (if unit (subseq trimmed 0 (1- length)) trimmed))
+               (count (handler-case (parse-integer digits) (error () nil))))
+          (if (or (null count) (not (plusp count)))
+              (values nil nil)
+              (let* ((bytes (case unit
+                              (:k (* count 1024))
+                              (:m (* count 1048576))
+                              (t (* count 65536))))
+                     (pages (max 1 (ceiling bytes 65536))))
+                (if (> pages *cli-max-mem-page-limit*)
+                    (values nil nil)
+                    (values t pages))))))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Stream helpers
@@ -107,6 +144,15 @@
                   (format-diagnostics-json diagnostics))))
     (write-string text stream)
     text))
+
+(defun cli-max-mem-pages (args command err)
+  "The page ceiling the --max-mem option of ARGS names, or the default when it is absent.
+   Returns (values ok pages), where ok is nil for a value cli-parse-max-mem rejected."
+  (declare (ignore command err))
+  (let ((value (cli-option-value args "--max-mem")))
+    (cond
+      ((null value) (values t *cli-default-max-mem-pages*))
+      (t (cli-parse-max-mem value)))))
 
 (defun cli-read-file (path)
   "The UTF-8 text of PATH, or NIL when PATH is missing or unreadable."
@@ -274,18 +320,20 @@
 ;;; build
 ;;; -------------------------------------------------------------------------------------
 
-(defun cli-build-wasm (source file output err diag-format)
+(defun cli-build-wasm (source file output err diag-format &optional
+                       (max-mem-pages *cli-default-max-mem-pages*))
   "Emit the WebAssembly MVP binary of SOURCE into OUTPUT."
   (multiple-value-bind (bytes diagnostics)
-      (emit-wasm-source source :file file)
+      (emit-wasm-source source :file file :max-mem-pages max-mem-pages)
     (if diagnostics
         (progn (cli-emit-diagnostics diagnostics err diag-format) 1)
         (progn (write-wasm-file bytes output) 0))))
 
-(defun cli-build-c99 (source file output err diag-format)
+(defun cli-build-c99 (source file output err diag-format &optional
+                      (max-mem-pages *cli-default-max-mem-pages*))
   "Emit the C99 translation unit of SOURCE into OUTPUT."
   (multiple-value-bind (text diagnostics)
-      (emit-c99-source source :file file)
+      (emit-c99-source source :file file :max-mem-pages max-mem-pages)
     (if diagnostics
         (progn (cli-emit-diagnostics diagnostics err diag-format) 1)
         (progn (write-c99-file text output) 0))))
@@ -317,19 +365,22 @@
                      1)
                    (progn (cli-write-text-file text output) 0)))))))))
 
-(defun cli-build-ir (ir output target err diag-format)
+(defun cli-build-ir (ir output target err diag-format &optional
+                     (max-mem-pages *cli-default-max-mem-pages*))
   "Validate the lowered Core IR node IR and emit TARGET into OUTPUT."
   (multiple-value-bind (ok diagnostics) (check-ir-module ir)
     (if (not ok)
         (progn (cli-emit-diagnostics diagnostics err diag-format) 1)
         (cond
           ((string= target "wasm")
-           (multiple-value-bind (bytes emit-diagnostics) (emit-wasm-module ir)
+           (multiple-value-bind (bytes emit-diagnostics)
+               (emit-wasm-module ir :max-mem-pages max-mem-pages)
              (if emit-diagnostics
                  (progn (cli-emit-diagnostics emit-diagnostics err diag-format) 1)
                  (progn (write-wasm-file bytes output) 0))))
           ((string= target "c")
-           (multiple-value-bind (text emit-diagnostics) (emit-c99-module ir)
+           (multiple-value-bind (text emit-diagnostics)
+               (emit-c99-module ir :max-mem-pages max-mem-pages)
              (if emit-diagnostics
                  (progn (cli-emit-diagnostics emit-diagnostics err diag-format) 1)
                  (progn (write-c99-file text output) 0))))
@@ -355,24 +406,29 @@
       ((not (cli-diag-format-ok-p diag-format))
        (cli-usage-error err "build: --diag-format must be json or sexp"))
       (t
-       (let ((source (cli-read-file file)))
-         (cond
-           ((null source) (cli-no-file err "build" file))
-           (t
-            (multiple-value-bind (surface-p ir lower-diagnostics)
-                (cli-lower-surface source file)
-              (cond
-                ((not surface-p)
-                 (cond
-                   ((string= target "wasm")
-                    (cli-build-wasm source file output err diag-format))
-                   ((string= target "c")
-                    (cli-build-c99 source file output err diag-format))
-                   (t (cli-build-wat source file output err diag-format))))
-                (lower-diagnostics
-                 (cli-emit-diagnostics lower-diagnostics err diag-format)
-                 1)
-                (t (cli-build-ir ir output target err diag-format)))))))))))
+       (multiple-value-bind (max-mem-ok max-mem-pages)
+           (cli-max-mem-pages args "build" err)
+         (if (not max-mem-ok)
+             (cli-usage-error err "build: --max-mem must be a positive page count")
+             (let ((source (cli-read-file file)))
+               (cond
+                 ((null source) (cli-no-file err "build" file))
+                 (t
+                  (multiple-value-bind (surface-p ir lower-diagnostics)
+                      (cli-lower-surface source file)
+                    (cond
+                      ((not surface-p)
+                       (cond
+                         ((string= target "wasm")
+                          (cli-build-wasm source file output err diag-format max-mem-pages))
+                         ((string= target "c")
+                          (cli-build-c99 source file output err diag-format max-mem-pages))
+                         (t (cli-build-wat source file output err diag-format))))
+                      (lower-diagnostics
+                       (cli-emit-diagnostics lower-diagnostics err diag-format)
+                       1)
+                      (t (cli-build-ir ir output target err diag-format
+                                        max-mem-pages)))))))))))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; query (#78)
@@ -606,9 +662,11 @@ and 2 on invalid usage."
         (when (probe-file directory)
           (uiop:ensure-directory-pathname directory))))))
 
-(defun cli-run-wasm (ir fn-name arg-values out err)
+(defun cli-run-wasm (ir fn-name arg-values out err &optional
+                     (max-mem-pages *cli-default-max-mem-pages*))
   "Emit IR as WebAssembly, run FN-NAME on ARG-VALUES with node, and write the result."
-  (multiple-value-bind (bytes emit-diagnostics) (emit-wasm-module ir)
+  (multiple-value-bind (bytes emit-diagnostics)
+      (emit-wasm-module ir :max-mem-pages max-mem-pages)
     (if emit-diagnostics
         (progn (cli-emit-diagnostics emit-diagnostics err "json") 1)
         (let ((directory (cli-run-make-temp-directory)))
@@ -651,8 +709,11 @@ and 2 on invalid usage."
     (concatenate 'string
                  "/* Generated by drogen run; removed again when the run ends. */"
                  (string #\Newline)
-                 "#include \"drogen_rt.h\"" (string #\Newline)
+                 ;; The unit comes first, so a #define of DRG_MEM_MAX_PAGES it carries from
+                 ;; --max-mem is in place before include/drogen_rt.h is read. The unit
+                 ;; includes the header itself, so the second include is a no-op.
                  "#include \"" unit-name "\"" (string #\Newline)
+                 "#include \"drogen_rt.h\"" (string #\Newline)
                  "#include <stdio.h>" (string #\Newline)
                  (string #\Newline)
                  "int main(void) {" (string #\Newline)
@@ -705,9 +766,11 @@ and 2 on invalid usage."
        (terpri err)
        1))))
 
-(defun cli-run-native (ir fn-name arg-values return-type out err)
+(defun cli-run-native (ir fn-name arg-values return-type out err &optional
+                       (max-mem-pages *cli-default-max-mem-pages*))
   "Emit IR as C99, compile it with a tiny driver, and execute FN-NAME."
-  (multiple-value-bind (text emit-diagnostics) (emit-c99-module ir)
+  (multiple-value-bind (text emit-diagnostics)
+      (emit-c99-module ir :max-mem-pages max-mem-pages)
     (if emit-diagnostics
         (progn (cli-emit-diagnostics emit-diagnostics err "json") 1)
         (let ((directory (cli-run-make-temp-directory)))
@@ -736,7 +799,11 @@ and 2 on invalid usage."
       (t
        (multiple-value-bind (args-ok arg-values)
            (cli-run-parse-args (cli-option-value args "--args"))
+         (multiple-value-bind (max-mem-ok max-mem-pages)
+             (cli-max-mem-pages args "run" err)
          (cond
+           ((not max-mem-ok)
+            (cli-usage-error err "run: --max-mem must be a positive page count"))
            ((not args-ok)
             (cli-usage-error err "run: --args must be a comma separated integer list"))
            (t
@@ -766,8 +833,10 @@ and 2 on invalid usage."
                              (format nil "function ~A takes ~D argument~:P but ~D were given"
                                      fn-name (length params) (length arg-values))))
                            ((string= target "c")
-                            (cli-run-native ir fn-name arg-values return-type out err))
-                           (t (cli-run-wasm ir fn-name arg-values out err))))))))))))))))
+                            (cli-run-native ir fn-name arg-values return-type out err
+                                            max-mem-pages))
+                           (t (cli-run-wasm ir fn-name arg-values out err
+                                            max-mem-pages)))))))))))))))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Public entry points

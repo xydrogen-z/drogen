@@ -126,11 +126,15 @@
   '(;; name result-type ordered argument types (issue #66)
     ("alloc-bytes" "i32" "i32")
     ("arena-mark" "i32")
-    ("arena-reset" "unit" "i32"))
-  "The arena primitives of issue #66: the name, the result type, and the ordered argument
-  types of each one. Like the linear memory primitives they are provided by the language
-  instead of being declared by def-fn, so a surface module may call (alloc-bytes n),
-  (arena-mark), and (arena-reset m) inside an expression or in a statement position.")
+    ("arena-reset" "unit" "i32")
+    ;; dynamic linear memory primitives (issue #107)
+    ("mem-pages" "i32")
+    ("mem-grow" "i32" "i32"))
+  "The arena primitives of issue #66 and the dynamic linear memory primitives of issue #107:
+  the name, the result type, and the ordered argument types of each one. Like the linear
+  memory primitives they are provided by the language instead of being declared by def-fn,
+  so a surface module may call (alloc-bytes n), (arena-mark), (arena-reset m), (mem-pages),
+  and (mem-grow n) inside an expression or in a statement position.")
 
 (defparameter *lower-io-primitives*
   '(;; name result-type ordered argument types (issue #74)

@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 semantic versioning once it reaches 1.0.0. Until then the minor line tracks the language scope
 released from `docs/SPEC.md`.
 
+## [Unreleased]
+
+### Added
+
+- Dynamic linear memory growth (`#107`):
+  - `(mem-pages)` and `(mem-grow delta)` Core IR primitives with the `alloc` effect, checked
+    from the shared built-in table, lowered to `memory.size` and `memory.grow` on Wasm and to
+    `drg_mem_size_pages()` and `drg_mem_grow(delta)` on C99 (`examples/mem_grow_demo.drg`).
+  - `alloc-bytes` grows the linear memory for exactly the pages an allocation needs and traps
+    only when the growth would pass the ceiling.
+  - A deterministic page ceiling of sixteen pages, one MiB, declared as the maximum of the
+    Wasm Memory section and as `DRG_MEM_MAX_PAGES` in `include/drogen_rt.h`, and settable with
+    `drogen build --max-mem <pages>` and `drogen run --max-mem <pages>`.
+
 ## [0.2.0] - 2026-12-30
 
 Major language, backend, tooling, and distribution release. Drogen now ships prebuilt standalone
