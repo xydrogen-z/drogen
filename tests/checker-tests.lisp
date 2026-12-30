@@ -552,7 +552,7 @@
   (let ((*test-offset* 0))
     (multiple-value-bind (ok diagnostics)
         (drogen:check-ir-module
-         (ast (checker-loop-module '((recur acc (:bool #t))))))
+         (ast (checker-loop-module '((recur acc (:bool t))))))
       (expect-rejected "a recur argument of the wrong type" diagnostics ok "DRG-E3003")
       (expect-diagnostic-fields "a recur argument of the wrong type" diagnostics)))
   (let ((*test-offset* 0))
@@ -570,7 +570,7 @@
                     (effects pure)
                     (locals (acc i32))
                     (body
-                      (loop ((acc i32 (:bool #t)))
+                      (loop ((acc i32 (:bool t)))
                         (return n)))))
                 (exports))))
       (expect-rejected "a loop variable initialized with the wrong type"
