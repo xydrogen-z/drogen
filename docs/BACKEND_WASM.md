@@ -64,8 +64,8 @@ checker diagnostics, so a rejected module never produces a partial `.wasm` file.
 | `br`, `br-if` | `br`, `br_if` |
 | `global-get` | the literal initializer of the global |
 | `print-i32`, `call print-i32` | the argument, then `call 0` of the `env.print_i32` import |
-| `mem-store-i32`, `call mem-store-i32` | the address, the value, then `i32.store` with align 2 and offset 0 |
-| `mem-load-i32`, `call mem-load-i32` | the address, then `i32.load` with align 2 and offset 0 |
+| every `mem-store-*` of `*ir-memory-ops*`, bare or through `call` | the address, the value, then the store opcode with the alignment exponent of the table and offset 0 |
+| every `mem-load-*` of `*ir-memory-ops*`, bare or through `call` | the address, then the load opcode with the alignment exponent of the table and offset 0 |
 | `binop`, `unop`, and bare opcode forms | the matching numeric opcode |
 
 Supported integer and bool operations, for the `i32`, `u32`, `i64`, `u64`, and `bool`
@@ -150,25 +150,42 @@ boundary crossing the MVP binary can name, and it exists only when the module de
 
 ### 2.5 Linear memory primitives
 
-Issue #54 adds two linear memory primitives to the v0.1 built-in surface. Both address
-linear memory with an `i32` byte offset, access four bytes, and require the `alloc` effect
-on the calling function: the checker reports `DRG-E3004` for a `pure` caller,
-`DRG-E3002` for a wrong argument count, and `DRG-E3003` for an argument that is not an
-`i32`.
+Issue #54 added the first two linear memory primitives to the v0.1 built-in surface, and
+issue #65 generalized the pair to every scalar width. Every primitive addresses linear
+memory with an `i32` byte offset and requires the `alloc` effect on the calling function:
+the checker reports `DRG-E3004` for a `pure` caller, `DRG-E3002` for a wrong argument
+count, and `DRG-E3003` for an argument of the wrong type. The fourteen primitives are the
+single table `*ir-memory-ops*` of `src/checker/ir-checker.lisp`, which this backend reads:
 
-| Core IR form | Result | WebAssembly |
-| --- | --- | --- |
-| `(mem-store-i32 addr value)` | `unit` | address, value, `#x36 #x02 #x00` |
-| `(mem-load-i32 addr)` | `i32` | address, `#x28 #x02 #x00` |
+| Core IR form | Result | WebAssembly | Opcode bytes |
+| --- | --- | --- | --- |
+| `(mem-store-i32 addr value)` | `unit` | address, value, `i32.store` | `#x36 #x02 #x00` |
+| `(mem-load-i32 addr)` | `i32` | address, `i32.load` | `#x28 #x02 #x00` |
+| `(mem-store-u32 addr value)` | `unit` | address, value, `i32.store` | `#x36 #x02 #x00` |
+| `(mem-load-u32 addr)` | `u32` | address, `i32.load` | `#x28 #x02 #x00` |
+| `(mem-store-i64 addr value)` | `unit` | address, value, `i64.store` | `#x37 #x03 #x00` |
+| `(mem-load-i64 addr)` | `i64` | address, `i64.load` | `#x29 #x03 #x00` |
+| `(mem-store-u64 addr value)` | `unit` | address, value, `i64.store` | `#x37 #x03 #x00` |
+| `(mem-load-u64 addr)` | `u64` | address, `i64.load` | `#x29 #x03 #x00` |
+| `(mem-store-f32 addr value)` | `unit` | address, value, `f32.store` | `#x38 #x02 #x00` |
+| `(mem-load-f32 addr)` | `f32` | address, `f32.load` | `#x2A #x02 #x00` |
+| `(mem-store-f64 addr value)` | `unit` | address, value, `f64.store` | `#x39 #x03 #x00` |
+| `(mem-load-f64 addr)` | `f64` | address, `f64.load` | `#x2B #x03 #x00` |
+| `(mem-store-u8 addr value)` | `unit` | address, value, `i32.store8` | `#x3A #x00 #x00` |
+| `(mem-load-u8 addr)` | `u32` | address, `i32.load8_u` | `#x2D #x00 #x00` |
 
-The two trailing bytes of each instruction are the alignment exponent `2`, that is four
-bytes, and the static offset `0`. Both spellings, the bare one and `(call mem-load-i32
-addr)`, lower the same way.
+The two trailing bytes of each instruction are the alignment exponent of the table, that
+is the base two logarithm of the access width (`0` for one byte, `2` for four bytes, `3`
+for eight bytes), and the static offset `0`. Every primitive lowers the same way through
+the bare form and through `(call mem-load-u64 addr)`. The single byte pair carries `u32`
+at the v0.1 surface, because `u8` is not yet a standalone surface scalar type: the store
+writes the low eight bits and the load zero extends into `0..255`.
 
-When a validated module uses either primitive the emitter writes section 5 with one
-memory whose minimum is one page of 64 KiB, and the WAT text declares `(memory 1)`. A
-module that never touches linear memory writes no Memory section at all and declares no
-memory, so every pure, io, and loop module emitted before issue #54 stays byte identical.
+When a validated module uses any of the fourteen primitives the emitter writes section 5
+with one memory whose minimum is one page of 64 KiB, and the WAT text declares
+`(memory 1)`. A module that never touches linear memory writes no Memory section at all
+and declares no memory, so every pure, io, and loop module emitted before issue #54 stays
+byte identical.
 
 ## 3. Binary Layout
 
@@ -180,7 +197,7 @@ followed by the version `#x01 #x00 #x00 #x00`. Sections follow in ascending id o
 | Type | 1 | the module declares at least one function, or uses `print-i32` |
 | Import | 2 | the module uses the capability gated `print-i32` shim |
 | Function | 3 | the module declares at least one function |
-| Memory | 5 | the caller passes `:memory t` to `emit-wasm-module`, or the module uses `mem-load-i32` or `mem-store-i32` |
+| Memory | 5 | the caller passes `:memory t` to `emit-wasm-module`, or the module uses any load or store of `*ir-memory-ops*` |
 | Export | 7 | the module exports at least one function |
 | Code | 10 | the module declares at least one function |
 
@@ -252,6 +269,7 @@ that the section lengths sum exactly to the length of the module.
 | invalid IR | no bytes for a type mismatch and for a `pure` function calling an `io` import |
 | loop and recur | a void `loop` frame, the stores of the loop variables, and a branch to the header |
 | memory primitives | `mem-store-i32` and `mem-load-i32` emit section 5 between the function and export sections, encode `i32.store` and `i32.load` with align 2 and offset 0, render `(memory 1)` in the WAT text, and stay deterministic |
+| memory widths | every load and store of `*ir-memory-ops*` encodes its exact opcode, alignment exponent (`0`, `2`, or `3`), and offset 0, places section 5 between the function and export sections, and stays deterministic |
 | pure module without memory | no section 5 and no `(memory ...)` declaration, so the section order stays `1 3 7 10` |
 | unsupported type | `DRG-E4001` at stage `backend-wasm`, no bytes emitted |
 | encoders | unsigned and signed LEB128 boundary values, names, IEEE-754 bytes |

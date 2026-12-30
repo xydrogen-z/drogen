@@ -203,6 +203,27 @@ jobs:
             --eval '(drogen:main (list "build" "examples/casts.drg" "--target" "c" "-o" "/tmp/casts.c"))'
           gcc -std=c99 -Wall -Wextra -Werror -Iinclude -c /tmp/casts.c -o /tmp/casts.o
           rm -f /tmp/casts.o
+      - name: Compile the memory_widths example
+        run: |
+          set -euo pipefail
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "check" "examples/memory_widths.drg"))'
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "build" "examples/memory_widths.drg" "--target" "wasm" "-o" "/tmp/memory_widths.wasm"))'
+          node -e 'const fs=require("fs"); const b=fs.readFileSync(process.argv[1]); try { new WebAssembly.Module(b); console.log("Valid WASM:", process.argv[1], b.length, "bytes"); } catch (e) { console.error("Invalid WASM:", process.argv[1], e.message); process.exit(1); }' /tmp/memory_widths.wasm
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "build" "examples/memory_widths.drg" "--target" "c" "-o" "/tmp/memory_widths.c"))'
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -c /tmp/memory_widths.c -o /tmp/memory_widths.o
+          rm -f /tmp/memory_widths.o
       - name: Execute the emitted loops Wasm module
         run: |
           set -euo pipefail
@@ -248,6 +269,15 @@ jobs:
           set -euo pipefail
           gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_UNIT='"/tmp/casts.c"' tests/conformance/run_casts_c99.c -o /tmp/run_casts_c99
           /tmp/run_casts_c99
+      - name: Execute the emitted memory_widths Wasm module
+        run: |
+          set -euo pipefail
+          node tests/conformance/run_memory_widths_wasm.mjs /tmp
+      - name: Execute the emitted memory_widths C99 unit
+        run: |
+          set -euo pipefail
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_UNIT='"/tmp/memory_widths.c"' tests/conformance/run_memory_widths_c99.c -o /tmp/run_memory_widths_c99
+          /tmp/run_memory_widths_c99
       - name: Build and smoke-test the standalone drogen binary
         run: |
           set -euo pipefail
@@ -279,6 +309,8 @@ jobs:
           rm -f /tmp/float_math.wasm /tmp/float_math.c
           rm -f /tmp/bitwise_ops.wasm /tmp/bitwise_ops.c
           rm -f /tmp/casts.wasm /tmp/casts.c /tmp/casts.o
+          rm -f /tmp/memory_widths.wasm /tmp/memory_widths.c /tmp/memory_widths.o
+          rm -f /tmp/run_memory_widths_c99
           rm -f /tmp/run_pos_add /tmp/run_pos_branch /tmp/run_pos_call
           rm -f /tmp/run_math_utils_c99 /tmp/run_loops_c99 /tmp/run_float_math_c99
           rm -f /tmp/run_bitwise_ops_c99 /tmp/run_casts_c99

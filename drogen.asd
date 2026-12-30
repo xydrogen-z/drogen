@@ -11,8 +11,10 @@
                (:file "src/reader/reader")
                (:file "src/printer/printer")
                (:file "src/expander/expander")
-               (:file "src/lower/lower")
+               ;; the checker owns the shared *ir-memory-ops* table the lowerer and both
+               ;; backends read, so it is loaded before the stages that consult it
                (:file "src/checker/ir-checker")
+               (:file "src/lower/lower")
                (:file "src/backend/wasm/wasm-emitter")
                (:file "src/backend/native/c99-emitter")
                (:file "src/cli"))

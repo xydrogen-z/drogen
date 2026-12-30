@@ -431,36 +431,107 @@
 ;;;
 ;;; A built-in is a Core IR function the language provides instead of the module. The v0.1
 ;;; built-in surface is one capability gated shim, print-i32, which writes one i32 value
-;;; under the io effect, plus the two linear memory primitives of issue #54,
-;;; mem-store-i32 and mem-load-i32, which read and write four bytes under the alloc
-;;; effect. A module may call any of them bare, as (print-i32 value), or through the call
-;;; form, as (call print-i32 value); both spellings check identically through the built-in
+;;; under the io effect, plus the linear memory primitives of issue #54 and issue #65,
+;;; which read and write the widths of *ir-memory-ops* under the alloc effect. A module
+;;; may call any of them bare, as (print-i32 value), or through the call form, as
+;;; (call print-i32 value); both spellings check identically through the built-in
 ;;; signature, so the arity, the argument types, and the required effect are the same.
 
-;;; The two linear memory primitives of issue #54 are built-ins as well. Both address the
-;;; linear memory with an i32 byte offset and both require the alloc effect on the caller:
-;;; (mem-store-i32 addr value) writes four bytes and returns unit, and (mem-load-i32 addr)
-;;; reads four bytes and returns i32. A module may spell either one bare or through call.
+;;; -------------------------------------------------------------------------------------
+;;; Linear memory primitives (issue #54 and issue #65)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; *ir-memory-ops* is the single normative table of the linear memory primitives. The
+;;; checker, the surface lowerer, and both backends read it, so the checked signature of
+;;; a primitive and the instruction each backend emits can never disagree.
+;;;
+;;; Each entry is (name kind val-type byte-width wasm-op wasm-align), where kind is :load
+;;; or :store, val-type is the Core IR type the value of the access carries, byte-width is
+;;; the number of bytes the access touches, wasm-op is the exact WebAssembly mnemonic, and
+;;; wasm-align is the alignment exponent, the base two logarithm of the access width.
+;;;
+;;; Two rules of the table are worth spelling out. First, a load takes one i32 byte offset
+;;; and returns its val-type, while a store takes that offset and one value of val-type and
+;;; returns unit; every one of them requires the alloc effect on the caller. Second, the
+;;; single byte primitives mem-load-u8 and mem-store-u8 carry u32 as their val-type, because
+;;; u8 is not a standalone surface scalar type of the v0.1 checker: a single byte write
+;;; stores the low eight bits of the low byte of the u32 value and a single byte read
+;;; zero extends the byte it loads into the range 0..255 of a u32.
+
+(defparameter *ir-memory-ops*
+  '(;; four byte signed and unsigned integer accesses
+    ("mem-load-i32"  :load  "i32" 4 "i32.load"    2)
+    ("mem-store-i32" :store "i32" 4 "i32.store"   2)
+    ("mem-load-u32"  :load  "u32" 4 "i32.load"    2)
+    ("mem-store-u32" :store "u32" 4 "i32.store"   2)
+    ;; eight byte signed and unsigned integer accesses
+    ("mem-load-i64"  :load  "i64" 8 "i64.load"    3)
+    ("mem-store-i64" :store "i64" 8 "i64.store"   3)
+    ("mem-load-u64"  :load  "u64" 8 "i64.load"    3)
+    ("mem-store-u64" :store "u64" 8 "i64.store"   3)
+    ;; four and eight byte float accesses, which transfer the raw bit pattern
+    ("mem-load-f32"  :load  "f32" 4 "f32.load"    2)
+    ("mem-store-f32" :store "f32" 4 "f32.store"   2)
+    ("mem-load-f64"  :load  "f64" 8 "f64.load"    3)
+    ("mem-store-f64" :store "f64" 8 "f64.store"   3)
+    ;; single byte accesses, whose v0.1 value carrier is u32
+    ("mem-load-u8"   :load  "u32" 1 "i32.load8_u" 0)
+    ("mem-store-u8"  :store "u32" 1 "i32.store8"  0))
+  "The single normative table of the linear memory primitives, keyed by Core IR name.")
+
+(defun ir-memory-op-spec (name)
+  "The entry of name in *ir-memory-ops*, or nil when name is not a memory primitive."
+  (and (stringp name)
+       (assoc name *ir-memory-ops* :test #'string=)))
+
+(defun ir-memory-op-kind (spec)
+  "The :load or :store kind of one *ir-memory-ops* entry."
+  (second spec))
+
+(defun ir-memory-op-value-type (spec)
+  "The Core IR type carried by the value of one *ir-memory-ops* entry."
+  (third spec))
+
+(defun ir-memory-op-byte-width (spec)
+  "The number of bytes one *ir-memory-ops* entry transfers."
+  (fourth spec))
+
+(defun ir-memory-op-wasm-mnemonic (spec)
+  "The WebAssembly mnemonic one *ir-memory-ops* entry emits, or :noop."
+  (fifth spec))
+
+(defun ir-memory-op-wasm-align (spec)
+  "The WebAssembly alignment exponent of one *ir-memory-ops* entry."
+  (sixth spec))
+
+(defun ir-memory-op-store-p (spec)
+  "True when the *ir-memory-ops* entry spec is a store."
+  (and spec (eq :store (ir-memory-op-kind spec))))
+
+(defun ir-memory-op-signature (spec)
+  "The built-in signature of one *ir-memory-ops* entry."
+  (let ((store-p (ir-memory-op-store-p spec))
+        (value-type (ir-memory-op-value-type spec)))
+    (make-ir-signature :name (first spec)
+                       :params (if store-p
+                                   (list (cons "addr" "i32") (cons "value" value-type))
+                                   (list (cons "addr" "i32")))
+                       :ret (if store-p "unit" value-type)
+                       :effects '("alloc")
+                       :import-p t)))
 
 (defparameter *ir-builtins*
-  (list (cons "print-i32"
-              (make-ir-signature :name "print-i32"
-                                 :params '(("value" . "i32"))
-                                 :ret "unit"
-                                 :effects '("io")
-                                 :import-p t))
-        (cons "mem-store-i32"
-              (make-ir-signature :name "mem-store-i32"
-                                 :params '(("addr" . "i32") ("value" . "i32"))
-                                 :ret "unit"
-                                 :effects '("alloc")
-                                 :import-p t))
-        (cons "mem-load-i32"
-              (make-ir-signature :name "mem-load-i32"
-                                 :params '(("addr" . "i32"))
-                                 :ret "i32"
-                                 :effects '("alloc")
-                                 :import-p t)))
+  (append
+   (list (cons "print-i32"
+               (make-ir-signature :name "print-i32"
+                                  :params '(("value" . "i32"))
+                                  :ret "unit"
+                                  :effects '("io")
+                                  :import-p t)))
+   ;; every linear memory primitive of issue #54 and issue #65, generated from the
+   ;; single shared table, so a new width is registered in exactly one place
+   (mapcar (lambda (spec) (cons (first spec) (ir-memory-op-signature spec)))
+           *ir-memory-ops*))
   "The built-in functions of v0.1 Core IR, keyed by name.")
 
 (defun ir-builtin-signature (name)
@@ -922,9 +993,7 @@
       ((string= head "if") (values (ir-check-if node scope labels sig) scope))
       ((string= head "call") (values (ir-check-call node scope labels sig) scope))
       ((string= head "print-i32") (values (ir-check-builtin-form head node scope labels sig) scope))
-      ((string= head "mem-store-i32")
-       (values (ir-check-builtin-form head node scope labels sig) scope))
-      ((string= head "mem-load-i32")
+      ((ir-memory-op-spec head)
        (values (ir-check-builtin-form head node scope labels sig) scope))
       ((string= head "binop")
        (values (ir-check-binop (ir-symbol-name (second kids)) (cddr kids) node scope labels sig)

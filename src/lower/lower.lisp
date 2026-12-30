@@ -24,7 +24,8 @@
 ;;;   literals and symbol references
 ;;;   nested typed operators such as (i32.add (i32.mul x y) 1i32)
 ;;;   calls (f a1 ... aN)
-;;;   the linear memory primitives (mem-load-i32 addr) and (mem-store-i32 addr value)
+;;;   the linear memory primitives (mem-load-i32 addr) and (mem-store-i32 addr value), and
+;;;   every other width of the *ir-memory-ops* table of the checker
 ;;;   (let [(x T e) ...] body)
 ;;;   the two armed conditional (if c t e)
 ;;;   (loop [(var T init) ...] body) with (recur e1 ...) inside body (issue #46)
@@ -73,11 +74,17 @@
   "Surface expression heads that are outside the v0.1 lowering subset.")
 
 (defparameter *lower-memory-primitives*
-  '(("mem-load-i32" "i32" "i32")
-    ("mem-store-i32" "unit" "i32" "i32"))
-  "The linear memory primitives of issue #54: the name, the result type, and the ordered
-  argument types of each one. They are provided by the language instead of being declared
-  by def-fn, so the lowerer recognises them by name.")
+  (mapcar (lambda (spec)
+            (let ((name (first spec))
+                  (value-type (third spec)))
+              (if (ir-memory-op-store-p spec)
+                  (list name "unit" "i32" value-type)
+                  (list name value-type "i32"))))
+          *ir-memory-ops*)
+  "The linear memory primitives of issue #54 and issue #65: the name, the result type, and
+  the ordered argument types of each one, derived from the shared *ir-memory-ops* table of
+  the checker so the two never disagree. They are provided by the language instead of being
+  declared by def-fn, so the lowerer recognises them by name.")
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Diagnostics and node helpers
@@ -307,12 +314,13 @@
                      type))))))))
 
 (defun lower-memory-primitive-p (name)
-  "True when name is the linear memory primitive head of issue #54."
+  "True when name is one of the linear memory primitive heads of *ir-memory-ops*."
   (and (stringp name)
        (not (null (assoc name *lower-memory-primitives* :test #'string=)))))
 
 (defun lower-memory-primitive (node env)
-  "Lower a nested (mem-load-i32 addr) or (mem-store-i32 addr value) into ANF.
+  "Lower a nested (mem-load-i32 addr) or (mem-store-i32 addr value) into ANF, and every
+   other width of *lower-memory-primitives* the same way.
    The arguments are flattened left to right into their own instructions and atoms, so a
    nested address expression such as (i32.add p 4i32) becomes its own temporary first and
    the primitive itself is the only nesting that remains. A store returns unit and becomes
