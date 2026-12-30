@@ -12,6 +12,7 @@ backends, and the CLI driver in `src/cli.lisp`. |
 | `tests/` | Test root: `tests/package.lisp`, per-stage test files, conformance fixtures, and
 `tests/suite.lisp`. |
 | `examples/` | Compilable Drogen programs; `examples/math_utils.drg` is the surface dogfood example. |
+| `scripts/` | Helper scripts; `scripts/build-cli.lisp` builds a standalone `drogen` executable image. |
 | `docs/` | Cleanroom, architecture, and roadmap documents. |
 | `.github/workflows/ci.yml` | CI jobs `hygiene` and `sbcl-test`. |
 | `.github/pull_request_template.md` | Required pull request sections and cleanroom checkboxes. |
@@ -68,6 +69,20 @@ Invoke it directly with SBCL:
 ```
 sbcl --non-interactive --eval '(require :asdf)' --eval '(push (truename ".") asdf:*central-registry*)' --eval '(asdf:load-system "drogen")' --eval '(drogen:main (list "check" "file.drg"))'
 ```
+
+Build a standalone executable image and call it without SBCL:
+
+```
+DROGEN_OUT=build/drogen sbcl --non-interactive --load scripts/build-cli.lisp
+./build/drogen version
+./build/drogen check examples/math_utils.drg
+./build/drogen build examples/loops.drg --target wasm -o loops.wasm
+```
+
+`scripts/build-cli.lisp` reads the optional output path from the `DROGEN_OUT` environment
+variable, defaulting to `build/drogen`, creates the parent directory, and dumps the image with
+`sb-ext:save-lisp-and-die` on a zero argument toplevel that calls `drogen:main`. `build/` is
+gitignored, so a built image is never committed.
 
 ## Rules
 

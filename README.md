@@ -64,6 +64,25 @@ job of CI executes both emitted artifacts: `tests/conformance/run_math_utils_was
 Wasm build in Node, and `tests/conformance/run_math_utils_c99.c` runs the C99 build under
 `gcc`, and both assert the same eight results.
 
+### Standalone binary
+
+Build a standalone executable image once, then call the driver directly:
+
+```
+DROGEN_OUT=build/drogen sbcl --non-interactive --load scripts/build-cli.lisp
+./build/drogen version
+./build/drogen check examples/math_utils.drg
+./build/drogen build examples/loops.drg --target wasm -o loops.wasm
+```
+
+`scripts/build-cli.lisp` loads the `drogen` ASDF system and dumps an SBCL image with
+`sb-ext:save-lisp-and-die` whose toplevel is `drogen:main`, so the produced binary runs the
+same subcommands without loading ASDF or starting a Lisp development image. `DROGEN_OUT`
+selects the output path and defaults to `build/drogen`, which is gitignored, so the image is
+never committed. The `verify-backends` job of CI builds the image and smoke-tests `version`,
+`check`, and `build` through it. This is an SBCL only convenience: the driver itself stays
+`drogen:cli-run` and `drogen:main` in `src/cli.lisp`.
+
 Run one subcommand without building an executable image:
 
 ```

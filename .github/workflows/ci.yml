@@ -158,6 +158,14 @@ jobs:
           set -euo pipefail
           gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_UNIT='"/tmp/math_utils.c"' tests/conformance/run_math_utils_c99.c -o /tmp/run_math_utils_c99
           /tmp/run_math_utils_c99
+      - name: Build and smoke-test the standalone drogen binary
+        run: |
+          set -euo pipefail
+          DROGEN_OUT=/tmp/drogen sbcl --non-interactive --load scripts/build-cli.lisp
+          /tmp/drogen version
+          /tmp/drogen check examples/math_utils.drg
+          /tmp/drogen check examples/loops.drg
+          /tmp/drogen build examples/loops.drg --target wasm -o /tmp/loops_bin.wasm
       - name: Execute emitted Wasm modules
         run: |
           set -euo pipefail
@@ -180,3 +188,4 @@ jobs:
           rm -f /tmp/loops.wasm /tmp/loops.c
           rm -f /tmp/run_pos_add /tmp/run_pos_branch /tmp/run_pos_call
           rm -f /tmp/run_math_utils_c99 /tmp/run_loops_c99
+          rm -f /tmp/drogen /tmp/loops_bin.wasm

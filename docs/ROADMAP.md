@@ -54,6 +54,32 @@ Milestones are staged and each item maps to exactly one GitHub issue.
 | #37 | Surface module compilation in the CLI and the `math_utils` dogfood example | Done |
 | #44 | `math_utils` upgraded to real `i32` math and executed in CI | Done |
 
+## Wave 4 - Reader, Examples, Loops, and Standalone Binary
+
+| Issue | Item | Status |
+| --- | --- | --- |
+| #43 | Non-leading dots in symbol names | Done |
+| #44 | `math_utils` upgraded to real `i32` math and executed in CI | Done |
+| #45 | SBCL style-warning cleanup | Done |
+| #46 | `loop`/`recur` lowering and Wasm/C99 codegen | Done |
+| #47 | Standalone `drogen` binary build target | Done |
+
+Wave 4 is complete: the reader accepts non-leading dots in symbol names (#43), the
+`math_utils` dogfood example computes real `i32` arithmetic and is executed in CI (#44), the
+remaining SBCL style-warnings are gone (#45), `loop`/`recur` lower to Core IR and codegen for
+both the Wasm and C99 backends (#46), and `scripts/build-cli.lisp` builds a standalone
+`drogen` executable image (#47).
+
+The standalone binary of #47 is built with `DROGEN_OUT=build/drogen sbcl --non-interactive
+--load scripts/build-cli.lisp`, which loads the ASDF system and calls
+`sb-ext:save-lisp-and-die` with `:executable t` on a zero argument toplevel wrapping
+`drogen:main`. The output path is read from `DROGEN_OUT` and defaults to `build/drogen`,
+which is gitignored so the image is never committed. The `verify-backends` job of CI builds
+the image and smoke-tests `version`, `check examples/math_utils.drg`, `check
+examples/loops.drg`, and `build examples/loops.drg --target wasm` through the binary. The
+driver itself is unchanged: `drogen:cli-run` stays a pure function of its argument list and
+`drogen:main` stays the only entry point that quits.
+
 The lowering pass of #35 lives in `src/lower/lower.lisp` and is covered by
 `tests/lower-tests.lisp`. It lowers the v0.1 surface subset of `docs/SPEC.md` section 4 into
 flat Core IR that passes `check-ir-module`, `emit-wasm-module`, and `emit-c99-module`, and it
