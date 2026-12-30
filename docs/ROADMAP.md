@@ -118,3 +118,6 @@ landed as #24 (`src/expander/`) and the native C99 backend of #10 landed as #25
 (`src/backend/native/` and `include/`). The WebAssembly backend of #9 implements the MVP
 subset of [BACKEND_WASM.md](BACKEND_WASM.md) only. See [ARCHITECTURE.md](ARCHITECTURE.md) for the
 component map and the current status of every stage.
+
+The planned self-hosting bootstrap of the compiler is specified in
+[SELF_HOSTING.md](SELF_HOSTING.md) (#84).
