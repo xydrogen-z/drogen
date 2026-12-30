@@ -1,0 +1,345 @@
+;; stdlib/hash.drg: pure, zero-dependency hashing helpers for Drogen.
+;;
+;; Every function is a v0.1 surface def-fn with an empty import list. The module uses only
+;; the surface scalar operators, the loop and recur contract, the single byte linear memory
+;; primitives, and the arena primitives of issue #66.
+;;
+;; Exported helpers:
+;;   fnv1a-32     (ptr i32) (len i32) -> u32 ! (alloc)
+;;                FNV-1a 32 bit hash of the len bytes that start at ptr. The offset basis
+;;                is 2166136261u32 and the prime is 16777619u32, so the empty range hashes
+;;                to 2166136261 and every byte is folded by xor then multiply, in that
+;;                order. The result is a u32 word, so it crosses the WebAssembly boundary
+;;                as a signed i32 and the harnesses read it back with >>> 0.
+;;   sha256-hash  (in-ptr i32) (in-len i32) (out-ptr i32) -> i32 ! (alloc)
+;;                FIPS 180-4 SHA-256 of the in-len bytes at in-ptr. The 32 digest bytes are
+;;                written to out-ptr in big endian order and the return value is 32i32.
+;;                The message is never copied: the module allocates a single 384 byte
+;;                scratch block from the arena, builds one 64 byte padding block at a time
+;;                inside it, extends the sixteen block words in place to the sixty four
+;;                round words, and runs the sixty four compression rounds over them.
+;;                arena-reset rewinds the bump pointer to the mark arena-mark returned, so
+;;                the call leaves the arena exactly as it found it.
+;;   byte-write   (addr i32) (b u32) -> unit ! (alloc)
+;;                writes the low eight bits of b to the byte at addr, so a harness can lay
+;;                a message into linear memory through the module itself, exactly like the
+;;                write-byte export of examples/crc32.drg.
+;;   byte-read    (addr i32) -> u32 ! (alloc)
+;;                reads the zero extended byte at addr, so a harness can inspect a digest
+;;                the module wrote into linear memory without an exported memory.
+;;
+;; The scratch layout of sha256-hash is fixed and documented here so the code and the
+;; conformance harnesses agree:
+;;   scratch +   0 .. scratch +  63   the current 64 byte message block
+;;   scratch +  64 .. scratch + 319   the 64 big endian round words as 64 u32 cells
+;;   scratch + 320 .. scratch + 351   the eight running hash words as 8 u32 cells
+;;
+;; Cleanroom note: the SHA-256 round structure, the sixty four round constants, and the
+;; eight initial hash words are the published FIPS 180-4 numbers. Every line of Drogen
+;; below is written from that specification, and no third-party implementation or table
+;; was copied.
+;;
+;; Two digest vectors are pinned by the conformance harnesses: the empty message digests
+;; to e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 and "abc" digests
+;; to ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad.
+;;
+;; Compile it straight from the command line:
+;;   drogen check stdlib/hash.drg
+;;   drogen build stdlib/hash.drg --target wasm -o hash.wasm
+;;   drogen build stdlib/hash.drg --target c -o hash.c
+;;
+;; tests/conformance/run_stdlib_codecs_wasm.mjs and
+;; tests/conformance/run_stdlib_codecs_c99.c execute both emitted artifacts and assert the
+;; exact same results.
+
+(module stdlib-hash
+  (version "0.1")
+  (exports fnv1a-32 sha256-hash byte-write byte-read)
+  (imports)
+  (def-fn byte-write ((addr i32) (b u32)) -> unit ! (alloc)
+    (mem-store-u8 addr b))
+  (def-fn byte-read ((addr i32)) -> u32 ! (alloc)
+    (mem-load-u8 addr))
+  (def-fn fnv1a-32 ((ptr i32) (len i32)) -> u32 ! (alloc)
+    (loop [(h u32 2166136261u32) (i i32 0i32)]
+      (if (i32.lt i len)
+          (recur (u32.mul (u32.xor h (mem-load-u8 (i32.add ptr i))) 16777619u32)
+                 (i32.add i 1i32))
+          h)))
+  (def-fn rotr ((v u32) (n u32)) -> u32 ! (pure)
+    (u32.or (u32.shr-u v n) (u32.shl v (u32.sub 32u32 n))))
+  (def-fn read-be-word ((addr i32)) -> u32 ! (alloc)
+    (u32.or (u32.or (u32.shl (mem-load-u8 addr) 24u32)
+                    (u32.shl (mem-load-u8 (i32.add addr 1i32)) 16u32))
+            (u32.or (u32.shl (mem-load-u8 (i32.add addr 2i32)) 8u32)
+                    (mem-load-u8 (i32.add addr 3i32)))))
+  (def-fn k-at ((i i32)) -> u32 ! (pure)
+    (if (i32.lt i 32i32)
+      (if (i32.lt i 16i32)
+        (if (i32.lt i 8i32)
+          (if (i32.lt i 4i32)
+            (if (i32.lt i 2i32)
+              (if (i32.lt i 1i32)
+                1116352408u32
+                1899447441u32)
+              (if (i32.lt i 3i32)
+                3049323471u32
+                3921009573u32))
+            (if (i32.lt i 6i32)
+              (if (i32.lt i 5i32)
+                961987163u32
+                1508970993u32)
+              (if (i32.lt i 7i32)
+                2453635748u32
+                2870763221u32)))
+          (if (i32.lt i 12i32)
+            (if (i32.lt i 10i32)
+              (if (i32.lt i 9i32)
+                3624381080u32
+                310598401u32)
+              (if (i32.lt i 11i32)
+                607225278u32
+                1426881987u32))
+            (if (i32.lt i 14i32)
+              (if (i32.lt i 13i32)
+                1925078388u32
+                2162078206u32)
+              (if (i32.lt i 15i32)
+                2614888103u32
+                3248222580u32))))
+        (if (i32.lt i 24i32)
+          (if (i32.lt i 20i32)
+            (if (i32.lt i 18i32)
+              (if (i32.lt i 17i32)
+                3835390401u32
+                4022224774u32)
+              (if (i32.lt i 19i32)
+                264347078u32
+                604807628u32))
+            (if (i32.lt i 22i32)
+              (if (i32.lt i 21i32)
+                770255983u32
+                1249150122u32)
+              (if (i32.lt i 23i32)
+                1555081692u32
+                1996064986u32)))
+          (if (i32.lt i 28i32)
+            (if (i32.lt i 26i32)
+              (if (i32.lt i 25i32)
+                2554220882u32
+                2821834349u32)
+              (if (i32.lt i 27i32)
+                2952996808u32
+                3210313671u32))
+            (if (i32.lt i 30i32)
+              (if (i32.lt i 29i32)
+                3336571891u32
+                3584528711u32)
+              (if (i32.lt i 31i32)
+                113926993u32
+                338241895u32)))))
+      (if (i32.lt i 48i32)
+        (if (i32.lt i 40i32)
+          (if (i32.lt i 36i32)
+            (if (i32.lt i 34i32)
+              (if (i32.lt i 33i32)
+                666307205u32
+                773529912u32)
+              (if (i32.lt i 35i32)
+                1294757372u32
+                1396182291u32))
+            (if (i32.lt i 38i32)
+              (if (i32.lt i 37i32)
+                1695183700u32
+                1986661051u32)
+              (if (i32.lt i 39i32)
+                2177026350u32
+                2456956037u32)))
+          (if (i32.lt i 44i32)
+            (if (i32.lt i 42i32)
+              (if (i32.lt i 41i32)
+                2730485921u32
+                2820302411u32)
+              (if (i32.lt i 43i32)
+                3259730800u32
+                3345764771u32))
+            (if (i32.lt i 46i32)
+              (if (i32.lt i 45i32)
+                3516065817u32
+                3600352804u32)
+              (if (i32.lt i 47i32)
+                4094571909u32
+                275423344u32))))
+        (if (i32.lt i 56i32)
+          (if (i32.lt i 52i32)
+            (if (i32.lt i 50i32)
+              (if (i32.lt i 49i32)
+                430227734u32
+                506948616u32)
+              (if (i32.lt i 51i32)
+                659060556u32
+                883997877u32))
+            (if (i32.lt i 54i32)
+              (if (i32.lt i 53i32)
+                958139571u32
+                1322822218u32)
+              (if (i32.lt i 55i32)
+                1537002063u32
+                1747873779u32)))
+          (if (i32.lt i 60i32)
+            (if (i32.lt i 58i32)
+              (if (i32.lt i 57i32)
+                1955562222u32
+                2024104815u32)
+              (if (i32.lt i 59i32)
+                2227730452u32
+                2361852424u32))
+            (if (i32.lt i 62i32)
+              (if (i32.lt i 61i32)
+                2428436474u32
+                2756734187u32)
+              (if (i32.lt i 63i32)
+                3204031479u32
+                3329325298u32)))))))
+  (def-fn count-blocks ((in-len i32)) -> i32 ! (pure)
+    (loop [(rem i32 (i32.add in-len 9i32)) (b i32 0i32)]
+      (if (i32.gt rem 0i32)
+          (recur (i32.sub rem 64i32) (i32.add b 1i32))
+          b)))
+  (def-fn block-byte ((in-ptr i32) (in-len i32) (total i32) (pos i32)) -> u32 ! (alloc)
+    (if (i32.lt pos in-len)
+        (mem-load-u8 (i32.add in-ptr pos))
+        (if (i32.eq pos in-len)
+            128u32
+            (if (i32.ge pos (i32.sub total 4i32))
+                (u32.and (i32.to-u32 (i32.shr-u (i32.mul in-len 8i32)
+                                                (i32.mul (i32.sub (i32.sub total 1i32) pos)
+                                                         8i32)))
+                         255u32)
+                0u32))))
+  (def-fn store-block-byte ((in-ptr i32) (in-len i32) (total i32) (b i32) (scratch i32) (j i32)) -> i32 ! (alloc)
+    (let [(u unit (mem-store-u8 (i32.add scratch j)
+                                (block-byte in-ptr in-len total
+                                            (i32.add (i32.mul b 64i32) j))))]
+      (i32.add j 1i32)))
+  (def-fn fill-block ((in-ptr i32) (in-len i32) (total i32) (b i32) (scratch i32)) -> i32 ! (alloc)
+    (loop [(j i32 0i32)]
+      (if (i32.lt j 64i32)
+          (recur (store-block-byte in-ptr in-len total b scratch j))
+          0i32)))
+  (def-fn load-word-at ((scratch i32) (i i32)) -> i32 ! (alloc)
+    (let [(u unit (mem-store-u32 (i32.add (i32.add scratch 64i32) (i32.mul i 4i32))
+                                 (read-be-word (i32.add scratch (i32.mul i 4i32)))))]
+      (i32.add i 1i32)))
+  (def-fn load-words ((scratch i32)) -> i32 ! (alloc)
+    (loop [(i i32 0i32)]
+      (if (i32.lt i 16i32)
+          (recur (load-word-at scratch i))
+          0i32)))
+  (def-fn extend-word-at ((scratch i32) (i i32)) -> i32 ! (alloc)
+    (let [(wbase i32 (i32.add scratch 64i32))
+          (w15 u32 (mem-load-u32 (i32.add wbase (i32.mul (i32.sub i 15i32) 4i32))))
+          (w2 u32 (mem-load-u32 (i32.add wbase (i32.mul (i32.sub i 2i32) 4i32))))
+          (s0 u32 (u32.xor (u32.xor (rotr w15 7u32) (rotr w15 18u32))
+                           (u32.shr-u w15 3u32)))
+          (s1 u32 (u32.xor (u32.xor (rotr w2 17u32) (rotr w2 19u32))
+                           (u32.shr-u w2 10u32)))
+          (wa u32 (mem-load-u32 (i32.add wbase (i32.mul (i32.sub i 16i32) 4i32))))
+          (wb u32 (mem-load-u32 (i32.add wbase (i32.mul (i32.sub i 7i32) 4i32))))
+          (wi u32 (u32.add (u32.add wa s0) (u32.add wb s1)))
+          (u unit (mem-store-u32 (i32.add wbase (i32.mul i 4i32)) wi))]
+      (i32.add i 1i32)))
+  (def-fn extend-words ((scratch i32)) -> i32 ! (alloc)
+    (loop [(i i32 16i32)]
+      (if (i32.lt i 64i32)
+          (recur (extend-word-at scratch i))
+          0i32)))
+  (def-fn fold-h ((scratch i32) (offset i32) (acc u32)) -> i32 ! (alloc)
+    (let [(u unit (mem-store-u32 (i32.add scratch offset)
+                                 (u32.add (mem-load-u32 (i32.add scratch offset)) acc)))]
+      0i32))
+  (def-fn t1-at ((scratch i32) (i i32) (e u32) (f u32) (g u32) (h u32)) -> u32 ! (alloc)
+    (let [(wi u32 (mem-load-u32 (i32.add (i32.add scratch 64i32) (i32.mul i 4i32))))
+          (s1 u32 (u32.xor (u32.xor (rotr e 6u32) (rotr e 11u32)) (rotr e 25u32)))
+          (ch u32 (u32.xor (u32.and e f)
+                           (u32.and (u32.xor e 4294967295u32) g)))]
+      (u32.add (u32.add (u32.add (u32.add h s1) ch) (k-at i)) wi)))
+  (def-fn t2-at ((a u32) (b u32) (c u32)) -> u32 ! (pure)
+    (let [(s0 u32 (u32.xor (u32.xor (rotr a 2u32) (rotr a 13u32)) (rotr a 22u32)))
+          (maj u32 (u32.xor (u32.xor (u32.and a b) (u32.and a c)) (u32.and b c)))]
+      (u32.add s0 maj)))
+  (def-fn fold-all ((scratch i32) (a u32) (b u32) (c u32) (d u32) (e u32) (f u32) (g u32) (h u32)) -> i32 ! (alloc)
+    (let [(u0 i32 (fold-h scratch 320i32 a))
+          (u1 i32 (fold-h scratch 324i32 b))
+          (u2 i32 (fold-h scratch 328i32 c))
+          (u3 i32 (fold-h scratch 332i32 d))
+          (u4 i32 (fold-h scratch 336i32 e))
+          (u5 i32 (fold-h scratch 340i32 f))
+          (u6 i32 (fold-h scratch 344i32 g))
+          (u7 i32 (fold-h scratch 348i32 h))]
+      0i32))
+  (def-fn compress ((scratch i32)) -> i32 ! (alloc)
+    (loop [(i i32 0i32)
+           (a u32 (mem-load-u32 (i32.add scratch 320i32)))
+           (b u32 (mem-load-u32 (i32.add scratch 324i32)))
+           (c u32 (mem-load-u32 (i32.add scratch 328i32)))
+           (d u32 (mem-load-u32 (i32.add scratch 332i32)))
+           (e u32 (mem-load-u32 (i32.add scratch 336i32)))
+           (f u32 (mem-load-u32 (i32.add scratch 340i32)))
+           (g u32 (mem-load-u32 (i32.add scratch 344i32)))
+           (h u32 (mem-load-u32 (i32.add scratch 348i32)))]
+      (if (i32.lt i 64i32)
+          (recur (i32.add i 1i32)
+                 (u32.add (t1-at scratch i e f g h) (t2-at a b c))
+                 a
+                 b
+                 c
+                 (u32.add d (t1-at scratch i e f g h))
+                 e
+                 f
+                 g)
+          (fold-all scratch a b c d e f g h))))
+  (def-fn init-h ((scratch i32)) -> i32 ! (alloc)
+    (let [(u0 unit (mem-store-u32 (i32.add scratch 320i32) 1779033703u32))
+          (u1 unit (mem-store-u32 (i32.add scratch 324i32) 3144134277u32))
+          (u2 unit (mem-store-u32 (i32.add scratch 328i32) 1013904242u32))
+          (u3 unit (mem-store-u32 (i32.add scratch 332i32) 2773480762u32))
+          (u4 unit (mem-store-u32 (i32.add scratch 336i32) 1359893119u32))
+          (u5 unit (mem-store-u32 (i32.add scratch 340i32) 2600822924u32))
+          (u6 unit (mem-store-u32 (i32.add scratch 344i32) 528734635u32))
+          (u7 unit (mem-store-u32 (i32.add scratch 348i32) 1541459225u32))]
+      0i32))
+  (def-fn sha256-block ((in-ptr i32) (in-len i32) (total i32) (scratch i32) (b i32)) -> i32 ! (alloc)
+    (let [(filled i32 (fill-block in-ptr in-len total b scratch))]
+      (let [(loaded i32 (load-words scratch))]
+        (let [(extended i32 (extend-words scratch))]
+          (let [(done i32 (compress scratch))]
+            1i32)))))
+  (def-fn run-blocks ((in-ptr i32) (in-len i32) (total i32) (nblocks i32) (scratch i32)) -> i32 ! (alloc)
+    (loop [(b i32 0i32)]
+      (if (i32.lt b nblocks)
+          (recur (i32.add b (sha256-block in-ptr in-len total scratch b)))
+          0i32)))
+  (def-fn emit-word-at ((scratch i32) (out-ptr i32) (k i32)) -> i32 ! (alloc)
+    (let [(word u32 (mem-load-u32 (i32.add scratch (i32.add 320i32 (i32.mul k 4i32)))))
+          (base i32 (i32.add out-ptr (i32.mul k 4i32)))
+          (u0 unit (mem-store-u8 base (u32.and (u32.shr-u word 24u32) 255u32)))
+          (u1 unit (mem-store-u8 (i32.add base 1i32) (u32.and (u32.shr-u word 16u32) 255u32)))
+          (u2 unit (mem-store-u8 (i32.add base 2i32) (u32.and (u32.shr-u word 8u32) 255u32)))
+          (u3 unit (mem-store-u8 (i32.add base 3i32) (u32.and word 255u32)))]
+      (i32.add k 1i32)))
+  (def-fn emit-digest ((scratch i32) (out-ptr i32)) -> i32 ! (alloc)
+    (loop [(k i32 0i32)]
+      (if (i32.lt k 8i32)
+          (recur (emit-word-at scratch out-ptr k))
+          32i32)))
+  (def-fn sha256-hash ((in-ptr i32) (in-len i32) (out-ptr i32)) -> i32 ! (alloc)
+    (let [(mark i32 (arena-mark))
+          (scratch i32 (alloc-bytes 384i32))
+          (nblocks i32 (count-blocks in-len))
+          (total i32 (i32.mul nblocks 64i32))]
+      (let [(inited i32 (init-h scratch))]
+        (let [(ran i32 (run-blocks in-ptr in-len total nblocks scratch))]
+          (let [(written i32 (emit-digest scratch out-ptr))]
+            (let [(reset unit (arena-reset mark))]
+              written)))))))

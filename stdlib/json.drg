@@ -1,0 +1,361 @@
+;; stdlib/json.drg: pure, zero-dependency JSON validation and number helpers for Drogen.
+;;
+;; Every function is a v0.1 surface def-fn with an empty import list. The module reads and
+;; writes bytes of linear memory directly, needs no capability beyond the alloc effect of
+;; the linear memory and arena primitives, and never allocates from the host heap.
+;;
+;; Exported helpers:
+;;   json-validate   (ptr i32) (len i32) -> i32 ! (alloc)
+;;                   scans one JSON value from the len bytes at ptr. The return value is
+;;                   0i32 when the whole byte range is exactly one valid JSON value and a
+;;                   stable non-zero code otherwise:
+;;                     1i32  unexpected token (or unexpected end of input)
+;;                     2i32  unterminated or malformed string
+;;                     3i32  trailing bytes after the top level value
+;;                     4i32  container nesting deeper than 32
+;;   json-write-i32  (val i32) (out-ptr i32) (out-cap i32) -> i32 ! (alloc)
+;;                   writes the canonical decimal form of the signed i32 value val into
+;;                   out-ptr and returns its byte length, or -1i32 when out-cap is too
+;;                   small. Every signed i32 value is writable, including 0 and
+;;                   -2147483648, because the magnitude is computed in i64.
+;;   json-write-bool (val bool) (out-ptr i32) (out-cap i32) -> i32 ! (alloc)
+;;                   writes true or false and returns 4i32 or 5i32, or -1i32 when out-cap
+;;                   is too small.
+;;   json-parse-i32  (ptr i32) (len i32) (out-val-ptr i32) -> i32 ! (alloc)
+;;                   parses the canonical signed integer JSON number in the len bytes at
+;;                   ptr, stores it through mem-store-i32 at out-val-ptr, and returns 0i32.
+;;                   A malformed number, a leading zero, a fraction, an exponent, a
+;;                   non-digit byte, or a value outside the signed i32 range returns 1i32
+;;                   and leaves out-val-ptr untouched.
+;;   json-byte-write      (addr i32) (b u32) -> unit ! (alloc)
+;;                   writes the low eight bits of b to the byte at addr.
+;;   json-byte-read       (addr i32) -> u32 ! (alloc)
+;;                   reads the zero extended byte at addr.
+;;
+;; Validation is one deterministic machine with an explicit 32 entry container stack. The
+;; stack, the matcher state, and the output buffers are the only state, so the scan is
+;; linear in len, uses no recursion, and is cancelled by a single arena-reset that leaves
+;; the bump pointer exactly where json-validate found it. The machine accepts:
+;;   objects, arrays, strings with the JSON escapes \" \\ \/ \b \f \n \r \t, numbers in the
+;;   RFC 8259 grammar, true, false, null, and the four JSON whitespace bytes; it rejects
+;;   trailing commas, leading zeros, raw control bytes inside strings, and deep nesting.
+;;
+;; Callers keep their own buffers outside the arena region that the alloc-bytes call of
+;; json-validate covers, exactly like the hashing module of stdlib/hash.drg.
+;;
+;; Compile it straight from the command line:
+;;   drogen check stdlib/json.drg
+;;   drogen build stdlib/json.drg --target wasm -o json.wasm
+;;   drogen build stdlib/json.drg --target c -o json.c
+;;
+;; tests/conformance/run_stdlib_codecs_wasm.mjs and tests/conformance/run_stdlib_codecs_c99.c
+;; execute both emitted artifacts and assert the exact same results.
+
+(module stdlib-json
+  (version "0.1")
+  (exports json-validate json-write-i32 json-write-bool json-parse-i32 json-byte-write json-byte-read)
+  (imports)
+  (def-fn json-byte-write ((addr i32) (b u32)) -> unit ! (alloc)
+    (mem-store-u8 addr b))
+  (def-fn json-byte-read ((addr i32)) -> u32 ! (alloc)
+    (mem-load-u8 addr))
+  (def-fn is-digit ((b u32)) -> bool ! (pure)
+    (bool.and (u32.ge-u b 48u32) (u32.le-u b 57u32)))
+  (def-fn is-ws ((b u32)) -> bool ! (pure)
+    (bool.or (u32.eq b 32u32)
+             (bool.or (u32.eq b 9u32)
+                      (bool.or (u32.eq b 10u32) (u32.eq b 13u32)))))
+  (def-fn ws-pos ((ptr i32) (len i32) (pos i32)) -> i32 ! (alloc)
+    (loop [(i i32 pos)]
+      (if (i32.lt i len)
+          (if (is-ws (mem-load-u8 (i32.add ptr i)))
+              (recur (i32.add i 1i32))
+              i)
+          i)))
+  (def-fn ws-byte ((ptr i32) (len i32) (pos i32)) -> u32 ! (alloc)
+    (loop [(i i32 pos)]
+      (if (i32.lt i len)
+          (if (is-ws (mem-load-u8 (i32.add ptr i)))
+              (recur (i32.add i 1i32))
+              (mem-load-u8 (i32.add ptr i)))
+          300u32)))
+  (def-fn json-esc-ok ((b u32)) -> bool ! (pure)
+    (bool.or (u32.eq b 34u32)
+             (bool.or (u32.eq b 92u32)
+                      (bool.or (u32.eq b 47u32)
+                               (bool.or (u32.eq b 98u32)
+                                        (bool.or (u32.eq b 102u32)
+                                                 (bool.or (u32.eq b 110u32)
+                                                          (bool.or (u32.eq b 114u32)
+                                                                   (u32.eq b 116u32)))))))))
+  (def-fn json-skip-string ((ptr i32) (len i32) (pos i32)) -> i32 ! (alloc)
+    (loop [(i i32 (i32.add pos 1i32))]
+      (if (i32.ge i len)
+          -1i32
+          (if (u32.eq (mem-load-u8 (i32.add ptr i)) 34u32)
+              (i32.add i 1i32)
+              (if (u32.eq (mem-load-u8 (i32.add ptr i)) 92u32)
+                  (if (i32.lt (i32.add i 1i32) len)
+                      (if (json-esc-ok (mem-load-u8 (i32.add ptr (i32.add i 1i32))))
+                          (recur (i32.add i 2i32))
+                          -1i32)
+                      -1i32)
+                  (if (u32.lt-u (mem-load-u8 (i32.add ptr i)) 32u32)
+                      -1i32
+                      (recur (i32.add i 1i32))))))))
+  (def-fn scan-digits ((ptr i32) (len i32) (pos i32)) -> i32 ! (alloc)
+    (loop [(i i32 pos)]
+      (if (i32.lt i len)
+          (if (is-digit (mem-load-u8 (i32.add ptr i)))
+              (recur (i32.add i 1i32))
+              i)
+          i)))
+  (def-fn frac-end ((ptr i32) (len i32) (pos i32)) -> i32 ! (alloc)
+    (if (i32.lt pos len)
+        (if (u32.eq (mem-load-u8 (i32.add ptr pos)) 46u32)
+            (if (i32.lt (i32.add pos 1i32) len)
+                (if (is-digit (mem-load-u8 (i32.add ptr (i32.add pos 1i32))))
+                    (scan-digits ptr len (i32.add pos 1i32))
+                    -1i32)
+                -1i32)
+            pos)
+        pos))
+  (def-fn exp-end ((ptr i32) (len i32) (pos i32)) -> i32 ! (alloc)
+    (if (i32.lt pos len)
+        (if (bool.or (u32.eq (mem-load-u8 (i32.add ptr pos)) 101u32)
+                     (u32.eq (mem-load-u8 (i32.add ptr pos)) 69u32))
+            (let [(q i32 (if (i32.lt (i32.add pos 1i32) len)
+                             (if (bool.or (u32.eq (mem-load-u8 (i32.add ptr (i32.add pos 1i32))) 43u32)
+                                          (u32.eq (mem-load-u8 (i32.add ptr (i32.add pos 1i32))) 45u32))
+                                 (i32.add pos 2i32)
+                                 (i32.add pos 1i32))
+                             (i32.add pos 1i32)))]
+              (if (i32.lt q len)
+                  (if (is-digit (mem-load-u8 (i32.add ptr q)))
+                      (scan-digits ptr len q)
+                      -1i32)
+                  -1i32))
+            pos)
+        pos))
+  (def-fn skip-number ((ptr i32) (len i32) (pos i32)) -> i32 ! (alloc)
+    (let [(p1 i32 (if (i32.lt pos len)
+                      (if (u32.eq (mem-load-u8 (i32.add ptr pos)) 45u32)
+                          (i32.add pos 1i32)
+                          pos)
+                      pos))]
+      (if (i32.ge p1 len)
+          -1i32
+          (let [(c0 u32 (mem-load-u8 (i32.add ptr p1)))
+                (p2 i32 (if (u32.eq c0 48u32)
+                            (i32.add p1 1i32)
+                            (if (is-digit c0) (scan-digits ptr len p1) -1i32)))]
+            (if (i32.lt p2 0i32)
+                -1i32
+                (let [(p3 i32 (frac-end ptr len p2))]
+                  (if (i32.lt p3 0i32)
+                      -1i32
+                      (exp-end ptr len p3))))))))
+  (def-fn match4 ((ptr i32) (len i32) (pos i32) (b0 u32) (b1 u32) (b2 u32) (b3 u32)) -> bool ! (alloc)
+    (if (i32.le (i32.add pos 4i32) len)
+        (bool.and (u32.eq (mem-load-u8 (i32.add ptr pos)) b0)
+                  (bool.and (u32.eq (mem-load-u8 (i32.add ptr (i32.add pos 1i32))) b1)
+                            (bool.and (u32.eq (mem-load-u8 (i32.add ptr (i32.add pos 2i32))) b2)
+                                      (u32.eq (mem-load-u8 (i32.add ptr (i32.add pos 3i32))) b3))))
+        #f))
+  (def-fn match5 ((ptr i32) (len i32) (pos i32) (b0 u32) (b1 u32) (b2 u32) (b3 u32) (b4 u32)) -> bool ! (alloc)
+    (if (i32.le (i32.add pos 5i32) len)
+        (bool.and (u32.eq (mem-load-u8 (i32.add ptr pos)) b0)
+                  (bool.and (u32.eq (mem-load-u8 (i32.add ptr (i32.add pos 1i32))) b1)
+                            (bool.and (u32.eq (mem-load-u8 (i32.add ptr (i32.add pos 2i32))) b2)
+                                      (bool.and (u32.eq (mem-load-u8 (i32.add ptr (i32.add pos 3i32))) b3)
+                                                (u32.eq (mem-load-u8 (i32.add ptr (i32.add pos 4i32))) b4)))))
+        #f))
+  (def-fn push-kind ((stack i32) (sp i32) (kind u32)) -> i32 ! (alloc)
+    (let [(u unit (mem-store-u8 (i32.add stack sp) kind))]
+      (i32.add sp 1i32)))
+  (def-fn top-kind ((stack i32) (sp i32)) -> u32 ! (alloc)
+    (mem-load-u8 (i32.add stack (i32.sub sp 1i32))))
+  (def-fn json-validate ((ptr i32) (len i32)) -> i32 ! (alloc)
+    (loop [(mark i32 (arena-mark))
+           (stack i32 (alloc-bytes 40i32))
+           (pos i32 0i32)
+           (sp i32 0i32)
+           (state i32 0i32)
+           (result i32 -1i32)]
+      (if (i32.ge result 0i32)
+        (let [(u unit (arena-reset mark))] result)
+        (if (i32.eq state 0i32)
+          (if (u32.eq (ws-byte ptr len pos) 300u32)
+            (recur mark stack (ws-pos ptr len pos) sp 0i32 1i32)
+            (if (u32.eq (ws-byte ptr len pos) 34u32)
+              (if (i32.lt (json-skip-string ptr len (ws-pos ptr len pos)) 0i32)
+                (recur mark stack (ws-pos ptr len pos) sp 0i32 2i32)
+                (recur mark stack (json-skip-string ptr len (ws-pos ptr len pos)) sp 1i32 -1i32))
+              (if (u32.eq (ws-byte ptr len pos) 123u32)
+                (if (i32.ge sp 32i32)
+                  (recur mark stack (ws-pos ptr len pos) sp 0i32 4i32)
+                  (recur mark stack (i32.add (ws-pos ptr len pos) 1i32) (push-kind stack sp 1u32) 5i32 -1i32))
+                (if (u32.eq (ws-byte ptr len pos) 91u32)
+                  (if (i32.ge sp 32i32)
+                    (recur mark stack (ws-pos ptr len pos) sp 0i32 4i32)
+                    (recur mark stack (i32.add (ws-pos ptr len pos) 1i32) (push-kind stack sp 2u32) 6i32 -1i32))
+                  (if (u32.eq (ws-byte ptr len pos) 45u32)
+                    (if (i32.lt (skip-number ptr len (ws-pos ptr len pos)) 0i32)
+                      (recur mark stack (ws-pos ptr len pos) sp 0i32 1i32)
+                      (recur mark stack (skip-number ptr len (ws-pos ptr len pos)) sp 1i32 -1i32))
+                    (if (u32.eq (ws-byte ptr len pos) 116u32)
+                      (if (match4 ptr len (ws-pos ptr len pos) 116u32 114u32 117u32 101u32)
+                        (recur mark stack (i32.add (ws-pos ptr len pos) 4i32) sp 1i32 -1i32)
+                        (recur mark stack (ws-pos ptr len pos) sp 0i32 1i32))
+                      (if (u32.eq (ws-byte ptr len pos) 102u32)
+                        (if (match5 ptr len (ws-pos ptr len pos) 102u32 97u32 108u32 115u32 101u32)
+                          (recur mark stack (i32.add (ws-pos ptr len pos) 5i32) sp 1i32 -1i32)
+                          (recur mark stack (ws-pos ptr len pos) sp 0i32 1i32))
+                        (if (u32.eq (ws-byte ptr len pos) 110u32)
+                          (if (match4 ptr len (ws-pos ptr len pos) 110u32 117u32 108u32 108u32)
+                            (recur mark stack (i32.add (ws-pos ptr len pos) 4i32) sp 1i32 -1i32)
+                            (recur mark stack (ws-pos ptr len pos) sp 0i32 1i32))
+                          (if (is-digit (ws-byte ptr len pos))
+                            (if (i32.lt (skip-number ptr len (ws-pos ptr len pos)) 0i32)
+                              (recur mark stack (ws-pos ptr len pos) sp 0i32 1i32)
+                              (recur mark stack (skip-number ptr len (ws-pos ptr len pos)) sp 1i32 -1i32))
+                            (recur mark stack (ws-pos ptr len pos) sp 0i32 1i32))))))))))
+          (if (i32.eq state 1i32)
+            (if (u32.eq (ws-byte ptr len pos) 300u32)
+              (if (i32.eq sp 0i32)
+                (recur mark stack (ws-pos ptr len pos) sp 1i32 0i32)
+                (recur mark stack (ws-pos ptr len pos) sp 1i32 1i32))
+              (if (i32.eq sp 0i32)
+                (recur mark stack (ws-pos ptr len pos) sp 1i32 3i32)
+                (if (u32.eq (ws-byte ptr len pos) 44u32)
+                  (if (u32.eq (top-kind stack sp) 1u32)
+                    (recur mark stack (i32.add (ws-pos ptr len pos) 1i32) sp 2i32 -1i32)
+                    (recur mark stack (i32.add (ws-pos ptr len pos) 1i32) sp 0i32 -1i32))
+                  (if (u32.eq (ws-byte ptr len pos) 125u32)
+                    (if (u32.eq (top-kind stack sp) 1u32)
+                      (recur mark stack (i32.add (ws-pos ptr len pos) 1i32) (i32.sub sp 1i32) 1i32 -1i32)
+                      (recur mark stack (ws-pos ptr len pos) sp 1i32 1i32))
+                    (if (u32.eq (ws-byte ptr len pos) 93u32)
+                      (if (u32.eq (top-kind stack sp) 2u32)
+                        (recur mark stack (i32.add (ws-pos ptr len pos) 1i32) (i32.sub sp 1i32) 1i32 -1i32)
+                        (recur mark stack (ws-pos ptr len pos) sp 1i32 1i32))
+                      (recur mark stack (ws-pos ptr len pos) sp 1i32 1i32))))))
+            (if (i32.eq state 2i32)
+              (if (u32.eq (ws-byte ptr len pos) 34u32)
+                (if (i32.lt (json-skip-string ptr len (ws-pos ptr len pos)) 0i32)
+                  (recur mark stack (ws-pos ptr len pos) sp 2i32 2i32)
+                  (recur mark stack (json-skip-string ptr len (ws-pos ptr len pos)) sp 3i32 -1i32))
+                (recur mark stack (ws-pos ptr len pos) sp 2i32 1i32))
+              (if (i32.eq state 3i32)
+                (if (u32.eq (ws-byte ptr len pos) 58u32)
+                  (recur mark stack (i32.add (ws-pos ptr len pos) 1i32) sp 0i32 -1i32)
+                  (recur mark stack (ws-pos ptr len pos) sp 3i32 1i32))
+                (if (i32.eq state 5i32)
+                  (if (u32.eq (ws-byte ptr len pos) 125u32)
+                    (if (i32.gt sp 0i32)
+                      (if (u32.eq (top-kind stack sp) 1u32)
+                        (recur mark stack (i32.add (ws-pos ptr len pos) 1i32) (i32.sub sp 1i32) 1i32 -1i32)
+                        (recur mark stack pos sp 2i32 -1i32))
+                      (recur mark stack pos sp 2i32 -1i32))
+                    (recur mark stack pos sp 2i32 -1i32))
+                  (if (u32.eq (ws-byte ptr len pos) 93u32)
+                    (if (i32.gt sp 0i32)
+                      (if (u32.eq (top-kind stack sp) 2u32)
+                        (recur mark stack (i32.add (ws-pos ptr len pos) 1i32) (i32.sub sp 1i32) 1i32 -1i32)
+                        (recur mark stack pos sp 0i32 -1i32))
+                      (recur mark stack pos sp 0i32 -1i32))
+                    (recur mark stack pos sp 0i32 -1i32))))))))))
+  (def-fn pow10 ((k i32)) -> i64 ! (pure)
+    (loop [(i i32 0i32) (p i64 1i64)]
+      (if (i32.lt i k)
+          (recur (i32.add i 1i32) (i64.mul p 10i64))
+          p)))
+  (def-fn digit-count ((mag i64)) -> i32 ! (pure)
+    (loop [(n i32 1i32) (p i64 10i64)]
+      (if (i64.ge mag p)
+          (recur (i32.add n 1i32) (i64.mul p 10i64))
+          n)))
+  (def-fn write-minus ((out-ptr i32)) -> i32 ! (alloc)
+    (let [(u unit (mem-store-u8 out-ptr 45u32))] 1i32))
+  (def-fn write-one-digit ((out-ptr i32) (at i32) (m i64) (p i64)) -> i64 ! (alloc)
+    (loop [(mm i64 m) (d i32 0i32)]
+      (if (bool.and (i32.lt d 9i32) (i64.ge mm p))
+          (recur (i64.sub mm p) (i32.add d 1i32))
+          (let [(u unit (mem-store-u8 (i32.add out-ptr at)
+                                      (u32.add (i32.to-u32 d) 48u32)))]
+            mm))))
+  (def-fn write-digits ((out-ptr i32) (pos i32) (ndigits i32) (mag i64)) -> i32 ! (alloc)
+    (loop [(k i32 (i32.sub ndigits 1i32)) (at i32 pos) (m i64 mag)]
+      (if (i32.ge k 0i32)
+          (recur (i32.sub k 1i32) (i32.add at 1i32) (write-one-digit out-ptr at m (pow10 k)))
+          at)))
+  (def-fn json-write-i32 ((val i32) (out-ptr i32) (out-cap i32)) -> i32 ! (alloc)
+    (let [(mag i64 (if (i32.lt val 0i32)
+                       (i64.sub 0i64 (i32.to-i64-s val))
+                       (i32.to-i64-s val)))
+          (neg bool (i32.lt val 0i32))
+          (ndigits i32 (digit-count mag))
+          (total i32 (i32.add ndigits (if neg 1i32 0i32)))]
+      (if (i32.lt out-cap total)
+          -1i32
+          (let [(head i32 (if neg (write-minus out-ptr) 0i32))]
+            (write-digits out-ptr head ndigits mag)))))
+  (def-fn json-write-bool ((val bool) (out-ptr i32) (out-cap i32)) -> i32 ! (alloc)
+    (if val
+        (if (i32.lt out-cap 4i32)
+            -1i32
+            (let [(u0 unit (mem-store-u8 out-ptr 116u32))
+                  (u1 unit (mem-store-u8 (i32.add out-ptr 1i32) 114u32))
+                  (u2 unit (mem-store-u8 (i32.add out-ptr 2i32) 117u32))
+                  (u3 unit (mem-store-u8 (i32.add out-ptr 3i32) 101u32))]
+              4i32))
+        (if (i32.lt out-cap 5i32)
+            -1i32
+            (let [(f0 unit (mem-store-u8 out-ptr 102u32))
+                  (f1 unit (mem-store-u8 (i32.add out-ptr 1i32) 97u32))
+                  (f2 unit (mem-store-u8 (i32.add out-ptr 2i32) 108u32))
+                  (f3 unit (mem-store-u8 (i32.add out-ptr 3i32) 115u32))
+                  (f4 unit (mem-store-u8 (i32.add out-ptr 4i32) 101u32))]
+              5i32))))
+  (def-fn add-digit ((m i64) (b u32)) -> i64 ! (pure)
+    (i64.add (i64.mul m 10i64) (i64.sub (u64.to-i64 (u32.to-u64 b)) 48i64)))
+  (def-fn finish-value ((m i64) (neg bool) (out-ptr i32)) -> i32 ! (alloc)
+    (let [(res i64 (if neg (i64.sub 0i64 m) m))]
+      (if (i64.gt res 2147483647i64)
+          1i32
+          (if (i64.lt res -2147483648i64)
+              1i32
+              (let [(u unit (mem-store-i32 out-ptr (i64.to-i32-wrap res)))]
+                0i32)))))
+  (def-fn digits-loop ((ptr i32) (len i32) (start i32) (neg bool) (out-ptr i32)) -> i32 ! (alloc)
+    (loop [(i i32 start) (m i64 0i64) (bad i32 0i32)]
+      (if (i32.lt i len)
+          (if (is-digit (mem-load-u8 (i32.add ptr i)))
+              (if (i32.eq bad 0i32)
+                  (if (i64.gt (add-digit m (mem-load-u8 (i32.add ptr i))) 2147483648i64)
+                      (recur (i32.add i 1i32) m 1i32)
+                      (recur (i32.add i 1i32)
+                             (add-digit m (mem-load-u8 (i32.add ptr i)))
+                             bad))
+                  (recur (i32.add i 1i32) m bad))
+              (recur (i32.add i 1i32) m 1i32))
+          (if (i32.eq bad 0i32)
+              (finish-value m neg out-ptr)
+              1i32))))
+  (def-fn json-parse-i32 ((ptr i32) (len i32) (out-val-ptr i32)) -> i32 ! (alloc)
+    (if (i32.le len 0i32)
+        1i32
+        (if (u32.eq (mem-load-u8 ptr) 45u32)
+            (parse-body ptr len 1i32 #t out-val-ptr)
+            (parse-body ptr len 0i32 #f out-val-ptr))))
+  (def-fn parse-body ((ptr i32) (len i32) (start i32) (neg bool) (out-ptr i32)) -> i32 ! (alloc)
+    (if (i32.ge start len)
+        1i32
+        (let [(c0 u32 (mem-load-u8 (i32.add ptr start)))]
+          (if (u32.eq c0 48u32)
+              (if (i32.eq (i32.add start 1i32) len)
+                  (finish-value 0i64 neg out-ptr)
+                  1i32)
+              (if (is-digit c0)
+                  (digits-loop ptr len start neg out-ptr)
+                  1i32))))))

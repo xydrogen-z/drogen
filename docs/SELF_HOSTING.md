@@ -116,6 +116,7 @@ itself complete this checklist until the feature is documented and tested.
 | Multi-module imports, exports, and cross-module symbol resolution | #69 | The compiler split across `selfhost/*.drg` modules |
 | First-class function references and `call-indirect` | #70 | Dispatch tables for AST and instruction visitors |
 | Core standard library `stdlib/core.drg` | #73 | Shared scalar helpers and option/result plumbing |
+| Codec standard library `stdlib/hash.drg`, `stdlib/json.drg`, `stdlib/sexp.drg` | #93 | Content addressed digests, JSON scanning and number text, and surface tokenizing |
 | UTF-8 string and formatting library `stdlib/str.drg` | #91 | Diagnostics, symbol interning, emitted text |
 | Arena-backed core collections `stdlib/collections.drg` | #92 | Symbol maps, temporary tables, interners |
 

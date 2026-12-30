@@ -1,0 +1,175 @@
+;; stdlib/sexp.drg: pure, zero-dependency canonical S-expression scanner for Drogen.
+;;
+;; Every function is a v0.1 surface def-fn with an empty import list. The module scans the
+;; len bytes at ptr in one deterministic left to right pass over linear memory, with an
+;; explicit 64 entry delimiter stack instead of recursion, so the scan is linear in len,
+;; never allocates a Walker stack on the host heap, and leaves the bump arena exactly as it
+;; found it through arena-reset.
+;;
+;; Exported helpers:
+;;   sexp-validate     (ptr i32) (len i32) -> i32 ! (alloc)
+;;                     returns 0i32 when the whole byte range is a valid sequence of
+;;                     canonical S-expressions and a stable non-zero code otherwise:
+;;                       1i32  unmatched close delimiter, or a close delimiter that does
+;;                             not match the innermost open delimiter
+;;                       2i32  unterminated string, a raw control byte inside a string,
+;;                             or an unknown escape sequence
+;;                       3i32  nesting deeper than 64
+;;                       4i32  unmatched open delimiter at the end of the input
+;;   sexp-count-forms  (ptr i32) (len i32) -> i32 ! (alloc)
+;;                     returns the number of top level forms, counting each atom, each
+;;                     string, and each list once, or -1i32 when the input is invalid.
+;;   sexp-depth        (ptr i32) (len i32) -> i32 ! (alloc)
+;;                     returns the maximum delimiter nesting depth, or -1i32 when the
+;;                     input is invalid.
+;;   sexp-byte-write        (addr i32) (b u32) -> unit ! (alloc)
+;;                     writes the low eight bits of b to the byte at addr.
+;;   sexp-byte-read         (addr i32) -> u32 ! (alloc)
+;;                     reads the zero extended byte at addr.
+;;
+;; The canonical surface accepted here is the surface of the v0.1 language: an atom is a
+;; run of bytes that is not whitespace, not a delimiter, not a string quote, and not the
+;; start of a comment, so dotted symbols such as i32.add are one atom; a comment runs from
+;; a semicolon to the end of its line; a string is double quoted and accepts the escapes
+;; \" \\ \/ \b \f \n \r \t; and round and square delimiters must match. There are no reader
+;; macros, so a leading quote character is rejected as an unmatched close delimiter.
+;;
+;; Compile it straight from the command line:
+;;   drogen check stdlib/sexp.drg
+;;   drogen build stdlib/sexp.drg --target wasm -o sexp.wasm
+;;   drogen build stdlib/sexp.drg --target c -o sexp.c
+;;
+;; tests/conformance/run_stdlib_codecs_wasm.mjs and tests/conformance/run_stdlib_codecs_c99.c
+;; execute both emitted artifacts and assert the exact same results.
+
+(module stdlib-sexp
+  (version "0.1")
+  (exports sexp-validate sexp-count-forms sexp-depth sexp-byte-write sexp-byte-read)
+  (imports)
+  (def-fn sexp-byte-write ((addr i32) (b u32)) -> unit ! (alloc)
+    (mem-store-u8 addr b))
+  (def-fn sexp-byte-read ((addr i32)) -> u32 ! (alloc)
+    (mem-load-u8 addr))
+  (def-fn is-space ((b u32)) -> bool ! (pure)
+    (bool.or (u32.eq b 32u32)
+             (bool.or (u32.eq b 9u32)
+                      (bool.or (u32.eq b 10u32) (u32.eq b 13u32)))))
+  (def-fn is-close ((b u32)) -> bool ! (pure)
+    (bool.or (u32.eq b 41u32) (u32.eq b 93u32)))
+  (def-fn sexp-esc-ok ((b u32)) -> bool ! (pure)
+    (bool.or (u32.eq b 34u32)
+             (bool.or (u32.eq b 92u32)
+                      (bool.or (u32.eq b 47u32)
+                               (bool.or (u32.eq b 98u32)
+                                        (bool.or (u32.eq b 102u32)
+                                                 (bool.or (u32.eq b 110u32)
+                                                          (bool.or (u32.eq b 114u32)
+                                                                   (u32.eq b 116u32)))))))))
+  (def-fn sexp-skip-string ((ptr i32) (len i32) (pos i32)) -> i32 ! (alloc)
+    (loop [(i i32 (i32.add pos 1i32))]
+      (if (i32.ge i len)
+          -1i32
+          (if (u32.eq (mem-load-u8 (i32.add ptr i)) 34u32)
+              (i32.add i 1i32)
+              (if (u32.eq (mem-load-u8 (i32.add ptr i)) 92u32)
+                  (if (i32.lt (i32.add i 1i32) len)
+                      (if (sexp-esc-ok (mem-load-u8 (i32.add ptr (i32.add i 1i32))))
+                          (recur (i32.add i 2i32))
+                          -1i32)
+                      -1i32)
+                  (if (u32.lt-u (mem-load-u8 (i32.add ptr i)) 32u32)
+                      -1i32
+                      (recur (i32.add i 1i32))))))))
+  (def-fn skip-comment ((ptr i32) (len i32) (pos i32)) -> i32 ! (alloc)
+    (loop [(i i32 pos)]
+      (if (i32.lt i len)
+          (if (u32.eq (mem-load-u8 (i32.add ptr i)) 10u32)
+              i
+              (recur (i32.add i 1i32)))
+          len)))
+  (def-fn push-close ((stack i32) (depth i32) (close u32)) -> i32 ! (alloc)
+    (let [(u unit (mem-store-u8 (i32.add stack depth) close))]
+      (i32.add depth 1i32)))
+  (def-fn top-close ((stack i32) (depth i32)) -> u32 ! (alloc)
+    (mem-load-u8 (i32.add stack (i32.sub depth 1i32))))
+  (def-fn bump-max ((a i32) (b i32)) -> i32 ! (pure)
+    (if (i32.gt b a) b a))
+  (def-fn finish-scan ((cells i32) (forms i32) (maxdepth i32) (code i32)) -> i32 ! (alloc)
+    (let [(u0 unit (mem-store-i32 cells forms))
+          (u1 unit (mem-store-i32 (i32.add cells 4i32) maxdepth))]
+      code))
+  (def-fn sexp-scan ((ptr i32) (len i32) (cells i32)) -> i32 ! (alloc)
+    (loop [(stack i32 (alloc-bytes 64i32))
+           (i i32 0i32)
+           (depth i32 0i32)
+           (maxdepth i32 0i32)
+           (forms i32 0i32)
+           (inat i32 0i32)
+           (err i32 0i32)]
+      (if (i32.ne err 0i32)
+          (finish-scan cells forms maxdepth err)
+          (if (i32.ge i len)
+              (finish-scan cells forms maxdepth
+                           (if (i32.ne depth 0i32) 4i32 0i32))
+              (if (is-space (mem-load-u8 (i32.add ptr i)))
+                  (recur stack (i32.add i 1i32) depth maxdepth forms 0i32 0i32)
+                  (if (u32.eq (mem-load-u8 (i32.add ptr i)) 59u32)
+                      (recur stack (skip-comment ptr len i) depth maxdepth forms 0i32 0i32)
+                      (if (u32.eq (mem-load-u8 (i32.add ptr i)) 40u32)
+                          (if (i32.ge depth 64i32)
+                              (recur stack i depth maxdepth forms inat 3i32)
+                              (recur stack (i32.add i 1i32)
+                                     (push-close stack depth 41u32)
+                                     (bump-max maxdepth (i32.add depth 1i32))
+                                     (i32.add forms (if (i32.eq depth 0i32) 1i32 0i32))
+                                     0i32 0i32))
+                          (if (u32.eq (mem-load-u8 (i32.add ptr i)) 91u32)
+                              (if (i32.ge depth 64i32)
+                                  (recur stack i depth maxdepth forms inat 3i32)
+                                  (recur stack (i32.add i 1i32)
+                                         (push-close stack depth 93u32)
+                                         (bump-max maxdepth (i32.add depth 1i32))
+                                         (i32.add forms (if (i32.eq depth 0i32) 1i32 0i32))
+                                         0i32 0i32))
+                              (if (is-close (mem-load-u8 (i32.add ptr i)))
+                                  (if (i32.eq depth 0i32)
+                                      (recur stack i depth maxdepth forms 0i32 1i32)
+                                      (if (u32.eq (top-close stack depth)
+                                                  (mem-load-u8 (i32.add ptr i)))
+                                          (recur stack (i32.add i 1i32) (i32.sub depth 1i32)
+                                                 maxdepth forms 0i32 0i32)
+                                          (recur stack i depth maxdepth forms 0i32 1i32)))
+                                  (if (u32.eq (mem-load-u8 (i32.add ptr i)) 34u32)
+                                      (if (i32.lt (sexp-skip-string ptr len i) 0i32)
+                                          (recur stack i depth maxdepth forms 0i32 2i32)
+                                          (recur stack (sexp-skip-string ptr len i) depth maxdepth
+                                                 (i32.add forms
+                                                          (if (i32.eq depth 0i32) 1i32 0i32))
+                                                 0i32 0i32))
+                                      (if (i32.eq inat 0i32)
+                                          (recur stack (i32.add i 1i32) depth maxdepth
+                                                 (i32.add forms
+                                                          (if (i32.eq depth 0i32) 1i32 0i32))
+                                                 1i32 0i32)
+                                          (recur stack (i32.add i 1i32) depth maxdepth
+                                                 forms 1i32 0i32))))))))))))
+  (def-fn sexp-validate ((ptr i32) (len i32)) -> i32 ! (alloc)
+    (let [(mark i32 (arena-mark))
+          (cells i32 (alloc-bytes 16i32))
+          (code i32 (sexp-scan ptr len cells))
+          (reset unit (arena-reset mark))]
+      code))
+  (def-fn sexp-count-forms ((ptr i32) (len i32)) -> i32 ! (alloc)
+    (let [(mark i32 (arena-mark))
+          (cells i32 (alloc-bytes 16i32))
+          (code i32 (sexp-scan ptr len cells))
+          (count i32 (if (i32.ne code 0i32) -1i32 (mem-load-i32 cells)))
+          (reset unit (arena-reset mark))]
+      count))
+  (def-fn sexp-depth ((ptr i32) (len i32)) -> i32 ! (alloc)
+    (let [(mark i32 (arena-mark))
+          (cells i32 (alloc-bytes 16i32))
+          (code i32 (sexp-scan ptr len cells))
+          (d i32 (if (i32.ne code 0i32) -1i32 (mem-load-i32 (i32.add cells 4i32))))
+          (reset unit (arena-reset mark))]
+      d)))
