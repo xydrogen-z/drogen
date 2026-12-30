@@ -1,111 +1,160 @@
-# Drogen
+<div align="center">
 
-Drogen is a cleanroom, Lisp-based programming language designed specifically for AI agents.
+<a href="https://github.com/xydrogen-z/drogen">
+  <img src="assets/drogen-banner.jpg" alt="Drogen Programming Language" width="100%">
+</a>
 
-The language is optimized for unambiguous parsing, deterministic compilation, explicit effects,
-and machine-readable diagnostics rather than for human syntactic sugar. Drogen is bootstrapped in
-Common Lisp (SBCL) and targets deterministic WebAssembly and native compilation.
+<br>
 
-## Current status
+[![Release](https://img.shields.io/github/v/release/xydrogen-z/drogen?style=flat-square&color=00d2d3)](https://github.com/xydrogen-z/drogen/releases/tag/v0.1.0)
+[![CI](https://img.shields.io/github/actions/workflow/status/xydrogen-z/drogen/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/xydrogen-z/drogen/actions/workflows/ci.yml)
+[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-6c5ce7?style=flat-square)](LICENSE)
+[![Bootstrap: Common Lisp (SBCL)](https://img.shields.io/badge/bootstrap-Common%20Lisp%20(SBCL)-3b82f6?style=flat-square)](docs/ARCHITECTURE.md)
+[![Targets: Wasm | C99](https://img.shields.io/badge/targets-Wasm%20%7C%20C99-0ea5e9?style=flat-square)](docs/BACKEND_WASM.md)
 
-- Version: `v0.1.0`, see [CHANGELOG.md](CHANGELOG.md) for the release notes.
-- The v0.1.0 compiler pipeline is implemented and tested: canonical reader and printer, structured
-  diagnostics with JSON and S-expression serializers, hygienic macro expander, surface to Core IR
-  lowering, Typed Core IR validator and static type/effect checker, WebAssembly MVP emitter, and
-  portable C99 emitter with `include/drogen_rt.h`.
-- The command line driver of `src/cli.lisp` exercises the whole pipeline, and
-  `scripts/build-cli.lisp` builds a standalone `drogen` executable image.
-- Known limitations of this release are listed in [CHANGELOG.md](CHANGELOG.md); remaining stages
-  are tracked in [docs/ROADMAP.md](docs/ROADMAP.md).
+**A cleanroom, AI-native Lisp programming language designed for deterministic compilation, explicit effects, and machine-readable diagnostics.**
 
-## Quick start
+[Example](#example) · [Quick start](#quick-start) · [CLI](#command-line) · [Documentation](#documentation) · [Roadmap](docs/ROADMAP.md) · [Releases](https://github.com/xydrogen-z/drogen/releases)
 
-Requires SBCL.
+</div>
 
-Run the test suite exactly as CI does:
+---
 
-```
-sbcl --non-interactive --eval '(require :asdf)' --eval '(push (truename ".") asdf:*central-registry*)' --eval '(asdf:load-system "drogen")' --eval '(asdf:test-system "drogen")'
-```
+## Why Drogen?
 
-## Command line
+Drogen optimizes for **unambiguous generation and verification by AI agents** rather than human syntactic sugar:
 
-The driver lives in `src/cli.lisp`. `drogen:cli-run` is a pure function of its argument list
-and returns the process exit code (`0` success, `1` rejected source, `2` invalid usage), so tests
-drive every subcommand in process. `drogen:main` is the only entry point that quits.
+- **Canonical syntax:** Regular, prefix-only S-expressions with source spans and zero read-time magic or operator-precedence surprises.
+- **Explicit types and effects:** Scalar types (`i32`, `i64`, `u32`, `u64`, `f32`, `f64`, `bool`, `unit`) and declared capabilities (`pure`, `io`, `alloc`) with static validation in Core IR.
+- **Deterministic builds:** Same source yields byte-identical output, independent of hash iteration order, host locale, or timestamps.
+- **Structured diagnostics:** Stable error codes with JSON and S-expression envelopes ready for automated repair loops instead of prose stderr.
+- **Portable backends:** Cleanroom WebAssembly MVP emitter (plus WAT text output) and strict portable C99 emitter with `include/drogen_rt.h`.
 
-Subcommands:
+## Compiler pipeline
 
-```
-version
-format <file>
-check <file> [--diag-format json|sexp]
-expand <file> [--trace]
-build <file> --target wasm|c|wat -o <out> [--diag-format json|sexp]
+```text
+source (.drg)
+  -> canonical reader (src/reader/)
+  -> hygienic macro expander (src/expander/)
+  -> surface to Core IR lowering (src/lower/)
+  -> static type and effect checker (src/checker/)
+  -> WebAssembly MVP (src/backend/wasm/) | C99 (src/backend/native/)
 ```
 
-`check` and `build` accept both source surfaces and pick the right path on their own:
+## Example
 
-- a surface Drogen program, whose top level form is `(module ...)`, optionally preceded by
-  `def-macro` definitions. It is expanded and lowered to Core IR by `lower-module` before the
-  module is validated or emitted.
-- a Core IR unit, whose top level form is `(ir-module ...)`. It is validated and emitted
-  directly, unchanged.
+From [examples/math_utils.drg](examples/math_utils.drg):
 
-The repository ships a multi-function surface example, `examples/math_utils.drg`, so the whole
-surface path is compilable straight from the command line:
-
+```lisp
+(module math-utils
+  (version "0.1")
+  (exports square clamp-positive sum-of-squares)
+  (imports)
+  (def-fn square ((x i32)) -> i32 ! (pure)
+    (i32.mul x x))
+  (def-fn clamp-positive ((x i32)) -> i32 ! (pure)
+    (if (i32.lt x 0i32) 0i32 x))
+  (def-fn sum-of-squares ((a i32) (b i32)) -> i32 ! (pure)
+    (let [(sa i32 (square a))
+          (sb i32 (square b))]
+      (i32.add sa sb))))
 ```
+
+Check and compile to both targets:
+
+```sh
 drogen check examples/math_utils.drg
 drogen build examples/math_utils.drg --target wasm -o math_utils.wasm
 drogen build examples/math_utils.drg --target c -o math_utils.c
 ```
 
-The example exports `square`, `clamp-positive`, and `sum-of-squares` over real `i32`
-arithmetic with the typed operators `i32.mul`, `i32.lt`, and `i32.add`. The `verify-backends`
-job of CI executes both emitted artifacts: `tests/conformance/run_math_utils_wasm.mjs` runs the
-Wasm build in Node, and `tests/conformance/run_math_utils_c99.c` runs the C99 build under
-`gcc`, and both assert the same eight results.
+Both emitted artifacts for `examples/math_utils.drg`, `examples/float_math.drg`, and `examples/loops.drg` are compiled and executed in CI (`verify-backends`) using Node.js for WebAssembly and `gcc -std=c99 -Wall -Wextra -Werror` for C99.
 
-### Standalone binary
+## Current status (`v0.1.0`)
 
-Build a standalone executable image once, then call the driver directly:
+- End-to-end bootstrap compiler implemented in Common Lisp (SBCL), with zero SBCL warnings in CI.
+- Implemented stages: canonical reader and printer, structured diagnostics runtime with JSON and S-expression serializers, hygienic macro expander with expansion traces, surface to Core IR lowering, Typed Core IR validator and static type/effect checker, dotted operator symbols (`i32.add`, `f64.mul`, ...), structured `loop`/`recur`, capability-gated `print-i32` (`io`), 64 KiB linear memory `mem-load-i32`/`mem-store-i32` (`alloc`), WebAssembly MVP/WAT backend, portable C99 backend, and CLI driver.
+- Prebuilt Linux x64 binary and `drogen_rt.h` are published on the [v0.1.0 release page](https://github.com/xydrogen-z/drogen/releases/tag/v0.1.0).
+- Known limitations are tracked in [CHANGELOG.md](CHANGELOG.md); upcoming work (aggregate types, strings, modules, stdlib, contracts, self-hosting) is tracked in [GitHub issues](https://github.com/xydrogen-z/drogen/issues) and [docs/ROADMAP.md](docs/ROADMAP.md).
 
+## Quick start
+
+### Run from source (requires SBCL)
+
+Run the full conformance and unit test suite:
+
+```sh
+sbcl --non-interactive \
+  --eval '(require :asdf)' \
+  --eval '(push (truename ".") asdf:*central-registry*)' \
+  --eval '(asdf:load-system "drogen")' \
+  --eval '(asdf:test-system "drogen")'
 ```
+
+### Build the standalone CLI
+
+Build a standalone executable image with `sb-ext:save-lisp-and-die` (`DROGEN_OUT` defaults to `build/drogen`, which is gitignored):
+
+```sh
 DROGEN_OUT=build/drogen sbcl --non-interactive --load scripts/build-cli.lisp
 ./build/drogen version
 ./build/drogen check examples/math_utils.drg
 ./build/drogen build examples/loops.drg --target wasm -o loops.wasm
 ```
 
-`scripts/build-cli.lisp` loads the `drogen` ASDF system and dumps an SBCL image with
-`sb-ext:save-lisp-and-die` whose toplevel is `drogen:main`, so the produced binary runs the
-same subcommands without loading ASDF or starting a Lisp development image. `DROGEN_OUT`
-selects the output path and defaults to `build/drogen`, which is gitignored, so the image is
-never committed. The `verify-backends` job of CI builds the image and smoke-tests `version`,
-`check`, and `build` through it. This is an SBCL only convenience: the driver itself stays
-`drogen:cli-run` and `drogen:main` in `src/cli.lisp`.
+Or run a single subcommand without dumping an image:
 
-Run one subcommand without building an executable image:
-
-```
-sbcl --non-interactive --eval '(require :asdf)' --eval '(push (truename ".") asdf:*central-registry*)' --eval '(asdf:load-system "drogen")' --eval '(drogen:main (list "check" "file.drg"))'
+```sh
+sbcl --non-interactive \
+  --eval '(require :asdf)' \
+  --eval '(push (truename ".") asdf:*central-registry*)' \
+  --eval '(asdf:load-system "drogen")' \
+  --eval '(drogen:main (list "check" "examples/math_utils.drg"))'
 ```
 
-The driver never prints prose to stdout: `check` writes the canonical diagnostic envelope
-(JSON by default, S-expression with `--diag-format sexp`) and `format` and `expand` write the
-canonical surface form from `print-program`.
+## Command line
+
+The driver lives in `src/cli.lisp`. `drogen:cli-run` is a pure function of its argument list returning exit code `0` (success), `1` (rejected source), or `2` (invalid usage). `drogen:main` is the only entry point that exits the process.
+
+| Subcommand | Description |
+| --- | --- |
+| `version` | Print compiler version. |
+| `format <file>` | Emit canonical formatted surface source from `print-program`. |
+| `check <file> [--diag-format json\|sexp]` | Parse, expand, lower, and validate a module; print diagnostic envelope. |
+| `expand <file> [--trace]` | Expand macros and print canonical output (with optional expansion trace). |
+| `build <file> --target wasm\|c\|wat -o <out> [--diag-format json\|sexp]` | Compile a surface `(module ...)` or Core IR `(ir-module ...)` unit. |
+
+`check` and `build` automatically detect whether the top-level form is a surface `(module ...)` program (optionally preceded by `def-macro` forms) or a Core IR `(ir-module ...)` unit.
+
+## Brand assets
+
+| Asset | File | Notes |
+| --- | --- | --- |
+| Logo | [`assets/drogen-logo.svg`](assets/drogen-logo.svg) | Transparent-background pure vector SVG (512x512 viewBox) for light and dark themes. |
+| Banner | [`assets/drogen-banner.jpg`](assets/drogen-banner.jpg) | Repository header banner (1600x714). |
 
 ## Documentation
 
-- [CONTRIBUTING.md](CONTRIBUTING.md): issue and pull request workflow, branch prefixes, commit
-  author policy, and required checks.
-- [AGENTS.md](AGENTS.md): machine-oriented guide for AI agents working on Drogen.
-- [docs/CLEANROOM.md](docs/CLEANROOM.md): cleanroom policy and documentation provenance rules.
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): compiler pipeline overview and component status.
-- [docs/ROADMAP.md](docs/ROADMAP.md): staged milestones linked to GitHub issues.
-- [CHANGELOG.md](CHANGELOG.md): release notes.
+| Document | Purpose |
+| --- | --- |
+| [docs/SPEC.md](docs/SPEC.md) | Drogen v0.1 AI-native Lisp language specification. |
+| [docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md) | Machine-readable diagnostic envelope and code schema. |
+| [docs/MACROS.md](docs/MACROS.md) | Deterministic hygienic macro model and trace format. |
+| [docs/CORE_IR.md](docs/CORE_IR.md) | Typed Core IR representation and effect lattice. |
+| [docs/BACKEND_WASM.md](docs/BACKEND_WASM.md) | WebAssembly MVP emitter design and encodings. |
+| [docs/BACKEND_NATIVE.md](docs/BACKEND_NATIVE.md) | Portable C99 backend strategy and runtime header. |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Compiler pipeline overview and stage status. |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | Staged milestones linked to GitHub issues. |
+| [docs/CLEANROOM.md](docs/CLEANROOM.md) | Cleanroom provenance and implementation rules. |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Issue/PR workflow, commit author policy, and checks. |
+| [AGENTS.md](AGENTS.md) | Machine-oriented guide for AI agents working in this repo. |
+| [CHANGELOG.md](CHANGELOG.md) | Release notes and known limitations. |
 
 ## License
 
 Drogen is licensed under the GNU Affero General Public License v3.0. See [LICENSE](LICENSE).
+
+<div align="center">
+  <br>
+  <img src="assets/drogen-logo.svg" alt="Drogen logo" width="84">
+</div>
