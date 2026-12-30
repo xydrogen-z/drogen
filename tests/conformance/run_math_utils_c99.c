@@ -6,7 +6,7 @@
  * declares its functions static, so the harness includes the unit directly instead of
  * linking it, and calls the generated functions by their emitted drg_fn_ names. Hyphens
  * are escaped by c99-safe-name, so clamp-positive becomes drg_fn_clamp_x002dpositive and
- * sum-of-squares becomes drg_fn_sum_x002dsquares.
+ * sum-of-squares becomes drg_fn_sum_x002dof_x002dsquares.
  *
  * The same eight input tuples and expected results are asserted in
  * tests/conformance/run_math_utils_wasm.mjs, so the Wasm and C99 backends are pinned to
@@ -42,8 +42,8 @@ int main(void) {
   DRG_CHECK(drg_fn_clamp_x002dpositive(0), 0);
   DRG_CHECK(drg_fn_clamp_x002dpositive(9), 9);
 
-  DRG_CHECK(drg_fn_sum_x002dsquares(3, 4), 25);
-  DRG_CHECK(drg_fn_sum_x002dsquares(-2, 5), 29);
+  DRG_CHECK(drg_fn_sum_x002dof_x002dsquares(3, 4), 25);
+  DRG_CHECK(drg_fn_sum_x002dof_x002dsquares(-2, 5), 29);
 
   if (drg_test_failures != 0) {
     fprintf(stderr, "C99 math_utils exec tests failed: %d of %d assertions\n",
