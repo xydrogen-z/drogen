@@ -25,6 +25,32 @@ Run the test suite exactly as CI does:
 sbcl --non-interactive --eval '(require :asdf)' --eval '(push (truename ".") asdf:*central-registry*)' --eval '(asdf:load-system "drogen")' --eval '(asdf:test-system "drogen")'
 ```
 
+## Command line
+
+The driver lives in `src/cli.lisp`. `drogen:cli-run` is a pure function of its argument list
+and returns the process exit code (`0` success, `1` rejected source, `2` invalid usage), so tests
+drive every subcommand in process. `drogen:main` is the only entry point that quits.
+
+Subcommands:
+
+```
+version
+format <file>
+check <file> [--diag-format json|sexp]
+expand <file> [--trace]
+build <file> --target wasm|c|wat -o <out> [--diag-format json|sexp]
+```
+
+Run one subcommand without building an executable image:
+
+```
+sbcl --non-interactive --eval '(require :asdf)' --eval '(push (truename ".") asdf:*central-registry*)' --eval '(asdf:load-system "drogen")' --eval '(drogen:main (list "check" "file.drg"))'
+```
+
+The driver never prints prose to stdout: `check` writes the canonical diagnostic envelope
+(JSON by default, S-expression with `--diag-format sexp`) and `format` and `expand` write the
+canonical surface form from `print-program`.
+
 ## Documentation
 
 - [CONTRIBUTING.md](CONTRIBUTING.md): issue and pull request workflow, branch prefixes, commit

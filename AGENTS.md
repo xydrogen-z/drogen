@@ -7,8 +7,10 @@ Machine-oriented guide for AI agents working on or with Drogen.
 | Path | Purpose |
 | --- | --- |
 | `drogen.asd` | ASDF system definitions for `drogen` and `drogen/tests`. |
-| `src/` | Compiler source root. Currently only `src/package.lisp`. |
-| `tests/` | Test root: `tests/package.lisp` and `tests/suite.lisp`. |
+| `src/` | Compiler source root: packages, diagnostics, reader, printer, expander, checker,
+backends, and the CLI driver in `src/cli.lisp`. |
+| `tests/` | Test root: `tests/package.lisp`, per-stage test files, conformance fixtures, and
+`tests/suite.lisp`. |
 | `docs/` | Cleanroom, architecture, and roadmap documents. |
 | `.github/workflows/ci.yml` | CI jobs `hygiene` and `sbcl-test`. |
 | `.github/pull_request_template.md` | Required pull request sections and cleanroom checkboxes. |
@@ -38,6 +40,25 @@ Local test command, identical to CI:
 
 ```
 sbcl --non-interactive --eval '(require :asdf)' --eval '(push (truename ".") asdf:*central-registry*)' --eval '(asdf:load-system "drogen")' --eval '(asdf:test-system "drogen")'
+```
+
+## Command line driver
+
+`src/cli.lisp` provides `drogen:cli-run` and `drogen:main`:
+
+- `(cli-run args &key (out *standard-output*) (err *error-output*))` returns an integer exit
+  code (`0` success, `1` diagnostics reported, `2` invalid usage) and never calls `uiop:quit`,
+  so tests exercise every subcommand in process.
+- `(main &optional (args (uiop:command-line-arguments)))` calls `(uiop:quit (cli-run args))`.
+
+Subcommands: `version`, `format <file>`, `check <file> [--diag-format json|sexp]`,
+`expand <file> [--trace]`, and `build <file> --target wasm|c|wat -o <out> [--diag-format
+json|sexp]`.
+
+Invoke it directly with SBCL:
+
+```
+sbcl --non-interactive --eval '(require :asdf)' --eval '(push (truename ".") asdf:*central-registry*)' --eval '(asdf:load-system "drogen")' --eval '(drogen:main (list "check" "file.drg"))'
 ```
 
 ## Rules
