@@ -119,6 +119,32 @@ Rules:
   fast-math and MUST NOT use `long double`; a float literal that cannot be decoded on the
   host is encoded as the matching infinity, deterministically.
 
+### 2.1 IEEE-754 Floating-Point Edge Policy
+
+`f32` and `f64` are IEEE 754 binary32 and binary64. Both backends MUST use
+round-to-nearest-even arithmetic, MUST NOT enable fast-math, and MUST NOT use `long
+double`. The normative language rules are those of `docs/SPEC.md` section 4.5.2; the ABI
+consequences are:
+
+- Carriers and bytes: the Wasm carrier of `f32` and `f64` is the IEEE-754 bit pattern of
+  the value, and the C99 carrier is `float` or `double` with the same IEEE-754 layout on
+  the host. Both backends agree on the sign bit, including `-0.0` (`#x80000000` for `f32`,
+  `#x8000000000000000` for `f64`) and on the two infinities.
+- NaN: a comparison with a NaN operand is unordered, so `eq`, `lt`, `le`, `gt`, and `ge`
+  produce `0`, `ne` produces `1`, and the `bool` carrier stays within `0` and `1`
+  (section 2). The canonical quiet NaN is the cross-backend target for NaN results, and no
+  comparison or bool conversion observes payload bits.
+- Signed zero: `neg` flips the sign bit, `abs` clears it so `abs(-0.0)` is `+0.0`, and
+  `+0.0 == -0.0` is true. Ordered comparisons never distinguish the zeros.
+- Infinities: `add`, `sub`, `mul`, and `div` follow IEEE-754 infinity rules, so `Inf - Inf`
+  is NaN and `1.0 / 0.0` is `Inf`, and `Inf` compares greater than every finite value.
+- Trapping float to integer truncation: `f64.to-i32-trunc-s` and the other truncating
+  conversions trap on NaN or on an out-of-range value (issue #86) through the trap path of
+  section 6.6, and they carry the `panic` effect.
+- Planned follow-up opcodes: `sqrt`, `floor`, `ceil`, `trunc`, and `copysign` have no
+  Core IR opcode, no Wasm mnemonic, and no C99 helper in v0.1. They are planned and a
+  program MUST NOT assume they exist until they are specified and covered by tests.
+
 ## 3. Linear Memory Layout
 
 ### 3.1 The single page

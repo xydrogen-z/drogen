@@ -1,0 +1,124 @@
+;; stdlib/math.drg: deterministic IEEE-754 floating-point helpers for Drogen.
+;;
+;; Every function is a v0.1 surface def-fn with the pure effect set and an empty import
+;; list, so the module needs no capability and has no observable effect. It uses only the
+;; v0.1 scalar float operators of docs/SPEC.md section 4.5: f64.add, f64.sub, f64.mul,
+;; f64.eq, f64.ne, f64.lt, f64.gt, f64.le, f64.ge, f64.neg, the f32 equivalents, bool.and,
+;; if, let, and typed float literals. The div opcodes are deliberately unused because the
+;; v0.1 checker marks every div as carrying the panic effect. Every function is
+;; deterministic and total: no helper traps, and NaN and signed zero are handled the same
+;; way on both backends.
+;;
+;; Exported helpers:
+;;   f64:  f64-abs f64-neg f64-min f64-max f64-clamp
+;;         f64-is-nan f64-is-inf f64-is-finite f64-approx-eq
+;;   f32:  f32-abs f32-min f32-max f32-is-nan
+;;
+;; IEEE-754 edge discipline:
+;;   - NaN propagates through f64-min, f64-max, f64-clamp, and f32-min, f32-max: a NaN
+;;     operand is returned unchanged instead of being ordered. Every ordered comparison
+;;     with NaN is false, and NaN != NaN is true, which is what f64-is-nan and the default
+;;     branch of f64-approx-eq rely on.
+;;   - Signed zero: min(-0.0, +0.0) and min(+0.0, -0.0) are -0.0; max(-0.0, +0.0) and
+;;     max(+0.0, -0.0) are +0.0. The tie branch selects the sign with plain IEEE-754
+;;     round-to-nearest-even arithmetic instead of a division or a host bit trick, because
+;;     v0.1 marks every div opcode as panic and every function here is pure: for zeros,
+;;     x + y is -0.0 exactly when both operands are -0.0, and -( -x + -y ) is -0.0 exactly
+;;     when at least one operand is -0.0. f64-neg flips the sign bit and f64-abs clears it.
+;;   - f64-abs and f32-abs are written as (if (< x 0.0) (neg x) (if (== x 0.0) 0.0 x)) so
+;;     that the result for -0.0 is +0.0 on both backends today; the current C99 emission of
+;;     the abs opcode keeps the sign of -0.0, while WebAssembly clears it.
+;;   - Infinities follow IEEE-754: Inf - Inf and Inf + (-Inf) are NaN, 1.0 / Inf is 0.0,
+;;     f64-is-inf is true only for the two infinities, and f64-is-finite is true for every
+;;     value except an infinity or NaN.
+;;
+;; Not implemented here on purpose: sqrt, floor, ceil, trunc, and copysign are not
+;; opcodes of the v0.1 Core IR operator table, so this module does not invent unimplemented
+;; opcode spellings for them. They are planned follow-up opcodes and are recorded in the
+;; IEEE-754 Floating-Point Edge Policy of docs/SPEC.md and docs/ABI.md.
+;;
+;; Compile it straight from the command line:
+;;   drogen check stdlib/math.drg
+;;   drogen build stdlib/math.drg --target wasm -o math.wasm
+;;   drogen build stdlib/math.drg --target c -o math.c
+;;
+;; tests/conformance/run_stdlib_math_wasm.mjs and tests/conformance/run_stdlib_math_c99.c
+;; execute both emitted artifacts and assert the exact same results on normal values,
+;; -0.0, +0.0, Infinity, -Infinity, and NaN.
+
+(module stdlib-math
+  (version "0.1")
+  (exports f64-abs f64-neg f64-min f64-max f64-clamp
+           f64-is-nan f64-is-inf f64-is-finite f64-approx-eq
+           f32-abs f32-min f32-max f32-is-nan)
+  (imports)
+  (def-fn f64-abs ((x f64)) -> f64 ! (pure)
+    (if (f64.lt x 0.0f64)
+        (f64.neg x)
+        (if (f64.eq x 0.0f64) 0.0f64 x)))
+  (def-fn f64-neg ((x f64)) -> f64 ! (pure)
+    (f64.neg x))
+  (def-fn f64-min ((a f64) (b f64)) -> f64 ! (pure)
+    (if (f64.ne a a)
+        a
+        (if (f64.ne b b)
+            b
+            (if (f64.lt a b)
+                a
+                (if (f64.lt b a)
+                    b
+                    (if (f64.eq a 0.0f64)
+                        (f64.neg (f64.add (f64.neg a) (f64.neg b)))
+                        a))))))
+  (def-fn f64-max ((a f64) (b f64)) -> f64 ! (pure)
+    (if (f64.ne a a)
+        a
+        (if (f64.ne b b)
+            b
+            (if (f64.gt a b)
+                a
+                (if (f64.gt b a)
+                    b
+                    (if (f64.eq a 0.0f64)
+                        (f64.add a b)
+                        a))))))
+  (def-fn f64-clamp ((x f64) (lo f64) (hi f64)) -> f64 ! (pure)
+    (f64-min (f64-max x lo) hi))
+  (def-fn f64-is-nan ((x f64)) -> bool ! (pure)
+    (f64.ne x x))
+  (def-fn f64-is-inf ((x f64)) -> bool ! (pure)
+    (bool.and (f64.eq x x) (f64.ne (f64.sub x x) (f64.sub x x))))
+  (def-fn f64-is-finite ((x f64)) -> bool ! (pure)
+    (f64.eq (f64.sub x x) 0.0f64))
+  (def-fn f64-approx-eq ((a f64) (b f64) (eps f64)) -> bool ! (pure)
+    (f64.le (f64-abs (f64.sub a b)) eps))
+  (def-fn f32-abs ((x f32)) -> f32 ! (pure)
+    (if (f32.lt x 0.0f32)
+        (f32.neg x)
+        (if (f32.eq x 0.0f32) 0.0f32 x)))
+  (def-fn f32-min ((a f32) (b f32)) -> f32 ! (pure)
+    (if (f32.ne a a)
+        a
+        (if (f32.ne b b)
+            b
+            (if (f32.lt a b)
+                a
+                (if (f32.lt b a)
+                    b
+                    (if (f32.eq a 0.0f32)
+                        (f32.neg (f32.add (f32.neg a) (f32.neg b)))
+                        a))))))
+  (def-fn f32-max ((a f32) (b f32)) -> f32 ! (pure)
+    (if (f32.ne a a)
+        a
+        (if (f32.ne b b)
+            b
+            (if (f32.gt a b)
+                a
+                (if (f32.gt b a)
+                    b
+                    (if (f32.eq a 0.0f32)
+                        (f32.add a b)
+                        a))))))
+  (def-fn f32-is-nan ((x f32)) -> bool ! (pure)
+    (f32.ne x x)))
