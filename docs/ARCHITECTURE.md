@@ -46,6 +46,7 @@ every machine.
 | End-to-end conformance test harness | `tests/conformance/` | Implemented (v0.1) | #11 |
 | Command line driver | `src/cli.lisp` | Implemented (v0.1) | #26 |
 | Backend artifact verification in CI | `.github/workflows/ci.yml` | Implemented (v0.1) | #27 |
+| Deterministic memory layout and ABI specification | none (documents) | Specification (v0.1 draft), see [ABI.md](ABI.md) | #68 |
 
 Implemented today: the ASDF scaffold (`src/package.lisp`, `tests/package.lisp`, `tests/suite.lisp`),
 the structured diagnostics runtime (`src/diagnostics.lisp`), the canonical diagnostic
@@ -112,5 +113,6 @@ builds and executes the surface examples `examples/math_utils.drg` (#44) and
 
 - [ROADMAP.md](ROADMAP.md)
 - [BACKEND_WASM.md](BACKEND_WASM.md)
+- [ABI.md](ABI.md)
 - [CLEANROOM.md](CLEANROOM.md)
 - [CONTRIBUTING.md](../CONTRIBUTING.md)

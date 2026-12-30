@@ -335,6 +335,9 @@ allocation anywhere in the pipeline.
   the IR addresses. Accessing beyond the region that produced a pointer is undefined
   behaviour and is rejected by the region discipline where it can be detected statically.
 
+The byte level carriers, padding rule, calling convention, and name mangling that this
+memory model lowers to are specified in [ABI.md](ABI.md).
+
 ## 4. Core IR Instructions (ANF)
 
 ### 4.1 Atoms
