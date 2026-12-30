@@ -1,0 +1,28 @@
+;; contracts_demo.drg: executable contract annotations (issue #77).
+;;
+;; A function may carry any number of (pre expr) and (post expr) clauses, and a loop
+;; may carry any number of (invariant expr) clauses. Every predicate has type bool.
+;; In (post expr) the name result is bound to the returned value.
+;;
+;; A checked contract lowers to a deterministic trap, so a function whose contract may
+;; fail declares the panic effect. Lowering with --contracts strip removes every clause
+;; and emits the contract free function byte for byte.
+;;
+;;   drogen run examples/contracts_demo.drg --fn safe-sub --args 10,3
+;;   drogen run examples/contracts_demo.drg --target c --fn sum-upto --args 5
+;;   drogen build examples/contracts_demo.drg --target wasm -o contracts.wasm
+
+(module contracts-demo
+  (version "0.1")
+  (exports safe-sub sum-upto)
+  (imports)
+  (def-fn safe-sub ((a i32) (b i32)) -> i32 ! (panic)
+    (pre (i32.ge a b))
+    (post (i32.ge result 0i32))
+    (i32.sub a b))
+  (def-fn sum-upto ((n i32)) -> i32 ! (panic)
+    (loop [(i i32 0i32) (acc i32 0i32)]
+      (invariant (i32.ge acc 0i32))
+      (if (i32.lt i n)
+          (recur (i32.add i 1i32) (i32.add acc i))
+          acc))))

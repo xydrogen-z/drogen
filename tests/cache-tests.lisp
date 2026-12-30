@@ -117,7 +117,7 @@
 (defun cache-test-cli-key (source-text target)
   "The cache key a drogen build of SOURCE-TEXT for TARGET computes with the default
    linear memory page ceiling, which is the ceiling a build without --max-mem uses."
-  (drogen:cache-key source-text target :max-mem 16))
+  (drogen:cache-key source-text target :max-mem 16 :contracts "check"))
 
 (defun cache-test-utf8-text (path)
   "The UTF-8 text of PATH, or NIL when PATH cannot be read."
@@ -467,8 +467,10 @@
            (incf checks (cache-test-expect-true
                          (format nil "max-mem ~A ceilings emit different artifacts" target)
                          (not (cache-test-same-bytes-p first-output second-output))))
-           (let ((mem-key (drogen:cache-key *cache-test-source-mem* target :max-mem 16))
-                 (other-key (drogen:cache-key *cache-test-source-mem* target :max-mem 32)))
+           (let ((mem-key (drogen:cache-key *cache-test-source-mem* target :max-mem 16
+                                              :contracts "check"))
+                 (other-key (drogen:cache-key *cache-test-source-mem* target :max-mem 32
+                                                :contracts "check")))
              (incf checks (cache-test-expect-true
                            (format nil "max-mem ~A keys differ" target)
                            (not (string= mem-key other-key))))

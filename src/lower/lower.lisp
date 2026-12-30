@@ -91,6 +91,13 @@
   of the global it names. A def-const of Issue #89 is an immutable global and a def-global
   is a mutable one.")
 
+(defvar *lower-contracts-mode* :check
+  "The contract lowering mode of the current lowering run: :check lowers every pre, post,
+  and invariant clause into deterministic trap checks, and :strip removes every contract
+  clause during lowering so the emitted artifact is byte identical to the contract free
+  function. The default is :check, so a module without contract clauses is unchanged in
+  either mode.")
+
 (defparameter *lower-scalar-types*
   '("unit" "bool" "i32" "i64" "u32" "u64" "f32" "f64" "str" "bytes")
   "The Core IR scalar type names the v0.1 lowering subset understands.")
@@ -1851,67 +1858,79 @@
   "Lower one surface (loop [(name type init) ...] body) in tail position.
    The initializers are flattened left to right into temporaries, the loop variables
    become declared locals of the function, and the body is lowered in tail position so
-   its (recur ...) forms target this loop header."
+   its (recur ...) forms target this loop header. Leading (invariant ...) clauses of the
+   loop body are lowered to checks at the loop header in :check mode and dropped in
+   :strip mode."
   (let* ((kids (node-children node))
          (bindings-node (second kids))
-         (body (cddr kids)))
-    (cond
-      ((or (null bindings-node) (not (node-list-p bindings-node)))
-       (lower-diag node
-                   :expected "(loop [(name type init) ...] body)"
-                   :found (lower-describe bindings-node)
-                   :message "A surface loop requires a binding list."
-                   :repair-hint "write (loop [(i i32 0i32)] body)")
-       '())
-      ((null (node-children bindings-node))
-       (lower-diag bindings-node
-                   :expected "at least one loop binding"
-                   :found "an empty loop header"
-                   :message "A surface loop requires at least one loop variable."
-                   :repair-hint "write (loop [(i i32 0i32)] body)")
-       '())
-      ((null body)
-       (lower-diag node
-                   :expected "a loop body expression"
-                   :found "no body"
-                   :message "A surface loop requires a body expression."
-                   :repair-hint "write (loop [(i i32 0i32)] body)")
-       '())
-      ((rest body)
-       (lower-diag (second body)
-                   :expected "a single loop body expression"
-                   :found "more than one body form"
-                   :message "A surface loop takes exactly one body expression."
-                   :repair-hint "wrap the loop body in a let or an if")
-       '())
-      (t
-       (let ((instructions '())
-             (loop-bindings '())
-             (ok t))
-         (dolist (clause (node-children bindings-node))
-           (multiple-value-bind (init-instructions name type atom)
-               (lower-loop-clause clause env)
-             (if (null name)
-                 (setf ok nil)
-                 (let ((local (lower-loop-local-name name env)))
-                   (setf instructions (append instructions init-instructions))
-                   (push (cons local type) *lower-locals*)
-                   (push (list local type atom) loop-bindings)))))
-         (if (not ok)
-             instructions
-             (let* ((loop-bindings (nreverse loop-bindings))
-                    (body-env (append (mapcar (lambda (binding)
-                                                (cons (first binding) (second binding)))
-                                              loop-bindings)
-                                      env))
-                    (*lower-loop-bindings* (mapcar #'second loop-bindings))
-                    (body-instructions (lower-tail (first body) body-env)))
-               (append instructions
-                       (list (lower-form
-                              (cons (lower-sym "loop" node)
-                                    (cons (lower-loop-header-node loop-bindings node)
-                                          body-instructions))
-                              node))))))))))
+         (body-forms (cddr kids)))
+    (multiple-value-bind (invariants others forms-ok)
+        (lower-collect-contract-forms body-forms '("invariant"))
+      (let ((body others))
+        (cond
+          ((or (null bindings-node) (not (node-list-p bindings-node)))
+           (lower-diag node
+                       :expected "(loop [(name type init) ...] body)"
+                       :found (lower-describe bindings-node)
+                       :message "A surface loop requires a binding list."
+                       :repair-hint "write (loop [(i i32 0i32)] body)")
+           '())
+          ((null (node-children bindings-node))
+           (lower-diag bindings-node
+                       :expected "at least one loop binding"
+                       :found "an empty loop header"
+                       :message "A surface loop requires at least one loop variable."
+                       :repair-hint "write (loop [(i i32 0i32)] body)")
+           '())
+          ((not forms-ok) '())
+          ((null body)
+           (lower-diag node
+                       :expected "a loop body expression"
+                       :found "no body"
+                       :message "A surface loop requires a body expression."
+                       :repair-hint "write (loop [(i i32 0i32)] body)")
+           '())
+          ((rest body)
+           (lower-diag (second body)
+                       :expected "a single loop body expression"
+                       :found "more than one body form"
+                       :message "A surface loop takes exactly one body expression."
+                       :repair-hint "wrap the loop body in a let or an if")
+           '())
+          (t
+           (let ((instructions '())
+                 (loop-bindings '())
+                 (ok t))
+             (dolist (clause (node-children bindings-node))
+               (multiple-value-bind (init-instructions name type atom)
+                   (lower-loop-clause clause env)
+                 (if (null name)
+                     (setf ok nil)
+                     (let ((local (lower-loop-local-name name env)))
+                       (setf instructions (append instructions init-instructions))
+                       (push (cons local type) *lower-locals*)
+                       (push (list local type atom) loop-bindings)))))
+             (if (not ok)
+                 instructions
+                 (let* ((loop-bindings (nreverse loop-bindings))
+                        (body-env (append (mapcar (lambda (binding)
+                                                    (cons (first binding) (second binding)))
+                                                  loop-bindings)
+                                          env))
+                        (*lower-loop-bindings* (mapcar #'second loop-bindings))
+                        (body-instructions (lower-tail (first body) body-env)))
+                   (when (and (eq *lower-contracts-mode* :check) invariants)
+                     (multiple-value-bind (inv-instructions inv-ok)
+                         (lower-contract-checks invariants body-env node)
+                       (declare (ignore inv-ok))
+                       (setf body-instructions
+                             (append inv-instructions body-instructions))))
+                   (append instructions
+                           (list (lower-form
+                                  (cons (lower-sym "loop" node)
+                                        (cons (lower-loop-header-node loop-bindings node)
+                                              body-instructions))
+                                  node))))))))))))
 
 (defun lower-tail-recur (node env)
   "Lower one surface (recur expr ...) in tail position into the Core IR recur.
@@ -1988,6 +2007,152 @@
                                                    else-instructions)
                                              node))
                            node))))))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Executable contract annotations (issue #77)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; A function body may carry any number of leading (pre expr) and (post expr) clauses,
+;;; and a loop body may carry any number of leading (invariant expr) clauses. Every
+;;; predicate has type bool. In :check mode a pre clause is checked at function entry, a
+;;; post clause is checked before every return with result bound to the returned value,
+;;; and an invariant is checked at the loop header, so it runs on entry and on every
+;;; recur. A violated check emits the deterministic i32.div-s trap, which requires the
+;;; panic effect in the enclosing declaration. In :strip mode every clause is dropped
+;;; before lowering and the emitted artifact is byte identical to the contract free
+;;; function.
+
+(defparameter *lower-contract-clause-heads* '("pre" "post" "invariant")
+  "The surface heads of the executable contract clauses of issue #77.")
+
+(defun lower-contract-clause-head (node)
+  "The contract clause head of NODE, or nil when NODE is not a contract clause."
+  (and (node-list-p node)
+       (let ((head (node-symbol-name (first (node-children node)))))
+         (and head
+              (member head *lower-contract-clause-heads* :test #'string=)
+              head))))
+
+(defun lower-contract-clause-p (node)
+  "True when NODE is a (pre ...), (post ...), or (invariant ...) clause."
+  (not (null (lower-contract-clause-head node))))
+
+(defun lower-parse-contract-clause (node allowed)
+  "Parse one contract clause into the record (head expr node), or nil after a diagnostic.
+   ALLOWED is the list of clause heads legal at this position. A clause whose head is not
+   allowed, or that does not carry exactly one predicate expression, is DRG-E3003."
+  (let* ((head (lower-contract-clause-head node))
+         (kids (node-children node))
+         (expr (second kids)))
+    (cond
+      ((not (member head allowed :test #'string=))
+       (lower-diag node
+                   :expected (format nil "a contract clause headed by ~{~A~^ or ~}" allowed)
+                   :found head
+                   :message (format nil "The ~A contract clause is not allowed here." head)
+                   :repair-hint (format nil "write one of ~{~A~^, ~}" allowed)
+                   :code "DRG-E3003")
+       nil)
+      ((or (/= (length kids) 2) (null expr))
+       (lower-diag node
+                   :expected (format nil "(~A predicate)" head)
+                   :found (lower-describe node)
+                   :message "A contract clause takes exactly one predicate expression."
+                   :repair-hint (format nil "write (~A bool-expr)" head)
+                   :code "DRG-E3003")
+       nil)
+      (t (list head expr node)))))
+
+(defun lower-collect-contract-forms (forms allowed)
+  "Split FORMS into contract clause records and body expressions.
+   Returns (values contracts others ok), where ok is nil when a contract clause was
+   rejected and a diagnostic was recorded."
+  (let ((contracts '())
+        (others '())
+        (ok t))
+    (dolist (form forms)
+      (if (lower-contract-clause-p form)
+          (let ((record (lower-parse-contract-clause form allowed)))
+            (if record (push record contracts) (setf ok nil)))
+          (push form others)))
+    (values (nreverse contracts) (nreverse others) ok)))
+
+(defun lower-contract-predicate (record env)
+  "Lower the predicate of one contract clause RECORD in ENV.
+   Returns (values instructions condition ok). ok is nil when the predicate was
+   rejected, including a predicate whose Core IR type is not bool."
+  (let* ((head (first record))
+         (expr (second record))
+         (clause-node (third record)))
+    (declare (ignore head))
+    (multiple-value-bind (instructions atom type) (lower-expr expr env)
+      (cond
+        ((or (null atom) (null type))
+         (values instructions nil nil))
+        ((not (string= type "bool"))
+         (lower-diag clause-node
+                     :expected "a bool contract predicate"
+                     :found type
+                     :message (format nil "A contract predicate must have type bool, not ~A." type)
+                     :repair-hint "use a bool expression such as (i32.ge a b)"
+                     :code "DRG-E3003")
+         (values instructions nil nil))
+        (t (values instructions atom t))))))
+
+(defun lower-contract-check-form (condition source)
+  "The Core IR trap check of one bool CONDITION.
+   The check is (if CONDITION (then (let %t i32 0i32)) (else (let %t i32 (i32.div-s 1i32 0i32)))).
+   Both arms have type i32, so the check is an expression statement that leaves the
+   value stack balanced, and a false condition traps deterministically on both backends."
+  (let* ((ok-temp (lower-fresh-temp "i32" source))
+         (trap-temp (lower-fresh-temp "i32" source))
+         (zero (lower-struct-int 0 source))
+         (one (lower-struct-int 1 source))
+         (then-arm (lower-form
+                    (list (lower-sym "then" source)
+                          (lower-bind (ast-node-value ok-temp) "i32" zero source))
+                    source))
+         (trap-expr (lower-form (list (lower-sym "i32.div-s" source) one zero) source))
+         (else-arm (lower-form
+                    (list (lower-sym "else" source)
+                          (lower-bind (ast-node-value trap-temp) "i32" trap-expr source))
+                    source)))
+    (lower-form (list (lower-sym "if" source) condition then-arm else-arm) source)))
+
+(defun lower-contract-checks (records env source)
+  "Lower every contract clause of RECORDS to instruction and trap check pairs.
+   Returns (values instructions ok), where ok is nil when one predicate was rejected."
+  (let ((instructions '())
+        (ok t))
+    (dolist (record records)
+      (multiple-value-bind (instrs condition good)
+          (lower-contract-predicate record env)
+        (setf instructions (append instructions instrs))
+        (if good
+            (setf instructions (append instructions
+                                       (list (lower-contract-check-form condition source))))
+            (setf ok nil))))
+    (values instructions ok)))
+
+(defun lower-rewrite-returns (node rewrite)
+  "Rebuild the instruction tree NODE, replacing every (return ...) through REWRITE.
+   REWRITE is a function of one return node that returns a list of instructions."
+  (cond
+    ((null node) '())
+    ((not (node-list-p node)) (list node))
+    (t
+     (let ((kids (node-children node)))
+       (if (equal "return" (node-symbol-name (first kids)))
+           (funcall rewrite node)
+           (list
+            (lower-form
+             (cons (first kids)
+                   (mapcan (lambda (child)
+                             (if (node-list-p child)
+                                 (lower-rewrite-returns child rewrite)
+                                 (list child)))
+                           (rest kids)))
+             node)))))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Function declarations
@@ -2072,9 +2237,10 @@
                 (t (push name tags)))))
           (if ok (nreverse tags) nil)))))
 
-(defun lower-finish-def-fn (name params-node ret-node effects-node body node)
-  "Validate the four parts of a surface def-fn and return its record, or nil.
-   The record is the list (name params ret effects body node)."
+(defun lower-finish-def-fn (name params-node ret-node effects-node body-forms node)
+  "Validate the parts of a surface def-fn and return its record, or nil.
+   BODY-FORMS holds any leading (pre ...) and (post ...) clauses followed by the body
+   expression. The record is the list (name params ret effects contracts body node)."
   (let ((params (and params-node (lower-parse-params params-node)))
         (ret (and ret-node (lower-type-name ret-node)))
         (effects (and effects-node
@@ -2121,23 +2287,36 @@
                    :repair-hint "write (pure) after the ! marker")
        nil)
       ((null effects) nil)
-      ((null body)
-       (lower-diag node
-                   :expected "a body expression"
-                   :found "no body"
-                   :message "A def-fn declaration requires a body expression."
-                   :repair-hint "write the body expression after the effect set")
-       nil)
-      (t (list name params ret effects body node)))))
+      (t
+       (multiple-value-bind (contracts others ok)
+           (lower-collect-contract-forms body-forms '("pre" "post"))
+         (cond
+           ((not ok) nil)
+           ((null others)
+            (lower-diag node
+                        :expected "a body expression"
+                        :found "no body"
+                        :message "A def-fn declaration requires a body expression."
+                        :repair-hint "write the body expression after the effect set")
+            nil)
+           ((rest others)
+            (lower-diag (second others)
+                        :expected "a single body expression"
+                        :found "more than one body form"
+                        :message "A def-fn declaration takes exactly one body expression."
+                        :repair-hint "wrap the body in a let or an if")
+            nil)
+           (t (list name params ret effects contracts (first others) node))))))))
 
 (defun lower-member-body (body-member rest-kids)
   "The body expression of a member style def-fn.
    It is the second element of an explicit (body ...) member, or else the first form of
-   REST-KIDS that is not a params, ret, or effects member."
+   REST-KIDS that is not a params, ret, effects, or contract clause member."
   (if body-member
       (second (node-children body-member))
       (find-if-not (lambda (member)
-                     (lower-member-form-p member '("params" "ret" "effects")))
+                     (or (lower-member-form-p member '("params" "ret" "effects"))
+                         (lower-contract-clause-p member)))
                    rest-kids)))
 
 (defun lower-parse-def-fn (node)
@@ -2161,12 +2340,13 @@
        (let* ((ret-member (lower-member-of rest-kids "ret"))
               (effects-member (lower-member-of rest-kids "effects"))
               (body-member (lower-member-of rest-kids "body"))
-              (body (lower-member-body body-member rest-kids)))
+              (body (lower-member-body body-member rest-kids))
+              (contracts (remove-if-not #'lower-contract-clause-p rest-kids)))
          (lower-finish-def-fn name
                               (second (node-children params-member))
                               (and ret-member (second (node-children ret-member)))
                               effects-member
-                              body
+                              (append contracts (list body))
                               node)))
       (t
        (let ((arrow-node (second rest-kids))
@@ -2191,17 +2371,70 @@
                                  (first rest-kids)
                                  (third rest-kids)
                                  (fifth rest-kids)
-                                 (sixth rest-kids)
+                                 (cdr (cddddr rest-kids))
                                  node))))))))
 
 (defun lower-build-ir-fn (record)
-  "Build the (ir-fn ...) node of one parsed surface function record."
-  (destructuring-bind (name params ret effects body node) record
-    (let ((*lower-locals* nil)
+  "Build the (ir-fn ...) node of one parsed surface function record.
+   In :check mode the leading (pre ...) clauses become entry checks and every (post ...)
+   clause becomes a check before each return with result bound to the returned value. In
+   :strip mode every contract clause is ignored, so the function lowers exactly as if it
+   carried no clause."
+  (let* ((name (first record))
+         (params (second record))
+         (ret (third record))
+         (effects (fourth record))
+         (contracts (fifth record))
+         (body (sixth record))
+         (node (seventh record)))
+    (let* ((*lower-locals* nil)
           (*lower-temp-index* 0)
           (*lower-loop-bindings* nil)
-          (env (mapcar (lambda (param) (cons (first param) (second param))) params)))
-      (let ((instructions (lower-tail body env)))
+          (env (mapcar (lambda (param) (cons (first param) (second param))) params))
+          (check-p (eq *lower-contracts-mode* :check))
+          (pre-records (and check-p
+                            (remove-if-not (lambda (record)
+                                             (string= (first record) "pre"))
+                                           contracts)))
+          (post-records (and check-p
+                             (remove-if-not (lambda (record)
+                                              (string= (first record) "post"))
+                                            contracts)))
+          (pre-instructions '())
+          (pre-ok t)
+          (post-instructions '())
+          (post-ok t)
+          (post-env nil))
+      (when pre-records
+        (multiple-value-setq (pre-instructions pre-ok)
+          (lower-contract-checks pre-records env node)))
+      (when post-records
+        (unless (or (assoc "result" env :test #'string=)
+                    (assoc "result" *lower-locals* :test #'string=))
+          (push (cons "result" ret) *lower-locals*))
+        (setf post-env (cons (cons "result" ret) env))
+        (multiple-value-setq (post-instructions post-ok)
+          (lower-contract-checks post-records post-env node)))
+      (let* ((body-instructions (lower-tail body env))
+             (final-instructions
+               (if post-records
+                   (mapcan (lambda (instruction)
+                             (lower-rewrite-returns
+                              instruction
+                              (lambda (return-node)
+                                (let ((value-node (second (node-children return-node))))
+                                  (append (list (lower-bind "result" ret
+                                                            (or value-node
+                                                                (lower-unit return-node))
+                                                            return-node))
+                                          post-instructions
+                                          (list (lower-return-form
+                                                 (lower-sym "result" return-node)
+                                                 return-node)))))))
+                           body-instructions)
+                   body-instructions))
+             (instructions (append pre-instructions final-instructions)))
+        (declare (ignore pre-ok post-ok))
         (lower-form
          (list (lower-sym "ir-fn" node)
                (lower-sym name node)
@@ -3082,7 +3315,8 @@
 ;;; Public API
 ;;; -------------------------------------------------------------------------------------
 
-(defun lower-module (nodes &key import-fn-table import-modules)
+(defun lower-module (nodes &key import-fn-table import-modules
+                              (contracts *lower-contracts-mode*))
   "Lower surface Drogen module AST NODES into one Core IR (ir-module ...) node.
    Macros are expanded first by the deterministic expander of stage expander, so the
    lowering always sees the same expanded tree. Returns (values ir-node diagnostics).
@@ -3090,8 +3324,10 @@
    yields a partial Core IR tree. IMPORT-FN-TABLE and IMPORT-MODULES are supplied by the
    multi-module linker of issue #69 to resolve qualified and unqualified references into
    the imported modules; both default to nil, which keeps a single module lowering
-   unchanged."
+   unchanged. CONTRACTS is :check or :strip and selects whether contract clauses lower
+   to trap checks or are removed; it defaults to the enclosing *lower-contracts-mode*."
   (let ((*lower-diagnostics* nil)
+        (*lower-contracts-mode* contracts)
         (*lower-locals* nil)
         (*lower-temp-index* 0)
         (*lower-fn-table* nil)
@@ -3135,11 +3371,12 @@
                      (values nil (nreverse *lower-diagnostics*))
                      (values ir nil))))))))))
 
-(defun lower-source (source &key (file "<input>"))
+(defun lower-source (source &key (file "<input>") (contracts *lower-contracts-mode*))
   "Read surface SOURCE text, expand its macros, and lower it to Core IR.
    Returns (values ir-node diagnostics). Reader diagnostics of stage reader and expander
-   diagnostics of stage expander are returned as recorded."
+   diagnostics of stage expander are returned as recorded. CONTRACTS is forwarded to
+   lower-module."
   (multiple-value-bind (nodes reader-diagnostics) (read-source source :file file)
     (if reader-diagnostics
         (values nil reader-diagnostics)
-        (lower-module nodes))))
+        (lower-module nodes :contracts contracts))))

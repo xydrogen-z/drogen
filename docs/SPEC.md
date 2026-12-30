@@ -266,6 +266,7 @@ used as a module name:
 - Top-level heads: `module`, `version`, `exports`, `imports`, `def-type`, `def-const`,
   `def-global`, `def-fn`, `def-test`.
 - Expression heads: `let`, `if`, `match`, `loop`, `recur`, `do`, `try`, `global-set`.
+- Contract clause heads: `pre`, `post`, `invariant`.
 - Type heads: `fn`, `tuple`, `struct`, `enum`, `slice`, `array`, `opt`, `res`.
 - Primitive type names: `unit`, `bool`, `i32`, `i64`, `u32`, `u64`, `f32`, `f64`, `str`, `bytes`.
 - Macro head namespace: `macro` and `mac`. The `macro` form itself is not part of v0.1 and is
@@ -298,8 +299,9 @@ Because these symbols are reserved, every form is unambiguously classified by it
     (def-type Name type)
     (def-const name type expr)
     (def-global name type expr)
-    (def-fn name ((p1 T1) (p2 T2)) -> R ! (eff ...) body)
+    (def-fn name ((p1 T1) (p2 T2)) -> R ! (eff ...) clause ... body)
     (def-extern name ((p1 T1) (p2 T2)) -> R ! (ffi) ["c_symbol_name"])
+    clause = (pre expr) | (post expr)
 
 - `def-type` binds a name in the type namespace. A `def-type` body is either a `primitive` or a
   single parenthesized compound type.
@@ -325,6 +327,10 @@ Because these symbols are reserved, every form is unambiguously classified by it
 - The body of a `def-fn` is a single expression. There is no implicit `do`, no implicit `let`, and
   no implicit return. The type of the body MUST equal the declared return type
   (`DRG-TYPE-020`).
+- A `def-fn` may carry any number of leading `(pre expr)` and `(post expr)` contract clauses
+  before its body (section 4.8). Every predicate MUST have type `bool`; a non-bool predicate
+  is rejected as `DRG-E3003`. In `(post expr)` the name `result` is bound to the returned
+  value with the declared return type.
 
 ### 4.4 Expressions
 
@@ -337,7 +343,7 @@ Every expression has exactly one type. The table below is normative.
 | `(let [(x T e) ...] body)` | Bindings are sequential: binding `i` may refer to bindings `1 .. i-1`. `e` MUST have type `T`. `x` MUST be distinct within the same `let`. The type is the type of `body`. |
 | `(if c t e)` | Exactly three arms. `c` MUST have type `bool`. `t` and `e` MUST have the same type, which is the type of the form. There is no one-armed `if`. |
 | `(match s [(p b) ...])` | The scrutinee MUST be an `enum`, `opt`, `res`, `bool`, or integer type. Arms are checked in source order, the first match wins, and the set of arms MUST be exhaustive (`DRG-TYPE-030`). Every arm body MUST have the same type. |
-| `(loop [(x T init) ...] body)` | Loop bindings MUST be distinct. `init` MUST have type `T`. The type of the form is the type of `body`, and `recur` is legal only in tail position of `body`. |
+| `(loop [(x T init) ...] body)` | Loop bindings MUST be distinct. `init` MUST have type `T`. The type of the form is the type of `body`, and `recur` is legal only in tail position of `body`. Leading `(invariant expr)` clauses (section 4.8) MUST have type `bool`. |
 | `(recur e1 ...)` | Legal only in tail position inside `loop`. Arity MUST equal the number of loop bindings and each argument MUST have the binding's type. The type of `recur` is the type of its enclosing `loop`. |
 | `(do e1 ... en)` | At least one subexpression. `e1 .. e(n-1)` MUST have type `unit`, so that sequencing is always explicit. The type is the type of `en`. The effect set is the union of the effect sets of every subexpression. |
 | `(try e (x T) (er E) body)` | `e` MUST have type `(res T E)`. `x` is bound to `T` and `er` to `E` inside `body`. On `res/err`, the error is propagated to the enclosing function, which MUST have return type `(res R E)` with the identical `E`. Otherwise the enclosing function MUST NOT use `try` (`DRG-TYPE-031`). The type of the form is the type of `body`. |
@@ -533,6 +539,42 @@ when every test passed, `1` when a test failed or the module was rejected, and `
 invalid usage. A test body whose type is not `bool` is rejected by the checker as
 `DRG-E3003`.
 
+### 4.8 Executable contract annotations
+
+A function may carry any number of leading `(pre expr)` and `(post expr)` clauses, and a
+loop body may carry any number of leading `(invariant expr)` clauses:
+
+    (def-fn safe-sub ((a i32) (b i32)) -> i32 ! (panic)
+      (pre (i32.ge a b))
+      (post (i32.ge result 0i32))
+      (i32.sub a b))
+
+    (loop [(i i32 0i32) (acc i32 0i32)]
+      (invariant (i32.ge acc 0i32))
+      (if (i32.gt i n) acc (recur ...)))
+
+Every contract predicate MUST have type `bool`. A clause with a missing or extra operand,
+or a predicate of any other type, is `DRG-E3003`. A `pre` or `post` clause in a loop body,
+and an `invariant` clause in a `def-fn` body, are rejected the same way. In a `post`
+clause the name `result` is bound to the value being returned and has the declared return
+type of the function.
+
+Lowering owns the meaning of the clauses and is selected by `--contracts check|strip`
+on `build`, `run`, and `test`, with `check` as the default:
+
+- `check` lowers a `pre` clause to a trap check at function entry, a `post` clause to a
+  trap check before every return with `result` bound to the returned value, and an
+  `invariant` clause to a trap check at the loop header, so it runs on entry and on
+  every `recur`. A failed check is a deterministic trap on both backends. The trap uses
+  the trapping arithmetic of Core IR, so the enclosing function MUST declare the `panic`
+  effect, exactly as for any other checked failure.
+- `strip` removes every `pre`, `post`, and `invariant` clause during lowering. The
+  emitted WebAssembly, WAT, and C99 of a stripped module are byte identical to the
+  artifact of the same module with the clauses removed.
+
+A module without contract clauses lowers identically in either mode. An invalid
+`--contracts` value exits `2`.
+
 ## 5. Formal EBNF Grammar (v0.1)
 
 Tokens are the categories of Section 2. `Digit`, `Lower` are ASCII classes. `{ x }` is repetition
@@ -552,7 +594,8 @@ matched against whole tokens, not character prefixes.
     def-type        = "(" "def-type" symbol type ")" ;
     def-const       = "(" "def-const" symbol type expr ")" ;
     def-global      = "(" "def-global" symbol type expr ")" ;
-    def-fn          = "(" "def-fn" symbol params "->" type effects expr ")" ;
+    def-fn          = "(" "def-fn" symbol params "->" type effects { clause } expr ")" ;
+    clause          = "(" "pre" expr ")" | "(" "post" expr ")" ;
     def-test        = "(" "def-test" symbol expr ")" ;
     params          = "(" { param } ")" ;
     param           = "(" symbol type ")" ;
@@ -575,6 +618,7 @@ matched against whole tokens, not character prefixes.
     field           = "(" keyword type ")" ;
     variant         = "(" name [ type ] ")" ;
 
+    invariant       = "(" "invariant" expr ")" ;
     effects         = "!" "(" { effect } ")" ;
     effect          = "pure" | "alloc" | "io" | "ffi" | "panic" ;
 
@@ -585,7 +629,7 @@ matched against whole tokens, not character prefixes.
                     | "(" "let" binding-list expr ")"
                     | "(" "if" expr expr expr ")"
                     | "(" "match" expr arm-list ")"
-                    | "(" "loop" binding-list expr ")"
+                    | "(" "loop" binding-list { invariant } expr ")"
                     | "(" "recur" { expr } ")"
                     | "(" "do" expr { expr } ")"
                     | "(" "try" expr param param expr ")"

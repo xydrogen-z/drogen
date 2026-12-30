@@ -71,6 +71,7 @@
                (:file "tests/fix-tests")
                (:file "tests/test-runner-tests")
                (:file "tests/fuel-tests")
+               (:file "tests/contracts-tests")
                (:file "tests/suite"))
   :perform (test-op (o s)
              (uiop:symbol-call :drogen/tests :run)))

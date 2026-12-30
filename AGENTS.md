@@ -70,11 +70,12 @@ sbcl --non-interactive --eval '(require :asdf)' --eval '(push (truename ".") asd
 
 Subcommands: `version`, `format <file>`, `check <file> [--diag-format json|sexp]`,
 `fix <file> [--apply] [--format json|sexp|text]`, `expand <file> [--trace]
-[--trace-format json|sexp]`, `build <file> --target wasm|c|wat -o <out> [--diag-format
-json|sexp] [--no-cache] [--cache-dir <dir>]`, `query <file> [--format json|sexp]`, `pkg
-verify [<dir>] [--format json|sexp]`, `mcp`, `run <file> [--target wasm|c] [--fn
-<name>] [--args <v1,v2,...>] [--diag-format json|sexp]`, and `test <file> [--target
-wasm|c] [--format json|sexp|text] [--max-mem <pages>]`.
+[--trace-format json|sexp]`, `build <file> --target wasm|c|wat -o <out> [--max-mem <pages>] [--max-fuel <ticks>]
+[--diag-format json|sexp] [--contracts check|strip] [--no-cache] [--cache-dir <dir>]`, `query <file>
+[--format json|sexp]`, `pkg verify [<dir>] [--format json|sexp]`, `mcp`, `run <file>
+[--target wasm|c] [--fn <name>] [--args <v1,v2,...>] [--max-mem <pages>]
+[--max-fuel <ticks>] [--diag-format json|sexp] [--contracts check|strip]`, and `test <file> [--target wasm|c] [--format
+json|sexp|text] [--max-mem <pages>] [--contracts check|strip]`.
 
 `fix` drives the repair engine of `src/fix.lisp`. `drogen:apply-text-edits` applies a list
 of `(:span ... :replacement ...)` edits in reverse offset order and rejects every overlap,
@@ -86,9 +87,10 @@ drift are the repairs the engine computes today.
 
 `build` consults the content addressed build cache of `src/cache.lisp` unless `--no-cache` is
 given. The key of one build is
-`SHA-256(version + "\n" + target + "\n" + max-mem + "\n" + source text)`, where `max-mem` is
-the `--max-mem` page ceiling, so any edit to the source and any change of ceiling produces a
-new key and a cache hit copies the bytes a miss would have emitted. The cache root is
+`SHA-256(version + "\n" + target + "\n" + max-mem + "\n" + max-fuel + "\n" + contracts + "\n" + source text)`,
+where `max-mem` is the `--max-mem` page ceiling, `max-fuel` is the `--max-fuel` metering
+budget, and `contracts` is the `--contracts` mode, so any edit to the source and any change
+of ceiling, fuel budget, or contract mode produces a new key and a cache hit copies the bytes a miss would have emitted. The cache root is
 `--cache-dir <dir>` when given, else the `DROGEN_CACHE_DIR` environment variable, else
 `build/cache/`. A rejected build is never stored. The pure helpers
 are `cache-key`, `cache-lookup`, `cache-store`, `cache-clear`, and `cache-default-directory`.
@@ -112,6 +114,17 @@ returns the report text, the diagnostics of a rejected module, and the exit code
 report is the `text`, `json`, or `sexp` record of the `--format` option: `0` when every
 test passed, `1` when a test failed or the module was rejected, and `2` on invalid usage.
 `examples/tested_math.drg` is the surface example of the command.
+
+Executable contract annotations of issue #77 live in `src/lower/lower.lisp`: a `def-fn`
+body may carry leading `(pre expr)` and `(post expr)` clauses with `result` bound to the
+returned value in a post, and a `loop` body may carry leading `(invariant expr)` clauses.
+Every predicate is checked as `bool` and a malformed clause or non-bool predicate is
+`DRG-E3003`. In `--contracts check` mode (the default) the lowerer emits a deterministic
+trap check before the body, before every return, and at the loop header, which requires
+the `panic` effect; in `--contracts strip` mode it drops every clause, so the emitted wasm,
+WAT, and C99 are byte identical to the contract free function. `examples/contracts_demo.drg`
+is the surface example and `tests/contracts-tests.lisp` covers lowering, strip identity, and
+checked traps on Wasm and C99.
 
 `check` and `build` accept two source surfaces and detect them from the parsed top level forms.
 A source whose top level form is `(module ...)`, optionally preceded by `def-macro` definitions,

@@ -32,16 +32,16 @@
                "  expand <file> [--trace] [--trace-format json|sexp]" (string #\Newline)
                "  build <file> --target wasm|c|wat -o <out> [--max-mem <pages>]"
                " [--max-fuel <ticks>] [--diag-format json|sexp]" (string #\Newline)
-               "        [--no-cache] [--cache-dir <dir>]"
+               "        [--contracts check|strip] [--no-cache] [--cache-dir <dir>]"
                (string #\Newline)
                "  query <file> [--format json|sexp]" (string #\Newline)
                "  pkg verify [<dir>] [--format json|sexp]" (string #\Newline)
                "  mcp" (string #\Newline)
                "  run <file> [--target wasm|c] [--fn <name>] [--args <v1,v2,...>]"
                " [--max-mem <pages>] [--max-fuel <ticks>] [--diag-format json|sexp]"
-               (string #\Newline)
+               " [--contracts check|strip]" (string #\Newline)
                "  test <file> [--target wasm|c] [--format json|sexp|text]"
-               " [--max-mem <pages>]" (string #\Newline))
+               " [--max-mem <pages>] [--contracts check|strip]" (string #\Newline))
   "The one line per command usage summary written to ERR on a usage error.")
 
 ;;; -------------------------------------------------------------------------------------
@@ -61,7 +61,7 @@
 (defun cli-value-option-p (token)
   "True when TOKEN is an option that consumes the next token as its value."
   (member token '("--diag-format" "--trace-format" "--target" "-o" "--format" "--fn"
-                  "--args" "--max-mem" "--max-fuel" "--cache-dir")
+                  "--args" "--max-mem" "--max-fuel" "--cache-dir" "--contracts")
           :test #'string=))
 
 (defun cli-positionals (args)
@@ -79,6 +79,25 @@
 
 (defun cli-diag-format-ok-p (value)
   (or (string= value "json") (string= value "sexp")))
+
+(defun cli-contracts-option (args)
+  "Parse the --contracts option of ARGS into a lowering mode.
+   Returns (values ok mode), where mode is :check when the option is absent, :check for
+   check, :strip for strip, and ok is nil when the option is present without a usable
+   value."
+  (if (not (cli-flag-p args "--contracts"))
+      (values t :check)
+      (let ((value (cli-option-value args "--contracts")))
+        (cond
+          ((null value) (values nil nil))
+          ((string= value "check") (values t :check))
+          ((string= value "strip") (values t :strip))
+          (t (values nil nil))))))
+
+(defun cli-contracts-text (mode)
+  "The cache key text of a contract lowering mode."
+  (cond ((eq mode :strip) "strip")
+        (t "check")))
 
 (defparameter *cli-default-max-mem-pages* 16
   "The linear memory page ceiling a build uses when --max-mem is absent: sixteen 64 KiB
@@ -243,22 +262,25 @@
                               (cddr (node-children module)))))
         (when imports (rest (node-children imports)))))))
 
-(defun cli-lower-surface (source file)
+(defun cli-lower-surface (source file &key (contracts :check))
   "Lower SOURCE when it is a surface Drogen program.
    Returns (values t ir-node diagnostics) for a surface program, where ir-node is the
    validated (ir-module ...) node produced by lower-module and is nil whenever a
    diagnostic was recorded. Returns (values nil nil nil) for a Core IR unit, so the
    caller keeps the unchanged Core IR path for ir-module sources. A surface module with
    a non-empty (imports ...) member is loaded and linked by the multi-module loader of
-   issue #69 instead, and its entry module names and exports are preserved."
+   issue #69 instead, and its entry module names and exports are preserved. CONTRACTS is
+   :check or :strip and selects whether contract clauses lower to trap checks or are
+   removed."
   (multiple-value-bind (nodes read-diagnostics) (read-source source :file file)
     (if (or read-diagnostics (not (cli-surface-program-p nodes)))
         (values nil nil nil)
-        (if (cli-surface-module-imports nodes)
-            (multiple-value-bind (ir module-diagnostics) (load-linked-program file)
-              (values t ir module-diagnostics))
-            (multiple-value-bind (ir lower-diagnostics) (lower-module nodes)
-              (values t ir lower-diagnostics))))))
+        (let ((*lower-contracts-mode* contracts))
+          (if (cli-surface-module-imports nodes)
+              (multiple-value-bind (ir module-diagnostics) (load-linked-program file)
+                (values t ir module-diagnostics))
+              (multiple-value-bind (ir lower-diagnostics) (lower-module nodes)
+                (values t ir lower-diagnostics)))))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; version
@@ -511,12 +533,13 @@ run, and the envelope of the repaired text after --apply."
                  (progn (cli-write-text-file text output) 0))))))))
 
 (defun cli-build-compile (source file target output err diag-format max-mem-pages
-                          &optional max-fuel)
+                          &optional max-fuel &key (contracts :check))
   "Compile SOURCE for TARGET into OUTPUT without consulting the build cache, with
-   MAX-MEM-PAGES as the linear memory page ceiling of the emitted artifact and MAX-FUEL as
-   the deterministic fuel budget when it is given."
+   MAX-MEM-PAGES as the linear memory page ceiling of the emitted artifact, MAX-FUEL as
+   the deterministic fuel budget when it is given, and CONTRACTS as the contract lowering
+   mode."
   (multiple-value-bind (surface-p ir lower-diagnostics)
-      (cli-lower-surface source file)
+      (cli-lower-surface source file :contracts contracts)
     (cond
       ((not surface-p)
        (cond
@@ -570,45 +593,50 @@ run, and the envelope of the repaired text after --apply."
          (diag-format (or (cli-option-value args "--diag-format") "json"))
          (cache-p (not (cli-flag-p args "--no-cache")))
          (cache-dir (cli-build-cache-directory args)))
-    (cond
-      ((null file) (cli-usage-error err "build: missing input file"))
-      ((null target) (cli-usage-error err "build: missing --target wasm|c|wat"))
-      ((null output) (cli-usage-error err "build: missing -o <out>"))
-      ((not (member target '("wasm" "c" "wat") :test #'string=))
-       (cli-usage-error err "build: --target must be wasm, c, or wat"))
-      ((not (cli-diag-format-ok-p diag-format))
-       (cli-usage-error err "build: --diag-format must be json or sexp"))
-      (t
-       (multiple-value-bind (max-mem-ok max-mem-pages)
-           (cli-max-mem-pages args "build" err)
-         (multiple-value-bind (max-fuel-ok max-fuel) (cli-max-fuel args)
-           (cond
-             ((not max-mem-ok)
-              (cli-usage-error err "build: --max-mem must be a positive page count"))
-             ((not max-fuel-ok)
-              (cli-usage-error err "build: --max-fuel must be a positive tick count"))
-             (t
-              (let ((source (cli-read-file file)))
-                (cond
-                  ((null source) (cli-no-file err "build" file))
-                  (t
-                   (let* ((key (and cache-p
-                                    (not (cli-source-multi-module-p source file))
-                                    (cache-key source target
-                                               :max-mem max-mem-pages
-                                               :max-fuel max-fuel)))
-                          (hit (and key (cache-lookup cache-dir key target))))
-                     (if (and hit (cli-copy-bytes-file hit output))
-                         0
-                         (let ((code (cli-build-compile source file target output err
-                                                        diag-format max-mem-pages
-                                                        max-fuel)))
-                           (when (and key (= code 0))
-                             (let ((bytes (cache-read-bytes output)))
-                               (when bytes
-                                 (ignore-errors
-                                  (cache-store cache-dir key target bytes)))))
-                          code))))))))))))))
+    (multiple-value-bind (contracts-ok contracts) (cli-contracts-option args)
+      (cond
+        ((null file) (cli-usage-error err "build: missing input file"))
+        ((null target) (cli-usage-error err "build: missing --target wasm|c|wat"))
+        ((null output) (cli-usage-error err "build: missing -o <out>"))
+        ((not (member target '("wasm" "c" "wat") :test #'string=))
+         (cli-usage-error err "build: --target must be wasm, c, or wat"))
+        ((not (cli-diag-format-ok-p diag-format))
+         (cli-usage-error err "build: --diag-format must be json or sexp"))
+        ((not contracts-ok)
+         (cli-usage-error err "build: --contracts must be check or strip"))
+        (t
+         (multiple-value-bind (max-mem-ok max-mem-pages)
+             (cli-max-mem-pages args "build" err)
+           (multiple-value-bind (max-fuel-ok max-fuel) (cli-max-fuel args)
+             (cond
+               ((not max-mem-ok)
+                (cli-usage-error err "build: --max-mem must be a positive page count"))
+               ((not max-fuel-ok)
+                (cli-usage-error err "build: --max-fuel must be a positive tick count"))
+               (t
+                (let ((source (cli-read-file file)))
+                  (cond
+                    ((null source) (cli-no-file err "build" file))
+                    (t
+                     (let* ((key (and cache-p
+                                      (not (cli-source-multi-module-p source file))
+                                      (cache-key source target
+                                                 :max-mem max-mem-pages
+                                                 :max-fuel max-fuel
+                                                 :contracts (cli-contracts-text contracts))))
+                            (hit (and key (cache-lookup cache-dir key target))))
+                       (if (and hit (cli-copy-bytes-file hit output))
+                           0
+                           (let ((code (cli-build-compile source file target output err
+                                                          diag-format max-mem-pages
+                                                          max-fuel
+                                                          :contracts contracts)))
+                             (when (and key (= code 0))
+                               (let ((bytes (cache-read-bytes output)))
+                                 (when bytes
+                                   (ignore-errors
+                                    (cache-store cache-dir key target bytes)))))
+                             code)))))))))))))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; query (#78)
@@ -811,11 +839,12 @@ and 2 on invalid usage."
                       t))))))
     (values nil nil nil)))
 
-(defun cli-run-check-source (source file)
+(defun cli-run-check-source (source file &key (contracts :check))
   "Validate SOURCE and return (values ir diagnostics).
-   ir is the validated (ir-module ...) node, or nil when any diagnostic was recorded."
+   ir is the validated (ir-module ...) node, or nil when any diagnostic was recorded.
+   CONTRACTS is the contract lowering mode."
   (multiple-value-bind (surface-p ir lower-diagnostics)
-      (cli-lower-surface source file)
+      (cli-lower-surface source file :contracts contracts)
     (if surface-p
         (if lower-diagnostics
             (values nil lower-diagnostics)
@@ -975,56 +1004,59 @@ and 2 on invalid usage."
          (target (or (cli-option-value args "--target") "wasm"))
          (fn-name (or (cli-option-value args "--fn") "main"))
          (diag-format (or (cli-option-value args "--diag-format") "json")))
-    (cond
-      ((null file) (cli-usage-error err "run: missing input file"))
-      ((not (member target '("wasm" "c") :test #'string=))
-       (cli-usage-error err "run: --target must be wasm or c"))
-      ((not (cli-diag-format-ok-p diag-format))
-       (cli-usage-error err "run: --diag-format must be json or sexp"))
-      (t
-       (multiple-value-bind (args-ok arg-values)
-           (cli-run-parse-args (cli-option-value args "--args"))
-         (multiple-value-bind (max-mem-ok max-mem-pages)
-             (cli-max-mem-pages args "run" err)
-         (multiple-value-bind (max-fuel-ok max-fuel) (cli-max-fuel args)
-         (cond
-           ((not max-mem-ok)
-            (cli-usage-error err "run: --max-mem must be a positive page count"))
-           ((not max-fuel-ok)
-            (cli-usage-error err "run: --max-fuel must be a positive tick count"))
-           ((not args-ok)
-            (cli-usage-error err "run: --args must be a comma separated integer list"))
-           (t
-            (let ((source (cli-read-file file)))
-              (cond
-                ((null source) (cli-no-file err "run" file))
-                (t
-                 (multiple-value-bind (ir check-diagnostics)
-                     (cli-run-check-source source file)
-                   (if (null ir)
-                       (progn (cli-emit-diagnostics check-diagnostics err diag-format) 1)
-                       (multiple-value-bind (params return-type found-p)
-                           (cli-run-ir-function ir fn-name)
-                         (cond
-                           ((not (member fn-name (cli-run-ir-exports ir) :test #'string=))
-                            (cli-run-message
-                             err
-                             (concatenate 'string "function " fn-name
-                                          " is not an export of the module")))
-                           ((not found-p)
-                            (cli-run-message
-                             err
-                             (concatenate 'string "module has no function " fn-name)))
-                           ((/= (length params) (length arg-values))
-                            (cli-run-message
-                             err
-                             (format nil "function ~A takes ~D argument~:P but ~D were given"
-                                     fn-name (length params) (length arg-values))))
-                           ((string= target "c")
-                            (cli-run-native ir fn-name arg-values return-type out err
-                                            max-mem-pages max-fuel))
-                           (t (cli-run-wasm ir fn-name arg-values out err
-                                            max-mem-pages max-fuel))))))))))))))))))
+    (multiple-value-bind (contracts-ok contracts) (cli-contracts-option args)
+      (cond
+        ((null file) (cli-usage-error err "run: missing input file"))
+        ((not (member target '("wasm" "c") :test #'string=))
+         (cli-usage-error err "run: --target must be wasm or c"))
+        ((not (cli-diag-format-ok-p diag-format))
+         (cli-usage-error err "run: --diag-format must be json or sexp"))
+        ((not contracts-ok)
+         (cli-usage-error err "run: --contracts must be check or strip"))
+        (t
+         (multiple-value-bind (args-ok arg-values)
+             (cli-run-parse-args (cli-option-value args "--args"))
+           (multiple-value-bind (max-mem-ok max-mem-pages)
+               (cli-max-mem-pages args "run" err)
+             (multiple-value-bind (max-fuel-ok max-fuel) (cli-max-fuel args)
+               (cond
+                 ((not max-mem-ok)
+                  (cli-usage-error err "run: --max-mem must be a positive page count"))
+                 ((not max-fuel-ok)
+                  (cli-usage-error err "run: --max-fuel must be a positive tick count"))
+                 ((not args-ok)
+                  (cli-usage-error err "run: --args must be a comma separated integer list"))
+                 (t
+                  (let ((source (cli-read-file file)))
+                    (cond
+                      ((null source) (cli-no-file err "run" file))
+                      (t
+                       (multiple-value-bind (ir check-diagnostics)
+                           (cli-run-check-source source file :contracts contracts)
+                         (if (null ir)
+                             (progn (cli-emit-diagnostics check-diagnostics err diag-format) 1)
+                             (multiple-value-bind (params return-type found-p)
+                                 (cli-run-ir-function ir fn-name)
+                               (cond
+                                 ((not (member fn-name (cli-run-ir-exports ir) :test #'string=))
+                                  (cli-run-message
+                                   err
+                                   (concatenate 'string "function " fn-name
+                                                " is not an export of the module")))
+                                 ((not found-p)
+                                  (cli-run-message
+                                   err
+                                   (concatenate 'string "module has no function " fn-name)))
+                                 ((/= (length params) (length arg-values))
+                                  (cli-run-message
+                                   err
+                                   (format nil "function ~A takes ~D argument~:P but ~D were given"
+                                           fn-name (length params) (length arg-values))))
+                                 ((string= target "c")
+                                  (cli-run-native ir fn-name arg-values return-type out err
+                                                  max-mem-pages max-fuel))
+                                 (t (cli-run-wasm ir fn-name arg-values out err
+                                                  max-mem-pages max-fuel)))))))))))))))))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; test (#80)
@@ -1062,33 +1094,37 @@ invalid usage or an unreadable file."
   (let* ((file (first (cli-positionals args)))
          (target (or (cli-option-value args "--target") "wasm"))
          (record-format (or (cli-option-value args "--format") "text")))
-    (cond
-      ((null file) (cli-usage-error err "test: missing input file"))
-      ((not (member target '("wasm" "c") :test #'string=))
-       (cli-usage-error err "test: --target must be wasm or c"))
-      ((not (member record-format '("json" "sexp" "text") :test #'string=))
-       (cli-usage-error err "test: --format must be json, sexp, or text"))
-      (t
-       (multiple-value-bind (max-mem-ok max-mem-pages)
-           (cli-max-mem-pages args "test" err)
-         (if (not max-mem-ok)
-             (cli-usage-error err "test: --max-mem must be a positive page count")
-             (let ((source (cli-read-file file)))
-               (cond
-                 ((null source) (cli-no-file err "test" file))
-                 (t
-                  (multiple-value-bind (report diagnostics code)
-                      (run-module-tests source
-                                        :file file
-                                        :format record-format
-                                        :executor (cli-test-executor target max-mem-pages))
-                    (write-string report out)
-                    (when diagnostics
-                      (cli-emit-diagnostics diagnostics err
-                                            (if (string= record-format "sexp")
-                                                "sexp"
-                                                "json")))
-                    code))))))))))
+    (multiple-value-bind (contracts-ok contracts) (cli-contracts-option args)
+      (cond
+        ((null file) (cli-usage-error err "test: missing input file"))
+        ((not (member target '("wasm" "c") :test #'string=))
+         (cli-usage-error err "test: --target must be wasm or c"))
+        ((not (member record-format '("json" "sexp" "text") :test #'string=))
+         (cli-usage-error err "test: --format must be json, sexp, or text"))
+        ((not contracts-ok)
+         (cli-usage-error err "test: --contracts must be check or strip"))
+        (t
+         (multiple-value-bind (max-mem-ok max-mem-pages)
+             (cli-max-mem-pages args "test" err)
+           (if (not max-mem-ok)
+               (cli-usage-error err "test: --max-mem must be a positive page count")
+               (let ((source (cli-read-file file)))
+                 (cond
+                   ((null source) (cli-no-file err "test" file))
+                   (t
+                    (multiple-value-bind (report diagnostics code)
+                        (run-module-tests source
+                                          :file file
+                                          :format record-format
+                                          :contracts contracts
+                                          :executor (cli-test-executor target max-mem-pages))
+                      (write-string report out)
+                      (when diagnostics
+                        (cli-emit-diagnostics diagnostics err
+                                              (if (string= record-format "sexp")
+                                                  "sexp"
+                                                  "json")))
+                      code)))))))))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Public entry points

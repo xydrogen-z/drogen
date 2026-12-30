@@ -75,7 +75,7 @@ Both emitted artifacts for `examples/math_utils.drg`, `examples/float_math.drg`,
 - End-to-end bootstrap compiler implemented in Common Lisp (SBCL), with zero SBCL warnings in CI.
 - Implemented stages: canonical reader and printer, structured diagnostics runtime with JSON and S-expression serializers, hygienic macro expander with expansion traces, surface to Core IR lowering, Typed Core IR validator and static type/effect checker, dotted operator symbols (`i32.add`, `f64.mul`, ...), structured `loop`/`recur`, capability-gated `print-i32` (`io`), 64 KiB linear memory `mem-load-i32`/`mem-store-i32` (`alloc`), WebAssembly MVP/WAT backend, portable C99 backend, and CLI driver.
 - Prebuilt Linux x64 binary and `drogen_rt.h` are published on the [v0.1.0 release page](https://github.com/xydrogen-z/drogen/releases/tag/v0.1.0).
-- Known limitations are tracked in [CHANGELOG.md](CHANGELOG.md); upcoming work (aggregate types, strings, modules, stdlib, contracts, self-hosting) is tracked in [GitHub issues](https://github.com/xydrogen-z/drogen/issues) and [docs/ROADMAP.md](docs/ROADMAP.md).
+- Known limitations are tracked in [CHANGELOG.md](CHANGELOG.md); upcoming work (aggregate types, strings, modules, stdlib, self-hosting) is tracked in [GitHub issues](https://github.com/xydrogen-z/drogen/issues) and [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Quick start
 
@@ -141,9 +141,9 @@ The driver lives in `src/cli.lisp`. `drogen:cli-run` is a pure function of its a
 | `check <file> [--diag-format json\|sexp]` | Parse, expand, lower, and validate a module; print diagnostic envelope. |
 | `fix <file> [--apply] [--format json\|sexp\|text]` | Propose the safe repairs of a module, and write them with `--apply`. |
 | `expand <file> [--trace] [--trace-format json\|sexp]` | Expand macros and print canonical output, preceded by the expansion trace when `--trace` is given. |
-| `build <file> --target wasm\|c\|wat -o <out> [--diag-format json\|sexp] [--no-cache] [--cache-dir <dir>]` | Compile a surface `(module ...)` or Core IR `(ir-module ...)` unit. |
-| `run <file> [--target wasm\|c] [--fn <name>] [--args <v1,v2,...>] [--diag-format json\|sexp]` | Compile the unit and print the value one exported function returns for the given arguments. |
-| `test <file> [--target wasm\|c] [--format json\|sexp\|text] [--max-mem <pages>]` | Run every `(def-test name expr)` block of the module and report one pass or fail per block. |
+| `build <file> --target wasm\|c\|wat -o <out> [--max-mem <pages>] [--max-fuel <ticks>] [--diag-format json\|sexp] [--contracts check\|strip] [--no-cache] [--cache-dir <dir>]` | Compile a surface `(module ...)` or Core IR `(ir-module ...)` unit. |
+| `run <file> [--target wasm\|c] [--fn <name>] [--args <v1,v2,...>] [--max-mem <pages>] [--max-fuel <ticks>] [--diag-format json\|sexp] [--contracts check\|strip]` | Compile the unit and print the value one exported function returns for the given arguments. |
+| `test <file> [--target wasm\|c] [--format json\|sexp\|text] [--max-mem <pages>] [--contracts check\|strip]` | Run every `(def-test name expr)` block of the module and report one pass or fail per block. |
 | `pkg verify [<dir>] [--format json\|sexp]` | Check a package root against its `drogen.pkg.drg` manifest and its `drogen.lock` lockfile. |
 | `mcp` | Serve the Model Context Protocol tool server on stdin and stdout. |
 
@@ -174,6 +174,27 @@ drogen test examples/tested_math.drg
 drogen test examples/tested_math.drg --target c --format json
 ```
 
+A function may carry executable contract clauses: leading `(pre expr)` and `(post expr)`
+clauses in its body, and leading `(invariant expr)` clauses in a loop body. Every
+predicate has type `bool`, and `result` is bound to the returned value inside a `post`.
+By default `--contracts check` lowers a clause to a deterministic trap check, so the
+enclosing function declares `panic`; `--contracts strip` removes the clauses so the
+emitted artifact is byte identical to the contract free function. An invalid value exits
+`2`. See [examples/contracts_demo.drg](examples/contracts_demo.drg) and
+[docs/SPEC.md](docs/SPEC.md) section 4.8.
+
+```lisp
+(def-fn safe-sub ((a i32) (b i32)) -> i32 ! (panic)
+  (pre (i32.ge a b))
+  (post (i32.ge result 0i32))
+  (i32.sub a b))
+```
+
+```
+drogen run examples/contracts_demo.drg --fn safe-sub --args 10,3
+drogen build examples/contracts_demo.drg --target wasm -o contracts.wasm --contracts strip
+```
+
 `check` and `build` automatically detect whether the top-level form is a surface `(module ...)` program (optionally preceded by `def-macro` forms) or a Core IR `(ir-module ...)` unit.
 
 `fix` applies the concrete edits that the structured repair hints of a diagnostic carry
@@ -193,7 +214,7 @@ drogen fix examples/math_utils.drg --apply
 
 ### Build cache
 
-`build` keeps a deterministic, content addressed cache of emitted artifacts (`src/cache.lisp`). The key of one build is `SHA-256(version + "\n" + target + "\n" + max-mem + "\n" + max-fuel + "\n" + source text)`, so the same source, the same target, the same `--max-mem` ceiling, the same `--max-fuel` budget, and the same compiler version always map to the same artifact, and any edit to the source, the ceiling, the budget, or the target produces a new key. A cache hit copies the stored bytes onto `-o` byte for byte, and a cache miss compiles and then stores the emitted bytes. A rejected build is never stored, so caching never changes the output of `drogen build`.
+`build` keeps a deterministic, content addressed cache of emitted artifacts (`src/cache.lisp`). The key of one build is `SHA-256(version + "\n" + target + "\n" + max-mem + "\n" + max-fuel + "\n" + contracts + "\n" + source text)`, so the same source, the same target, the same `--max-mem` ceiling, the same `--max-fuel` budget, the same `--contracts` mode, and the same compiler version always map to the same artifact, and any edit to the source, the ceiling, the budget, the contract mode, or the target produces a new key. A cache hit copies the stored bytes onto `-o` byte for byte, and a cache miss compiles and then stores the emitted bytes. A rejected build is never stored, so caching never changes the output of `drogen build`.
 
 | Flag | Effect |
 | --- | --- |
