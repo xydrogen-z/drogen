@@ -22,6 +22,10 @@
            #:diagnostic-found
            #:diagnostic-message
            #:diagnostic-repair-hint
+           ;; Diagnostic serialization
+           #:sort-diagnostics
+           #:format-diagnostics-json
+           #:format-diagnostics-sexp
            #:drogen-error
            #:drogen-error-diag
            ;; Canonical AST

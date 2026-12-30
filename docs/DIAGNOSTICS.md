@@ -1,9 +1,10 @@
 # Drogen Structured Diagnostic Specification
 
 **Version:** 0.1 (Draft)
-**Status:** Specification (v0.1 draft). Normative text only. The compiler emitter that
-produces these records is **not implemented yet**; nothing in this document describes
-shipped behaviour.
+**Status:** Specification (v0.1 draft). Normative text only. The serialization of these
+records into the two canonical encodings is implemented for v0.1 in
+`src/diagnostics-format.lisp`, see section 7. The compiler stages that produce the
+records are only partly implemented, so no complete diagnostic pipeline exists yet.
 **License:** `AGPL-3.0-or-later` (SPDX identifier). This document is an original
 cleanroom work product written for the Drogen project and is distributed under the same
 license as the rest of the repository. See `LICENSE`.
@@ -813,4 +814,28 @@ change and requires a major version bump.
 This document, and any implementation of the schema it defines, is part of Drogen and
 is licensed `AGPL-3.0-or-later`. Files carrying this specification or the schemas
 derived from it must carry the SPDX identifier `AGPL-3.0-or-later` in their header.
+
+## 7. Implementation status (v0.1)
+
+`src/diagnostics-format.lisp` implements the two canonical encodings of this document
+for v0.1. It exposes three public functions in the `drogen` package:
+
+- `sort-diagnostics` returns a fresh list sorted by the key of section 1.2. The sort is
+  stable, and the input list is never modified.
+- `format-diagnostics-json` returns the JSON envelope of section 2 as a string.
+- `format-diagnostics-sexp` returns the S-expression mirror of section 3 as a string.
+
+Both formatters accept an optional `:status` argument that overrides the computed
+envelope status. The computed status is `error` when any record has severity `error`
+and `ok` otherwise. Both documents end with a single trailing newline and never depend
+on the order of the input list. `tests/diagnostics-format-tests.lisp` covers the empty
+list, the member set of one error record, string escaping, the sort order, and the
+stability of both encodings.
+
+The `context` member is emitted as an empty object, because the v0.1 diagnostic record
+of `src/diagnostics.lisp` carries no context field yet. A `repair_hint` that the
+producing stage stores as a plain string is normalized to the object form with `kind`
+`rewrite`, the string as `summary`, and an empty `edits` array, because such a hint is
+a suggested change with no mechanical edit. Every other field is emitted exactly as
+recorded on the diagnostic.
 
