@@ -424,7 +424,7 @@
        (ir-fn rem-signed-i32
          (params (a i32) (b i32))
          (ret i32)
-         (effects pure)
+         (effects panic)
          (locals (%t0 i32))
          (body
            (let %t0 i32 (binop i32.rem-s a b))
@@ -432,7 +432,7 @@
        (ir-fn rem-unsigned-i32
          (params (a i32) (b i32))
          (ret i32)
-         (effects pure)
+         (effects panic)
          (locals (%t0 i32))
          (body
            (let %t0 i32 (binop i32.rem-u a b))
@@ -464,7 +464,7 @@
        (ir-fn rem-signed-i64
          (params (a i64) (b i64))
          (ret i64)
-         (effects pure)
+         (effects panic)
          (locals (%t0 i64))
          (body
            (let %t0 i64 (binop i64.rem-s a b))
