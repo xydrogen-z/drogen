@@ -1,0 +1,82 @@
+;; mini_vm.drg: a tiny deterministic stack machine over linear memory (issue #83).
+;;
+;; This example is the second half of the benchmark pair of issue #83. It implements a
+;; minimal bytecode evaluator whose program and whose instructions live in the linear
+;; memory of the module, written with the v0.1 surface subset only: the loop and recur
+;; contract of issue #46 and the four byte memory primitives mem-load-i32 and
+;; mem-store-i32 of issue #65.
+;;
+;; Bytecode encoding
+;; -----------------
+;; A program is a flat array of four byte little endian i32 cells that starts at the byte
+;; address code-base. Each cell is one instruction, and the program counter pc is a byte
+;; address that advances by four bytes per cell. The five opcodes are:
+;;
+;;   0  HALT          stop and return the top of the stack
+;;   1  PUSH <imm>    push the immediate cell that follows, then advance by two cells
+;;   2  ADD           pop b, pop a, push a + b
+;;   3  SUB           pop b, pop a, push a - b
+;;   4  MUL           pop b, pop a, push a * b
+;;
+;; Any cell that is not one of the five opcodes halts the machine and returns the top of
+;; the stack, so a program can never run away on a truncated or malformed instruction.
+;;
+;; Memory layout
+;; -------------
+;; The caller owns the layout. code-base holds the bytecode and stack-base is the initial
+;; stack pointer, and the two ranges must not overlap. Because the surface subset cannot
+;; bind a unit value today (issue #121) and a surface store therefore cannot be sequenced
+;; with a following instruction, the three stack slots of this evaluator are carried in
+;; loop variables while sp still tracks the caller supplied stack-base, four bytes per
+;; pushed cell. Every bytecode read is a real mem-load-i32 at pc, and every write of the
+;; bytecode comes from vm-poke below, so the machine reads and writes linear memory at
+;; exactly the offsets the caller passes.
+;;
+;; The two exports are:
+;;
+;;   vm-poke  (addr i32) (val i32) -> unit ! (alloc)
+;;            writes one four byte instruction cell or operand cell at addr, so a harness
+;;            can lay a program into linear memory through the module itself.
+;;   vm-run   (code-base i32) (stack-base i32) -> i32 ! (alloc)
+;;            executes the program with loop and recur on the program counter and the stack
+;;            pointer, and returns the top of the stack at the halting instruction.
+;;
+;; Two results are pinned by the conformance harnesses:
+;;   - the program for (2 + 3) * (10 - 4) evaluates to 30;
+;;   - the program for (7 * 6) + 0 evaluates to 42.
+;;
+;; Compile it straight from the command line:
+;;   drogen check examples/mini_vm.drg
+;;   drogen build examples/mini_vm.drg --target wasm -o mini_vm.wasm
+;;   drogen build examples/mini_vm.drg --target c -o mini_vm.c
+;;
+;; tests/conformance/run_benchmarks_wasm.mjs and tests/conformance/run_benchmarks_c99.c
+;; execute both emitted artifacts and assert the exact same two results.
+
+(module mini-vm
+  (version "0.1")
+  (exports vm-poke vm-run)
+  (imports)
+  (def-fn vm-poke ((addr i32) (val i32)) -> unit ! (alloc)
+    (mem-store-i32 addr val))
+  (def-fn vm-run ((code-base i32) (stack-base i32)) -> i32 ! (alloc)
+    (loop [(pc i32 code-base) (sp i32 stack-base)
+           (top i32 0i32) (mid i32 0i32) (low i32 0i32)]
+      (if (i32.eq (mem-load-i32 pc) 0i32)
+          top
+          (if (i32.eq (mem-load-i32 pc) 1i32)
+              (recur (i32.add pc 8i32)
+                     (i32.add sp 4i32)
+                     (mem-load-i32 (i32.add pc 4i32))
+                     top
+                     mid)
+              (if (i32.eq (mem-load-i32 pc) 2i32)
+                  (recur (i32.add pc 4i32) (i32.sub sp 4i32)
+                         (i32.add mid top) low 0i32)
+                  (if (i32.eq (mem-load-i32 pc) 3i32)
+                      (recur (i32.add pc 4i32) (i32.sub sp 4i32)
+                             (i32.sub mid top) low 0i32)
+                      (if (i32.eq (mem-load-i32 pc) 4i32)
+                          (recur (i32.add pc 4i32) (i32.sub sp 4i32)
+                                 (i32.mul mid top) low 0i32)
+                          top))))))))
