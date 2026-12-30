@@ -121,3 +121,6 @@ component map and the current status of every stage.
 
 The planned self-hosting bootstrap of the compiler is specified in
 [SELF_HOSTING.md](SELF_HOSTING.md) (#84).
+
+The planned deterministic structured concurrency and actor model is specified in
+[CONCURRENCY.md](CONCURRENCY.md) (#95).
