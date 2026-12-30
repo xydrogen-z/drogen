@@ -1,0 +1,146 @@
+;; fs_env_demo.drg: the capability gated fs and env host shims of issue #75.
+;;
+;; This is the dogfood example of issue #75. The five shims of docs/CAPABILITIES.md are the
+;; host boundary of the fs and env capabilities:
+;;
+;;   (fs-read-file p l out cap)   -> i32 ! (fs alloc)   bytes read, or -1i32
+;;   (fs-write-file p l d n)      -> i32 ! (fs alloc)   bytes written, or -1i32
+;;   (env-argc)                   -> i32 ! (env)        the host argument count
+;;   (env-get-arg i out cap)      -> i32 ! (env alloc)  bytes written, or -1i32
+;;   (env-get-var p l out cap)    -> i32 ! (env alloc)  bytes written, or -1i32
+;;
+;; A buffer argument is one (offset, capacity) pair of i32 word offsets into the linear
+;; memory of the module. No shim allocates: the caller hands the shim a buffer it owns, and
+;; the shim answers with the number of bytes it transferred or -1i32, so a missing file and
+;; an absent environment variable are ordinary values a program can branch on. A caller that
+;; has not declared the effect of the shim it reaches is rejected with DRG-E3004, so the fs
+;; and env surface is as explicit in the source as the io surface of examples/io_demo.drg.
+;;
+;; The Wasm backend emits one env.fs_read_file, env.fs_write_file, env.env_argc,
+;; env.env_get_arg, or env.env_get_var import only when the module actually references it,
+;; and exports the memory as memory, because four of the five shims hand the host a byte
+;; range of the linear memory. The C99 backend reaches the matching helpers of
+;; include/drogen_rt.h, and an embedding program hands it its argument vector with
+;; drg_set_argv(argc, argv). So a module that uses no fs and no env shim keeps no Import
+;; section and no memory export at all, and its bytes never change.
+;;
+;; Every exported function returns one i32 summary the two conformance harnesses assert:
+;;
+;;   (round-trip n)    writes the five bytes "hello" to the path "drg.tmp", reads them back,
+;;                     and returns written * 10000 + read * 100 + the first byte read back,
+;;                     which is 50604 when the round trip succeeded.
+;;   (read-missing n)  reads the missing path "nope.tmp" and returns -1i32.
+;;   (argc n)          returns the host argument count of the harness.
+;;   (arg i)           copies the i-th host argument and returns len * 1000 + its first
+;;                     byte, or -1i32 when the index is out of range.
+;;   (var n)           copies the value of DRG_DEMO and returns len * 1000 + its first byte,
+;;                     or -1i32 when the variable is absent.
+;;   (var-absent n)    copies the value of the absent DRG_NOPE and returns -1i32.
+;;
+;; tests/conformance/run_fs_env_demo_wasm.mjs and tests/conformance/run_fs_env_demo_c99.c
+;; execute both emitted artifacts and assert the same summaries and the same file contents.
+;;
+;; Compile it straight from the command line:
+;;   drogen check examples/fs_env_demo.drg
+;;   drogen build examples/fs_env_demo.drg --target wasm -o fs_env_demo.wasm
+;;   drogen build examples/fs_env_demo.drg --target c -o fs_env_demo.c
+
+(module fs-env-demo
+  (version "0.1")
+  (exports round-trip read-missing argc arg var var-absent)
+  (imports)
+  ;; The seven bytes of the path "drg.tmp" in a fresh arena buffer, returned as its offset.
+  (def-fn drg-path () -> i32 ! (alloc)
+    (let [(p i32 (alloc-bytes 8i32))
+          (b0 unit (mem-store-u8 p 100u32))
+          (b1 unit (mem-store-u8 (i32.add p 1i32) 114u32))
+          (b2 unit (mem-store-u8 (i32.add p 2i32) 103u32))
+          (b3 unit (mem-store-u8 (i32.add p 3i32) 46u32))
+          (b4 unit (mem-store-u8 (i32.add p 4i32) 116u32))
+          (b5 unit (mem-store-u8 (i32.add p 5i32) 109u32))
+          (b6 unit (mem-store-u8 (i32.add p 6i32) 112u32))]
+      p))
+  ;; The eight bytes of the missing path "nope.tmp" in a fresh arena buffer.
+  (def-fn missing-path () -> i32 ! (alloc)
+    (let [(p i32 (alloc-bytes 8i32))
+          (b0 unit (mem-store-u8 p 110u32))
+          (b1 unit (mem-store-u8 (i32.add p 1i32) 111u32))
+          (b2 unit (mem-store-u8 (i32.add p 2i32) 112u32))
+          (b3 unit (mem-store-u8 (i32.add p 3i32) 101u32))
+          (b4 unit (mem-store-u8 (i32.add p 4i32) 46u32))
+          (b5 unit (mem-store-u8 (i32.add p 5i32) 116u32))
+          (b6 unit (mem-store-u8 (i32.add p 6i32) 109u32))
+          (b7 unit (mem-store-u8 (i32.add p 7i32) 112u32))]
+      p))
+  ;; The eight bytes of the variable name "DRG_DEMO" in a fresh arena buffer.
+  (def-fn var-name () -> i32 ! (alloc)
+    (let [(p i32 (alloc-bytes 8i32))
+          (b0 unit (mem-store-u8 p 68u32))
+          (b1 unit (mem-store-u8 (i32.add p 1i32) 82u32))
+          (b2 unit (mem-store-u8 (i32.add p 2i32) 71u32))
+          (b3 unit (mem-store-u8 (i32.add p 3i32) 95u32))
+          (b4 unit (mem-store-u8 (i32.add p 4i32) 68u32))
+          (b5 unit (mem-store-u8 (i32.add p 5i32) 69u32))
+          (b6 unit (mem-store-u8 (i32.add p 6i32) 77u32))
+          (b7 unit (mem-store-u8 (i32.add p 7i32) 79u32))]
+      p))
+  ;; The eight bytes of the absent variable name "DRG_NOPE" in a fresh arena buffer.
+  (def-fn absent-name () -> i32 ! (alloc)
+    (let [(p i32 (alloc-bytes 8i32))
+          (b0 unit (mem-store-u8 p 68u32))
+          (b1 unit (mem-store-u8 (i32.add p 1i32) 82u32))
+          (b2 unit (mem-store-u8 (i32.add p 2i32) 71u32))
+          (b3 unit (mem-store-u8 (i32.add p 3i32) 95u32))
+          (b4 unit (mem-store-u8 (i32.add p 4i32) 78u32))
+          (b5 unit (mem-store-u8 (i32.add p 5i32) 79u32))
+          (b6 unit (mem-store-u8 (i32.add p 6i32) 80u32))
+          (b7 unit (mem-store-u8 (i32.add p 7i32) 69u32))]
+      p))
+  ;; Write the five bytes "hello" to "drg.tmp", read them back into a second buffer, and
+  ;; return the summary written * 10000 + read * 100 + the first byte read back.
+  (def-fn round-trip ((n i32)) -> i32 ! (fs alloc)
+    (let [(path i32 (drg-path))
+          (data i32 (alloc-bytes 8i32))
+          (d0 unit (mem-store-u8 data 104u32))
+          (d1 unit (mem-store-u8 (i32.add data 1i32) 101u32))
+          (d2 unit (mem-store-u8 (i32.add data 2i32) 108u32))
+          (d3 unit (mem-store-u8 (i32.add data 3i32) 108u32))
+          (d4 unit (mem-store-u8 (i32.add data 4i32) 111u32))
+          (written i32 (fs-write-file path 7i32 data 5i32))
+          (out i32 (alloc-bytes 16i32))
+          (read i32 (fs-read-file path 7i32 out 16i32))
+          (first u32 (mem-load-u8 out))]
+      (i32.add (i32.mul written 10000i32)
+               (i32.add (i32.mul read 100i32) (u32.to-i32 first)))))
+  ;; Reading a file that does not exist is the ordinary value -1i32, never a trap.
+  (def-fn read-missing ((n i32)) -> i32 ! (fs alloc)
+    (let [(path i32 (missing-path))
+          (out i32 (alloc-bytes 16i32))]
+      (fs-read-file path 8i32 out 16i32)))
+  ;; The host argument count of the embedding program.
+  (def-fn argc ((n i32)) -> i32 ! (env)
+    (env-argc))
+  ;; Copy one host argument into a fresh buffer and fold its length and its first byte into
+  ;; one summary, or answer -1i32 when the index names no argument of the host.
+  (def-fn arg ((index i32)) -> i32 ! (env alloc)
+    (let [(out i32 (alloc-bytes 16i32))
+          (len i32 (env-get-arg index out 16i32))]
+      (if (i32.lt len 0i32)
+          len
+          (let [(first u32 (mem-load-u8 out))]
+            (i32.add (i32.mul len 1000i32) (u32.to-i32 first))))))
+  ;; Copy the value of DRG_DEMO into a fresh buffer and fold its length and its first byte
+  ;; into one summary, or answer -1i32 when the variable is not set in the host environment.
+  (def-fn var ((n i32)) -> i32 ! (env alloc)
+    (let [(name i32 (var-name))
+          (out i32 (alloc-bytes 16i32))
+          (len i32 (env-get-var name 8i32 out 16i32))]
+      (if (i32.lt len 0i32)
+          len
+          (let [(first u32 (mem-load-u8 out))]
+            (i32.add (i32.mul len 1000i32) (u32.to-i32 first))))))
+  ;; The same query for a variable the harness never sets, which answers -1i32.
+  (def-fn var-absent ((n i32)) -> i32 ! (env alloc)
+    (let [(name i32 (absent-name))
+          (out i32 (alloc-bytes 16i32))]
+      (env-get-var name 8i32 out 16i32))))

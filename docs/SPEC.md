@@ -240,7 +240,7 @@ The following MUST NOT exist and MUST each produce a lexical or parse error:
 ### 3.3 Effect tags
 
     effects = "!" "(" { effect } ")" ;
-    effect  = "pure" | "alloc" | "io" | "ffi" | "panic" ;
+    effect  = "pure" | "alloc" | "io" | "ffi" | "panic" | "fs" | "env" ;
 
 | Tag | Meaning |
 | --- | --- |
@@ -249,12 +249,18 @@ The following MUST NOT exist and MUST each produce a lexical or parse error:
 | `io` | May read or write outside the closure. |
 | `ffi` | May call across a foreign boundary. |
 | `panic` | May abort execution through a checked failure. |
+| `fs` | May read or write a host file through the `fs` host shim. |
+| `env` | May read the host argument vector or environment through the `env` host shim. |
 
 - `pure` is exclusive. If `pure` is present it MUST be the only tag in the set.
 - The empty effect set `! ()` is an error (`DRG-EFF-001`). Write `! (pure)` instead.
 - Effect tags MUST be distinct within one set.
 - The effect set of a call is a subset of the declared effect set of the enclosing function. A
   function that calls an `io` function MUST declare `io`.
+- The `fs` and `env` tags are the file system and environment capabilities of
+  [CAPABILITIES.md](CAPABILITIES.md), which also lists every host primitive of v0.1, the
+  `(capability ...)` token an export of such a function carries, and the host import each
+  backend emits for it.
 
 ## 4. Module Structure and Core Special Forms
 
@@ -620,7 +626,7 @@ matched against whole tokens, not character prefixes.
 
     invariant       = "(" "invariant" expr ")" ;
     effects         = "!" "(" { effect } ")" ;
-    effect          = "pure" | "alloc" | "io" | "ffi" | "panic" ;
+    effect          = "pure" | "alloc" | "io" | "ffi" | "panic" | "fs" | "env" ;
 
     (* Expressions *)
 

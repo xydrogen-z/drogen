@@ -288,6 +288,7 @@
       ((string= head "fn-ref") (c99-fn-ref-text node))
       ((string= head "call-indirect") (c99-call-indirect-expression node))
       ((c99-io-builtin-p head) (c99-io-expression head (rest kids) node))
+      ((c99-host-builtin-p head) (c99-host-expression head (rest kids) node))
       ((c99-memory-builtin-p head) (c99-memory-expression head (rest kids) node))
       ((string= head "field-get") (c99-field-access-expression node :load))
       ((string= head "struct-size") (c99-struct-size-text node))
@@ -390,6 +391,7 @@
        (c99-fail (ir-span node) "a call without a callee name")
        "0")
       ((c99-io-builtin-p name) (c99-io-expression name args node))
+      ((c99-host-builtin-p name) (c99-host-expression name args node))
       ((c99-memory-builtin-p name) (c99-memory-expression name args node))
       ((c99-arena-builtin-p name) (c99-arena-expression name args node))
       ((null callee)
@@ -741,6 +743,39 @@
 (defun c99-io-builtin-p (name)
   "True when name is one of the capability gated io primitives of issue #74."
   (not (null (c99-io-entry name))))
+
+(defparameter *c99-host-builtins*
+  '(;; Core IR name, include/drogen_rt.h helper, argument count (issue #75)
+    ("fs-read-file" "drg_fs_read_file" 4)
+    ("fs-write-file" "drg_fs_write_file" 4)
+    ("env-argc" "drg_env_argc" 0)
+    ("env-get-arg" "drg_env_get_arg" 3)
+    ("env-get-var" "drg_env_get_var" 4))
+  "The capability gated fs and env host shims of issue #75: the Core IR name, the
+  include/drogen_rt.h helper each one reaches, and the number of i32 word arguments it
+  takes. Every one of them returns an i32 byte count, or -1 when the host operation failed.")
+
+(defun c99-host-entry (name)
+  "The *c99-host-builtins* entry of name, or nil."
+  (and (stringp name) (assoc name *c99-host-builtins* :test #'string=)))
+
+(defun c99-host-builtin-p (name)
+  "True when name is one of the capability gated fs or env host shims of issue #75."
+  (not (null (c99-host-entry name))))
+
+(defun c99-host-expression (name args node)
+  "The C99 expression text of one capability gated fs or env host shim of issue #75.
+   Every argument of a shim is one i32 word, so the call is the helper of the table with
+   the emitted arguments in source order, and a wrong argument count is a diagnostic rather
+   than a partially emitted call."
+  (let ((entry (c99-host-entry name)))
+    (cond
+      ((null entry) "0")
+      ((/= (length args) (third entry))
+       (c99-fail (ir-span node) (format nil "~A with ~D arguments" name (length args)))
+       "0")
+      (t
+       (format nil "~A(~{~A~^, ~})" (second entry) (mapcar #'c99-expression args))))))
 
 (defun c99-memory-builtin-p (name)
   "True when name is one of the linear memory primitives of *ir-memory-ops*."
@@ -1376,6 +1411,9 @@
               (cond
                 ((c99-io-builtin-p callee)
                  (list (c99-io-statement-line callee (cddr kids) node level)))
+                ((c99-host-builtin-p callee)
+                 (list (format nil "~A(void)(~A);" indent
+                               (c99-host-expression callee (cddr kids) node))))
                 ((c99-memory-builtin-p callee)
                  (c99-memory-statement-lines callee (cddr kids) node level))
                 ((c99-arena-builtin-p callee)
@@ -1391,6 +1429,11 @@
             (list (format nil "~A(void)(~A);" indent (c99-instruction-expression node))))
            ((c99-io-builtin-p head)
             (list (c99-io-statement-line head (rest kids) node level)))
+           ((c99-host-builtin-p head)
+            ;; A host shim returns an i32 byte count, which a statement position discards
+            ;; with a void cast, the same shape the memory loads of issue #54 use.
+            (list (format nil "~A(void)(~A);" indent
+                          (c99-host-expression head (rest kids) node))))
            ((c99-memory-builtin-p head)
             (c99-memory-statement-lines head (rest kids) node level))
            ((string= head "global-set")

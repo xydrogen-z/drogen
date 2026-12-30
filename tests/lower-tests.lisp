@@ -670,6 +670,7 @@
     (lt-check-globals)
     (lt-check-function-references)
     (lt-check-externs)
+    (lt-check-host-shim-primitives)
     (when (zerop *check-count*)
       (error "lowering checks produced no checks"))
     *check-count*))
@@ -935,3 +936,90 @@
     (expect-true "lower extern: a non-ffi effect reports DRG-E3004"
                  (member "DRG-E3004" (mapcar #'drogen:diagnostic-code diagnostics)
                          :test #'string=))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Capability gated fs and env host shims (issue #75)
+;;; -------------------------------------------------------------------------------------
+
+(defun lt-shim-source (&optional (effects "(fs alloc)") (body "(f x y z w)"))
+  "One surface module that calls one fs shim from a function with EFFECTS.
+   BODY is the body expression of the caller, which is `demo`."
+  (lt-source
+   "(module example/shims"
+   "  (version \"0.1\")"
+   "  (exports demo)"
+   "  (imports)"
+   (format nil "  (def-fn demo ((x i32) (y i32) (z i32) (w i32)) -> i32 ! ~A ~A))"
+           effects body)))
+
+(defun lt-check-host-shim-primitives ()
+  ;; Every fs and env shim lowers to the Core IR instruction of the same name and keeps the
+  ;; capability token on the export.
+  (let ((source (lt-source
+                 "(module example/shims"
+                 "  (version \"0.1\")"
+                 "  (exports read write argc arg var)"
+                 "  (imports)"
+                 "  (def-fn read ((p i32) (l i32) (out i32) (cap i32)) -> i32 ! (fs alloc)"
+                 "    (fs-read-file p l out cap))"
+                 "  (def-fn write ((p i32) (l i32) (d i32) (n i32)) -> i32 ! (fs alloc)"
+                 "    (fs-write-file p l d n))"
+                 "  (def-fn argc ((x i32)) -> i32 ! (env)"
+                 "    (env-argc))"
+                 "  (def-fn arg ((i i32) (out i32) (cap i32)) -> i32 ! (env alloc)"
+                 "    (env-get-arg i out cap))"
+                 "  (def-fn var ((p i32) (l i32) (out i32) (cap i32)) -> i32 ! (env alloc)"
+                 "    (env-get-var p l out cap)))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower shims: no diagnostics" 0 (length diags))
+      (expect-true "lower shims: produces Core IR" (not (null ir)))
+      (lt-expect-backends "lower shims" ir)
+      (let ((text (drogen:print-node ir)))
+        (expect-true "lower shims: keeps the fs-read-file instruction"
+                     (and (search "fs-read-file" text) t))
+        (expect-true "lower shims: keeps the fs-write-file instruction"
+                     (and (search "fs-write-file" text) t))
+        (expect-true "lower shims: keeps the env-argc instruction"
+                     (and (search "env-argc" text) t))
+        (expect-true "lower shims: keeps the env-get-arg instruction"
+                     (and (search "env-get-arg" text) t))
+        (expect-true "lower shims: keeps the env-get-var instruction"
+                     (and (search "env-get-var" text) t))
+        (expect-true "lower shims: carries the fs capability on the export"
+                     (and (search "capability fs" text) t))
+        (expect-true "lower shims: carries the env capability on the export"
+                     (and (search "capability env" text) t)))))
+  ;; A wrong argument count of a shim is a lower diagnostic, never a silent repair.
+  (multiple-value-bind (ir diags)
+      (drogen:lower-source (lt-shim-source "(fs alloc)" "(fs-read-file x y z)")
+                           :file "lower-test.drg")
+    (declare (ignore ir))
+    (expect-true "lower shims: a wrong arity is reported" (not (null diags))))
+  ;; A caller that does not declare the fs effect lowers, and the checker rejects the
+  ;; Core IR it produces with DRG-E3004.
+  (multiple-value-bind (ir diags)
+      (drogen:lower-source (lt-shim-source "(alloc)" "(fs-read-file x y z w)")
+                           :file "lower-test.drg")
+    (expect-equal "lower shims: an alloc only caller still lowers" 0 (length diags))
+    (expect-true "lower shims: the alloc only caller produces Core IR" (not (null ir)))
+    (when ir
+      (multiple-value-bind (ok check-diags) (drogen:check-ir-module ir)
+        (expect-true "lower shims: the checker rejects the missing fs effect" (not ok))
+        (expect-true "lower shims: the missing fs effect is DRG-E3004"
+                     (member "DRG-E3004"
+                             (mapcar #'drogen:diagnostic-code check-diags)
+                             :test #'string=)))))
+  ;; A surface function may declare the fs and env tags alongside the existing ones.
+  (let ((source (lt-source
+                 "(module example/shim-tags"
+                 "  (version \"0.1\")"
+                 "  (exports mix)"
+                 "  (imports)"
+                 "  (def-fn mix ((p i32) (l i32) (out i32) (cap i32)) -> i32 ! (fs env alloc)"
+                 "    (let [(a i32 (env-argc))"
+                 "          (b i32 (fs-read-file p l out cap))]"
+                 "      (i32.add a b))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower shims: the fs env alloc effect set is accepted" 0 (length diags))
+      (expect-true "lower shims: the mixed effect function produces Core IR" (not (null ir)))
+      (lt-expect-backends "lower shims mixed effects" ir))))

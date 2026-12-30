@@ -407,6 +407,15 @@ jobs:
           sbcl --non-interactive             --eval '(require :asdf)'             --eval '(push (truename ".") asdf:*central-registry*)'             --eval '(asdf:load-system "drogen")'             --eval '(drogen:main (list "build" "examples/io_demo.drg" "--target" "c" "-o" "/tmp/io_demo.c"))'
           gcc -std=c99 -Wall -Wextra -Werror -Iinclude -c /tmp/io_demo.c -o /tmp/io_demo.o
           rm -f /tmp/io_demo.o
+      - name: Compile the fs_env_demo example
+        run: |
+          set -euo pipefail
+          sbcl --non-interactive             --eval '(require :asdf)'             --eval '(push (truename ".") asdf:*central-registry*)'             --eval '(asdf:load-system "drogen")'             --eval '(drogen:main (list "check" "examples/fs_env_demo.drg"))'
+          sbcl --non-interactive             --eval '(require :asdf)'             --eval '(push (truename ".") asdf:*central-registry*)'             --eval '(asdf:load-system "drogen")'             --eval '(drogen:main (list "build" "examples/fs_env_demo.drg" "--target" "wasm" "-o" "/tmp/fs_env_demo.wasm"))'
+          node -e 'const fs=require("fs"); const b=fs.readFileSync(process.argv[1]); try { new WebAssembly.Module(b); console.log("Valid WASM:", process.argv[1], b.length, "bytes"); } catch (e) { console.error("Invalid WASM:", process.argv[1], e.message); process.exit(1); }' /tmp/fs_env_demo.wasm
+          sbcl --non-interactive             --eval '(require :asdf)'             --eval '(push (truename ".") asdf:*central-registry*)'             --eval '(asdf:load-system "drogen")'             --eval '(drogen:main (list "build" "examples/fs_env_demo.drg" "--target" "c" "-o" "/tmp/fs_env_demo.c"))'
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -c /tmp/fs_env_demo.c -o /tmp/fs_env_demo.o
+          rm -f /tmp/fs_env_demo.o
       - name: Compile the FFI conformance program
         run: |
           set -euo pipefail
@@ -691,6 +700,15 @@ jobs:
           code=$?
           set -e
           test "$code" -eq 42
+      - name: Execute the emitted fs_env_demo Wasm module
+        run: |
+          set -euo pipefail
+          DRG_DEMO=hello node tests/conformance/run_fs_env_demo_wasm.mjs /tmp
+      - name: Execute the emitted fs_env_demo C99 unit
+        run: |
+          set -euo pipefail
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_UNIT='"/tmp/fs_env_demo.c"' tests/conformance/run_fs_env_demo_c99.c -o /tmp/run_fs_env_demo_c99
+          (cd /tmp && DRG_DEMO=hello /tmp/run_fs_env_demo_c99)
       - name: Execute the emitted ffi_demo Wasm module
         run: |
           set -euo pipefail
@@ -807,6 +825,8 @@ jobs:
           rm -f /tmp/io_demo.wasm /tmp/io_demo.c /tmp/io_demo.o
           rm -f /tmp/run_io_demo_c99 /tmp/io_demo_c99.out /tmp/io_demo_c99.expected
           rm -f /tmp/ffi_demo.wasm /tmp/ffi_demo.c /tmp/ffi_demo.o /tmp/run_ffi_demo_c99
+          rm -f /tmp/fs_env_demo.wasm /tmp/fs_env_demo.c /tmp/fs_env_demo.o
+          rm -f /tmp/run_fs_env_demo_c99 /tmp/drg.tmp
           rm -f /tmp/run_pos_add /tmp/run_pos_branch /tmp/run_pos_call
           rm -f /tmp/run_math_utils_c99 /tmp/run_loops_c99 /tmp/run_float_math_c99
           rm -f /tmp/run_bitwise_ops_c99 /tmp/run_casts_c99

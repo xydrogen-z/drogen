@@ -7,7 +7,7 @@
 | License | `AGPL-3.0-or-later` |
 | Provenance | Cleanroom, original work. No third-party source, compiler tables, or emitter tables. |
 | Issue | #68 (Specify deterministic memory layout and ABI) |
-| Implementation state | Partially implemented. The scalar carriers, the io hooks `print-i32`, `print-str`, `print-i64`, `print-f64`, and `proc-exit`, the 64 KiB linear memory primitives, the deterministic arena, the C99 identifier escaping, the `drg_trap` path, the struct layout of section 4.1 with its `field-get`, `field-set`, and `struct-size` instructions, the fixed-size array layout of section 4.2 with its `array-get`, `array-set`, `array-size`, and `array-len` instructions, and the tagged union layout of section 4.3 with its `enum-set`, `enum-is`, `enum-payload`, `enum-size`, `enum-tag`, and exhaustive `match` instructions, and the fat pointer view layout of section 5 with its static data region and the `str-len`, `bytes-len`, `bytes-get`, `slice-len`, and `slice-get` primitives of issue #67 exist today. Aggregate values and multi-module imports named below are planned. |
+| Implementation state | Partially implemented. The scalar carriers, the io hooks `print-i32`, `print-str`, `print-i64`, `print-f64`, and `proc-exit`, the fs and env host shims `fs-read-file`, `fs-write-file`, `env-argc`, `env-get-arg`, and `env-get-var` of [CAPABILITIES.md](CAPABILITIES.md), the 64 KiB linear memory primitives, the deterministic arena, the C99 identifier escaping, the `drg_trap` path, the struct layout of section 4.1 with its `field-get`, `field-set`, and `struct-size` instructions, the fixed-size array layout of section 4.2 with its `array-get`, `array-set`, `array-size`, and `array-len` instructions, and the tagged union layout of section 4.3 with its `enum-set`, `enum-is`, `enum-payload`, `enum-size`, `enum-tag`, and exhaustive `match` instructions, and the fat pointer view layout of section 5 with its static data region and the `str-len`, `bytes-len`, `bytes-get`, `slice-len`, and `slice-get` primitives of issue #67 exist today. Aggregate values and multi-module imports named below are planned. |
 | Depends on | `docs/CORE_IR.md` (v0.1 draft), `docs/BACKEND_WASM.md` (v0.1), `docs/BACKEND_NATIVE.md` (v0.1 draft) |
 
 This document is the normative application binary interface of Drogen. It fixes how every
@@ -31,6 +31,7 @@ of both backends and covered by the test suite, or it is planned and refused.
 | --- | --- | --- | --- |
 | Scalar carriers of section 2 | Implemented (v0.1) | Implemented (v0.1) | `docs/BACKEND_WASM.md` section 2.1, `docs/BACKEND_NATIVE.md` section 0 |
 | io hooks of section 7.1 | Implemented (v0.1) | Implemented (v0.1) | `docs/BACKEND_WASM.md` section 2.4, `docs/BACKEND_NATIVE.md` section 0 |
+| fs and env host shims of section 7.1 (issue #75) | Implemented (v0.1) | Implemented (v0.1) | section 7.1, [CAPABILITIES.md](CAPABILITIES.md) |
 | 64 KiB page, `mem-load-i32`, `mem-store-i32` | Implemented (v0.1) | Implemented (v0.1) | `docs/BACKEND_WASM.md` section 2.5, `include/drogen_rt.h` |
 | `mem-pages` and `mem-grow` page growth | Implemented | Implemented | section 3.1, `docs/BACKEND_WASM.md`, `include/drogen_rt.h` |
 | C99 identifier escaping of section 6.1 | Not applicable, Wasm names are exported verbatim | Implemented (v0.1) | `docs/BACKEND_NATIVE.md` section 0 |
@@ -49,7 +50,7 @@ of both backends and covered by the test suite, or it is planned and refused.
 | Fat pointer passing and aggregate passing rules | Planned (section 6.5) | `DRG-E4001` |
 | Multi-module imports and export naming convention | Planned (section 6.3) | `DRG-E4001` |
 | Arena and region allocation beyond the implemented bump arena, and the `region-push` and `region-pop` instructions | Planned (sections 3.3 and 4) | `DRG-E4001` |
-| Capability namespaces beyond `io` | Planned (section 7.2) | `DRG-E4001` |
+| Capability namespaces beyond `io`, `fs`, and `env` | Planned (section 7.2) | `DRG-E4001` |
 | `i8` and `u8` byte lanes | Planned (section 2) | `DRG-E4001` |
 
 ### 0.3 Normative rule
@@ -477,7 +478,14 @@ proposed in `docs/BACKEND_NATIVE.md` section 5.4 and are not part of this ABI.
 
 ## 7. Host Capability Import/Export ABI
 
-### 7.1 The v0.1 io hooks
+### 7.1 The v0.1 host hooks
+
+The v0.1 host boundary is two tables: the io hooks of issue #74 and the fs and env host
+shims of issue #75. Both of them are enumerated here, and
+[CAPABILITIES.md](CAPABILITIES.md) states the complete capability lattice they belong to,
+the byte buffer ownership rules, and the failure codes.
+
+#### 7.1.1 The io hooks
 
 | Core IR | Signature | WebAssembly import | C99 helper |
 | --- | --- | --- | --- |
@@ -505,13 +513,36 @@ A hook is emitted only when the module actually references it, so the Import sec
 used hooks. A module that uses no hook writes no Import section and no io call, so its
 bytes are unchanged.
 
+#### 7.1.2 The fs and env host shims
+
+| Core IR | Signature | Capability | WebAssembly import | C99 helper |
+| --- | --- | --- | --- | --- |
+| `(fs-read-file p l out cap)` | four `i32`, returns `i32` | `fs` | `env.fs_read_file`, `(i32 i32 i32 i32) -> i32` | `drg_fs_read_file(int32_t, int32_t, int32_t, int32_t)` |
+| `(fs-write-file p l d n)` | four `i32`, returns `i32` | `fs` | `env.fs_write_file`, `(i32 i32 i32 i32) -> i32` | `drg_fs_write_file(int32_t, int32_t, int32_t, int32_t)` |
+| `(env-argc)` | no argument, returns `i32` | `env` | `env.env_argc`, `() -> i32` | `drg_env_argc(void)` |
+| `(env-get-arg i out cap)` | three `i32`, returns `i32` | `env` | `env.env_get_arg`, `(i32 i32 i32) -> i32` | `drg_env_get_arg(int32_t, int32_t, int32_t)` |
+| `(env-get-var p l out cap)` | four `i32`, returns `i32` | `env` | `env.env_get_var`, `(i32 i32 i32 i32) -> i32` | `drg_env_get_var(int32_t, int32_t, int32_t, int32_t)` |
+
+Every shim returns the number of bytes it transferred, or `-1i32` when the host operation
+failed or the resource does not exist: a missing file, an argument index out of range, and
+an environment variable that is not set are all `-1i32`, and none of them traps. A buffer
+argument is one `(offset, length)` or `(offset, capacity)` pair of `i32` word offsets into
+the linear memory of the module, so no shim allocates and no shim grows the memory. The
+shims are emitted in the canonical order `fs-read-file`, `fs-write-file`, `env-argc`,
+`env-get-arg`, `env-get-var`, they follow the io hooks in the Import section, and only the
+referenced ones are emitted. A module that uses a buffer shim exports its memory as
+`memory`, because the host reads and writes the bytes there; a module that uses no fs and
+no env shim writes no Import entry, no memory export, and keeps its bytes unchanged. The
+C99 side takes its argument vector from the embedding program through
+`drg_set_argv(int argc, char **argv)`.
+
 ### 7.2 Planned capability namespaces
 
 | Namespace | Planned names | Notes |
 | --- | --- | --- |
 | `io` | `print_i32`, `print_str`, `print_i64`, `print_f64`, `proc_exit` (implemented), `io_read`, `io_write` | the general form is the `drg_host` callback table of `docs/BACKEND_NATIVE.md` section 5.3 |
-| `fs` | `fs_open`, `fs_read`, `fs_write`, `fs_close` | file access, each hook named and separately grantable |
-| `env` | `env_args_count`, `env_args_get` | process arguments and environment reads |
+| `fs` | `fs_read_file`, `fs_write_file` (implemented), `fs_open`, `fs_read`, `fs_write`, `fs_close` | file access, each hook named and separately grantable |
+| `env` | `env_argc`, `env_get_arg`, `env_get_var` (implemented), `env_args_count`, `env_args_get` | process arguments and environment reads |
 | `alloc` | none | `alloc` is not a boundary crossing effect: it is satisfied by the arena of section 3.3 and reaches no host callback |
 
 Every planned hook names its buffers as `(ptr: i32, len: i32)` pairs matching the fat pointer

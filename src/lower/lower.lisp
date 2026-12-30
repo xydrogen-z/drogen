@@ -103,8 +103,9 @@
   "The Core IR scalar type names the v0.1 lowering subset understands.")
 
 (defparameter *lower-effect-tags*
-  '("pure" "alloc" "io" "ffi" "panic")
-  "The effect tags accepted in a surface effect set.")
+  '("pure" "alloc" "io" "ffi" "panic" "fs" "env")
+  "The effect tags accepted in a surface effect set, the same set as *ir-effect-tags* of the
+   checker so a surface function can declare every capability of docs/CAPABILITIES.md.")
 
 (defparameter *lower-bool-result-ops*
   '("eq" "ne" "lt" "gt" "le" "ge"
@@ -164,9 +165,23 @@
   write (print-str s), (print-i64 n), (print-f64 x), and (proc-exit code) inside an
   expression or in a statement position. print-i32 stays Core IR only.")
 
+(defparameter *lower-host-primitives*
+  '(;; name result-type ordered argument types (issue #75)
+    ("fs-read-file" "i32" "i32" "i32" "i32" "i32")
+    ("fs-write-file" "i32" "i32" "i32" "i32" "i32")
+    ("env-argc" "i32")
+    ("env-get-arg" "i32" "i32" "i32" "i32")
+    ("env-get-var" "i32" "i32" "i32" "i32" "i32"))
+  "The fs and env host shims of issue #75 that the surface lowerer recognises by name. Every
+  one returns the i32 byte count it transferred, or -1i32, and every one requires the effect
+  its shim carries on the calling function: fs for the two fs shims and env for the three
+  env shims. A surface module writes them as the checked primitive forms of
+  docs/CAPABILITIES.md, and the checker rejects a caller that does not declare the effect
+  with DRG-E3004.")
+
 (defparameter *lower-primitives*
   (append *lower-memory-primitives* *lower-arena-primitives* *lower-view-primitives*
-          *lower-io-primitives*)
+          *lower-io-primitives* *lower-host-primitives*)
   "Every language provided primitive the surface lowerer recognises by name.")
 
 ;;; -------------------------------------------------------------------------------------
@@ -287,14 +302,14 @@
                              :expected "an effect tag"
                              :found (lower-describe tag-node)
                              :message "An effect set entry must be a bare effect tag."
-                             :repair-hint "write one of pure, alloc, io, ffi, panic")
+                             :repair-hint "write one of pure, alloc, io, ffi, panic, fs, env")
                  (setf ok nil))
                 ((not (member name *lower-effect-tags* :test #'string=))
                  (lower-diag tag-node
                              :expected *lower-effect-tags*
                              :found name
                              :message (format nil "Unknown effect tag ~A." name)
-                             :repair-hint "write one of pure, alloc, io, ffi, panic")
+                             :repair-hint "write one of pure, alloc, io, ffi, panic, fs, env")
                  (setf ok nil))
                 (t (push name tags)))))
           (and ok (nreverse tags))))))
@@ -2225,14 +2240,14 @@
                              :expected "an effect tag"
                              :found (lower-describe tag-node)
                              :message "An effect set entry must be a bare effect tag."
-                             :repair-hint "write one of pure, alloc, io, ffi, panic")
+                             :repair-hint "write one of pure, alloc, io, ffi, panic, fs, env")
                  (setf ok nil))
                 ((not (member name *lower-effect-tags* :test #'string=))
                  (lower-diag tag-node
                              :expected *lower-effect-tags*
                              :found name
                              :message (format nil "Unknown effect tag ~A." name)
-                             :repair-hint "write one of pure, alloc, io, ffi, panic")
+                             :repair-hint "write one of pure, alloc, io, ffi, panic, fs, env")
                  (setf ok nil))
                 (t (push name tags)))))
           (if ok (nreverse tags) nil)))))
@@ -3020,6 +3035,8 @@
             (effects (third signature))
             (capability (cond ((member "io" effects :test #'string=) "io")
                               ((member "ffi" effects :test #'string=) "ffi")
+                              ((member "fs" effects :test #'string=) "fs")
+                              ((member "env" effects :test #'string=) "env")
                               (t nil))))
        (if capability
            (lower-form (list entry

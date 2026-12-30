@@ -1480,6 +1480,7 @@
     (test-wasm-view-primitives)
     (test-wasm-function-references)
     (test-wasm-externs)
+    (test-wasm-host-shims)
     *check-count*))
 
 ;;; -------------------------------------------------------------------------------------
@@ -1972,3 +1973,201 @@
                       t))
     (expect-true "wasm extern wat: the call names the import"
                  (and (search "call $c_mix" text) t))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Capability gated fs and env host shims (issue #75)
+;;; -------------------------------------------------------------------------------------
+
+(defun wasm-host-all-module ()
+  "A module that uses every fs and env host shim of issue #75, so the Import section holds
+   the five imports in canonical table order and the module exports its memory."
+  '(ir-module example/host-all
+     (version "0.1")
+     (imports)
+     (globals)
+     (types)
+     (fns
+       (ir-fn shims
+         (params (p i32) (l i32) (out i32) (cap i32))
+         (ret i32)
+         (effects fs env alloc)
+         (locals (a i32) (b i32) (c i32) (d i32) (e i32))
+         (body
+           (let a i32 (fs-read-file p l out cap))
+           (let b i32 (fs-write-file p l out cap))
+           (let c i32 (env-argc))
+           (let d i32 (env-get-arg p out cap))
+           (let e i32 (env-get-var p l out cap))
+           (return a))))
+     (exports (shims (capability fs)))))
+
+(defun wasm-host-argc-module ()
+  "A module that only calls env-argc, the one shim that carries no buffer, so the Import
+   section holds one entry and no memory export is written."
+  '(ir-module example/host-argc
+     (version "0.1")
+     (imports)
+     (globals)
+     (types)
+     (fns
+       (ir-fn count
+         (params (n i32))
+         (ret i32)
+         (effects env)
+         (locals)
+         (body
+           (return (env-argc)))))
+     (exports (count (capability env)))))
+
+(defun wasm-pure-add-module ()
+  "A pure module that reaches no capability at all."
+  '(ir-module example/pure-host-free
+     (version "0.1")
+     (imports)
+     (globals)
+     (types)
+     (fns
+       (ir-fn add
+         (params (a i32) (b i32))
+         (ret i32)
+         (effects pure)
+         (locals)
+         (body
+           (return (binop i32.add a b)))))
+     (exports (add))))
+
+(defun test-wasm-host-shims ()
+  ;; The full fs and env module emits five imports in canonical table order and exports its
+  ;; memory, because four of the five shims hand the host a byte range.
+  (let ((form (wasm-host-all-module)))
+    (multiple-value-bind (bytes diagnostics) (wasm-emit form)
+      (expect-equal "wasm host shims: no diagnostics" 0 (length diagnostics))
+      (expect-true "wasm host shims: magic and version" (wasm-magic-p bytes))
+      (multiple-value-bind (sections ok) (wasm-sections bytes)
+        (expect-true "wasm host shims: framing holds" ok)
+        (expect-equal "wasm host shims: section order"
+                      (list 1 2 3 5 7 10)
+                      (wasm-section-ids sections))
+        (let* ((import-section (find 2 sections :key #'first))
+               (export-section (find 7 sections :key #'first))
+               (import-payload (wasm-section-payload bytes import-section))
+               (export-payload (wasm-section-payload bytes export-section))
+               (import-text (map 'string #'code-char import-payload)))
+          (expect-equal "wasm host shims: five imports" 5 (aref import-payload 0))
+          (expect-true "wasm host shims: env.fs_read_file import name"
+                       (and (search "fs_read_file" import-text) t))
+          (expect-true "wasm host shims: env.fs_write_file import name"
+                       (and (search "fs_write_file" import-text) t))
+          (expect-true "wasm host shims: env.env_argc import name"
+                       (and (search "env_argc" import-text) t))
+          (expect-true "wasm host shims: env.env_get_arg import name"
+                       (and (search "env_get_arg" import-text) t))
+          (expect-true "wasm host shims: env.env_get_var import name"
+                       (and (search "env_get_var" import-text) t))
+          (expect-true "wasm host shims: no unused io import appears"
+                       (not (or (search "print_str" import-text)
+                                (search "print_i32" import-text))))
+          ;; The memory export named memory is the last export entry: name, kind 2, index 0.
+          (expect-true "wasm host shims: exports its memory for the buffer shims"
+                       (wasm-find-bytes export-payload
+                                        (vector 6 109 101 109 111 114 121 2 0)
+                                        0 (length export-payload)))
+          ;; The defined function index shifts past the five imports: the shims export
+          ;; entry is the name shims, kind 0, function index 5.
+          (expect-true "wasm host shims: export index shifts past five imports"
+                       (wasm-find-bytes export-payload
+                                        (vector 5 115 104 105 109 115 0 5)
+                                        0 (length export-payload)))))
+      (multiple-value-bind (again again-diagnostics) (wasm-emit form)
+        (expect-equal "wasm host shims: second run diagnostics" 0
+                      (length again-diagnostics))
+        (expect-true "wasm host shims: byte identical across runs"
+                     (equalp bytes again))))
+    (multiple-value-bind (text diagnostics) (drogen:emit-wat-module (ast form))
+      (expect-equal "wasm host shims wat: no diagnostics" 0 (length diagnostics))
+      (expect-true "wasm host shims wat: import fs_read_file with its i32 result"
+                   (and (search "(import \"env\" \"fs_read_file\" (func $fs_read_file (param i32 i32 i32 i32) (result i32)))"
+                                text)
+                        t))
+      (expect-true "wasm host shims wat: import fs_write_file"
+                   (and (search "(import \"env\" \"fs_write_file\" (func $fs_write_file (param i32 i32 i32 i32) (result i32)))"
+                                text)
+                        t))
+      (expect-true "wasm host shims wat: import env_argc with no parameter"
+                   (and (search "(import \"env\" \"env_argc\" (func $env_argc (result i32)))"
+                                text)
+                        t))
+      (expect-true "wasm host shims wat: import env_get_arg"
+                   (and (search "(import \"env\" \"env_get_arg\" (func $env_get_arg (param i32 i32 i32) (result i32)))"
+                                text)
+                        t))
+      (expect-true "wasm host shims wat: import env_get_var"
+                   (and (search "(import \"env\" \"env_get_var\" (func $env_get_var (param i32 i32 i32 i32) (result i32)))"
+                                text)
+                        t))
+      (expect-true "wasm host shims wat: export memory"
+                   (and (search "(export \"memory\" (memory 0))" text) t))))
+  ;; env-argc alone emits one import, and no memory export because it names no buffer.
+  (multiple-value-bind (bytes diagnostics) (wasm-emit (wasm-host-argc-module))
+    (expect-equal "wasm host argc: no diagnostics" 0 (length diagnostics))
+    (multiple-value-bind (sections ok) (wasm-sections bytes)
+      (expect-true "wasm host argc: framing holds" ok)
+      (expect-equal "wasm host argc: section order"
+                    (list 1 2 3 7 10)
+                    (wasm-section-ids sections))
+      (let* ((import-payload (wasm-section-payload bytes (find 2 sections :key #'first)))
+             (export-payload (wasm-section-payload bytes (find 7 sections :key #'first))))
+        (expect-equal "wasm host argc: count is one" 1 (aref import-payload 0))
+        (expect-true "wasm host argc: no memory export"
+                     (not (search "memory" (map 'string #'code-char export-payload)))))))
+  ;; A pure module keeps no Import section at all, so a module that uses no capability is
+  ;; unchanged by issue #75.
+  (multiple-value-bind (bytes diagnostics) (wasm-emit (wasm-pure-add-module))
+    (expect-equal "wasm pure module: no diagnostics" 0 (length diagnostics))
+    (multiple-value-bind (sections ok) (wasm-sections bytes)
+      (expect-true "wasm pure module: framing holds" ok)
+      (expect-equal "wasm pure module: no Import section"
+                    (list 1 3 7 10)
+                    (wasm-section-ids sections))))
+  ;; A statement position discards the i32 result of a shim with drop, and a wrong argument
+  ;; count of a shim is a backend diagnostic through the checker, never a silent emission.
+  (multiple-value-bind (bytes diagnostics)
+      (wasm-emit
+       '(ir-module example/host-statement
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn write
+              (params (p i32) (l i32) (d i32) (n i32))
+              (ret i32)
+              (effects fs alloc)
+              (locals)
+              (body
+                (fs-write-file p l d n)
+                (return p))))
+          (exports (write (capability fs)))))
+    (expect-equal "wasm host statement: no diagnostics" 0 (length diagnostics))
+    (expect-true "wasm host statement: emits a module" (and (vectorp bytes) t)))
+  (multiple-value-bind (bytes diagnostics)
+      (wasm-emit
+       '(ir-module example/host-bad-arity
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn bad
+              (params (p i32))
+              (ret i32)
+              (effects env)
+              (locals (r i32))
+              (body
+                (let r i32 (env-get-arg p))
+                (return r))))
+          (exports (bad (capability env)))))
+    (expect-true "wasm host bad arity: emits no module" (null bytes))
+    (expect-true "wasm host bad arity: reports DRG-E3002"
+                 (member "DRG-E3002" (wasm-diagnostic-codes diagnostics)
+                         :test #'string=))))

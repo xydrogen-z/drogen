@@ -235,6 +235,32 @@
          (fix-test-expect-true "the repaired Core IR unit checks clean"
                                (null (drogen:fix-diagnostics fixed :file "pure.drg")))))))
 
+(defparameter *fix-test-effect-fs-env*
+  (concatenate 'string
+               "(module fix-effect-cap" (string #\Newline)
+               "  (version \"0.1\")" (string #\Newline)
+               "  (exports) (imports)" (string #\Newline)
+               "  (def-fn rd ((p i32) (out i32)) -> i32 ! (alloc)" (string #\Newline)
+               "    (fs-read-file p 4i32 out 16i32)))" (string #\Newline))
+  "A surface module whose alloc function calls an fs shim, so it is DRG-E3004.")
+
+(defun fix-test-missing-fs-env-effects ()
+  ;; The fs and env tags of docs/CAPABILITIES.md are repairable like alloc, and a repair
+  ;; never drops the tags a declaration already carried.
+  (let ((before (drogen:fix-diagnostics *fix-test-effect-fs-env* :file "cap.drg")))
+    (multiple-value-bind (fixed applied remaining changed-p)
+        (drogen:fix-source *fix-test-effect-fs-env* :file "cap.drg")
+      (+ (fix-test-expect-true "the fs caller is DRG-E3004"
+                               (fix-test-has-code-p before "DRG-E3004"))
+         (fix-test-expect-true "the fs effect clause is repaired" changed-p)
+         (fix-test-expect "one edit is applied" 1 (length applied))
+         (fix-test-expect "the edit appends the missing fs tag"
+                          " fs"
+                          (getf (first applied) :replacement))
+         (fix-test-expect-true "the declaration now carries the fs tag"
+                               (search "! (alloc fs)" fixed))
+         (fix-test-expect "no diagnostic remains" '() remaining)))))
+
 (defun fix-test-missing-two-effects ()
   (let ((before (drogen:fix-diagnostics *fix-test-effect-both* :file "both.drg")))
     (multiple-value-bind (fixed applied remaining changed-p)
@@ -444,6 +470,7 @@
     (fix-test-missing-surface-effect)
     (fix-test-missing-core-effect)
     (fix-test-missing-two-effects)
+    (fix-test-missing-fs-env-effects)
     (fix-test-unknown-effect-is-left-alone)
     (fix-test-formatting-drift)
     (fix-test-cli-dry-run-and-apply)

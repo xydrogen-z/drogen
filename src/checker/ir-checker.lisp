@@ -113,7 +113,9 @@
   '("unit" "bool" "i32" "i64" "u32" "u64" "f32" "f64" "str" "bytes"))
 
 (defparameter *ir-effect-tags*
-  '("pure" "alloc" "io" "ffi" "panic"))
+  '("pure" "alloc" "io" "ffi" "panic" "fs" "env")
+  "The effect tags of docs/CAPABILITIES.md. The table grows by appending, so the canonical
+   order of the tags a program already names never changes.")
 
 (defparameter *ir-extern-abi-types*
   '("i32" "i64" "u32" "u64" "f32" "f64" "bool" "unit")
@@ -235,7 +237,7 @@
 ;;; text, (fn (T...) R (effects ...)), so two function types are equal exactly when their
 ;;; canonical texts are equal and the diagnostics always print the same form.
 
-(defparameter *ir-fn-effect-order* '("pure" "alloc" "io" "ffi" "panic")
+(defparameter *ir-fn-effect-order* '("pure" "alloc" "io" "ffi" "panic" "fs" "env")
   "The canonical effect tag order inside one function type.")
 
 (defun ir-split-type-tokens (text)
@@ -436,13 +438,13 @@
                     :expected "an effect tag"
                     :found (ir-describe tag)
                     :message "An effect set entry must be a bare effect tag."
-                    :repair-hint "write one of pure, alloc, io, ffi, panic"))
+                    :repair-hint "write one of pure, alloc, io, ffi, panic, fs, env"))
           ((not (member name *ir-effect-tags* :test #'string=))
            (ir-diag "DRG-E3004" (ir-span tag)
                     :expected *ir-effect-tags*
                     :found name
                     :message (format nil "Unknown effect tag ~A." name)
-                    :repair-hint "write one of pure, alloc, io, ffi, panic"))
+                    :repair-hint "write one of pure, alloc, io, ffi, panic, fs, env"))
           ((member name names :test #'string=)
            (ir-diag "DRG-E3004" (ir-span tag)
                     :expected "a distinct effect tag"
@@ -597,7 +599,10 @@
 ;;; A built-in is a Core IR function the language provides instead of the module. The io
 ;;; surface is the capability gated table *ir-io-builtins* of issue #74: print-i32,
 ;;; print-str, print-i64, print-f64, and proc-exit, each one writing to the host or
-;;; terminating the host process under the io effect. The linear memory primitives of
+;;; terminating the host process under the io effect. The fs and env shims of issue #75 are
+;;; the capability gated table *ir-host-builtins*: fs-read-file and fs-write-file under the
+;;; fs effect, and env-argc, env-get-arg, and env-get-var under the env effect, each one
+;;; returning the i32 byte count it transferred or -1i32. The linear memory primitives of
 ;;; issue #54 and issue #65 read and write the widths of *ir-memory-ops* under the alloc
 ;;; effect. A module may call any of them bare, as (print-i32 value), or through the call
 ;;; form, as (call print-i32 value); both spellings check identically through the built-in
@@ -773,11 +778,80 @@
                      :effects '("io")
                      :import-p t))
 
+;;; -------------------------------------------------------------------------------------
+;;; Capability gated fs and env host shims (issue #75)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; The fs and env shims are the host boundary primitives of docs/CAPABILITIES.md. Like the
+;;; io primitives of issue #74 they are provided by the language, they are named in exactly
+;;; one table that the checker and both backends read, and every caller has to declare the
+;;; effect the shim carries. Unlike the io primitives they return an i32 outcome instead of
+;;; unit, so a caller can react to a missing file or an absent variable: every shim returns
+;;; the number of bytes it transferred, and -1i32 when the host operation failed or the
+;;; resource does not exist. A byte buffer argument is a plain (ptr, len) or (ptr, cap) pair
+;;; of i32 word offsets into the linear memory of the module, so a shim never allocates and
+;;; never grows the memory by itself.
+;;;
+;;; Each entry is (name parameters return-type wasm-import-field wasm-parameter-types
+;;; effect). The first five elements have the same shape as an *ir-io-builtins* entry, so
+;;; the WebAssembly backend walks both tables with the same accessors.
+
+(defparameter *ir-host-builtins*
+  '(;; name parameters return type wasm import field wasm parameter types effect
+    ("fs-read-file"
+     (("path-ptr" . "i32") ("path-len" . "i32") ("out-ptr" . "i32") ("out-cap" . "i32"))
+     "i32" "fs_read_file" ("i32" "i32" "i32" "i32") "fs")
+    ("fs-write-file"
+     (("path-ptr" . "i32") ("path-len" . "i32") ("data-ptr" . "i32") ("data-len" . "i32"))
+     "i32" "fs_write_file" ("i32" "i32" "i32" "i32") "fs")
+    ("env-argc" () "i32" "env_argc" () "env")
+    ("env-get-arg"
+     (("index" . "i32") ("out-ptr" . "i32") ("out-cap" . "i32"))
+     "i32" "env_get_arg" ("i32" "i32" "i32") "env")
+    ("env-get-var"
+     (("name-ptr" . "i32") ("name-len" . "i32") ("out-ptr" . "i32") ("out-cap" . "i32"))
+     "i32" "env_get_var" ("i32" "i32" "i32" "i32") "env"))
+  "The capability gated fs and env host shims of issue #75, keyed by Core IR name.
+   Every entry is (name parameters return-type wasm-import-field wasm-parameter-types
+   effect), so the checked signature, the WebAssembly import, and the C99 helper of one
+   shim always agree.")
+
+(defun ir-host-builtin-p (name)
+  "True when name is one of the capability gated fs or env host shims."
+  (and (stringp name)
+       (not (null (assoc name *ir-host-builtins* :test #'string=)))))
+
+(defun ir-host-builtin-entry (name)
+  "The *ir-host-builtins* entry of name, or nil."
+  (and (stringp name) (assoc name *ir-host-builtins* :test #'string=)))
+
+(defun ir-host-builtin-effect (entry)
+  "The effect tag a *ir-host-builtins* entry requires on its caller."
+  (sixth entry))
+
+(defun ir-host-builtin-signature (entry)
+  "The built-in signature of one *ir-host-builtins* entry."
+  (make-ir-signature :name (first entry)
+                     :params (second entry)
+                     :ret (third entry)
+                     :effects (list (ir-host-builtin-effect entry))
+                     :import-p t))
+
+(defparameter *ir-capability-builtins*
+  (append *ir-io-builtins* *ir-host-builtins*)
+  "Every capability gated host primitive of v0.1 Core IR in canonical table order: the io
+   primitives of issue #74 first, then the fs and env shims of issue #75. The WebAssembly
+   Import section assigns the import indices of a module from this order, so a module that
+   uses no capability keeps no import.")
+
 (defparameter *ir-builtins*
   (append
    ;; every capability gated io primitive, generated from the shared io table
    (mapcar (lambda (entry) (cons (first entry) (ir-io-builtin-signature entry)))
            *ir-io-builtins*)
+   ;; every capability gated fs and env host shim, generated from the shared host table
+   (mapcar (lambda (entry) (cons (first entry) (ir-host-builtin-signature entry)))
+           *ir-host-builtins*)
    ;; every linear memory primitive of issue #54 and issue #65, generated from the
    ;; single shared table, so a new width is registered in exactly one place
    (mapcar (lambda (spec) (cons (first spec) (ir-memory-op-signature spec)))
@@ -952,7 +1026,8 @@
        (let* ((params (ir-parse-bindings params-node "parameter"))
               (ret (ir-parse-ret ret-node))
               (effects (ir-parse-effects effects-node))
-              (capability (ir-symbol-name (second (ir-children capability-node)))))
+              (capability (ir-symbol-name (second (ir-children capability-node))))
+              (required (ir-required-export-capability effects)))
          (cond
            ((and (member "io" effects :test #'string=) (not (equal capability "io")))
             (ir-diag "DRG-E3004" (ir-span node)
@@ -966,9 +1041,19 @@
                      :found (or capability "nothing")
                      :message (format nil "Import ~A declares the ffi effect without the ffi capability." name)
                      :repair-hint "write (capability ffi) on the import"))
-           ((and (not (member "io" effects :test #'string=))
-                 (not (member "ffi" effects :test #'string=))
-                 (not (equal capability "none")))
+           ((and (member "fs" effects :test #'string=) (not (equal capability "fs")))
+            (ir-diag "DRG-E3004" (ir-span node)
+                     :expected '("fs")
+                     :found (or capability "nothing")
+                     :message (format nil "Import ~A declares the fs effect without the fs capability." name)
+                     :repair-hint "write (capability fs) on the import"))
+           ((and (member "env" effects :test #'string=) (not (equal capability "env")))
+            (ir-diag "DRG-E3004" (ir-span node)
+                     :expected '("env")
+                     :found (or capability "nothing")
+                     :message (format nil "Import ~A declares the env effect without the env capability." name)
+                     :repair-hint "write (capability env) on the import"))
+           ((and (null required) (not (equal capability "none")))
             (ir-diag "DRG-E3004" (ir-span node)
                      :expected '("none")
                      :found (or capability "nothing")
@@ -1688,13 +1773,26 @@
                                          declared-align name align)
                         :repair-hint (format nil "state (align ~D) or remove the layout member" align))))))))))
 
+(defun ir-required-export-capability (effects)
+  "The capability token an export of a function with EFFECTS requires, or nil.
+   The io boundary of issue #74 comes first, then the ffi boundary of issue #76, then the
+   fs and env host shims of issue #75, so a function that declares several boundaries keeps
+   one deterministic export token."
+  (cond
+    ((member "io" effects :test #'string=) "io")
+    ((member "ffi" effects :test #'string=) "ffi")
+    ((member "fs" effects :test #'string=) "fs")
+    ((member "env" effects :test #'string=) "env")
+    (t nil)))
+
 (defun ir-check-export (node)
   "Check one (name) or (name (capability tag)) export entry."
   (let* ((kids (ir-children node))
          (name (ir-symbol-name (first kids)))
          (capability-entry (second kids))
          (capability (ir-symbol-name (second (ir-children capability-entry))))
-         (sig (and name (ir-fn-lookup name))))
+         (sig (and name (ir-fn-lookup name)))
+         (required (and sig (ir-required-export-capability (ir-signature-effects sig)))))
     (cond
       ((null name)
        (ir-diag "DRG-E3001" (ir-span node)
@@ -1708,23 +1806,14 @@
                 :found name
                 :message (format nil "Export ~A names no function declared in this module." name)
                 :repair-hint "export a name declared in (fns ...)"))
-      ((and (member "io" (ir-signature-effects sig) :test #'string=)
-            (not (equal capability "io")))
+      ((and required (not (equal capability required)))
        (ir-diag "DRG-E3004" (ir-span node)
-                :expected '("io")
+                :expected (list required)
                 :found (or capability "nothing")
-                :message (format nil "Export ~A requires the io capability token." name)
-                :repair-hint (format nil "write (~A (capability io)) in the exports member" name)))
-      ((and (member "ffi" (ir-signature-effects sig) :test #'string=)
-            (not (equal capability "ffi")))
-       (ir-diag "DRG-E3004" (ir-span node)
-                :expected '("ffi")
-                :found (or capability "nothing")
-                :message (format nil "Export ~A requires the ffi capability token." name)
-                :repair-hint (format nil "write (~A (capability ffi)) in the exports member" name)))
-      ((and (not (member "io" (ir-signature-effects sig) :test #'string=))
-            (not (member "ffi" (ir-signature-effects sig) :test #'string=))
-            capability)
+                :message (format nil "Export ~A requires the ~A capability token." name required)
+                :repair-hint (format nil "write (~A (capability ~A)) in the exports member"
+                                     name required)))
+      ((and (null required) capability)
        (ir-diag "DRG-E3004" (ir-span node)
                 :expected "no capability token"
                 :found capability
@@ -1885,6 +1974,8 @@
       ((string= head "call-indirect")
        (values (ir-check-call-indirect node scope labels sig) scope))
       ((ir-io-builtin-p head)
+       (values (ir-check-builtin-form head node scope labels sig) scope))
+      ((ir-host-builtin-p head)
        (values (ir-check-builtin-form head node scope labels sig) scope))
       ((ir-memory-op-spec head)
        (values (ir-check-builtin-form head node scope labels sig) scope))

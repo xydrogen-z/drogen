@@ -123,6 +123,25 @@ Every helper is `static inline` in `include/drogen_rt.h` and carries `DRG_MAYBE_
 text only when the module calls the matching primitive, so the io surface of a translation
 unit can be enumerated by scanning for those names.
 
+The fs and env host shims of issue #75 are the second capability gated table. Every one of
+them returns an `int32_t` byte count, or `-1` when the host operation failed, so a value
+position binds it and a statement position discards it with a void cast. The normative
+specification is [CAPABILITIES.md](CAPABILITIES.md):
+
+| Core IR | Emitted expression | Helper |
+| --- | --- | --- |
+| `fs-read-file` | `drg_fs_read_file(path_ptr, path_len, out_ptr, out_cap)` | the bytes of a host file at the buffer the caller owns |
+| `fs-write-file` | `drg_fs_write_file(path_ptr, path_len, data_ptr, data_len)` | the bytes written to a host file |
+| `env-argc` | `drg_env_argc()` | the host argument count |
+| `env-get-arg` | `drg_env_get_arg(index, out_ptr, out_cap)` | one host argument |
+| `env-get-var` | `drg_env_get_var(name_ptr, name_len, out_ptr, out_cap)` | one host environment variable |
+
+Every helper bounds checks its buffer against `drg_mem_bytes()` and answers `-1` instead
+of trapping, and the host argument vector is empty until the embedding program hands one
+over with `drg_set_argv(int argc, char **argv)`. The helpers use `fopen` and `getenv`, so
+`include/drogen_rt.h` defines `_CRT_SECURE_NO_WARNINGS` before its first system header for
+the Microsoft CRT only; a strict ISO C99 compiler elsewhere needs nothing at all.
+
 The `loop` and `recur` contract of issue #46 lowers to a plain C99 loop with no undefined
 behaviour. A `(loop [(var T init) ...] body ...)` form assigns every loop variable its
 initializer and then opens `for (;;) {`, renders the body, and closes the loop with `break;`

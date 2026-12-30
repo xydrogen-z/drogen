@@ -51,6 +51,7 @@ every machine.
 | Deterministic multi-module loader and linker | `src/modules/loader.lisp` | Implemented (v0.1 subset), see SPEC.md section 4.6 | #69 |
 | Deterministic fuel metering | `src/opt/fuel.lisp` | Implemented (v0.1), see SPEC.md section 8.1 | #96 |
 | Deterministic FFI declarations and C ABI binding | `src/lower/lower.lisp`, `src/checker/ir-checker.lisp`, both backends | Implemented (v0.1), see [FFI.md](FFI.md) | #76 |
+| Capability gated fs and env host shims | `src/checker/ir-checker.lisp`, `src/lower/lower.lisp`, both backends | Implemented (v0.1), see [CAPABILITIES.md](CAPABILITIES.md) | #75 |
 
 Implemented today: the ASDF scaffold (`src/package.lisp`, `tests/package.lisp`, `tests/suite.lisp`),
 the structured diagnostics runtime (`src/diagnostics.lisp`), the canonical diagnostic
@@ -94,7 +95,17 @@ construct with a structured DRG-E4001 diagnostic. The command line driver of #26
 manifest `drogen.pkg.drg` and lockfile `drogen.lock` with the same canonical reader and
 recomputes every SHA-256 digest with the implementation of `src/query.lisp`, so
 `drogen pkg verify` fails deterministically on any changed byte. Its tests live in
-`tests/pkg-tests.lisp`. The fuel meter of #96 (`src/opt/fuel.lisp`, specified in SPEC.md section 8.1) is a pure Core
+`tests/pkg-tests.lisp`. The effect lattice and the host boundary are specified in
+[CAPABILITIES.md](CAPABILITIES.md): the checker of `src/checker/ir-checker.lisp` owns the
+effect tag table and the two host tables (`*ir-io-builtins*` for the io hooks of issue #74
+and `*ir-host-builtins*` for the fs and env shims of issue #75), the surface lowerer mirrors
+the same tags so a surface function can declare `! (fs)` and `! (env)` exactly like
+`! (io)`, and every caller that reaches `fs-read-file`, `fs-write-file`, `env-argc`,
+`env-get-arg`, or `env-get-var` without the effect the shim carries is rejected with
+`DRG-E3004`. Its tests live in `tests/checker-tests.lisp`, `tests/lower-tests.lisp`, and
+both backend test files, and `tests/conformance/run_fs_env_demo_wasm.mjs` and
+`tests/conformance/run_fs_env_demo_c99.c` execute both emitted artifacts of
+`examples/fs_env_demo.drg`. The fuel meter of #96 (`src/opt/fuel.lisp`, specified in SPEC.md section 8.1) is a pure Core
 IR pass that appends one mutable i64 global to the module and charges it at the entry of every
 function body and at the head of every loop body, so `drogen build --max-fuel <N>` and `drogen
 run --max-fuel <N>` emit artifacts that trap deterministically instead of hanging. A build
@@ -140,6 +151,7 @@ builds and executes the surface examples `examples/math_utils.drg` (#44) and
 - [BACKEND_WASM.md](BACKEND_WASM.md)
 - [ABI.md](ABI.md)
 - [FFI.md](FFI.md)
+- [CAPABILITIES.md](CAPABILITIES.md)
 - [CONCURRENCY.md](CONCURRENCY.md)
 - [PACKAGES.md](PACKAGES.md)
 - [CLEANROOM.md](CLEANROOM.md)

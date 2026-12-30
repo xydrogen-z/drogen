@@ -193,6 +193,32 @@ functions that write the value or the bytes to a port or to standard output. An 
 the only boundary crossing the MVP binary can name, and it exists only when the module
 declared the `io` effect and exported the function with `(capability io)`.
 
+### 2.4.1 Capability gated fs and env host shims
+
+The `fs` and `env` host shims of issue #75 are the second host table of the backend, and
+[CAPABILITIES.md](CAPABILITIES.md) is their normative specification. Every one of them is
+an `env.<field>` function import, is emitted only when the module actually references it,
+and returns an i32 byte count, or `-1i32` when the host operation failed:
+
+| Core IR | WebAssembly import | Signature | Effect on the caller |
+| --- | --- | --- | --- |
+| `fs-read-file` | `env.fs_read_file` | `(i32 i32 i32 i32) -> i32` | `fs alloc` |
+| `fs-write-file` | `env.fs_write_file` | `(i32 i32 i32 i32) -> i32` | `fs alloc` |
+| `env-argc` | `env.env_argc` | `() -> i32` | `env` |
+| `env-get-arg` | `env.env_get_arg` | `(i32 i32 i32) -> i32` | `env alloc` |
+| `env-get-var` | `env.env_get_var` | `(i32 i32 i32 i32) -> i32` | `env alloc` |
+
+The Import section lists the referenced io hooks first and the referenced shims after
+them in the canonical table order above, and the referenced externs of issue #76 last, so
+the import indices stay deterministic. In value position the lowered shim call leaves the
+i32 byte count on the stack; in a statement position the emitter appends `drop`.
+
+A module that uses `fs-read-file`, `fs-write-file`, `env-get-arg`, or `env-get-var` also
+writes the Memory section and exports the memory as the name `memory`, because the host
+reads or writes the byte range those shims name. `env-argc` carries no pointer, so a module
+that uses it alone exports no memory. A module that references no shim writes no Import
+entry, no memory export, and no shim call, so its bytes are unchanged.
+
 ## 3. Binary Layout
 
 The emitter writes the eight byte header first: the magic bytes `#x00 #x61 #x73 #x6D`

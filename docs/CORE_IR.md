@@ -291,7 +291,7 @@ That is the canonical text of the type. The surface writes the same type as
 `(fn [i32 i32] -> i32 ! (pure))`, the short `(fn (T...) R)` spelling is accepted for a
 pure function, and all spellings normalize to the one canonical text above, so two
 function types are equal exactly when their canonical texts are equal. The effect tags are
-canonicalized to the fixed order `pure`, `alloc`, `io`, `ffi`, `panic`, and an empty set is
+canonicalized to the fixed order `pure`, `alloc`, `io`, `ffi`, `panic`, `fs`, `env`, and an empty set is
 written `(effects pure)`. A function type is a value type: its runtime carrier is one
 i32 slot of the module function reference table, so it is never a numeric value.
 
@@ -739,7 +739,7 @@ The Core IR uses exactly the five effect tags of `docs/SPEC.md` section 3.3:
 - A set MUST contain at least one tag. The empty set is invalid; write `pure` instead.
 - `pure` is exclusive. If `pure` is present it MUST be the only tag.
 - Tags MUST be distinct. Sets are unordered; the canonical serialization writes tags in the
-  fixed order `pure`, `alloc`, `io`, `ffi`, `panic`, restricted to the tags present.
+  fixed order `pure`, `alloc`, `io`, `ffi`, `panic`, `fs`, `env`, restricted to the tags present.
 
 ### 5.3 Subset rule
 
