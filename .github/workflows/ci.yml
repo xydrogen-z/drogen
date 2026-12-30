@@ -119,6 +119,27 @@ jobs:
             --eval '(drogen:main (list "build" "examples/math_utils.drg" "--target" "c" "-o" "/tmp/math_utils.c"))'
           gcc -std=c99 -Wall -Wextra -Werror -Iinclude -c /tmp/math_utils.c -o /tmp/math_utils.o
           rm -f /tmp/math_utils.o
+      - name: Compile the surface float_math example
+        run: |
+          set -euo pipefail
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "check" "examples/float_math.drg"))'
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "build" "examples/float_math.drg" "--target" "wasm" "-o" "/tmp/float_math.wasm"))'
+          node -e 'const fs=require("fs"); const b=fs.readFileSync(process.argv[1]); try { new WebAssembly.Module(b); console.log("Valid WASM:", process.argv[1], b.length, "bytes"); } catch (e) { console.error("Invalid WASM:", process.argv[1], e.message); process.exit(1); }' /tmp/float_math.wasm
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "build" "examples/float_math.drg" "--target" "c" "-o" "/tmp/float_math.c"))'
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -c /tmp/float_math.c -o /tmp/float_math.o
+          rm -f /tmp/float_math.o
       - name: Compile the surface loops example
         run: |
           set -euo pipefail
@@ -158,6 +179,15 @@ jobs:
           set -euo pipefail
           gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_UNIT='"/tmp/math_utils.c"' tests/conformance/run_math_utils_c99.c -o /tmp/run_math_utils_c99
           /tmp/run_math_utils_c99
+      - name: Execute the emitted float_math Wasm module
+        run: |
+          set -euo pipefail
+          node tests/conformance/run_float_math_wasm.mjs /tmp
+      - name: Execute the emitted float_math C99 unit
+        run: |
+          set -euo pipefail
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_UNIT='"/tmp/float_math.c"' tests/conformance/run_float_math_c99.c -o /tmp/run_float_math_c99
+          /tmp/run_float_math_c99
       - name: Build and smoke-test the standalone drogen binary
         run: |
           set -euo pipefail
@@ -186,6 +216,7 @@ jobs:
           rm -f /tmp/pos-add.c /tmp/pos-branch.c /tmp/pos-call.c
           rm -f /tmp/math_utils.wasm /tmp/math_utils.c
           rm -f /tmp/loops.wasm /tmp/loops.c
+          rm -f /tmp/float_math.wasm /tmp/float_math.c
           rm -f /tmp/run_pos_add /tmp/run_pos_branch /tmp/run_pos_call
-          rm -f /tmp/run_math_utils_c99 /tmp/run_loops_c99
+          rm -f /tmp/run_math_utils_c99 /tmp/run_loops_c99 /tmp/run_float_math_c99
           rm -f /tmp/drogen /tmp/loops_bin.wasm
