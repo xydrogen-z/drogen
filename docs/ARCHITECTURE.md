@@ -50,6 +50,7 @@ every machine.
 | Package manifest and lockfile verification | `src/pkg.lisp` | Implemented (v0.1), see [PACKAGES.md](PACKAGES.md) | #102 |
 | Deterministic multi-module loader and linker | `src/modules/loader.lisp` | Implemented (v0.1 subset), see SPEC.md section 4.6 | #69 |
 | Deterministic fuel metering | `src/opt/fuel.lisp` | Implemented (v0.1), see SPEC.md section 8.1 | #96 |
+| Deterministic FFI declarations and C ABI binding | `src/lower/lower.lisp`, `src/checker/ir-checker.lisp`, both backends | Implemented (v0.1), see [FFI.md](FFI.md) | #76 |
 
 Implemented today: the ASDF scaffold (`src/package.lisp`, `tests/package.lisp`, `tests/suite.lisp`),
 the structured diagnostics runtime (`src/diagnostics.lisp`), the canonical diagnostic
@@ -138,6 +139,7 @@ builds and executes the surface examples `examples/math_utils.drg` (#44) and
 - [ROADMAP.md](ROADMAP.md)
 - [BACKEND_WASM.md](BACKEND_WASM.md)
 - [ABI.md](ABI.md)
+- [FFI.md](FFI.md)
 - [CONCURRENCY.md](CONCURRENCY.md)
 - [PACKAGES.md](PACKAGES.md)
 - [CLEANROOM.md](CLEANROOM.md)

@@ -38,6 +38,8 @@
   (locals '())
   (body '())
   (import-p nil)
+  (extern-p nil)
+  (extern-symbol nil)
   (node nil))
 
 (defstruct ir-module-env
@@ -112,6 +114,27 @@
 
 (defparameter *ir-effect-tags*
   '("pure" "alloc" "io" "ffi" "panic"))
+
+(defparameter *ir-extern-abi-types*
+  '("i32" "i64" "u32" "u64" "f32" "f64" "bool" "unit")
+  "The C ABI types an extern declaration may name, specified in docs/FFI.md.")
+
+(defun ir-sanitize-extern-symbol (name)
+  "The sanitized C identifier fragment of the surface name NAME.
+   Every character that is not an ASCII letter, digit, or underscore becomes an underscore,
+   so the default C symbol of an extern is always a valid C identifier."
+  (with-output-to-string (out)
+    (loop for character across (string name)
+          do (write-char (if (or (alphanumericp character)
+                                (char= character #\_))
+                             character
+                             #\_)
+                        out))))
+
+(defun ir-default-extern-symbol (name)
+  "The default C symbol of an extern named NAME: the drg_ext_ prefix plus the sanitized
+   surface name of docs/FFI.md."
+  (format nil "drg_ext_~A" (ir-sanitize-extern-symbol name)))
 
 (defparameter *ir-integer-prefixes* '("i32" "i64" "u32" "u64"))
 (defparameter *ir-float-prefixes* '("f32" "f64"))
@@ -964,6 +987,117 @@
        (equal "mut" (ir-head node))
        (= 1 (length (ir-children node)))))
 
+(defun ir-extern-symbol-literal (symbol-node name)
+  "The C symbol text of a (symbol \"...\") member, or nil when malformed.
+   When SYMBOL-NODE is nil the default symbol of NAME is returned."
+  (if (null symbol-node)
+      (ir-default-extern-symbol name)
+      (let ((value-node (second (ir-children symbol-node))))
+        (if (and value-node
+                 (ast-node-p value-node)
+                 (eq :string (ast-node-kind value-node)))
+            (ast-node-value value-node)
+            nil))))
+
+(defun ir-extern-record (node)
+  "The parsed record (name params ret effects symbol) of an (extern ...) node, or nil.
+   Only valid extern nodes produce a record; the emitters call this after the checker has
+   accepted the module."
+  (when (and (ir-node-list-p node) (equal "extern" (ir-head node)))
+    (let* ((kids (ir-children node))
+           (name (ir-symbol-name (second kids)))
+           (members (cddr kids))
+           (params-node (ir-member members "params"))
+           (ret-node (ir-member members "ret"))
+           (effects-node (ir-member members "effects"))
+           (symbol (and name (ir-extern-symbol-literal
+                              (ir-member members "symbol") name))))
+      (when (and name params-node ret-node effects-node symbol)
+        (let* ((params (ir-parse-bindings params-node "parameter"))
+               (ret (ir-parse-ret ret-node))
+               (effects (ir-parse-effects effects-node)))
+          (list name params ret effects symbol))))))
+
+(defun ir-parse-extern (node)
+  "Parse one (extern ...) declaration, register its signature, and return it.
+   An extern must declare the ffi effect (DRG-E3004 when it is absent), may only name a
+   C ABI type in its parameters and return type (DRG-E3003), and a duplicate extern name
+   is DRG-E3003."
+  (let* ((kids (ir-children node))
+         (name-node (second kids))
+         (name (ir-symbol-name name-node))
+         (members (cddr kids))
+         (params-node (ir-member members "params"))
+         (ret-node (ir-member members "ret"))
+         (effects-node (ir-member members "effects"))
+         (symbol-node (ir-member members "symbol"))
+         (symbol (and name (ir-extern-symbol-literal symbol-node name))))
+    (cond
+      ((null name)
+       (ir-diag "DRG-E3003" (ir-span node)
+                :expected "an extern name symbol"
+                :found (ir-describe (second kids))
+                :message "An extern declaration must start with a name."
+                :repair-hint "write (extern name (params ...) (ret type) (effects ffi) (symbol \"c_name\"))") nil)
+      ((ir-fn-lookup name)
+       (ir-diag "DRG-E3003" (ir-span name-node)
+                :expected "a unique extern name"
+                :found name
+                :message (format nil "The extern name ~A is already declared in this module." name)
+                :repair-hint "rename the extern or remove the duplicate declaration") nil)
+      ((ir-builtin-signature name)
+       (ir-diag "DRG-E3003" (ir-span name-node)
+                :expected "a unique extern name"
+                :found name
+                :message (format nil "The name ~A is reserved for a built-in function." name)
+                :repair-hint (format nil "rename the extern; ~A is provided by the language" name)) nil)
+      ((or (null params-node) (null ret-node) (null effects-node))
+       (ir-diag "DRG-E3003" (ir-span node)
+                :expected "(params ...) (ret type) (effects ffi)"
+                :found (ir-describe node)
+                :message (format nil "Extern ~A is missing a required member." name)
+                :repair-hint "write params, ret, and effects on every extern") nil)
+      ((and symbol-node (null symbol))
+       (ir-diag "DRG-E3003" (ir-span symbol-node)
+                :expected "a C symbol string"
+                :found (ir-describe symbol-node)
+                :message "The symbol member of an extern must name a C symbol string."
+                :repair-hint "write (symbol \"c_name\")") nil)
+      (t
+       (let* ((params (ir-parse-bindings params-node "parameter"))
+              (ret (ir-parse-ret ret-node))
+              (effects (ir-parse-effects effects-node))
+              (raw (mapcar #'ir-symbol-name (rest (ir-children effects-node)))))
+         (dolist (param params)
+           (unless (member (cdr param) *ir-extern-abi-types* :test #'string=)
+             (ir-diag "DRG-E3003" (ir-span params-node)
+                      :expected *ir-extern-abi-types*
+                      :found (cdr param)
+                      :message (format nil "The extern parameter ~A has type ~A, which is not a C ABI type."
+                                       (car param) (cdr param))
+                      :repair-hint "use one of i32, i64, u32, u64, f32, f64, bool, or unit")))
+         (unless (member ret *ir-extern-abi-types* :test #'string=)
+           (ir-diag "DRG-E3003" (ir-span ret-node)
+                    :expected *ir-extern-abi-types*
+                    :found ret
+                    :message (format nil "The extern return type ~A is not a C ABI type." ret)
+                    :repair-hint "use one of i32, i64, u32, u64, f32, f64, bool, or unit"))
+         (when (and raw (not (member "ffi" raw :test #'string=)))
+           (ir-diag "DRG-E3004" (ir-span effects-node)
+                    :expected '("ffi")
+                    :found (or effects raw)
+                    :message (format nil "Extern ~A must declare the ffi effect." name)
+                    :repair-hint "declare the extern with (effects ffi)"))
+         (ir-register-fn (make-ir-signature :name name
+                                            :params params
+                                            :ret ret
+                                            :effects effects
+                                            :import-p t
+                                            :extern-p t
+                                            :extern-symbol symbol
+                                            :node node)))))
+    nil))
+
 (defun ir-collect-global (node)
   "Parse one (global Name T (init ...)) declaration and register it.
    A trailing (mut) marker of issue #89 declares the global mutable, so it may be written
@@ -1629,7 +1763,7 @@
     (ir-check-sequence (ir-signature-body sig) (ir-fn-scope sig) nil sig)))
 
 (defparameter *ir-module-member-heads*
-  '("version" "imports" "globals" "types" "fns" "exports"))
+  '("version" "imports" "externs" "globals" "types" "fns" "exports"))
 
 (defun ir-check-member (member)
   "Dispatch one module member. Returns the two values of the member walk."
@@ -1645,6 +1779,9 @@
       ((string= head "version") (ir-check-version member) nil)
       ((string= head "imports")
        (dolist (entry (rest (ir-children member))) (ir-parse-import entry))
+       nil)
+      ((string= head "externs")
+       (dolist (entry (rest (ir-children member))) (ir-parse-extern entry))
        nil)
       ((string= head "globals")
        (dolist (entry (rest (ir-children member))) (ir-collect-global entry))

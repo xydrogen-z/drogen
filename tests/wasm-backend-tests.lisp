@@ -1479,6 +1479,7 @@
     (test-wasm-opt-res-try)
     (test-wasm-view-primitives)
     (test-wasm-function-references)
+    (test-wasm-externs)
     *check-count*))
 
 ;;; -------------------------------------------------------------------------------------
@@ -1866,3 +1867,108 @@
       (expect-equal "wasm fn-ref: a reference free module writes no table or element section"
                     (list 1 3 7 10)
                     (wasm-section-ids sections)))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Deterministic FFI declarations (issue #76)
+;;; -------------------------------------------------------------------------------------
+
+(defun wasm-extern-module ()
+  "A module that declares an extern and calls it from an ffi function."
+  '(ir-module example/ffi
+     (version "0.1")
+     (imports)
+     (externs
+       (extern ext-mix
+         (params (a i32) (b i32))
+         (ret i32)
+         (effects ffi)
+         (symbol "c_mix")))
+     (globals)
+     (types)
+     (fns
+       (ir-fn mix
+         (params (a i32) (b i32))
+         (ret i32)
+         (effects ffi)
+         (locals)
+         (body (return (call ext-mix a b)))))
+     (exports (mix (capability ffi)))))
+
+(defun wasm-extern-unused-module ()
+  "The same module with an extern that no function references."
+  '(ir-module example/ffi-unused
+     (version "0.1")
+     (imports)
+     (externs
+       (extern ext-mix
+         (params (a i32) (b i32))
+         (ret i32)
+         (effects ffi)
+         (symbol "c_mix")))
+     (globals)
+     (types)
+     (fns
+       (ir-fn add
+         (params (a i32) (b i32))
+         (ret i32)
+         (effects pure)
+         (locals)
+         (body (return (i32.add a b)))))
+     (exports (add))))
+
+(defun wasm-plain-add-module ()
+  "The unreferenced-extern module written without any externs member."
+  '(ir-module example/ffi-unused
+     (version "0.1")
+     (imports)
+     (globals)
+     (types)
+     (fns
+       (ir-fn add
+         (params (a i32) (b i32))
+         (ret i32)
+         (effects pure)
+         (locals)
+         (body (return (i32.add a b)))))
+     (exports (add))))
+
+(defun test-wasm-externs ()
+  (multiple-value-bind (bytes diagnostics) (wasm-emit (wasm-extern-module))
+    (expect-equal "wasm extern: no diagnostics" 0 (length diagnostics))
+    (expect-true "wasm extern: the module is a wasm binary"
+                 (and (vectorp bytes) (wasm-magic-p bytes)))
+    (multiple-value-bind (sections ok) (wasm-sections bytes)
+      (expect-true "wasm extern: framing holds" ok)
+      (expect-equal "wasm extern: the import section is present"
+                    (list 1 2 3 7 10)
+                    (wasm-section-ids sections))
+      (let ((import-section (find 2 sections :key #'first)))
+        (expect-true "wasm extern: the import section carries env.c_mix"
+                     (equalp (wasm-section-payload bytes import-section)
+                             (vector 1
+                                     3 101 110 118
+                                     5 99 95 109 105 120
+                                     0
+                                     0)))))
+    (multiple-value-bind (again again-diagnostics) (wasm-emit (wasm-extern-module))
+      (expect-equal "wasm extern: second run diagnostics" 0 (length again-diagnostics))
+      (expect-true "wasm extern: byte identical across runs" (equalp bytes again))))
+  ;; An unreferenced extern declaration emits no import and leaves the bytes unchanged.
+  (multiple-value-bind (bytes diagnostics) (wasm-emit (wasm-extern-unused-module))
+    (expect-equal "wasm extern unused: no diagnostics" 0 (length diagnostics))
+    (expect-true "wasm extern unused: no Import section is written"
+                 (not (member 2 (wasm-section-ids (wasm-sections bytes)))))
+    (multiple-value-bind (plain plain-diagnostics) (wasm-emit (wasm-plain-add-module))
+      (expect-equal "wasm extern unused: plain module diagnostics" 0 (length plain-diagnostics))
+      (expect-true "wasm extern unused: bytes equal the module without externs"
+                   (equalp bytes plain))))
+  ;; The WebAssembly text carries the matching env import.
+  (multiple-value-bind (text text-diagnostics)
+      (drogen:emit-wat-module (ast (wasm-extern-module)))
+    (expect-equal "wasm extern wat: no diagnostics" 0 (length text-diagnostics))
+    (expect-true "wasm extern wat: the import is declared"
+                 (and (search "(import \"env\" \"c_mix\" (func $c_mix (param i32 i32) (result i32)))"
+                              text)
+                      t))
+    (expect-true "wasm extern wat: the call names the import"
+                 (and (search "call $c_mix" text) t))))

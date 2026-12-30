@@ -1189,6 +1189,7 @@
     (test-c99-opt-res-try)
     (test-c99-view-primitives)
     (test-c99-function-references)
+    (test-c99-externs)
     *check-count*))
 
 ;;; -------------------------------------------------------------------------------------
@@ -1466,3 +1467,50 @@
     (expect-equal "c99 fn-ref: a reference free module diagnostics" 0 (length diagnostics))
     (expect-true "c99 fn-ref: a reference free module emits no function type table"
                  (not (c99-contains-p "drg_fnty_" source)))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Deterministic FFI declarations (issue #76)
+;;; -------------------------------------------------------------------------------------
+
+(defun c99-extern-module ()
+  "A module that declares an extern and calls it from an ffi function."
+  '(ir-module example/ffi
+     (version "0.1")
+     (imports)
+     (externs
+       (extern ext-mix
+         (params (a i32) (b i32))
+         (ret i32)
+         (effects ffi)
+         (symbol "c_mix")))
+     (globals)
+     (types)
+     (fns
+       (ir-fn mix
+         (params (a i32) (b i32))
+         (ret i32)
+         (effects ffi)
+         (locals)
+         (body (return (call ext-mix a b)))))
+     (exports (mix (capability ffi)))))
+
+(defun test-c99-externs ()
+  (multiple-value-bind (source diagnostics) (c99-emit (c99-extern-module))
+    (expect-equal "c99 extern: no diagnostics" 0 (length diagnostics))
+    (expect-true "c99 extern: the unit is non empty text"
+                 (and (stringp source) (> (length source) 0)))
+    (when source
+      (expect-true "c99 extern: the prototype is emitted after the runtime include"
+                   (c99-contains-p
+                    (format nil "#include \"drogen_rt.h\"~%~%extern int32_t c_mix(int32_t drg_v_a, int32_t drg_v_b);")
+                    source))
+      (expect-true "c99 extern: the call lowers to the C symbol"
+                   (c99-contains-p "c_mix(drg_v_a, drg_v_b)" source)))
+    (multiple-value-bind (again again-diagnostics) (c99-emit (c99-extern-module))
+      (expect-equal "c99 extern: second run diagnostics" 0 (length again-diagnostics))
+      (expect-true "c99 extern: byte identical across runs" (string= source again))))
+  ;; A module with no externs emits no extern prototype and stays byte identical.
+  (multiple-value-bind (source diagnostics) (c99-emit (c99-add-module))
+    (expect-equal "c99 extern: plain module diagnostics" 0 (length diagnostics))
+    (expect-true "c99 extern: a plain module emits no extern prototype"
+                 (not (c99-contains-p "extern int32_t" source)))))
