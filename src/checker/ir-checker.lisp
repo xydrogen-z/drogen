@@ -820,13 +820,79 @@
             (push (cons label (or (and payload (ir-type-text payload)) "unit")) fields)))))
     (nreverse fields)))
 
+(defun ir-layout-int (node)
+  "The integer value of a literal node, or nil when node is not an integer literal."
+  (and node
+       (ast-node-p node)
+       (eq :int (ast-node-kind node))
+       (let ((value (getf (ast-node-value node) :value)))
+         (and (integerp value) value))))
+
+(defun ir-layout-fields-member (layout-node)
+  "The ((field-name . offset) ...) alist of the (fields ...) entry of one layout member,
+   or nil when the layout declares no field offsets."
+  (dolist (entry (rest (ir-children layout-node)))
+    (when (equal "fields" (ir-head entry))
+      (let ((pairs '()))
+        (dolist (pair (rest (ir-children entry)))
+          (let ((label (ir-symbol-name (first (ir-children pair))))
+                (offset (ir-layout-int (second (ir-children pair)))))
+            (when (and label offset)
+              (push (cons label offset) pairs))))
+        (return-from ir-layout-fields-member (nreverse pairs)))))
+  nil)
+
+(defun ir-check-declared-layout (name type-node layout-node)
+  "Report DRG-E3003 when the declared (layout ...) member of one struct type disagrees
+   with the deterministic layout of docs/ABI.md section 4.1.
+   A layout member is optional. When it is present it MUST state the byte size, the
+   alignment, and every declared field offset that the shared ir-struct-layout helper
+   computes, so a hand written declaration can never drift from the access offsets."
+  (let ((fields (ir-type-fields type-node)))
+    (when fields
+      (multiple-value-bind (entries total align) (ir-struct-layout fields)
+        (when total
+          (let ((declared-size nil)
+                (declared-align nil)
+                (declared-fields (ir-layout-fields-member layout-node)))
+            (dolist (entry (rest (ir-children layout-node)))
+              (cond
+                ((equal "size" (ir-head entry)) (setf declared-size (ir-layout-int (second (ir-children entry)))))
+                ((equal "align" (ir-head entry)) (setf declared-align (ir-layout-int (second (ir-children entry)))))))
+            (cond
+              ((and declared-size (/= declared-size total))
+               (ir-diag "DRG-E3003" (ir-span layout-node)
+                        :expected total
+                        :found declared-size
+                        :message (format nil "The declared size ~D of ~A disagrees with the deterministic layout size ~D."
+                                         declared-size name total)
+                        :repair-hint (format nil "state (size ~D) or remove the layout member" total)))
+              ((and declared-align (/= declared-align align))
+               (ir-diag "DRG-E3003" (ir-span layout-node)
+                        :expected align
+                        :found declared-align
+                        :message (format nil "The declared alignment ~D of ~A disagrees with the deterministic layout alignment ~D."
+                                         declared-align name align)
+                        :repair-hint (format nil "state (align ~D) or remove the layout member" align)))
+              ((and declared-fields
+                    (not (equal declared-fields
+                                (mapcar (lambda (entry) (cons (first entry) (third entry)))
+                                        entries))))
+               (ir-diag "DRG-E3003" (ir-span layout-node)
+                        :expected (mapcar (lambda (entry) (cons (first entry) (third entry))) entries)
+                        :found declared-fields
+                        :message (format nil "The declared field offsets of ~A disagree with the deterministic layout."
+                                         name)
+                        :repair-hint "state every field offset the declaration order fixes")))))))))
+
 (defun ir-collect-type (node)
   "Parse one (ir-type name type (layout ...)) declaration and register it."
   (let* ((kids (ir-children node))
          (name-node (second kids))
          (name (ir-symbol-name name-node))
          (type-node (third kids))
-         (type (and type-node (ir-canonical-type type-node))))
+         (type (and type-node (ir-canonical-type type-node)))
+         (layout-node (fourth kids)))
     (cond
       ((null name)
        (ir-diag "DRG-E3003" (ir-span node)
@@ -837,8 +903,129 @@
       ((null type)
        (ir-type-fail type-node (format nil "The definition of type ~A" name)))
       (t
+       (when layout-node (ir-check-declared-layout name type-node layout-node))
        (push (cons name type) (ir-module-env-types *ir-module-env*))
        (push (cons name (ir-type-fields type-node)) (ir-module-env-fields *ir-module-env*))))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Deterministic aggregate layout (issue #61)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; The struct layout algorithm of docs/ABI.md section 4.1 and docs/CORE_IR.md section 3.3
+;;; is stated once, here, as a pure function of the field types in declaration order. The
+;;; checker, the surface lowerer, and both backends call the same three helpers, so the
+;;; offset a field-get or a field-set reaches, the byte size a struct-size reports, and the
+;;; size the emitted C99 and Wasm code transfer can never disagree.
+;;;
+;;; The rules, from docs/ABI.md section 4.1:
+;;;
+;;;   1. Start with offset 0 and align 1.
+;;;   2. For each field in declaration order: a = min(align-of(T), MAX_ALIGN), set
+;;;      offset = align-up(offset, a), record that offset, then offset = offset + size-of(T)
+;;;      and align = max(align, a). No field is ever reordered, packed, or overlapped.
+;;;   3. The total size is align-up(offset, align), so the trailing padding is part of the
+;;;      type.
+
+(defparameter *ir-max-align* 8
+  "The alignment cap MAX_ALIGN of docs/ABI.md section 4.1.")
+
+(defun ir-align-up (n a)
+  "Round the byte count N up to the next multiple of the alignment A."
+  (let ((align (if (and (integerp a) (> a 1)) a 1)))
+    (* (truncate (+ n align -1) align) align)))
+
+(defun ir-scalar-size-align (type-name)
+  "The (values size align) of one scalar Core IR type name.
+   The table is the scalar carrier table of docs/ABI.md section 2: the four byte types are
+   bool, i32, u32, and f32, the eight byte types are i64, u64, and f64, and unit has zero
+   width and alignment 1. A name that is not a scalar type of the v0.1 subset, including a
+   compound type, yields (values nil nil) so the caller reports a diagnostic."
+  (cond
+    ((not (stringp type-name)) (values nil nil))
+    ((member type-name '("bool" "i32" "u32" "f32") :test #'string=) (values 4 4))
+    ((member type-name '("i64" "u64" "f64") :test #'string=) (values 8 8))
+    ((string= type-name "unit") (values 0 1))
+    (t (values nil nil))))
+
+(defun ir-struct-layout (fields)
+  "The deterministic layout of the struct FIELDS in declaration order.
+   FIELDS is the ((field-name . field-type) ...) alist of one struct. Returns
+   (values entries total align) where entries is a list of
+   (field-name field-type offset size) in declaration order, total is the byte size
+   including the trailing padding, and align is the struct alignment. Returns
+   (values nil nil nil) when a field type has no scalar layout."
+  (let ((offset 0)
+        (max-align 1)
+        (entries '()))
+    (dolist (field fields)
+      (multiple-value-bind (size falign) (ir-scalar-size-align (cdr field))
+        (when (null size)
+          (return-from ir-struct-layout (values nil nil nil)))
+        (let* ((capped (min falign *ir-max-align*))
+               (at (ir-align-up offset capped)))
+          (push (list (car field) (cdr field) at size) entries)
+          (setf offset (+ at size))
+          (setf max-align (max max-align capped)))))
+    (values (nreverse entries) (ir-align-up offset max-align) max-align)))
+
+(defun ir-struct-fields-for (type-node &optional fields-table)
+  "The ((field-name . field-type) ...) alist of the struct type TYPE-NODE.
+   TYPE-NODE is a type name symbol or string resolved in FIELDS-TABLE, which defaults to
+   the fields of the module being checked, or a literal (struct ...) node. Returns nil
+   when TYPE-NODE does not name a struct."
+  (let ((name (cond ((stringp type-node) type-node)
+                    ((ir-symbol-name type-node)))))
+    (cond
+      (name
+       (let ((table (or fields-table
+                        (and *ir-module-env* (ir-module-env-fields *ir-module-env*)))))
+         (cdr (and table (assoc name table :test #'string=)))))
+      ((ir-node-list-p type-node) (ir-type-fields type-node))
+      (t nil))))
+
+(defun ir-field-layout (fields field-name)
+  "The (values field-type offset size) of FIELD-NAME inside the struct FIELDS alist."
+  (multiple-value-bind (entries total align) (ir-struct-layout fields)
+    (declare (ignore total align))
+    (let ((entry (find field-name (or entries '())
+                       :key #'first :test #'string=)))
+      (if entry
+          (values (second entry) (third entry) (fourth entry))
+          (values nil nil nil)))))
+
+(defun ir-struct-field-info (type-name field-name &optional fields-table)
+  "The (values field-type offset size) of FIELD-NAME in the struct type TYPE-NAME."
+  (let ((fields (ir-struct-fields-for type-name fields-table)))
+    (if fields
+        (ir-field-layout fields field-name)
+        (values nil nil nil))))
+
+(defun ir-struct-size-of (type-node &optional fields-table)
+  "The byte size of the struct type TYPE-NODE, or nil when it is not a struct."
+  (let ((fields (ir-struct-fields-for type-node fields-table)))
+    (if fields
+        (nth-value 1 (ir-struct-layout fields))
+        nil)))
+
+(defun ir-field-carrier-type (field-type)
+  "The scalar type that carries one field of FIELD-TYPE in linear memory, or nil.
+   bool has no access width of its own in the v0.1 subset: its carrier is the four byte i32
+   word of docs/ABI.md section 2, so a bool field is transferred as an i32."
+  (cond
+    ((not (stringp field-type)) nil)
+    ((string= field-type "bool") "i32")
+    ((member field-type '("i32" "u32" "i64" "u64" "f32" "f64") :test #'string=)
+     field-type)
+    (t nil)))
+
+(defun ir-field-memory-op (field-type kind)
+  "The *ir-memory-ops* entry that transfers one field of FIELD-TYPE in linear memory.
+   KIND is :load or :store. The entry is the shared table row, so a backend takes its
+   WebAssembly mnemonic and alignment exponent from the same place it takes them for the
+   matching mem-load and mem-store primitive."
+  (let ((carrier (ir-field-carrier-type field-type)))
+    (and carrier
+         (ir-memory-op-spec (format nil "mem-~(~A~)-~(~A~)" kind carrier)))))
 
 (defun ir-check-export (node)
   "Check one (name) or (name (capability tag)) export entry."
@@ -1058,6 +1245,7 @@
       ((string= head "store") (ir-check-store node scope labels sig) (values "unit" scope))
       ((string= head "field-get") (values (ir-check-field-get node scope labels sig) scope))
       ((string= head "field-set") (ir-check-field-set node scope labels sig) (values "unit" scope))
+      ((string= head "struct-size") (values (ir-check-struct-size node) scope))
       ((string= head "tag-get") (values "i32" scope))
       ((string= head "region-push")
        (ir-require-effect "alloc" (ir-span node) sig "region-push")
@@ -1617,13 +1805,18 @@
     (cdr (assoc field (or (and entry (cdr entry)) inline) :test #'string=))))
 
 (defun ir-check-field-access (node scope sig)
-  "Validate the pointer and the field label shared by field-get and field-set."
+  "Validate the pointer, the owning type, and the field label shared by field-get and
+   field-set, and return the canonical type of the accessed field.
+   A field access reads or writes linear memory, so it requires the alloc effect of
+   docs/CORE_IR.md section 5 exactly like a mem-load or a mem-store primitive."
   (let* ((kids (ir-children node))
          (pointer (second kids))
          (type-node (third kids))
          (field-node (fourth kids))
          (pointer-type (and pointer (ir-atom-type pointer scope sig)))
-         (field (ir-symbol-name field-node)))
+         (field (ir-symbol-name field-node))
+         (declared (and field (ir-field-lookup type-node field))))
+    (ir-require-effect "alloc" (ir-span node) sig (ir-head node))
     (when (and pointer-type (not (string= pointer-type "i32")))
       (ir-diag "DRG-E3003" (ir-span pointer)
                :expected "i32"
@@ -1636,18 +1829,58 @@
                :found (ir-describe field-node)
                :message (format nil "A ~A instruction requires a field label." (ir-head node))
                :repair-hint "name the field declared by the owning type"))
-    (when (and field (null (ir-field-lookup type-node field)))
+    (when (and field (null declared))
       (ir-diag "DRG-E3001" (ir-span field-node)
                :expected "a declared field label"
                :found field
                :message (format nil "The type ~A declares no field named ~A."
                                 (or (ir-symbol-name type-node) "in this position") field)
                :repair-hint "declare the field in the owning type"))
-    (and field (ir-field-lookup type-node field))))
+    (when (and declared (null (ir-field-carrier-type declared)))
+      (ir-diag "DRG-E3003" (ir-span field-node)
+               :expected "a field of a scalar type with a linear memory layout"
+               :found declared
+               :message (format nil "The field ~A has type ~A, which a v0.1 field access cannot transfer."
+                                field declared)
+               :repair-hint "declare the field as bool, i32, u32, i64, u64, f32, or f64")
+      (setf declared nil))
+    (when (and declared (null (ir-struct-size-of type-node)))
+      (ir-diag "DRG-E3003" (ir-span type-node)
+               :expected "a declared struct type with a deterministic layout"
+               :found (ir-describe type-node)
+               :message (format nil "The type ~A has no deterministic layout to access."
+                                (or (ir-symbol-name type-node) "in this position"))
+               :repair-hint "declare the struct with (types (ir-type name (struct ...) (layout ...)))")
+      (setf declared nil))
+    declared))
 
 (defun ir-check-field-get (node scope labels sig)
+  "Check (field-get pointer type field) and return the type of the accessed field."
   (declare (ignore labels))
   (or (ir-check-field-access node scope sig) "unit"))
+
+(defun ir-check-struct-size (node)
+  "Check (struct-size type) and return the i32 type.
+   struct-size reads no memory and writes no memory, so it is a pure instruction: it is the
+   byte size of docs/ABI.md section 4.1 as a constant, ready for (alloc-bytes ...)."
+  (let* ((kids (ir-children node))
+         (type-node (second kids))
+         (size (and type-node (ir-struct-size-of type-node))))
+    (cond
+      ((null size)
+       (ir-diag "DRG-E3003" (ir-span node)
+                :expected "a declared struct type with a deterministic layout"
+                :found (ir-describe type-node)
+                :message (format nil "The type ~A has no deterministic layout to report."
+                                 (or (ir-symbol-name type-node) "in this position"))
+                :repair-hint "declare the struct with (types (ir-type name (struct ...) (layout ...)))"))
+      ((rest (cddr kids))
+       (ir-diag "DRG-E3003" (ir-span node)
+                :expected "(struct-size type)"
+                :found (ir-describe node)
+                :message "A struct-size instruction takes exactly one struct type."
+                :repair-hint "write (struct-size name)")))
+    "i32"))
 
 (defun ir-check-field-set (node scope labels sig)
   "Check (field-set pointer type field value)."

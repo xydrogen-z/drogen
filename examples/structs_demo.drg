@@ -1,0 +1,157 @@
+;; structs_demo.drg: struct type declarations, deterministic layout, and field access
+;; (issue #61).
+;;
+;; This is the dogfood example of issue #61. Two struct types are declared in the Core IR
+;; (types ...) member with the layout of docs/ABI.md section 4.1 stated next to the type:
+;;
+;;   point (x i32) (y i32)             offsets 0 and 4, size 8,  align 4
+;;   mixed (a i32) (b i64) (c i32)     offsets 0, 8, 16,   size 24, align 8
+;;
+;; mixed is the padding case: the i64 field b is aligned up from offset 4 to offset 8, so
+;; bytes 4..7 are padding, and the trailing padding of the type is the four bytes 20..23
+;; that align the size 20 up to the struct alignment 8.
+;;
+;; The three instructions of issue #61 appear here with their exact checked signatures:
+;;
+;;   (field-get ptr Type field)        -> field-type ! (alloc)
+;;   (field-set ptr Type field value)  -> unit       ! (alloc)
+;;   (struct-size Type)                -> i32        ! (pure)
+;;
+;; A field access is a linear memory access, so it requires the alloc effect exactly like
+;; a mem-load or a mem-store primitive; struct-size reads no memory, so it is pure and
+;; composes with the arena: (alloc-bytes (struct-size mixed)) allocates exactly 24 bytes.
+;;
+;; Both backends lower a field access to the same bytes: Wasm adds the field offset with
+;; i32.add and then emits the exact i32.load, i64.load, i32.store, or i64.store of the
+;; field type, and C99 reaches the matching drg_mem_load_<suffix> or drg_mem_store_<suffix>
+;; helper with drg_i32_add(pointer, offset). No new WebAssembly opcode and no C struct type
+;; is introduced anywhere, so the two backends cannot disagree about a byte.
+;;
+;; tests/conformance/run_structs_demo_wasm.mjs and
+;; tests/conformance/run_structs_demo_c99.c execute both emitted artifacts and assert the
+;; same results, including the byte probe that pins mixed.b to offset 8 and the size 24.
+;;
+;; Compile it straight from the command line:
+;;   drogen check examples/structs_demo.drg
+;;   drogen build examples/structs_demo.drg --target wasm -o structs_demo.wasm
+;;   drogen build examples/structs_demo.drg --target c -o structs_demo.c
+
+(ir-module structs-demo
+  (version "0.1")
+  (imports)
+  (globals)
+  (types
+    ;; Two i32 fields, so no padding is needed: x is at 0, y is at 4, and the size of the
+    ;; type is 8 with alignment 4.
+    ;; The layout member states the byte size, the alignment, and the offset of every
+    ;; field, and the checker recomputes all of them from the declaration order of
+    ;; docs/ABI.md section 4.1 and rejects the module when they disagree. The numbers carry
+    ;; the width suffix that every numeric literal of the reader needs, and the bytes they
+    ;; count are plain byte offsets.
+    (ir-type point
+      (struct (x i32) (y i32))
+      (layout (size 8i32) (align 4i32) (fields (x 0i32) (y 4i32))))
+    ;; The padding case of docs/ABI.md section 4.1: a at 0, the i64 field b aligned up to
+    ;; 8, c at 16, and the size rounded up from 20 to 24 by the struct alignment 8.
+    (ir-type mixed
+      (struct (a i32) (b i64) (c i32))
+      (layout (size 24i32) (align 8i32) (fields (a 0i32) (b 8i32) (c 16i32)))))
+  (fns
+    ;; Allocate one point value, write both fields, read both back, reset the arena, and return
+    ;; their sum. A masked or swapped layout would not round trip the pair.
+    (ir-fn point-round-trip
+      (params (px i32) (py i32))
+      (ret i32)
+      (effects alloc)
+      (locals (m i32) (n i32) (p i32) (rx i32) (ry i32) (s i32))
+      (body
+        (let m i32 (arena-mark))
+        (let n i32 (struct-size point))
+        (let p i32 (alloc-bytes n))
+        (field-set p point x px)
+        (field-set p point y py)
+        (let rx i32 (field-get p point x))
+        (let ry i32 (field-get p point y))
+        (arena-reset m)
+        (let s i32 (i32.add rx ry))
+        (return s)))
+    ;; The byte size of point as a pure i32 constant: 8.
+    (ir-fn point-size
+      (params)
+      (ret i32)
+      (effects pure)
+      (locals (n i32))
+      (body
+        (let n i32 (struct-size point))
+        (return n)))
+    ;; The byte size of mixed as a pure i32 constant: 24, trailing padding included.
+    (ir-fn mixed-size
+      (params)
+      (ret i32)
+      (effects pure)
+      (locals (n i32))
+      (body
+        (let n i32 (struct-size mixed))
+        (return n)))
+    ;; Fill one mixed with a = 10, b = 5000000000, c = 32, read a and c back, reset the
+    ;; arena, and return a + c. b is written between the two i32 fields, so a layout that
+    ;; packed the fields would corrupt one of them.
+    (ir-fn mixed-field-sum
+      (params)
+      (ret i32)
+      (effects alloc)
+      (locals (m i32) (n i32) (p i32) (ra i32) (rc i32) (s i32))
+      (body
+        (let m i32 (arena-mark))
+        (let n i32 (struct-size mixed))
+        (let p i32 (alloc-bytes n))
+        (field-set p mixed a 10i32)
+        (field-set p mixed b 5000000000i64)
+        (field-set p mixed c 32i32)
+        (let ra i32 (field-get p mixed a))
+        (let rc i32 (field-get p mixed c))
+        (arena-reset m)
+        (let s i32 (i32.add ra rc))
+        (return s)))
+    ;; Write the i64 field b first, then the two i32 fields, and read b back as an i64.
+    ;; b is a full eight byte round trip through offset 8, and neither of the later i32
+    ;; writes clobbers it. The low 32 bits of 5000000000 are 705032704.
+    (ir-fn mixed-b-intact
+      (params)
+      (ret i32)
+      (effects alloc)
+      (locals (m i32) (n i32) (p i32) (rb i64) (out i32))
+      (body
+        (let m i32 (arena-mark))
+        (let n i32 (struct-size mixed))
+        (let p i32 (alloc-bytes n))
+        (field-set p mixed b 5000000000i64)
+        (field-set p mixed a 10i32)
+        (field-set p mixed c 32i32)
+        (let rb i64 (field-get p mixed b))
+        (arena-reset m)
+        (let out i32 (i64.to-i32-wrap rb))
+        (return out)))
+    ;; The byte probe: fill one mixed value the same way as mixed-field-sum, then read back one
+    ;; raw byte at base + offset with the single byte primitive mem-load-u8. The harness
+    ;; walks the whole 24 byte range this way and asserts the little endian bytes at the
+    ;; offsets of docs/ABI.md section 4.1, so a moved field cannot pass.
+    (ir-fn mixed-probe
+      (params (offset i32))
+      (ret i32)
+      (effects alloc)
+      (locals (m i32) (n i32) (p i32) (addr i32) (byte u32) (out i32))
+      (body
+        (let m i32 (arena-mark))
+        (let n i32 (struct-size mixed))
+        (let p i32 (alloc-bytes n))
+        (field-set p mixed a 10i32)
+        (field-set p mixed b 5000000000i64)
+        (field-set p mixed c 32i32)
+        (let addr i32 (i32.add p offset))
+        (let byte u32 (mem-load-u8 addr))
+        (arena-reset m)
+        (let out i32 (u32.to-i32 byte))
+        (return out))))
+  (exports (point-round-trip) (point-size) (mixed-size) (mixed-field-sum)
+           (mixed-b-intact) (mixed-probe)))

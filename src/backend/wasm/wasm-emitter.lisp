@@ -430,6 +430,9 @@
 (defvar *wasm-io-import-p* nil
   "True when the module being emitted calls the capability gated print_i32 shim.")
 
+(defvar *wasm-types* nil
+  "An alist of struct type name to its field alist for the module being emitted.")
+
 (defparameter *wasm-io-import-module* "env"
   "The WebAssembly import module name of the capability gated io shim.")
 
@@ -750,6 +753,23 @@
             (push (cons name value) result)))))
     (nreverse result)))
 
+(defun wasm-collect-types (members)
+  "An alist of struct type name to its ((field-name . field-type) ...) field alist.
+   The layout of each one is recomputed by the shared ir-struct-layout helper of the
+   checker, so the offset an emitted access reaches is the one docs/ABI.md section 4.1
+   fixes and never a number read back out of the source."
+  (let ((result '())
+        (types-node (ir-member members "types")))
+    (when types-node
+      (dolist (entry (rest (ir-children types-node)))
+        (let* ((kids (ir-children entry))
+               (name (ir-symbol-name (second kids)))
+               (type-node (third kids))
+               (fields (and type-node (ir-type-fields type-node))))
+          (when (and name fields)
+            (push (cons name fields) result)))))
+    (nreverse result)))
+
 (defun wasm-collect-functions (members)
   "The wasm-function records of a module, in declaration order."
   (let ((result '())
@@ -859,6 +879,8 @@
       ((string= head "unop") (wasm-lower-operator (ir-symbol-name (second kids)) (cddr kids) node))
       ((string= head "call") (wasm-lower-call node))
       ((wasm-memory-builtin-p head) (wasm-lower-memory-primitive head (rest kids)))
+      ((string= head "field-get") (wasm-lower-field-access node :load))
+      ((string= head "struct-size") (wasm-lower-struct-size node))
       ((wasm-arena-builtin-p head) (wasm-lower-arena-primitive head (rest kids) node))
       ((string= head "const") (wasm-lower-const node))
       ((string= head "global-get") (wasm-lower-global-get node))
@@ -923,6 +945,52 @@
                                   (ir-memory-op-wasm-align spec)
                                   *wasm-memory-offset*))))))
     instructions))
+
+(defun wasm-lower-field-access (node kind)
+  "Lower (field-get pointer type field) or (field-set pointer type field value).
+   A field access is a memory access at a deterministic offset: the pointer is pushed, the
+   field offset of docs/ABI.md section 4.1 is added with i32.add, and the exact mem-load or
+   mem-store opcode of *ir-memory-ops* transfers the field. A field access uses no new
+   WebAssembly opcode, and it sets the memory flag so the module writes its Memory section."
+  (let* ((kids (ir-children node))
+         (pointer (second kids))
+         (type-node (third kids))
+         (field (ir-symbol-name (fourth kids)))
+         (value (fifth kids)))
+    (multiple-value-bind (field-type offset size)
+        (ir-struct-field-info type-node field *wasm-types*)
+      (declare (ignore size))
+      (let ((spec (and field-type (ir-field-memory-op field-type kind))))
+        (cond
+          ((null spec)
+           (wasm-fail (ir-span node)
+                      (format nil "a field access of ~A.~A"
+                              (or (ir-symbol-name type-node) "a struct") field))
+           '())
+          (t
+           (setf *wasm-memory-used* t)
+           (let ((instructions (wasm-lower-atom pointer "i32")))
+             (setf instructions
+                   (append instructions
+                           (list (list "i32.const" offset) (list "i32.add"))))
+             (when (eq kind :store)
+               (setf instructions
+                     (append instructions (wasm-lower-atom value field-type))))
+             (append instructions
+                     (list (list (ir-memory-op-wasm-mnemonic spec)
+                                 (ir-memory-op-wasm-align spec)))))))))))
+
+(defun wasm-lower-struct-size (node)
+  "Lower (struct-size type) to the i32 constant of its deterministic byte size."
+  (let* ((type-node (second (ir-children node)))
+         (size (and type-node (ir-struct-size-of type-node *wasm-types*))))
+    (cond
+      ((null size)
+       (wasm-fail (ir-span node)
+                  (format nil "the struct type ~A"
+                          (or (ir-symbol-name type-node) "in this position")))
+       '())
+      (t (list (list "i32.const" size))))))
 
 (defun wasm-arena-builtin-return-type (name)
   "The Core IR return type of one arena primitive of issue #66."
@@ -1127,7 +1195,13 @@
                   (list (list "drop"))))
          ((string= head "global-get")
           (append (wasm-lower-global-get node) (list (list "drop"))))
-         ((member head '("alloc" "load" "store" "field-get" "field-set" "tag-get"
+         ((string= head "field-get")
+          (append (wasm-lower-field-access node :load) (list (list "drop"))))
+         ((string= head "field-set")
+          (wasm-lower-field-access node :store))
+         ((string= head "struct-size")
+          (append (wasm-lower-struct-size node) (list (list "drop"))))
+         ((member head '("alloc" "load" "store" "tag-get"
                          "region-push" "region-pop")
                   :test #'string=)
           (setf *wasm-memory-used* t)
@@ -1607,6 +1681,7 @@
         (*wasm-loop-context* nil)
         (*wasm-current-return* nil)
         (*wasm-memory-used* (if memory t nil))
+        (*wasm-types* nil)
         (*wasm-io-import-p* nil)
         (*wasm-arena-used* nil)
         (*wasm-arena-alloc-index* nil)
@@ -1628,6 +1703,7 @@
       (when *wasm-arena-used*
         (setf *wasm-memory-used* t))
       (setf *wasm-globals* (wasm-collect-globals members))
+      (setf *wasm-types* (wasm-collect-types members))
       (let* ((functions (wasm-collect-functions members))
              (helpers nil))
         (setf *wasm-functions* functions)

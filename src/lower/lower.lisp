@@ -21,6 +21,7 @@
 ;;;
 ;;;   (module name (version "0.1") (exports name ...) (imports) decl ...)
 ;;;   (def-fn name ((p T) ...) -> R ! (eff ...) body)
+;;;   (def-struct Name (field T) ...) with a deterministic layout (issue #61)
 ;;;   literals and symbol references
 ;;;   nested typed operators such as (i32.add (i32.mul x y) 1i32)
 ;;;   calls (f a1 ... aN)
@@ -50,6 +51,11 @@
 
 (defvar *lower-fn-table* nil
   "An alist of surface function name to its (params ret effects) signature record.")
+
+(defvar *lower-struct-table* nil
+  "An alist of surface struct name to its ((field-name . field-type) ...) field alist,
+  in declaration order. It is built from the (def-struct ...) members of the module before
+  any function body is lowered, so a field access can be checked against it.")
 
 (defvar *lower-loop-bindings* nil
   "The Core IR types of the loop variables of the innermost enclosing surface loop, or
@@ -289,6 +295,9 @@
                       :repair-hint "use literals, symbol references, typed operators, calls, let, and if")
           (values '() nil nil))
          ((lower-memory-primitive-p head) (lower-memory-primitive node env))
+         ((string= head "struct-size") (lower-struct-size-expr node env))
+         ((string= head "field-get") (lower-field-access-expr node env :load))
+         ((string= head "field-set") (lower-field-access-expr node env :store))
          ((lower-operator-name-p head) (lower-operator node env))
          (t (lower-call node env)))))))
 
@@ -373,6 +382,146 @@
                                  (list (lower-bind (ast-node-value temp) ret instruction node)))
                          temp
                          ret)))))))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Surface struct operations (issue #61)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; The three instructions of issue #61 are spelled the same way on the surface as in the
+;;; Core IR: (field-get ptr Type field), (field-set ptr Type field value), and
+;;; (struct-size Type). The type is named, never inferred, and the field label is checked
+;;; against the (def-struct ...) member of the module before the form is lowered.
+
+(defun lower-struct-fields (name)
+  "The ((field-name . field-type) ...) alist of the surface struct NAME, or nil."
+  (and (stringp name)
+       (cdr (assoc name *lower-struct-table* :test #'string=))))
+
+(defun lower-struct-size-expr (node env)
+  "Lower a surface (struct-size Name) into one Core IR struct-size instruction.
+   The result is an i32 temporary, so the constant composes with the arena primitives."
+  (declare (ignore env))
+  (let* ((kids (node-children node))
+         (type-node (second kids))
+         (name (node-symbol-name type-node)))
+    (cond
+      ((/= (length kids) 2)
+       (lower-diag node
+                   :expected "(struct-size Name)"
+                   :found (lower-describe node)
+                   :message "A struct-size form takes exactly one struct type name."
+                   :repair-hint "write (struct-size mixed)")
+       (values '() nil nil))
+      ((null name)
+       (lower-diag type-node
+                   :expected "a struct type name symbol"
+                   :found (lower-describe type-node)
+                   :message "A struct-size form must name a struct type."
+                   :repair-hint "write (struct-size mixed)")
+       (values '() nil nil))
+      ((null (lower-struct-fields name))
+       (lower-diag type-node
+                   :expected "a struct declared by def-struct in this module"
+                   :found name
+                   :message (format nil "The struct type ~A is not declared in this module." name)
+                   :repair-hint "declare it with (def-struct name (field T) ...)")
+       (values '() nil nil))
+      (t
+       (let* ((temp (lower-fresh-temp "i32" node))
+              (instruction (lower-form (list (lower-sym "struct-size" node)
+                                             (lower-sym name node))
+                                       node)))
+         (values (list (lower-bind (ast-node-value temp) "i32" instruction node))
+                 temp
+                 "i32"))))))
+
+(defun lower-field-access-expr (node env kind)
+  "Lower a surface (field-get ptr Type field) or (field-set ptr Type field value).
+   KIND is :load or :store. The pointer and the stored value are flattened into their own
+   instructions first, so the Core IR instruction the form lowers to takes atoms only."
+  (let* ((kids (node-children node))
+         (head (node-symbol-name (first kids)))
+         (pointer-node (second kids))
+         (type-node (third kids))
+         (field-node (fourth kids))
+         (value-node (fifth kids))
+         (type-name (node-symbol-name type-node))
+         (field-name (node-symbol-name field-node))
+         (fields (and type-name (lower-struct-fields type-name)))
+         (wanted (if (eq kind :store) 5 4)))
+    (cond
+      ((/= (length kids) wanted)
+       (lower-diag node
+                   :expected (if (eq kind :store)
+                                 "(field-set ptr Type field value)"
+                                 "(field-get ptr Type field)")
+                   :found (lower-describe node)
+                   :message (format nil "A ~A form takes ~D operands." head (- wanted 1))
+                   :repair-hint (if (eq kind :store)
+                                    "write (field-set ptr Type field value)"
+                                    "write (field-get ptr Type field)"))
+       (values '() nil nil))
+      ((null type-name)
+       (lower-diag type-node
+                   :expected "a struct type name symbol"
+                   :found (lower-describe type-node)
+                   :message (format nil "A ~A form must name the owning struct type." head)
+                   :repair-hint "write the name declared by a def-struct member")
+       (values '() nil nil))
+      ((null fields)
+       (lower-diag type-node
+                   :expected "a struct declared by def-struct in this module"
+                   :found type-name
+                   :message (format nil "The struct type ~A is not declared in this module." type-name)
+                   :repair-hint "declare it with (def-struct name (field T) ...)")
+       (values '() nil nil))
+      ((null field-name)
+       (lower-diag field-node
+                   :expected "a field label symbol"
+                   :found (lower-describe field-node)
+                   :message (format nil "A ~A form must name a field." head)
+                   :repair-hint "name a field declared by the owning struct")
+       (values '() nil nil))
+      ((null (assoc field-name fields :test #'string=))
+       (lower-diag field-node
+                   :expected "a declared field label"
+                   :found field-name
+                   :message (format nil "The struct ~A declares no field named ~A."
+                                    type-name field-name)
+                   :repair-hint "declare the field in the def-struct member")
+       (values '() nil nil))
+      (t
+       (multiple-value-bind (pointer-instructions pointer-atoms)
+           (lower-argument-atoms (list pointer-node) env)
+         (multiple-value-bind (value-instructions value-atoms)
+             (if (eq kind :store)
+                 (lower-argument-atoms (list value-node) env)
+                 (values '() '()))
+           (let ((pointer (first pointer-atoms))
+                 (value (first value-atoms)))
+             (cond
+               ((or (null pointer) (and (eq kind :store) (null value)))
+                (values (append pointer-instructions value-instructions) nil nil))
+               (t
+                (let* ((field-type (cdr (assoc field-name fields :test #'string=)))
+                       (form (lower-form
+                              (append (list (lower-sym head node)
+                                            pointer
+                                            (lower-sym type-name node)
+                                            (lower-sym field-name node))
+                                      (if (eq kind :store) (list value) '()))
+                              node))
+                       (instructions (append pointer-instructions value-instructions)))
+                  (if (eq kind :store)
+                      (values (append instructions (list form)) (lower-unit node) "unit")
+                      (let ((temp (lower-fresh-temp field-type node)))
+                        (values (append instructions
+                                        (list (lower-bind (ast-node-value temp)
+                                                          field-type
+                                                          form
+                                                          node)))
+                                temp
+                                field-type)))))))))))))
 
 (defun lower-call (node env)
   "Lower a surface call (name arg ...) into ANF."
@@ -979,6 +1128,157 @@
 ;;; Module lowering
 ;;; -------------------------------------------------------------------------------------
 
+;;; -------------------------------------------------------------------------------------
+;;; Surface struct declarations (issue #61)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; The surface spelling of a struct is the top level module member
+;;;
+;;;   (def-struct Point (x i32) (y i32))
+;;;
+;;; It lowers to exactly one entry of the Core IR (types ...) member:
+;;;
+;;;   (ir-type Point
+;;;     (struct (x i32) (y i32))
+;;;     (layout (size 8) (align 4) (fields (x 0) (y 4))))
+;;;
+;;; so the declaration states its type and its bytes in the same place, and the layout is
+;;; the deterministic one of docs/CORE_IR.md section 3.3 and docs/ABI.md section 4.1. Every
+;;; field is written by the source, so the layout can never be inferred silently.
+
+(defun lower-def-struct-form-p (node)
+  "True when node is a surface (def-struct ...) member."
+  (and (node-list-p node)
+       (equal "def-struct" (node-symbol-name (first (node-children node))))))
+
+(defun lower-def-struct-fields (member rest-kids)
+  "The ((field-name . field-type) ...) alist of one (def-struct ...) member, or nil.
+   A field whose name is not a symbol, whose type is not a scalar type of the v0.1 subset,
+   or whose name is declared twice is rejected with DRG-E4001 at stage lower."
+  (let ((fields '())
+        (ok t))
+    (dolist (entry rest-kids)
+      (let* ((pair (node-children entry))
+             (name (node-symbol-name (first pair)))
+             (type (lower-type-name (second pair))))
+        (cond
+          ((not (node-list-p entry))
+           (lower-diag entry
+                       :expected "a field declaration (name type)"
+                       :found (lower-describe entry)
+                       :message "A def-struct member lists its fields as (name type) pairs."
+                       :repair-hint "write (def-struct Point (x i32) (y i32))")
+           (setf ok nil))
+          ((null name)
+           (lower-diag entry
+                       :expected "a field name symbol"
+                       :found (lower-describe (first pair))
+                       :message "A field declaration must start with a field name."
+                       :repair-hint "write (x i32)")
+           (setf ok nil))
+          ((null type)
+           (lower-diag entry
+                       :expected "a scalar field type"
+                       :found (lower-describe (second pair))
+                       :message (format nil "The field ~A is not declared with a scalar type." name)
+                       :repair-hint "use bool, i32, u32, i64, u64, f32, or f64")
+           (setf ok nil))
+          ((assoc name fields :test #'string=)
+           (lower-diag entry
+                       :expected "a distinct field name"
+                       :found name
+                       :message (format nil "The field ~A is declared twice in ~A."
+                                        name (or (node-symbol-name (second (node-children member)))
+                                                 "this struct"))
+                       :repair-hint "remove the duplicate field declaration")
+           (setf ok nil))
+          (t (push (cons name type) fields)))))
+    (and ok (nreverse fields))))
+
+(defun lower-def-struct-record (member)
+  "Parse one (def-struct Name (field T) ...) member into a record, or nil.
+   The record is (name fields entries total align) where entries and the size come from
+   the shared layout helper of the checker, so the declared layout can never disagree with
+   the offsets a field access reaches."
+  (let* ((kids (node-children member))
+         (name-node (second kids))
+         (name (node-symbol-name name-node))
+         (fields (lower-def-struct-fields member (cddr kids))))
+    (cond
+      ((null name)
+       (lower-diag name-node
+                   :expected "a struct name symbol"
+                   :found (lower-describe name-node)
+                   :message "A def-struct declaration must name the struct."
+                   :repair-hint "write (def-struct Point (x i32) (y i32))")
+       nil)
+      ((null fields)
+       (lower-diag member
+                   :expected "at least one field declaration"
+                   :found (format nil "~D valid fields" (length fields))
+                   :message (format nil "The struct ~A declares no usable field." name)
+                   :repair-hint "declare at least one (name type) field")
+       nil)
+      (t
+       (multiple-value-bind (entries total align) (ir-struct-layout fields)
+         (if (null total)
+             (progn
+               (lower-diag member
+                           :expected "fields of a scalar type"
+                           :found name
+                           :message (format nil "The struct ~A has no deterministic layout." name)
+                           :repair-hint "use bool, i32, u32, i64, u64, f32, or f64 fields")
+               nil)
+             (list name fields entries total align)))))))
+
+(defun lower-struct-int (value source)
+  "An i32 integer literal node holding VALUE with the span of SOURCE."
+  (lower-make :int (list :value value :type "i32") source))
+
+(defun lower-types-member (records source)
+  "The Core IR (types ...) member of the surface struct RECORDS."
+  (lower-form
+   (cons (lower-sym "types" source)
+         (mapcar
+          (lambda (record)
+            (destructuring-bind (name fields entries total align) record
+              (declare (ignore fields))
+              (lower-form
+               (list (lower-sym "ir-type" source)
+                     (lower-sym name source)
+                     (lower-form
+                      (cons (lower-sym "struct" source)
+                            (mapcar (lambda (entry)
+                                      (lower-form
+                                       (list (lower-sym (first entry) source)
+                                             (lower-sym (second entry) source))
+                                       source))
+                                    entries))
+                      source)
+                     (lower-form
+                      (list (lower-sym "layout" source)
+                            (lower-form
+                             (list (lower-sym "size" source)
+                                   (lower-struct-int total source))
+                             source)
+                            (lower-form
+                             (list (lower-sym "align" source)
+                                   (lower-struct-int align source))
+                             source)
+                            (lower-form
+                             (cons (lower-sym "fields" source)
+                                   (mapcar (lambda (entry)
+                                             (lower-form
+                                              (list (lower-sym (first entry) source)
+                                                    (lower-struct-int (third entry) source))
+                                              source))
+                                           entries))
+                             source))
+                      source))
+               source)))
+          records))
+   source))
+
 (defun lower-module-form-p (node)
   "True when node is a surface (module ...) form."
   (and (node-list-p node)
@@ -1027,6 +1327,7 @@
          (version-node nil)
          (exports-node nil)
          (records '())
+         (structs '())
          (table '()))
     (when (null name)
       (lower-diag name-node
@@ -1042,8 +1343,15 @@
             (push record records)
             (push (cons (first record)
                         (list (second record) (third record) (fourth record)))
-                  table)))))
+                  table))))
+      (when (lower-def-struct-form-p member)
+        (let ((record (lower-def-struct-record member)))
+          (when record
+            (push record structs)))))
     (setf records (nreverse records))
+    (setf structs (nreverse structs))
+    (setf *lower-struct-table*
+          (mapcar (lambda (record) (cons (first record) (second record))) structs))
     (setf *lower-fn-table* (nreverse table))
     (dolist (member members)
       (let ((head (and (node-list-p member)
@@ -1064,15 +1372,18 @@
                          :found (lower-describe member)
                          :message "Imports are outside the v0.1 lowering subset."
                          :repair-hint "write an empty (imports) member")))
-          ((string= head "def-fn") nil)
+          ((member head '("def-fn" "def-struct") :test #'string=) nil)
           (t
            (lower-diag member
-                       :expected '("version" "exports" "imports" "def-fn")
+                       :expected '("version" "exports" "imports" "def-fn" "def-struct")
                        :found head
                        :message (format nil "The surface member ~A is outside the v0.1 lowering subset."
                                         head)
-                       :repair-hint "use version, exports, imports, or def-fn")))))
+                       :repair-hint "use version, exports, imports, def-fn, or def-struct")))))
     (let* ((fn-nodes (mapcar #'lower-build-ir-fn records))
+           (types-member (if structs
+                             (lower-types-member structs node)
+                             (lower-form (list (lower-sym "types" node)) node)))
            (version-member (or version-node
                                (lower-form (list (lower-sym "version" node)
                                                  (lower-string "0.1" node))
@@ -1083,7 +1394,7 @@
              version-member
              (lower-form (list (lower-sym "imports" node)) node)
              (lower-form (list (lower-sym "globals" node)) node)
-             (lower-form (list (lower-sym "types" node)) node)
+             types-member
              (lower-form (cons (lower-sym "fns" node) fn-nodes) node)
              (lower-exports-member exports-node node))
        node))))
@@ -1102,6 +1413,7 @@
         (*lower-locals* nil)
         (*lower-temp-index* 0)
         (*lower-fn-table* nil)
+        (*lower-struct-table* nil)
         (*lower-loop-bindings* nil))
     (multiple-value-bind (expanded trace expander-diagnostics) (expand-module nodes)
       (declare (ignore trace))

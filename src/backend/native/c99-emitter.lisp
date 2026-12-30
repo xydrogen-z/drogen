@@ -33,6 +33,10 @@
 (defvar *c99-globals* nil
   "An alist of global name to its initializer node for the module being emitted.")
 
+(defvar *c99-types* nil
+  "An alist of struct type name to its ((field-name . field-type) ...) field alist for the
+  module being emitted.")
+
 (defvar *c99-current-return* "unit"
   "The declared Core IR return type of the function that is currently being emitted.")
 
@@ -214,6 +218,8 @@
       ((string= head "unop") (c99-operator-expression (ir-symbol-name (second kids)) (cddr kids) node))
       ((string= head "call") (c99-call-expression node))
       ((c99-memory-builtin-p head) (c99-memory-expression head (rest kids) node))
+      ((string= head "field-get") (c99-field-access-expression node :load))
+      ((string= head "struct-size") (c99-struct-size-text node))
       ((c99-arena-builtin-p head) (c99-arena-expression head (rest kids) node))
       ((string= head "const") (c99-const-expression node))
       ((string= head "global-get") (c99-global-expression node))
@@ -581,6 +587,47 @@
         (list (format nil "~A~A;" (c99-indent level) text))
         (list (format nil "~A(void)(~A);" (c99-indent level) text)))))
 
+(defun c99-field-access-expression (node kind)
+  "The C99 expression text of (field-get pointer type field) or (field-set ...).
+   A field access is one linear memory access at the deterministic offset of docs/ABI.md
+   section 4.1: the address is drg_i32_add(pointer, offset) and the transfer reaches the
+   very same drg_mem_load_<suffix> or drg_mem_store_<suffix> helper a mem-load or a
+   mem-store primitive reaches, so an unaligned field is still never accessed unaligned."
+  (let* ((kids (ir-children node))
+         (pointer (second kids))
+         (type-node (third kids))
+         (field (ir-symbol-name (fourth kids)))
+         (value (fifth kids)))
+    (multiple-value-bind (field-type offset size)
+        (ir-struct-field-info type-node field *c99-types*)
+      (declare (ignore size))
+      (let* ((spec (and field-type (ir-field-memory-op field-type kind)))
+             (helper (and spec (c99-memory-helper-name (first spec)))))
+        (cond
+          ((null helper)
+           (c99-fail (ir-span node)
+                     (format nil "a field access of ~A.~A"
+                             (or (ir-symbol-name type-node) "a struct") field))
+           "0")
+          (t
+           (let ((address (format nil "drg_i32_add(~A, ~D)"
+                                  (c99-expression pointer) offset)))
+             (if (eq kind :store)
+                 (format nil "~A(~A, ~A)" helper address (c99-expression value))
+                 (format nil "~A(~A)" helper address)))))))))
+
+(defun c99-struct-size-text (node)
+  "The C99 integer text of (struct-size type), the byte size of its layout."
+  (let* ((type-node (second (ir-children node)))
+         (size (and type-node (ir-struct-size-of type-node *c99-types*))))
+    (cond
+      ((null size)
+       (c99-fail (ir-span node)
+                 (format nil "the struct type ~A"
+                         (or (ir-symbol-name type-node) "in this position")))
+       "0")
+      (t (format nil "~D" size)))))
+
 (defun c99-memory-statement-lines (name args node level)
   "The C99 statement line of one linear memory primitive used as an instruction.
    A store becomes the helper call with a semicolon, and a load becomes the same helper
@@ -646,6 +693,12 @@
             (list (c99-io-print-line (second kids) level)))
            ((c99-memory-builtin-p head)
             (c99-memory-statement-lines head (rest kids) node level))
+           ((string= head "field-set")
+            (list (format nil "~A~A;" indent (c99-field-access-expression node :store))))
+           ((string= head "field-get")
+            (list (format nil "~A(void)(~A);" indent (c99-field-access-expression node :load))))
+           ((string= head "struct-size")
+            (list (format nil "~A(void)(~A);" indent (c99-struct-size-text node))))
            ((c99-arena-builtin-p head)
             (c99-arena-statement-lines head (rest kids) node level))
            ((or (string= head "binop") (string= head "unop")
@@ -879,6 +932,23 @@
             (push (cons name value) result)))))
     (nreverse result)))
 
+(defun c99-collect-types (members)
+  "An alist of struct type name to its ((field-name . field-type) ...) field alist.
+   The layout of each one is recomputed by the shared ir-struct-layout helper of the
+   checker, so the byte offset an emitted access reaches is the one docs/ABI.md
+   section 4.1 fixes and never a number read back out of the source."
+  (let ((result '())
+        (types-node (ir-member members "types")))
+    (when types-node
+      (dolist (entry (rest (ir-children types-node)))
+        (let* ((kids (ir-children entry))
+               (name (ir-symbol-name (second kids)))
+               (type-node (third kids))
+               (fields (and type-node (ir-type-fields type-node))))
+          (when (and name fields)
+            (push (cons name fields) result)))))
+    (nreverse result)))
+
 (defun c99-collect-functions (members)
   "The c99-function records of a module, in declaration order."
   (let ((result '())
@@ -1074,6 +1144,7 @@
   (let ((*c99-diagnostics* nil)
         (*c99-functions* nil)
         (*c99-globals* nil)
+        (*c99-types* nil)
         (*c99-loop-context* nil)
         (*c99-current-return* "unit"))
     (multiple-value-bind (ok check-diagnostics) (check-ir-module node)
@@ -1083,6 +1154,7 @@
            (functions (c99-collect-functions members)))
       (setf *c99-functions* functions)
       (setf *c99-globals* (c99-collect-globals members))
+      (setf *c99-types* (c99-collect-types members))
       (dolist (fn functions)
         (c99-check-function-types fn)
         (setf (c99-function-bindings fn)

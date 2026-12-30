@@ -1215,6 +1215,267 @@
     (expect-diagnostic-fields "arena-reset with an i64 mark" diagnostics)))
 
 ;;; -------------------------------------------------------------------------------------
+;;; Struct types, deterministic layout, and field access (issue #61)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; The layout helper is the single source of truth of docs/ABI.md section 4.1, so the
+;;; arithmetic is pinned here first and the diagnostics of the three instructions that use
+;;; it are pinned after.
+
+(defun test-checker-struct-layout ()
+  ;; The scalar carrier sizes of docs/ABI.md section 2.
+  (dolist (entry '(("i32" 4 4) ("u32" 4 4) ("f32" 4 4) ("bool" 4 4)
+                   ("i64" 8 8) ("u64" 8 8) ("f64" 8 8) ("unit" 0 1)))
+    (multiple-value-bind (size align) (drogen::ir-scalar-size-align (first entry))
+      (expect-equal (format nil "scalar ~A size" (first entry)) (second entry) size)
+      (expect-equal (format nil "scalar ~A align" (first entry)) (third entry) align)))
+  (multiple-value-bind (size align) (drogen::ir-scalar-size-align "(struct (x i32))")
+    (expect-true "a compound type has no scalar size" (null size))
+    (expect-true "a compound type has no scalar alignment" (null align)))
+  ;; point (x i32) (y i32): offsets 0 and 4, size 8, align 4.
+  (multiple-value-bind (entries total align)
+      (drogen::ir-struct-layout '(("x" . "i32") ("y" . "i32")))
+    (expect-equal "point layout entries" '(("x" "i32" 0 4) ("y" "i32" 4 4)) entries)
+    (expect-equal "point layout size" 8 total)
+    (expect-equal "point layout align" 4 align))
+  ;; The padding case: (a i32) (b i64) (c i32) has offsets 0, 8, 16 and size 24.
+  (multiple-value-bind (entries total align)
+      (drogen::ir-struct-layout '(("a" . "i32") ("b" . "i64") ("c" . "i32")))
+    (expect-equal "mixed layout entries"
+                  '(("a" "i32" 0 4) ("b" "i64" 8 8) ("c" "i32" 16 4)) entries)
+    (expect-equal "mixed layout size" 24 total)
+    (expect-equal "mixed layout align" 8 align))
+  ;; The worked example of docs/ABI.md section 4.1: (a i8) (b i32) (c f64) (d bool)
+  ;; would need the planned i8 lane, so the same shape is pinned with the four byte
+  ;; carriers the v0.1 subset has: (a bool) (b i32) (c f64) (d bool).
+  (multiple-value-bind (entries total align)
+      (drogen::ir-struct-layout '(("a" . "bool") ("b" . "i32") ("c" . "f64") ("d" . "bool")))
+    (expect-equal "abi shape layout entries"
+                  '(("a" "bool" 0 4) ("b" "i32" 4 4) ("c" "f64" 8 8) ("d" "bool" 16 4))
+                  entries)
+    (expect-equal "abi shape layout size" 24 total)
+    (expect-equal "abi shape layout align" 8 align))
+  ;; A field type without a scalar layout rejects the whole layout rather than guessing.
+  (multiple-value-bind (entries total align)
+      (drogen::ir-struct-layout '(("a" . "i32") ("s" . "(struct (x i32))")))
+    (expect-true "an unsized field yields no entries" (null entries))
+    (expect-true "an unsized field yields no size" (null total))
+    (expect-true "an unsized field yields no alignment" (null align)))
+  ;; ir-align-up rounds up to the next multiple and never below the input.
+  (expect-equal "align-up 0 to 8" 0 (drogen::ir-align-up 0 8))
+  (expect-equal "align-up 1 to 8" 8 (drogen::ir-align-up 1 8))
+  (expect-equal "align-up 8 to 8" 8 (drogen::ir-align-up 8 8))
+  (expect-equal "align-up 20 to 8" 24 (drogen::ir-align-up 20 8))
+  (expect-equal "align-up 5 to 4" 8 (drogen::ir-align-up 5 4)))
+
+(defun test-checker-struct-access ()
+  ;; A struct declaration with the deterministic layout, a field write, a field read,
+  ;; and the pure struct-size constant are all accepted.
+  (expect-clean
+   "struct field-get, field-set, and struct-size"
+   '(ir-module example/structs
+      (version "0.1")
+      (imports)
+      (globals)
+      (types
+        (ir-type point
+          (struct (x i32) (y i32))
+          (layout (size 8) (align 4) (fields (x 0) (y 4)))))
+      (fns
+        (ir-fn round-trip
+          (params (p i32) (v i32))
+          (ret i32)
+          (effects alloc)
+          (locals (a i32) (b i32) (n i32))
+          (body
+            (field-set p point x v)
+            (let a i32 (field-get p point x))
+            (let b i32 (field-get p point y))
+            (let n i32 (struct-size point))
+            (return n)))
+        (ir-fn size-only
+          (params)
+          (ret i32)
+          (effects pure)
+          (locals (n i32))
+          (body
+            (let n i32 (struct-size point))
+            (return n))))
+      (exports (round-trip) (size-only))))
+  ;; The field helper reports the type, the offset, and the size of one named field.
+  (multiple-value-bind (field-type offset size)
+      (drogen::ir-struct-field-info "point" "y"
+                                    '( ("point" ("x" . "i32") ("y" . "i32")) ))
+    (expect-equal "field helper type of y" "i32" field-type)
+    (expect-equal "field helper offset of y" 4 offset)
+    (expect-equal "field helper size of y" 4 size))
+  (multiple-value-bind (field-type offset size)
+      (drogen::ir-struct-field-info "point" "z"
+                                    '( ("point" ("x" . "i32") ("y" . "i32")) ))
+    (expect-true "field helper yields no type for an unknown field" (null field-type))
+    (expect-true "field helper yields no offset for an unknown field" (null offset))
+    (expect-true "field helper yields no size for an unknown field" (null size)))
+  ;; An unknown field label is DRG-E3001.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/structs-unknown-field
+          (version "0.1")
+          (imports)
+          (globals)
+          (types
+            (ir-type point
+              (struct (x i32) (y i32))
+              (layout (size 8) (align 4) (fields (x 0) (y 4)))))
+          (fns
+            (ir-fn bad
+              (params (p i32))
+              (ret i32)
+              (effects alloc)
+              (locals (a i32))
+              (body
+                (let a i32 (field-get p point z))
+                (return a))))
+          (exports)))
+    (expect-rejected "field-get of an undeclared field" diagnostics ok "DRG-E3001")
+    (expect-diagnostic-fields "field-get of an undeclared field" diagnostics))
+  ;; A stored value of the wrong type is DRG-E3003.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/structs-wrong-value
+          (version "0.1")
+          (imports)
+          (globals)
+          (types
+            (ir-type point
+              (struct (x i32) (y i64))
+              (layout (size 16) (align 8) (fields (x 0) (y 8)))))
+          (fns
+            (ir-fn bad
+              (params (p i32) (v i32))
+              (ret i32)
+              (effects alloc)
+              (locals (a i32))
+              (body
+                (field-set p point y v)
+                (let a i32 0)
+                (return a))))
+          (exports)))
+    (expect-rejected "field-set of an i32 into an i64 field" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "field-set of an i32 into an i64 field" diagnostics))
+  ;; A pointer of the wrong type is DRG-E3003.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/structs-wrong-pointer
+          (version "0.1")
+          (imports)
+          (globals)
+          (types
+            (ir-type point
+              (struct (x i32) (y i32))
+              (layout (size 8) (align 4) (fields (x 0) (y 4)))))
+          (fns
+            (ir-fn bad
+              (params (p i64))
+              (ret i32)
+              (effects alloc)
+              (locals (a i32))
+              (body
+                (let a i32 (field-get p point x))
+                (return a))))
+          (exports)))
+    (expect-rejected "field-get with an i64 pointer" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "field-get with an i64 pointer" diagnostics))
+  ;; A field access reads or writes linear memory, so it requires the alloc effect.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/structs-pure-field
+          (version "0.1")
+          (imports)
+          (globals)
+          (types
+            (ir-type point
+              (struct (x i32) (y i32))
+              (layout (size 8) (align 4) (fields (x 0) (y 4)))))
+          (fns
+            (ir-fn bad
+              (params (p i32))
+              (ret i32)
+              (effects pure)
+              (locals (a i32))
+              (body
+                (let a i32 (field-get p point x))
+                (return a))))
+          (exports)))
+    (expect-rejected "pure caller of field-get" diagnostics ok "DRG-E3004")
+    (expect-diagnostic-fields "pure caller of field-get" diagnostics))
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/structs-pure-store
+          (version "0.1")
+          (imports)
+          (globals)
+          (types
+            (ir-type point
+              (struct (x i32) (y i32))
+              (layout (size 8) (align 4) (fields (x 0) (y 4)))))
+          (fns
+            (ir-fn bad
+              (params (p i32) (v i32))
+              (ret unit)
+              (effects pure)
+              (locals)
+              (body
+                (field-set p point x v)
+                (return (:unit)))))
+          (exports)))
+    (expect-rejected "pure caller of field-set" diagnostics ok "DRG-E3004")
+    (expect-diagnostic-fields "pure caller of field-set" diagnostics))
+  ;; struct-size reads no memory, so a pure function may report it, but a struct-size of
+  ;; an undeclared type is DRG-E3003.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/structs-unknown-size
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn bad
+              (params)
+              (ret i32)
+              (effects pure)
+              (locals (n i32))
+              (body
+                (let n i32 (struct-size missing))
+                (return n))))
+          (exports)))
+    (expect-rejected "struct-size of an undeclared type" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "struct-size of an undeclared type" diagnostics))
+  ;; A declared layout that disagrees with the deterministic one is DRG-E3003.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/structs-bad-layout
+          (version "0.1")
+          (imports)
+          (globals)
+          (types
+            (ir-type point
+              (struct (x i32) (y i64))
+              (layout (size 16) (align 8) (fields (x 0) (y 4)))))
+          (fns
+            (ir-fn f
+              (params)
+              (ret i32)
+              (effects pure)
+              (locals (n i32))
+              (body
+                (let n i32 (struct-size point))
+                (return n))))
+          (exports)))
+    (expect-rejected "a declared layout that disagrees" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "a declared layout that disagrees" diagnostics)))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Entry point
 ;;; -------------------------------------------------------------------------------------
 
@@ -1243,4 +1504,6 @@
     (test-checker-numeric-conversions)
     (test-checker-memory-widths)
     (test-checker-arena-primitives)
+    (test-checker-struct-layout)
+    (test-checker-struct-access)
     *check-count*))

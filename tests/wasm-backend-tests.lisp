@@ -858,6 +858,106 @@
                (= #x24 (cdr (assoc "global.set" drogen::*wasm-opcodes* :test #'string=)))))
 
 ;;; -------------------------------------------------------------------------------------
+;;; Struct layout and field access (issue #61)
+;;; -------------------------------------------------------------------------------------
+
+(defun wasm-structs-module ()
+  "A module that declares one struct and reads and writes its fields."
+  '(ir-module example/wasm-structs
+     (version "0.1")
+     (imports)
+     (globals)
+     (types
+       (ir-type point
+         (struct (x i32) (y i32))
+         (layout (size 8) (align 4) (fields (x 0) (y 4)))))
+     (fns
+       (ir-fn read-y
+         (params (p i32))
+         (ret i32)
+         (effects alloc)
+         (locals (%t0 i32) (%t1 i32))
+         (body
+           (field-set p point y 7)
+           (let %t0 i32 (field-get p point y))
+           (let %t1 i32 (struct-size point))
+           (return %t0))))
+     (exports (read-y))))
+
+(defun test-wasm-struct-field-access ()
+  (let ((form (wasm-structs-module)))
+    (multiple-value-bind (bytes diagnostics) (wasm-emit form)
+      (expect-equal "wasm structs: no diagnostics" 0 (length diagnostics))
+      (expect-true "wasm structs: starts with the wasm magic and version 1"
+                   (wasm-magic-p bytes))
+      (multiple-value-bind (sections ok) (wasm-sections bytes)
+        (expect-true "wasm structs: section lengths sum to the module length" ok)
+        ;; A field access reads linear memory, so the module gains a Memory section
+        ;; exactly like a module that calls a mem-load or a mem-store primitive.
+        (expect-equal "wasm structs: the module gains a Memory section"
+                      (list 1 3 5 7 10)
+                      (wasm-section-ids sections))
+        (let ((body (wasm-section-payload bytes (find 10 sections :key #'first))))
+          ;; The offset of the y field is added with i32.const 4 (0x41 0x04) and i32.add
+          ;; (0x6A), exactly the arithmetic docs/ABI.md section 4.1 fixes.
+          (expect-true "wasm structs: the y field offset is added with i32.const 4 and i32.add"
+                       (and (wasm-find-bytes body (vector #x41 #x04 #x6A) 0 (length body)) t))
+          ;; The store emits the exact i32.store of the field type with alignment exponent
+          ;; 2 and static offset 0, and the store itself follows the address arithmetic.
+          (expect-true "wasm structs: the field store emits i32.store with align 2 and offset 0"
+                       (and (wasm-find-bytes body (vector #x36 #x02 #x00) 0 (length body)) t))
+          ;; The field read of y is the mirror image: i32.const 4, i32.add, i32.load.
+          (expect-true "wasm structs: the field load emits i32.load at offset 4"
+                       (and (wasm-find-bytes body (vector #x41 #x04 #x6A #x28 #x02 #x00)
+                                             0 (length body))
+                            t))))
+      ;; The output is deterministic.
+      (multiple-value-bind (again again-diagnostics) (wasm-emit form)
+        (expect-equal "wasm structs: second run diagnostics" 0 (length again-diagnostics))
+        (expect-true "wasm structs: byte identical across runs" (equalp bytes again))))
+    (multiple-value-bind (text text-diagnostics) (drogen:emit-wat-module (ast form))
+      (expect-equal "wasm structs wat: no diagnostics" 0 (length text-diagnostics))
+      (expect-true "wasm structs wat: declares one page of linear memory"
+                   (and (search "  (memory 1)" text) t))
+      (expect-true "wasm structs wat: renders the field offset constant"
+                   (and (search "i32.const 4" text) t))
+      (expect-true "wasm structs wat: renders the address addition"
+                   (and (search "i32.add" text) t))
+      (expect-true "wasm structs wat: renders the field load"
+                   (and (search "i32.load" text) t))
+      (expect-true "wasm structs wat: renders the field store"
+                   (and (search "i32.store" text) t))
+      ;; struct-size is a pure constant, so no opcode of its own is emitted: the size 8
+      ;; of the point type appears as a literal.
+      (expect-true "wasm structs wat: struct-size folds to the byte size"
+                   (and (search "i32.const 8" text) t))))
+  ;; A module that declares a struct but never accesses a field writes no Memory section.
+  (let ((form '(ir-module example/wasm-struct-size-only
+                 (version "0.1")
+                 (imports)
+                 (globals)
+                 (types
+                   (ir-type point
+                     (struct (x i32) (y i32))
+                     (layout (size 8) (align 4) (fields (x 0) (y 4)))))
+                 (fns
+                   (ir-fn size-of-point
+                     (params)
+                     (ret i32)
+                     (effects pure)
+                     (locals (%t0 i32))
+                     (body
+                       (let %t0 i32 (struct-size point))
+                       (return %t0))))
+                 (exports (size-of-point)))))
+    (multiple-value-bind (bytes diagnostics) (wasm-emit form)
+      (expect-equal "wasm struct size: no diagnostics" 0 (length diagnostics))
+      (multiple-value-bind (sections ok) (wasm-sections bytes)
+        (expect-true "wasm struct size: framing holds" ok)
+        (expect-true "wasm struct size: a pure struct-size module writes no Memory section"
+                     (not (member 5 (wasm-section-ids sections))))))))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Unit typed let bindings (issue #121)
 ;;; -------------------------------------------------------------------------------------
 
@@ -962,4 +1062,5 @@
     (test-wasm-memory-widths)
     (test-wasm-arena-primitives)
     (test-wasm-unit-let-binding)
+    (test-wasm-struct-field-access)
     *check-count*))

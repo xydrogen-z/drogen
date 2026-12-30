@@ -768,6 +768,82 @@
                  (not (c99-contains-p "drg_arena_" source)))))
 
 ;;; -------------------------------------------------------------------------------------
+;;; Struct layout and field access (issue #61)
+;;; -------------------------------------------------------------------------------------
+
+(defun c99-structs-module ()
+  "A module that declares one struct and reads and writes its fields."
+  '(ir-module example/c99-structs
+     (version "0.1")
+     (imports)
+     (globals)
+     (types
+       (ir-type mixed
+         (struct (a i32) (b i64) (c i32))
+         (layout (size 24) (align 8) (fields (a 0) (b 8) (c 16)))))
+     (fns
+       (ir-fn read-b
+         (params (p i32) (v i64))
+         (ret i64)
+         (effects alloc)
+         (locals (%t0 i64) (%t1 i32))
+         (body
+           (field-set p mixed b v)
+           (let %t0 i64 (field-get p mixed b))
+           (let %t1 i32 (struct-size mixed))
+           (return %t0))))
+     (exports (read-b))))
+
+(defun test-c99-struct-field-access ()
+  (multiple-value-bind (source diagnostics) (c99-emit (c99-structs-module))
+    (expect-equal "c99 structs: no diagnostics" 0 (length diagnostics))
+    (expect-true "c99 structs: emits C source" (and (stringp source) t))
+    ;; The field store of b reaches drg_mem_store_i64 at drg_i32_add(pointer, 8), the
+    ;; offset docs/ABI.md section 4.1 fixes for the aligned i64 field.
+    (expect-true "c99 structs: the field store reaches drg_mem_store_i64 at offset 8"
+                 (c99-contains-p "drg_mem_store_i64(drg_i32_add(drg_v_p, 8), drg_v_v);"
+                                 source))
+    ;; The field read of b is the mirror image through drg_mem_load_i64.
+    (expect-true "c99 structs: the field load reaches drg_mem_load_i64 at offset 8"
+                 (c99-contains-p "drg_mem_load_i64(drg_i32_add(drg_v_p, 8))" source))
+    ;; struct-size is the byte size of the type as a plain integer constant.
+    (expect-true "c99 structs: struct-size folds to the byte size"
+                 (c99-contains-p "drg_v__x0025t1 = 24;" source))
+    ;; The generated unit declares no aggregate type of its own: the layout lives in
+    ;; linear memory, never in a host struct.
+    (expect-true "c99 structs: declares no host struct type"
+                 (not (c99-contains-p "struct mixed" source)))
+    ;; The output is deterministic.
+    (multiple-value-bind (again again-diagnostics) (c99-emit (c99-structs-module))
+      (expect-equal "c99 structs: second run diagnostics" 0 (length again-diagnostics))
+      (expect-true "c99 structs: byte identical across runs" (string= source again))))
+  ;; A module that declares a struct but never accesses a field reaches no helper at all.
+  (let ((form '(ir-module example/c99-struct-size-only
+                 (version "0.1")
+                 (imports)
+                 (globals)
+                 (types
+                   (ir-type point
+                     (struct (x i32) (y i32))
+                     (layout (size 8) (align 4) (fields (x 0) (y 4)))))
+                 (fns
+                   (ir-fn size-of-point
+                     (params)
+                     (ret i32)
+                     (effects pure)
+                     (locals (%t0 i32))
+                     (body
+                       (let %t0 i32 (struct-size point))
+                       (return %t0))))
+                 (exports (size-of-point)))))
+    (multiple-value-bind (source diagnostics) (c99-emit form)
+      (expect-equal "c99 struct size: no diagnostics" 0 (length diagnostics))
+      (expect-true "c99 struct size: folds the size of point to 8"
+                   (c99-contains-p "drg_v__x0025t0 = 8;" source))
+      (expect-true "c99 struct size: a pure struct-size module reaches no memory helper"
+                   (not (c99-contains-p "drg_mem_" source))))))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Entry point
 ;;; -------------------------------------------------------------------------------------
 
@@ -787,4 +863,5 @@
     (test-c99-numeric-conversions)
     (test-c99-memory-widths)
     (test-c99-arena-primitives)
+    (test-c99-struct-field-access)
     *check-count*))
