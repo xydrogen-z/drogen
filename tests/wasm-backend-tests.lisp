@@ -156,6 +156,16 @@
         (expect-equal "wasm branch: second run diagnostics" 0 (length again-diagnostics))
         (expect-true "wasm branch: byte identical across runs" (equalp bytes again))))))
 
+(defun test-wasm-branch-fallthrough-guard ()
+  "The if arms of the branch module both return, so the body would fall off its end with
+   an empty stack. The emitter must close the reachable tail with an unreachable guard so
+   the module validates."
+  (multiple-value-bind (text text-diagnostics)
+      (drogen:emit-wat-module (ast (wasm-branch-module)))
+    (expect-equal "wasm branch guard: wat has no diagnostics" 0 (length text-diagnostics))
+    (expect-true "wasm branch guard: emits the fallthrough guard"
+                 (and (search "unreachable" text) t))))
+
 (defun test-wasm-memory-section ()
   (multiple-value-bind (bytes diagnostics)
       (drogen:emit-wasm-module (ast (wasm-add-module)) :memory t)
@@ -304,6 +314,7 @@
   (let ((*check-count* 0))
     (test-wasm-pure-add)
     (test-wasm-branch-and-call)
+    (test-wasm-branch-fallthrough-guard)
     (test-wasm-memory-section)
     (test-wasm-wat)
     (test-wasm-source-api)

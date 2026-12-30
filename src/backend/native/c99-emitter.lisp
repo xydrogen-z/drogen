@@ -735,16 +735,21 @@
           (c99-function-id (c99-function-name fn))
           (c99-parameter-list fn)))
 
+(defun c99-param-declared-p (fn name)
+  "True when name is already a parameter of fn."
+  (and (assoc name (c99-function-params fn) :test #'string=) t))
+
 (defun c99-function-body-lines (fn)
   "The C99 body lines of one function record, without the enclosing braces."
   (let ((lines '())
         (declarations (c99-declaration-list fn))
         (*c99-current-return* (c99-function-return-type fn)))
-    (dolist (binding (cdr declarations))
-      (push (format nil "  ~A ~A = 0;"
-                    (or (c99-type-name (cdr binding)) "int32_t")
-                    (c99-variable (car binding)))
-            lines))
+    (dolist (binding declarations)
+      (unless (c99-param-declared-p fn (car binding))
+        (push (format nil "  ~A ~A = 0;"
+                      (or (c99-type-name (cdr binding)) "int32_t")
+                      (c99-variable (car binding)))
+              lines)))
     (dolist (binding declarations)
       (push (format nil "  (void)~A;" (c99-variable (car binding))) lines))
     (dolist (line (c99-body-lines (c99-function-body-nodes fn) 1))

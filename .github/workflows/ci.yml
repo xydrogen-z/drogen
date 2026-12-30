@@ -67,3 +67,34 @@ jobs:
       - name: Run tests
         run: |
           sbcl --non-interactive --eval '(require :asdf)' --eval '(push (truename ".") asdf:*central-registry*)' --eval '(asdf:load-system "drogen")' --eval '(asdf:test-system "drogen")'
+
+  verify-backends:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        env:
+          REF: ${{ github.head_ref || github.ref_name }}
+        run: git clone --depth=1 --branch "$REF" "https://github.com/${GITHUB_REPOSITORY}.git" .
+      - name: Install SBCL and GCC
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y sbcl gcc
+      - name: Verify Wasm validation and strict C99 compile
+        run: |
+          set -euo pipefail
+          for f in tests/conformance/fixtures/pos-*.drg; do
+            name=$(basename "$f" .drg)
+            sbcl --non-interactive \
+              --eval '(require :asdf)' \
+              --eval '(push (truename ".") asdf:*central-registry*)' \
+              --eval '(asdf:load-system "drogen")' \
+              --eval "(drogen:main (list \"build\" \"$f\" \"--target\" \"wasm\" \"-o\" \"/tmp/$name.wasm\"))"
+            node -e 'const fs=require("fs"); const b=fs.readFileSync(process.argv[1]); try { new WebAssembly.Module(b); console.log("Valid WASM:", process.argv[1], b.length, "bytes"); } catch (e) { console.error("Invalid WASM:", process.argv[1], e.message); process.exit(1); }' "/tmp/$name.wasm"
+            sbcl --non-interactive \
+              --eval '(require :asdf)' \
+              --eval '(push (truename ".") asdf:*central-registry*)' \
+              --eval '(asdf:load-system "drogen")' \
+              --eval "(drogen:main (list \"build\" \"$f\" \"--target\" \"c\" \"-o\" \"/tmp/$name.c\"))"
+            gcc -std=c99 -Wall -Wextra -Werror -Iinclude -c "/tmp/$name.c" -o "/tmp/$name.o"
+            rm -f "/tmp/$name.wasm" "/tmp/$name.c" "/tmp/$name.o"
+          done

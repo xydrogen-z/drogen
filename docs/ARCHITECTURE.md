@@ -40,6 +40,8 @@ every machine.
 | WebAssembly MVP backend emitter | `src/backend/wasm/` | Implemented (v0.1 MVP) | #9 |
 | C99 native backend emitter and runtime header | `src/backend/native/`, `include/` | Implemented (v0.1 MVP) | #25 |
 | End-to-end conformance test harness | `tests/conformance/` | Implemented (v0.1) | #11 |
+| Command line driver | `src/cli.lisp` | Implemented (v0.1) | #26 |
+| Backend artifact verification in CI | `.github/workflows/ci.yml` | Implemented (v0.1) | #27 |
 
 Implemented today: the ASDF scaffold (`src/package.lisp`, `tests/package.lisp`, `tests/suite.lisp`),
 the structured diagnostics runtime (`src/diagnostics.lisp`), the canonical diagnostic
@@ -63,7 +65,16 @@ through the public pipeline. The expander implements the subset of
 WebAssembly backend implements the MVP subset of [BACKEND_WASM.md](BACKEND_WASM.md) only, and
 the C99 backend implements the MVP subset of [BACKEND_NATIVE.md](BACKEND_NATIVE.md) only. Both
 backends share the same supported Core IR instruction set, and each rejects every other
-construct with a structured DRG-E4001 diagnostic.
+construct with a structured DRG-E4001 diagnostic. The command line driver of #26 exposes the
+`version`, `format`, `check`, `expand`, and `build` subcommands through `drogen:cli-run` and
+`drogen:main`.
+
+Wave 2 is complete: the diagnostic serializers of #23, the hygienic macro expander of #24, the
+portable C99 backend and runtime header `include/drogen_rt.h` of #25, the command line driver of
+#26, and the end-to-end Wasm validation and strict C99 compile verification in CI of #27. The
+`verify-backends` CI job builds every `tests/conformance/fixtures/pos-*.drg` fixture to a `.wasm`
+binary, validates it with Node's `WebAssembly.validate`, then builds the same fixture to a `.c`
+translation unit and compiles it with `gcc -std=c99 -Wall -Wextra -Werror`.
 
 ## Design constraints
 
