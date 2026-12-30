@@ -66,10 +66,11 @@ check(rtI32(-123456789), -123456789, "rt-i32(-123456789)");
 check(rtI32(2147483647), 2147483647, "rt-i32(2147483647)");
 check(rtI32(-2147483648), -2147483648, "rt-i32(-2147483648)");
 
-// A four byte unsigned integer round trips through the same four bytes.
-check(rtU32(0), 0, "rt-u32(0)");
-check(rtU32(4294967295), 4294967295, "rt-u32(4294967295)");
-check(rtU32(305419896), 305419896, "rt-u32(305419896)");
+// A four byte unsigned integer round trips through the same four bytes. The WebAssembly
+// boundary hands JavaScript a signed i32, so the result is read back as unsigned.
+check(rtU32(0) >>> 0, 0, "rt-u32(0)");
+check(rtU32(4294967295) >>> 0, 4294967295, "rt-u32(4294967295)");
+check(rtU32(305419896) >>> 0, 305419896, "rt-u32(305419896)");
 
 // An eight byte signed integer round trips, including a value wider than 2^32.
 check(rtI64(0n), 0n, "rt-i64(0)");
@@ -77,10 +78,13 @@ check(rtI64(-1234567890123n), -1234567890123n, "rt-i64(-1234567890123)");
 check(rtI64(9223372036854775807n), 9223372036854775807n, "rt-i64(9223372036854775807)");
 check(rtI64(-9223372036854775808n), -9223372036854775808n, "rt-i64(-9223372036854775808)");
 
-// An eight byte unsigned integer round trips, including the largest u64.
-check(rtU64(0n), 0n, "rt-u64(0)");
-check(rtU64(1234567890123456789n), 1234567890123456789n, "rt-u64(1234567890123456789)");
-check(rtU64(18446744073709551615n), 18446744073709551615n, "rt-u64(18446744073709551615)");
+// An eight byte unsigned integer round trips, including the largest u64. The WebAssembly
+// boundary hands JavaScript a signed i64, so the result is read back as unsigned.
+check(BigInt.asUintN(64, rtU64(0n)), 0n, "rt-u64(0)");
+check(BigInt.asUintN(64, rtU64(1234567890123456789n)), 1234567890123456789n,
+      "rt-u64(1234567890123456789)");
+check(BigInt.asUintN(64, rtU64(18446744073709551615n)), 18446744073709551615n,
+      "rt-u64(18446744073709551615)");
 
 // The float widths transfer the raw bit pattern, so a binary fraction is exact.
 check(rtF32(0.0), 0.0, "rt-f32(0)");
