@@ -2735,6 +2735,7 @@
     (test-checker-view-primitives)
     (test-checker-io-primitives)
     (test-checker-function-references)
+    (test-checker-externs)
     *check-count*))
 
 ;;; -------------------------------------------------------------------------------------
@@ -3216,3 +3217,60 @@
        (format nil "(ir-module demo/hof-bad~%  (version \"0.1\")~%  (fns~%    (ir-fn apply~%      (params (f i32) (x i32))~%      (ret i32)~%      (effects pure)~%      (locals)~%      (body (return (call-indirect f x))))))~%"))
     (expect-rejected "a call-indirect of a non function binding" diagnostics ok "DRG-E3003")
     (expect-diagnostic-fields "a call-indirect of a non function binding" diagnostics)))
+
+;;; -------------------------------------------------------------------------------------
+;;; Deterministic FFI declarations (issue #76)
+;;; -------------------------------------------------------------------------------------
+
+(defun checker-ffi-source (&key (extern-effects "ffi") (caller-effects "ffi")
+                                (extern-params "(a i32) (b i32)") (extern-ret "i32")
+                                (caller-params "(a i32) (b i32)") (caller-ret "i32")
+                                (call "(call ext-mix a b)") (extra-extern ""))
+  "One Core IR module with an extern declaration and a function that calls it."
+  (format nil "(ir-module demo/ffi~%  (version \"0.1\")~%  (imports)~%  (externs~%    (extern ext-mix (params ~A) (ret ~A) (effects ~A) (symbol \"c_mix\"))~A)~%  (fns~%    (ir-fn mix (params ~A) (ret ~A) (effects ~A) (locals) (body (return ~A)))))~%"
+          extern-params extern-ret extern-effects extra-extern
+          caller-params caller-ret caller-effects call))
+
+(defun test-checker-externs ()
+  ;; A well formed extern with the ffi effect and an ffi caller is accepted.
+  (expect-clean-source "an extern and an ffi caller" (checker-ffi-source))
+  ;; The extern itself must declare the ffi effect.
+  (multiple-value-bind (ok diagnostics)
+      (check-source (checker-ffi-source :extern-effects "io"))
+    (expect-rejected "an extern without ffi" diagnostics ok "DRG-E3004")
+    (expect-diagnostic-fields "an extern without ffi" diagnostics))
+  ;; A caller of an extern must declare ffi in its own effect set.
+  (multiple-value-bind (ok diagnostics)
+      (check-source (checker-ffi-source :caller-effects "pure"))
+    (expect-rejected "a pure caller of an extern" diagnostics ok "DRG-E3004")
+    (expect-diagnostic-fields "a pure caller of an extern" diagnostics))
+  ;; The arity of an extern call is checked exactly.
+  (multiple-value-bind (ok diagnostics)
+      (check-source (checker-ffi-source :call "(call ext-mix a)"))
+    (expect-rejected "an extern call arity mismatch" diagnostics ok "DRG-E3002")
+    (expect-diagnostic-fields "an extern call arity mismatch" diagnostics))
+  ;; The parameter types of an extern call are checked exactly.
+  (multiple-value-bind (ok diagnostics)
+      (check-source (checker-ffi-source :caller-params "(a f64) (b i32)"))
+    (expect-rejected "an extern call argument type mismatch" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "an extern call argument type mismatch" diagnostics))
+  ;; A non ABI parameter type is rejected cleanly.
+  (multiple-value-bind (ok diagnostics)
+      (check-source (checker-ffi-source :extern-params "(s str)"
+                                        :caller-params "(s str)"
+                                        :call "(call ext-mix s)"))
+    (expect-rejected "an extern with a str parameter" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "an extern with a str parameter" diagnostics))
+  ;; A non ABI return type is rejected cleanly.
+  (multiple-value-bind (ok diagnostics)
+      (check-source (checker-ffi-source :extern-ret "str" :caller-ret "str"))
+    (expect-rejected "an extern with a str return type" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "an extern with a str return type" diagnostics))
+  ;; Two extern declarations with one name are rejected.
+  (multiple-value-bind (ok diagnostics)
+      (check-source
+       (checker-ffi-source
+        :extra-extern
+        (format nil "~%    (extern ext-mix (params (a i32)) (ret i32) (effects ffi) (symbol \"c_other\"))")))
+    (expect-rejected "a duplicate extern name" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "a duplicate extern name" diagnostics)))

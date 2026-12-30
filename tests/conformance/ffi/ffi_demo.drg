@@ -1,0 +1,7 @@
+(module ffi-demo
+  (version "0.1")
+  (exports mix)
+  (imports)
+  (def-extern ext-mix ((a i32) (b i32)) -> i32 ! (ffi) "drogen_c_mix")
+  (def-fn mix ((a i32) (b i32)) -> i32 ! (ffi)
+    (ext-mix a b)))

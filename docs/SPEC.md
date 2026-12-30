@@ -299,6 +299,7 @@ Because these symbols are reserved, every form is unambiguously classified by it
     (def-const name type expr)
     (def-global name type expr)
     (def-fn name ((p1 T1) (p2 T2)) -> R ! (eff ...) body)
+    (def-extern name ((p1 T1) (p2 T2)) -> R ! (ffi) ["c_symbol_name"])
 
 - `def-type` binds a name in the type namespace. A `def-type` body is either a `primitive` or a
   single parenthesized compound type.
@@ -316,6 +317,11 @@ Because these symbols are reserved, every form is unambiguously classified by it
   one is an error as well.
 - `def-fn` binds a function. Parameter names MUST be distinct. The parameter list MUST be a single
   parenthesized list of `(name type)` pairs. The return type and the effect set are mandatory.
+- `def-extern` binds a foreign C ABI function. Its parameter and return types MUST be one of the
+  C ABI scalar types of [FFI.md](FFI.md), its effect set MUST contain `ffi` (`DRG-E3004`), and every
+  caller MUST declare the `ffi` effect as well. The optional trailing string is the exact C symbol;
+  when it is omitted the symbol is `drg_ext_<sanitized name>`. See [FFI.md](FFI.md) for the C ABI
+  table, ownership rules, Core IR lowering, and the prototypes and imports both backends emit.
 - The body of a `def-fn` is a single expression. There is no implicit `do`, no implicit `let`, and
   no implicit return. The type of the body MUST equal the declared return type
   (`DRG-TYPE-020`).

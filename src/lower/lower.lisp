@@ -2226,6 +2226,143 @@
                (lower-form (cons (lower-sym "body" node) instructions) node))
          node)))))
 
+(defun lower-def-extern-form-p (node)
+  "True when node is a surface (def-extern ...) declaration."
+  (and (node-list-p node)
+       (equal "def-extern" (node-symbol-name (first (node-children node))))))
+
+(defun lower-parse-def-extern (node)
+  "Parse one surface (def-extern ...) declaration into a record, or nil.
+   The record is the list (name params ret effects symbol node), where symbol is the C
+   symbol string named by the optional trailing string or else the default sanitized name
+   of docs/FFI.md. A missing ffi effect tag is reported as DRG-E3004."
+  (let* ((kids (node-children node))
+         (name-node (second kids))
+         (name (node-symbol-name name-node))
+         (rest-kids (cddr kids))
+         (params-node (first rest-kids))
+         (arrow-node (second rest-kids))
+         (ret-node (third rest-kids))
+         (bang-node (fourth rest-kids))
+         (effects-node (fifth rest-kids))
+         (symbol-node (sixth rest-kids))
+         (extra (nthcdr 6 rest-kids)))
+    (cond
+      ((null name)
+       (lower-diag name-node
+                   :expected "an extern name symbol"
+                   :found (lower-describe name-node)
+                   :message "A def-extern declaration must start with a name."
+                   :repair-hint "write (def-extern name ((p i32)) -> i32 ! (ffi))"
+                   :code "DRG-E3003") nil)
+      ((not (equal "->" (node-symbol-name arrow-node)))
+       (lower-diag node
+                   :expected "the signature ((p T) ...) -> T ! (ffi)"
+                   :found (lower-describe node)
+                   :message "A def-extern signature requires -> before the return type."
+                   :repair-hint "write (def-extern name ((p i32)) -> i32 ! (ffi))"
+                   :code "DRG-E3003") nil)
+      ((not (equal "!" (node-symbol-name bang-node)))
+       (lower-diag node
+                   :expected "the signature ((p T) ...) -> T ! (ffi)"
+                   :found (lower-describe node)
+                   :message "A def-extern signature requires ! before the effect set."
+                   :repair-hint "write (def-extern name ((p i32)) -> i32 ! (ffi))"
+                   :code "DRG-E3003") nil)
+      ((null params-node)
+       (lower-diag node
+                   :expected "a parameter list of (name type) pairs"
+                   :found (lower-describe node)
+                   :message "A def-extern declaration requires a parameter list."
+                   :repair-hint "write the parameters as ((a i32) (b i32))"
+                   :code "DRG-E3003") nil)
+      (t
+       (let ((params (lower-parse-params params-node))
+             (ret (and ret-node (lower-type-name ret-node)))
+             (effects (and effects-node
+                           (node-list-p effects-node)
+                           (lower-parse-effect-set effects-node))))
+         (cond
+           ((and (null params) (node-children params-node)) nil)
+           ((null ret-node)
+            (lower-diag node
+                        :expected "a return type"
+                        :found (lower-describe node)
+                        :message "A def-extern declaration requires a return type."
+                        :repair-hint "write -> i32 after the parameter list"
+                        :code "DRG-E3003") nil)
+           ((null ret)
+            (lower-diag ret-node
+                        :expected "a C ABI return type"
+                        :found (lower-describe ret-node)
+                        :message "The return type of the extern is not a v0.1 type."
+                        :repair-hint "use one of i32, i64, u32, u64, f32, f64, bool, or unit"
+                        :code "DRG-E3003") nil)
+           ((null effects-node)
+            (lower-diag node
+                        :expected "an effect set"
+                        :found "no effect set"
+                        :message "A def-extern declaration requires an effect set."
+                        :repair-hint "write ! (ffi) after the return type"
+                        :code "DRG-E3004") nil)
+           ((not (node-list-p effects-node))
+            (lower-diag effects-node
+                        :expected "an effect set such as (ffi)"
+                        :found (lower-describe effects-node)
+                        :message "An effect set must be a list of effect tags."
+                        :repair-hint "write (ffi) after the ! marker"
+                        :code "DRG-E3003") nil)
+           ((null effects) nil)
+           ((not (member "ffi" effects :test #'string=))
+            (lower-diag effects-node
+                        :expected '("ffi")
+                        :found effects
+                        :message (format nil "Extern ~A must declare the ffi effect." name)
+                        :repair-hint "declare the extern with ! (ffi)"
+                        :code "DRG-E3004") nil)
+           ((and symbol-node (not (eq :string (ast-node-kind symbol-node))))
+            (lower-diag symbol-node
+                        :expected "a C symbol string"
+                        :found (lower-describe symbol-node)
+                        :message "The optional extern C symbol must be a string literal."
+                        :repair-hint "write a quoted C symbol such as \"c_ext_add\""
+                        :code "DRG-E3003") nil)
+           (extra
+            (lower-diag node
+                        :expected "the optional C symbol string as the last element"
+                        :found (format nil "~D extra elements" (length extra))
+                        :message "A def-extern declaration takes at most one trailing C symbol."
+                        :repair-hint "remove the extra elements"
+                        :code "DRG-E3002") nil)
+           (t
+            (list name params ret effects
+                  (if symbol-node
+                      (ast-node-value symbol-node)
+                      (ir-default-extern-symbol name))
+                  node))))))))
+
+(defun lower-build-ir-extern (record)
+  "Build the Core IR (extern ...) node of one parsed surface extern record."
+  (destructuring-bind (name params ret effects symbol node) record
+    (lower-form
+     (list (lower-sym "extern" node)
+           (lower-sym name node)
+           (lower-form (cons (lower-sym "params" node)
+                             (mapcar (lambda (param)
+                                       (lower-form (list (lower-sym (first param) node)
+                                                         (lower-sym (second param) node))
+                                                   node))
+                                     params))
+                       node)
+           (lower-form (list (lower-sym "ret" node) (lower-sym ret node)) node)
+           (lower-form (cons (lower-sym "effects" node)
+                             (mapcar (lambda (tag) (lower-sym tag node)) effects))
+                       node)
+           (lower-form (list (lower-sym "symbol" node)
+                             (lower-string symbol node))
+                       node))
+     node)))
+
 ;;; -------------------------------------------------------------------------------------
 ;;; Module lowering
 ;;; -------------------------------------------------------------------------------------
@@ -2800,6 +2937,7 @@
          (arrays '())
          (enums '())
          (globals '())
+         (externs '())
          (table '()))
     (when (null name)
       (lower-diag name-node
@@ -2815,6 +2953,13 @@
             (push record records)
             (push (cons (first record)
                         (list (second record) (third record) (fourth record)))
+                  table))))
+      (when (lower-def-extern-form-p member)
+        (let ((record (lower-parse-def-extern member)))
+          (when record
+            (push record externs)
+            (push (list (first record) (second record) (third record) (fourth record)
+                        (first record) :extern nil)
                   table))))
       (when (lower-def-struct-form-p member)
         (let ((record (lower-def-struct-record member)))
@@ -2835,6 +2980,7 @@
           (when record
             (push record globals)))))
     (setf globals (nreverse globals))
+    (setf externs (nreverse externs))
     (let ((seen '()))
       (dolist (record globals)
         (cond
@@ -2892,39 +3038,45 @@
           ;; stripped here, so check, build, and run emit artifacts that carry no test
           ;; code: src/test-runner.lisp is the only consumer of the blocks, and the
           ;; lowered module of a tested source is the module without the blocks.
-          ((member head '("def-fn" "def-struct" "def-array" "def-enum" "def-const" "def-global"
-                          "def-test")
+          ((member head '("def-fn" "def-extern" "def-struct" "def-array" "def-enum" "def-const"
+                          "def-global" "def-test")
                    :test #'string=)
            nil)
           (t
            (lower-diag member
-                       :expected '("version" "exports" "imports" "def-fn" "def-struct" "def-array"
-                                   "def-enum" "def-const" "def-global" "def-test")
+                       :expected '("version" "exports" "imports" "def-fn" "def-extern" "def-struct"
+                                   "def-array" "def-enum" "def-const" "def-global" "def-test")
                        :found head
                        :message (format nil "The surface member ~A is outside the v0.1 lowering subset."
                                         head)
-                       :repair-hint "use version, exports, imports, def-fn, def-struct, def-array, def-enum, def-const, def-global, or def-test")))))
+                       :repair-hint "use version, exports, imports, def-fn, def-extern, def-struct, def-array, def-enum, def-const, def-global, or def-test")))))
     (let* ((fn-nodes (mapcar #'lower-build-ir-fn records))
            (types-member (if declarations
                              (lower-types-member declarations node)
                              (lower-form (list (lower-sym "types" node)) node)))
+           (externs-member (when externs
+                             (lower-form (cons (lower-sym "externs" node)
+                                               (mapcar #'lower-build-ir-extern externs))
+                                         node)))
            (version-member (or version-node
                                (lower-form (list (lower-sym "version" node)
                                                  (lower-string "0.1" node))
                                            node))))
-      (lower-form
-       (list (lower-sym "ir-module" node)
-             (lower-sym name node)
-             version-member
-             (lower-form (list (lower-sym "imports" node)) node)
-             (lower-form (cons (lower-sym "globals" node)
-                               (mapcar (lambda (record) (lower-global-entry record node))
-                                       globals))
-                         node)
-             types-member
-             (lower-form (cons (lower-sym "fns" node) fn-nodes) node)
-             (lower-exports-member exports-node node))
-       node))))
+      (let ((head-forms (list (lower-sym "ir-module" node)
+                              (lower-sym name node)
+                              version-member
+                              (lower-form (list (lower-sym "imports" node)) node))))
+        (lower-form
+         (append head-forms
+                 (if externs-member (list externs-member) '())
+                 (list (lower-form (cons (lower-sym "globals" node)
+                                         (mapcar (lambda (record) (lower-global-entry record node))
+                                                 globals))
+                                   node)
+                       types-member
+                       (lower-form (cons (lower-sym "fns" node) fn-nodes) node)
+                       (lower-exports-member exports-node node)))
+         node)))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Public API

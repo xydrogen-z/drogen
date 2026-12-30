@@ -41,6 +41,11 @@
 (defvar *c99-globals* nil
   "An alist of global name to its c99-global record for the module being emitted.")
 
+(defvar *c99-externs* nil
+  "An alist of extern name to its (name params ret effects symbol) record for the module
+  being emitted, in declaration order. It is nil for a module without externs, so a
+  non-FFI module emits no extern prototypes and stays byte identical.")
+
 (defvar *c99-types* nil
   "An alist of struct type name to its ((field-name . field-type) ...) field alist for the
   module being emitted.")
@@ -388,12 +393,18 @@
       ((c99-memory-builtin-p name) (c99-memory-expression name args node))
       ((c99-arena-builtin-p name) (c99-arena-expression name args node))
       ((null callee)
-       (c99-diag "DRG-E4001" (ir-span node)
-                 :expected "a function declared in this module"
-                 :found name
-                 :message (format nil "Call target ~A is not available to the C99 emitter." name)
-                 :repair-hint "declare the callee in (fns ...); imported functions are not supported")
-       "0")
+       (let ((record (c99-extern-record name)))
+         (if record
+             (format nil "~A(~{~A~^, ~})"
+                     (fifth record)
+                     (mapcar #'c99-expression args))
+             (progn
+               (c99-diag "DRG-E4001" (ir-span node)
+                         :expected "a function declared in this module"
+                         :found name
+                         :message (format nil "Call target ~A is not available to the C99 emitter." name)
+                         :repair-hint "declare the callee in (fns ...); imported functions are not supported")
+               "0"))))
       (t
        (format nil "~A(~{~A~^, ~})"
                (c99-function-id name)
@@ -1651,6 +1662,40 @@
                   result)))))
     (nreverse result)))
 
+(defun c99-collect-externs (members)
+  "An alist of extern name to its (name params ret effects symbol) record, in
+   declaration order."
+  (let ((result '())
+        (externs-node (ir-member members "externs")))
+    (when externs-node
+      (dolist (entry (rest (ir-children externs-node)))
+        (let ((record (ir-extern-record entry)))
+          (when record
+            (push (cons (first record) record) result)))))
+    (nreverse result)))
+
+(defun c99-extern-record (name)
+  "The extern record named NAME, or nil."
+  (cdr (assoc name *c99-externs* :test #'string=)))
+
+(defun c99-extern-prototype (record)
+  "The C99 extern prototype line of one extern record."
+  (destructuring-bind (name params ret effects symbol) record
+    (declare (ignore name effects))
+    (let ((param-text
+            (if params
+                (format nil "~{~A~^, ~}"
+                        (mapcar (lambda (param)
+                                  (format nil "~A ~A"
+                                          (c99-type-name (cdr param))
+                                          (c99-variable (car param))))
+                                params))
+                "void")))
+      (format nil "extern ~A ~A(~A);"
+              (c99-type-name ret)
+              symbol
+              param-text))))
+
 (defun c99-collect-types (members)
   "An alist of struct type name to its ((field-name . field-type) ...) field alist.
    The layout of each one is recomputed by the shared ir-struct-layout helper of the
@@ -2008,7 +2053,8 @@
   before it, sixteen pages or one MiB. It is the same default the WebAssembly Memory
   section declares, so both backends refuse the same growth requests.")
 
-(defun c99-module-text (functions data-blob globals &optional (max-mem-pages *c99-default-max-mem-pages*))
+(defun c99-module-text (functions data-blob globals &optional (max-mem-pages *c99-default-max-mem-pages*)
+                                                       externs)
   "The deterministic C99 translation unit of one lowered module.
    max-mem-pages is the page ceiling the runtime keeps unless it is the default one, which
    include/drogen_rt.h already carries, in which case no macro line is written and a unit
@@ -2023,6 +2069,10 @@
       (push (format nil "#define DRG_MEM_MAX_PAGES ~Du" max-mem-pages) lines))
     (push "#include \"drogen_rt.h\"" lines)
     (push "" lines)
+    (when externs
+      (dolist (record externs)
+        (push (c99-extern-prototype record) lines))
+      (push "" lines))
     (when data-blob
       (dolist (line (c99-data-lines data-blob))
         (push line lines))
@@ -2062,6 +2112,7 @@
         (*c99-diagnostics* nil)
         (*c99-functions* nil)
         (*c99-globals* nil)
+        (*c99-externs* nil)
         (*c99-types* nil)
         (*c99-arrays* nil)
         (*c99-enums* nil)
@@ -2081,6 +2132,7 @@
       (setf *c99-fn-table* (c99-collect-fn-refs node functions))
       (setf *c99-dispatch-groups* (c99-build-dispatch-groups *c99-fn-table* functions))
       (setf *c99-globals* (c99-collect-globals members))
+      (setf *c99-externs* (c99-collect-externs members))
       (setf *c99-types* (c99-collect-types members))
       (setf *c99-arrays* (c99-collect-arrays members))
       (setf *c99-enums* (c99-collect-enums members))
@@ -2103,7 +2155,8 @@
           (values nil (ir-sort-diagnostics *c99-diagnostics*))
           (values (c99-module-text functions *c99-data-blob*
                                     (mapcar #'cdr *c99-globals*)
-                                    max-mem-pages)
+                                    max-mem-pages
+                                    (mapcar #'cdr *c99-externs*))
                   nil)))))
 
 (defun emit-c99-source (source &key (file "<input>") (max-mem-pages

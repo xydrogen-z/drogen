@@ -669,6 +669,7 @@
     (lt-check-io-primitives)
     (lt-check-globals)
     (lt-check-function-references)
+    (lt-check-externs)
     (when (zerop *check-count*)
       (error "lowering checks produced no checks"))
     *check-count*))
@@ -883,4 +884,54 @@
     (expect-true "lower fn type: an invalid parameter type returns no Core IR" (null ir))
     (expect-true "lower fn type: an invalid parameter type reports DRG-E3003"
                  (member "DRG-E3003" (mapcar #'drogen:diagnostic-code diagnostics)
+                         :test #'string=))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Deterministic FFI declarations (issue #76)
+;;; -------------------------------------------------------------------------------------
+
+(defun lt-ffi-source (&optional (effects "(ffi)") (c-name " \"c_ext_add\"") (extra "")
+                                  (caller-effects "(ffi)"))
+  "One surface module that declares a def-extern and calls it."
+  (lt-source
+   "(module example/ffi"
+   "  (version \"0.1\")"
+   "  (exports mix)"
+   "  (imports)"
+   (format nil "  (def-extern ext-add ((a i32) (b i32)) -> i32 ! ~A~A)~A"
+           effects c-name extra)
+   (format nil "  (def-fn mix ((a i32) (b i32)) -> i32 ! ~A (ext-add a b)))"
+           caller-effects)))
+
+(defun lt-check-externs ()
+  (multiple-value-bind (ir diagnostics)
+      (drogen:lower-source (lt-ffi-source) :file "lower-test.drg")
+    (expect-equal "lower extern: no diagnostics" 0 (length diagnostics))
+    (expect-true "lower extern: produces Core IR" (not (null ir)))
+    (when ir
+      (let ((text (drogen:print-node ir)))
+        (expect-true "lower extern: lowers to an extern member"
+                     (and (search "(externs" text) t))
+        (expect-true "lower extern: carries the explicit C symbol"
+                     (and (search "(symbol \"c_ext_add\")" text) t))
+        (expect-true "lower extern: the caller lowers to a call of the extern"
+                     (and (search "(call ext-add" text) t))
+        (expect-true "lower extern: the export carries the ffi capability"
+                     (and (search "(capability ffi)" text) t)))
+      (lt-expect-backends "lower extern" ir)))
+  ;; The default C symbol is the drg_ext_ prefix plus the sanitized name.
+  (multiple-value-bind (ir diagnostics)
+      (drogen:lower-source (lt-ffi-source "(ffi)" "") :file "lower-test.drg")
+    (expect-equal "lower extern default symbol: no diagnostics" 0 (length diagnostics))
+    (when ir
+      (expect-true "lower extern default symbol: uses drg_ext_ext_add"
+                   (and (search "(symbol \"drg_ext_ext_add\")"
+                                (drogen:print-node ir))
+                        t))))
+  ;; A def-extern without the ffi effect is rejected as DRG-E3004.
+  (multiple-value-bind (ir diagnostics)
+      (drogen:lower-source (lt-ffi-source "(io)") :file "lower-test.drg")
+    (expect-true "lower extern: a non-ffi effect returns no Core IR" (null ir))
+    (expect-true "lower extern: a non-ffi effect reports DRG-E3004"
+                 (member "DRG-E3004" (mapcar #'drogen:diagnostic-code diagnostics)
                          :test #'string=))))

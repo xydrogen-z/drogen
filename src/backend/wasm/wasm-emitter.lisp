@@ -473,6 +473,15 @@
   import takes the index of its position in the used table, so the defined functions start
   right after the last import.")
 
+(defvar *wasm-extern-defs* nil
+  "The (name params ret effects symbol) extern records the module being emitted declares,
+  in declaration order. It is nil for a module without externs.")
+
+(defvar *wasm-extern-imports* nil
+  "The subset of *wasm-extern-defs* the module being emitted actually references, in
+  declaration order. A module that declares an extern without calling it emits no import,
+  so an unreferenced extern never changes its bytes.")
+
 (defvar *wasm-types* nil
   "An alist of struct type name to its field alist for the module being emitted.")
 
@@ -524,6 +533,53 @@
 (defun wasm-io-import-count ()
   "The number of io function imports the module being emitted declares."
   (length *wasm-io-imports*))
+
+(defun wasm-extern-signature (record)
+  "The Type section signature key of one extern record."
+  (list (mapcar (lambda (param) (cdr param)) (second record))
+        (third record)))
+
+(defun wasm-extern-import-count ()
+  "The number of extern function imports the module being emitted declares."
+  (length *wasm-extern-imports*))
+
+(defun wasm-total-import-count ()
+  "The total number of function imports the module being emitted declares."
+  (+ (wasm-io-import-count) (wasm-extern-import-count)))
+
+(defun wasm-extern-record-of (name)
+  "The extern record named NAME, or nil."
+  (find name *wasm-extern-defs* :key #'first :test #'string=))
+
+(defun wasm-extern-import-index-of (name)
+  "The WebAssembly function import index of the extern named NAME, or nil when the module
+   does not import it."
+  (let ((position (position name *wasm-extern-imports* :key #'first :test #'string=)))
+    (and position (+ (wasm-io-import-count) position))))
+
+(defun wasm-extern-import-field (record)
+  "The WebAssembly import field name of one extern record: its C symbol."
+  (fifth record))
+
+(defun wasm-module-extern-defs (node)
+  "The extern records the module node NODE declares, in declaration order."
+  (let* ((members (if (ir-node-list-p node) (cddr (ir-children node)) '()))
+         (externs-node (ir-member members "externs")))
+    (if externs-node
+        (remove nil (mapcar #'ir-extern-record (rest (ir-children externs-node))))
+        '())))
+
+(defun wasm-module-extern-imports (node defs)
+  "The extern records of DEFS that the module node NODE actually references.
+   A module that never calls an extern emits no Import entry for it, so an unreferenced
+   extern leaves the binary identical to a module that does not declare it."
+  (let* ((members (if (ir-node-list-p node) (cddr (ir-children node)) '()))
+         (fns-node (ir-member members "fns")))
+    (if fns-node
+        (remove-if-not (lambda (record)
+                         (wasm-node-references-io-p fns-node (first record)))
+                       defs)
+        '())))
 
 (defun wasm-io-import-index-of (name)
   "The function import index of the io primitive name, or nil when it is not imported."
@@ -1793,7 +1849,8 @@
   "The ordered Type section signature list of the module being emitted.
    It is recomputed with the same rule wasm-assemble-module applies, so the type index a
    call_indirect carries is always the one the Type section gives the same signature."
-  (let ((types (mapcar #'wasm-io-signature *wasm-io-imports*)))
+  (let ((types (append (mapcar #'wasm-io-signature *wasm-io-imports*)
+                       (mapcar #'wasm-extern-signature *wasm-extern-imports*))))
     (dolist (fn *wasm-functions*)
       (let ((key (wasm-function-type fn)))
         (unless (position key types :test #'equal)
@@ -1882,6 +1939,11 @@
       ((ir-io-builtin-p name) (wasm-lower-io-call name args))
       ((wasm-memory-builtin-p name) (wasm-lower-memory-primitive name args))
       ((wasm-arena-builtin-p name) (wasm-lower-arena-primitive name args node))
+      ((wasm-extern-import-index-of name)
+       (let ((instructions '()))
+         (dolist (arg args)
+           (setf instructions (append instructions (wasm-lower-atom arg))))
+         (append instructions (list (list "call" (wasm-extern-import-index-of name))))))
       ((null callee)
        (wasm-diag "DRG-E4001" (ir-span node)
                   :expected "a function declared in this module"
@@ -1905,6 +1967,7 @@
       ((wasm-memory-builtin-p name)
        (let ((spec (ir-memory-op-spec name)))
          (if (ir-memory-op-store-p spec) "unit" (ir-memory-op-value-type spec))))
+      ((wasm-extern-record-of name) (third (wasm-extern-record-of name)))
       (t (and callee (wasm-function-return-type callee))))))
 
 (defun wasm-lower-const (node)
@@ -2654,7 +2717,7 @@
 (defun wasm-compile-module (node &key memory)
   "Validate and lower one Core IR module node.
    Returns (values functions exports ok-p diagnostics memory-used io-import arena-used
-   data-blob globals). arena-used is true when the module calls an arena primitive of
+   data-blob globals extern-import). arena-used is true when the module calls an arena primitive of
    issue #66, so the Memory and Global sections of the bump allocator have to be written;
    data-blob is the static data blob of issue #67 placed at byte offset 8, or nil when the
    module has no literals; globals are the wasm-global records of issue #89 in index
@@ -2675,6 +2738,8 @@
         (*wasm-io-import-p* nil)
         (*wasm-io-imports* nil)
         (*wasm-io-import-indexes* nil)
+        (*wasm-extern-defs* nil)
+        (*wasm-extern-imports* nil)
         (*wasm-arena-used* nil)
         (*wasm-arena-alloc-index* nil)
         (*wasm-arena-reset-index* nil))
@@ -2682,7 +2747,7 @@
     (multiple-value-bind (check-ok check-diagnostics) (check-ir-module node)
       (unless check-ok
         (return-from wasm-compile-module
-          (values nil nil nil check-diagnostics *wasm-memory-used* nil nil nil))))
+          (values nil nil nil check-diagnostics *wasm-memory-used* nil nil nil nil))))
     (let* ((members (if (ir-node-list-p node) (cddr (ir-children node)) '()))
            (imports-node (ir-member members "imports")))
       (when (and imports-node (rest (ir-children imports-node)))
@@ -2703,6 +2768,8 @@
                   (loop for entry in *wasm-io-imports*
                         for index from 0
                         collect (cons (first entry) index)))
+            (setf *wasm-extern-defs* (wasm-module-extern-defs node))
+            (setf *wasm-extern-imports* (wasm-module-extern-imports node *wasm-extern-defs*))
             (setf *wasm-arena-used* (wasm-module-uses-arena-p node))
             (when (or *wasm-arena-used* *wasm-data-blob*)
               (setf *wasm-memory-used* t))
@@ -2715,7 +2782,7 @@
                    (helpers nil))
               (setf *wasm-functions* functions)
               (setf *wasm-fn-table* (wasm-collect-fn-refs node functions))
-              (let ((index (wasm-io-import-count)))
+              (let ((index (wasm-total-import-count)))
                 (dolist (fn functions)
                   (setf (wasm-function-index fn) index)
                   (setf index (1+ index)))
@@ -2732,10 +2799,11 @@
                 (if *wasm-diagnostics*
                     (values nil nil nil (ir-sort-diagnostics *wasm-diagnostics*)
                             *wasm-memory-used* *wasm-io-imports* *wasm-arena-used*
-                            *wasm-data-blob* nil)
+                            *wasm-data-blob* nil *wasm-extern-imports*)
                     (values all exports t nil *wasm-memory-used* *wasm-io-imports*
                             *wasm-arena-used* *wasm-data-blob*
-                            (mapcar #'cdr *wasm-globals*)))))))))))
+                            (mapcar #'cdr *wasm-globals*)
+                            *wasm-extern-imports*))))))))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Binary encoding of lowered instructions
@@ -2842,13 +2910,15 @@
    parameter types and the unit return type."
   (list (wasm-io-entry-wasm-params entry) "unit"))
 
-(defun wasm-import-section (io-imports types)
-  "The Import section payload: one function import per used io primitive of issue #74,
-   in the canonical table order of io-imports. Every import is one function of module env
-   named by the import field of its entry, and it carries the type index its signature key
-   takes in types, so the Import section and the Type section always agree."
+(defun wasm-import-section (io-imports extern-imports types)
+  "The Import section payload: one function import per used io primitive of issue #74 and
+   then one per referenced extern declaration of issue #76, in declaration order. Every
+   import is one function of module env named by the import field of its entry, and it
+   carries the type index its signature key takes in types, so the Import section and the
+   Type section always agree."
   (let ((payload (wasm-buffer 32)))
-    (wasm-append-bytes payload (encode-u32-leb128 (length io-imports)))
+    (wasm-append-bytes payload
+                       (encode-u32-leb128 (+ (length io-imports) (length extern-imports))))
     (dolist (entry io-imports)
       (wasm-append-bytes payload (encode-name *wasm-io-import-module*))
       (wasm-append-bytes payload (encode-name (wasm-io-entry-field entry)))
@@ -2856,6 +2926,14 @@
       (wasm-append-bytes payload
                          (encode-u32-leb128
                           (or (position (wasm-io-signature entry) types :test #'equal)
+                              0))))
+    (dolist (record extern-imports)
+      (wasm-append-bytes payload (encode-name *wasm-io-import-module*))
+      (wasm-append-bytes payload (encode-name (wasm-extern-import-field record)))
+      (wasm-push-byte payload #x00)
+      (wasm-append-bytes payload
+                         (encode-u32-leb128
+                          (or (position (wasm-extern-signature record) types :test #'equal)
                               0))))
     (wasm-finish payload)))
 
@@ -2948,7 +3026,8 @@
         (wasm-append-bytes payload body)))
     (wasm-finish payload)))
 
-(defun wasm-assemble-module (functions exports memory io-imports &optional arena data globals)
+(defun wasm-assemble-module (functions exports memory io-imports &optional arena data globals
+                                                                        extern-imports)
   "Assemble the complete WebAssembly MVP binary of one lowered module.
    io-imports is the list of used *ir-io-builtins* entries of issue #74. When it is not
    empty the module adds Import section 2 and puts the signature of every used import first
@@ -2959,7 +3038,8 @@
    Global section 6 between the Memory and Export sections. globals are the module level
    globals of issue #89, which share that section after the bump pointer."
   (let ((out (wasm-buffer 128))
-        (types (mapcar #'wasm-io-signature io-imports))
+        (types (append (mapcar #'wasm-io-signature io-imports)
+                       (mapcar #'wasm-extern-signature extern-imports)))
         (type-indices '())
         (memory-export (wasm-io-export-memory-p io-imports)))
     (wasm-append-bytes out *wasm-magic*)
@@ -2974,8 +3054,10 @@
     (setf type-indices (nreverse type-indices))
     (when types
       (wasm-append-bytes out (encode-section 1 (wasm-type-section types))))
-    (when io-imports
-      (wasm-append-bytes out (encode-section 2 (wasm-import-section io-imports types))))
+    (when (or io-imports extern-imports)
+      (wasm-append-bytes out
+                         (encode-section 2 (wasm-import-section io-imports extern-imports
+                                                                types))))
     (when functions
       (wasm-append-bytes out (encode-section 3 (wasm-function-section type-indices))))
     (when (wasm-fn-table-p)
@@ -3088,13 +3170,20 @@
       ((string= mnemonic "call_indirect")
        (format nil "call_indirect (type $t~D)" operand))
       ((string= mnemonic "call")
-       (let* ((import-count (length *wasm-io-imports*))
-              (import (and (< operand import-count) (nth operand *wasm-io-imports*))))
+       (let* ((io-count (length *wasm-io-imports*))
+              (import (and (< operand io-count) (nth operand *wasm-io-imports*)))
+              (extern (and (>= operand io-count)
+                           (< operand (+ io-count (length *wasm-extern-imports*)))
+                           (nth (- operand io-count) *wasm-extern-imports*))))
          (cond
            (import
             (format nil "call $~A" (wasm-wat-id (wasm-io-entry-field import))))
+           (extern
+            (format nil "call $~A"
+                    (wasm-wat-id (wasm-extern-import-field extern))))
            (t
-            (let ((callee (nth (- operand import-count) *wasm-functions*)))
+            (let ((callee (nth (- operand (+ io-count (length *wasm-extern-imports*)))
+                               *wasm-functions*)))
               (if callee
                   (format nil "call $~A" (wasm-wat-id (wasm-function-name callee)))
                   (format nil "call ~D" operand)))))))
@@ -3160,14 +3249,33 @@
                         (mapcar #'wasm-wat-value-type (wasm-io-entry-wasm-params entry)))
                 ""))))
 
-(defun wasm-wat-text (functions exports io-imports memory &optional arena data globals)
+(defun wasm-wat-extern-import (record)
+  "The WAT line of one env import of a referenced extern declaration of issue #76."
+  (let ((field (wasm-extern-import-field record)))
+    (format nil "  (import ~S ~S (func $~A~A~A))"
+            *wasm-io-import-module*
+            field
+            (wasm-wat-id field)
+            (let ((params (mapcar (lambda (param) (cdr param)) (second record))))
+              (if params
+                  (format nil " (param ~{~A~^ ~})"
+                          (mapcar #'wasm-wat-value-type params))
+                  ""))
+            (let ((ret (third record)))
+              (if (string= ret "unit")
+                  ""
+                  (format nil " (result ~A)" (wasm-wat-value-type ret)))))))
+
+(defun wasm-wat-text (functions exports io-imports memory &optional arena data globals
+                                                                   extern-imports)
   "The deterministic WebAssembly text of one lowered module.
    io-imports is the list of used io primitives of issue #74: each one declares an env
    import, and the defined function type and call indices of the module then follow the
    imports. memory declares the single 64 KiB page of linear memory the memory primitives
    of issue #54 address, and is nil for every module that never touches linear memory."
   (let ((lines '())
-        (types (mapcar #'wasm-io-signature io-imports)))
+        (types (append (mapcar #'wasm-io-signature io-imports)
+                       (mapcar #'wasm-extern-signature extern-imports))))
     (dolist (fn functions)
       (let ((key (wasm-function-type fn)))
         (unless (member key types :test #'equal)
@@ -3175,6 +3283,8 @@
     (push "(module" lines)
     (dolist (entry io-imports)
       (push (wasm-wat-io-import entry) lines))
+    (dolist (record extern-imports)
+      (push (wasm-wat-extern-import record) lines))
     (let ((index 0))
       (dolist (type types)
         (push (format nil "  (type $t~D (func~A~A))"
@@ -3215,7 +3325,7 @@
       (let ((type-index (position (wasm-function-type fn) types :test #'equal)))
         (dolist (line (wasm-wat-function fn type-index))
           (push line lines))))
-    (let ((offset (length io-imports)))
+    (let ((offset (+ (length io-imports) (length extern-imports))))
       (dolist (entry exports)
         (let ((fn (nth (- (cdr entry) offset) functions)))
           (when fn
@@ -3243,12 +3353,12 @@
   (let* ((*wasm-max-mem-pages* max-mem-pages)
          (ir (if max-fuel (instrument-ir-fuel node max-fuel) node)))
     (multiple-value-bind (functions exports ok diagnostics memory-used io-import arena-used
-                          data-blob globals)
+                          data-blob globals extern-import)
         (wasm-compile-module ir :memory memory)
       (if (not ok)
           (values nil diagnostics)
           (values (wasm-assemble-module functions exports memory-used io-import arena-used
-                                         data-blob globals)
+                                         data-blob globals extern-import)
                   nil)))))
 
 (defun emit-wat-module (node &key max-fuel)
@@ -3257,19 +3367,20 @@
    max-fuel meters the module with instrument-ir-fuel of issue #96 before emission, and a
    NIL max-fuel emits the module exactly as it was handed in."
   (multiple-value-bind (functions exports ok diagnostics memory-used io-import arena-used
-                        data-blob globals)
+                        data-blob globals extern-import)
       (wasm-compile-module (if max-fuel (instrument-ir-fuel node max-fuel) node))
     (if (not ok)
         (values nil diagnostics)
         (let ((*wasm-functions* functions)
               (*wasm-io-imports* io-import)
               (*wasm-io-import-p* (and io-import t))
+              (*wasm-extern-imports* extern-import)
               (*wasm-arena-used* arena-used)
               (*wasm-globals* (mapcar (lambda (entry) (cons (wasm-global-name entry) entry))
                                       globals))
               (*wasm-heap-base* (if data-blob (+ 8 (length data-blob)) 8)))
           (values (wasm-wat-text functions exports io-import memory-used arena-used
-                                  data-blob globals)
+                                  data-blob globals extern-import)
                   nil)))))
 
 (defun emit-wasm-source (source &key (file "<input>") (max-mem-pages *wasm-max-mem-pages*)
