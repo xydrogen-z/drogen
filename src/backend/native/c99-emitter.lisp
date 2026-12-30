@@ -37,6 +37,10 @@
   "An alist of struct type name to its ((field-name . field-type) ...) field alist for the
   module being emitted.")
 
+(defvar *c99-enums* nil
+  "An alist of enum type name to its ((variant . payload-type) ...) alist for the module
+  being emitted.")
+
 (defvar *c99-arrays* nil
   "An alist of array type name to its (element-type . length) declaration for the module
   being emitted.")
@@ -227,6 +231,10 @@
       ((string= head "array-get") (c99-array-access-expression node :load))
       ((member head '("array-size" "array-len") :test #'string=)
        (c99-array-const-text node head))
+      ((member head '("enum-size" "enum-tag") :test #'string=)
+       (c99-enum-const-text node head))
+      ((string= head "enum-is") (c99-enum-access-expression node :is))
+      ((string= head "enum-payload") (c99-enum-access-expression node :payload))
       ((c99-arena-builtin-p head) (c99-arena-expression head (rest kids) node))
       ((string= head "const") (c99-const-expression node))
       ((string= head "global-get") (c99-global-expression node))
@@ -681,6 +689,215 @@
          "0")
         (t (format nil "~D" (if (string= head "array-len") length total)))))))
 
+;;; -------------------------------------------------------------------------------------
+;;; Enum lowering (issue #63)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; An enum of docs/ABI.md section 4.3 is addressed through the very same linear memory
+;;; helpers a struct or an array reaches: the tag is an i32 at offset 0 and the payload is
+;;; one drg_mem_load_<T> or drg_mem_store_<T> call at the payload offset the shared
+;;; ir-enum-info helper computes. No new runtime helper is introduced.
+
+(defun c99-enum-transfer (type-name kind)
+  "The include/drogen_rt.h helper that transfers one scalar of TYPE-NAME in linear memory."
+  (let ((spec (ir-field-memory-op type-name kind)))
+    (and spec (c99-memory-helper-name (first spec)))))
+
+(defun c99-enum-tag-text (pointer)
+  "The C99 expression text of the i32 discriminant tag at offset 0 of the enum POINTER."
+  (format nil "~A(drg_i32_add(~A, 0))"
+          (c99-enum-transfer "i32" :load)
+          (c99-expression pointer)))
+
+(defun c99-enum-const-text (node head)
+  "The C99 integer text of (enum-size name) or (enum-tag name variant)."
+  (let* ((kids (ir-children node))
+         (type-node (second kids))
+         (variant (ir-symbol-name (third kids))))
+    (multiple-value-bind (entries offset total align)
+        (and type-node (ir-enum-info type-node *c99-enums*))
+      (declare (ignore offset align))
+      (cond
+        ((null entries)
+         (c99-fail (ir-span node)
+                   (format nil "the enum type ~A"
+                           (or (ir-symbol-name type-node) "in this position")))
+         "0")
+        ((string= head "enum-size") (format nil "~D" total))
+        (t
+         (let ((entry (find variant entries :key #'first :test #'string=)))
+           (if entry
+               (format nil "~D" (second entry))
+               (progn
+                 (c99-fail (ir-span node)
+                           (format nil "the variant ~A" (or variant "in this position")))
+                 "0"))))))))
+
+(defun c99-enum-access-expression (node kind)
+  "The C99 expression text of (enum-is ptr name variant) or (enum-payload ptr name variant).
+   enum-is compares the tag at offset 0 with the zero based discriminant, and enum-payload
+   traps through drg_trap on a tag that disagrees before the payload is read, so an enum of
+   docs/ABI.md section 4.3 can never be read through the wrong variant."
+  (let* ((kids (ir-children node))
+         (pointer (second kids))
+         (type-node (third kids))
+         (variant (ir-symbol-name (fourth kids))))
+    (multiple-value-bind (entries offset total align)
+        (and type-node (ir-enum-info type-node *c99-enums*))
+      (declare (ignore total align))
+      (let ((entry (and entries (find variant entries :key #'first :test #'string=))))
+        (cond
+          ((null entry)
+           (c99-fail (ir-span node)
+                     (format nil "an enum access of ~A.~A"
+                             (or (ir-symbol-name type-node) "an enum")
+                             (or variant "in this position")))
+           "0")
+          ((eq kind :is)
+           (format nil "(~A == ~D)" (c99-enum-tag-text pointer) (second entry)))
+          (t
+           (let* ((payload (third entry))
+                  (transfer (c99-enum-transfer payload :load))
+                  (address (format nil "drg_i32_add(~A, ~D)" (c99-expression pointer) offset))
+                  (ctype (or (c99-type-name payload) "int32_t")))
+             (cond
+               ((null transfer)
+                (c99-fail (ir-span node)
+                          (format nil "an enum payload access of ~A.~A"
+                                  (or (ir-symbol-name type-node) "an enum")
+                                  (or variant "in this position")))
+                "0")
+               (t
+                (format nil "((~A == ~D) ? ~A(~A) : (drg_trap(\"enum-payload tag mismatch\"), (~A)0))"
+                        (c99-enum-tag-text pointer)
+                        (second entry)
+                        transfer
+                        address
+                        ctype))))))))))
+
+(defun c99-enum-set-lines (node level)
+  "The C99 statements of one (enum-set ptr name variant [value]) form.
+   The tag is written at offset 0 and, when the variant carries a payload, the payload is
+   written at the payload offset of docs/ABI.md section 4.3."
+  (let* ((indent (c99-indent level))
+         (kids (ir-children node))
+         (pointer (second kids))
+         (type-node (third kids))
+         (variant (ir-symbol-name (fourth kids)))
+         (value (fifth kids)))
+    (multiple-value-bind (entries offset total align)
+        (and type-node (ir-enum-info type-node *c99-enums*))
+      (declare (ignore total align))
+      (let ((entry (and entries (find variant entries :key #'first :test #'string=))))
+        (cond
+          ((null entry)
+           (c99-fail (ir-span node)
+                     (format nil "an enum access of ~A.~A"
+                             (or (ir-symbol-name type-node) "an enum")
+                             (or variant "in this position")))
+           '())
+          (t
+           (let ((payload (third entry))
+                 (lines '()))
+             (push (format nil "~A~A(drg_i32_add(~A, 0), ~D);"
+                           indent
+                           (c99-enum-transfer "i32" :store)
+                           (c99-expression pointer)
+                           (second entry))
+                   lines)
+             (unless (string= payload "unit")
+               (push (format nil "~A~A(drg_i32_add(~A, ~D), ~A);"
+                             indent
+                             (c99-enum-transfer payload :store)
+                             (c99-expression pointer)
+                             offset
+                             (c99-expression value))
+                     lines))
+             (nreverse lines))))))))
+
+(defun c99-match-arm-lines (arm pointer entries offset level)
+  "The C99 statements of the body of one match arm, including the payload load that binds
+   the payload to the local the arm names."
+  (let* ((indent (c99-indent level))
+         (kids (ir-children arm))
+         (variant (ir-symbol-name (first kids)))
+         (bind (ir-symbol-name (second kids)))
+         (body (cddr kids))
+         (entry (find variant entries :key #'first :test #'string=))
+         (lines '()))
+    (when (and entry bind (not (string= bind "_")) (not (string= (third entry) "unit")))
+      (let ((transfer (c99-enum-transfer (third entry) :load)))
+        (when transfer
+          (push (format nil "~A~A = ~A(drg_i32_add(~A, ~D));"
+                        indent
+                        (c99-variable bind)
+                        transfer
+                        (c99-expression pointer)
+                        offset)
+                lines))))
+    (append (nreverse lines) (c99-body-lines body level))))
+
+(defun c99-match-lines (node level)
+  "The C99 statements of one exhaustive (match ptr name arm ...) form.
+   Every arm becomes one tag comparison and one guarded block, and a match without a
+   wildcard arm traps through drg_trap on the tag that no arm covers, exactly as reading a
+   tag outside the declared range is a trap in docs/ABI.md section 4.3."
+  (let* ((indent (c99-indent level))
+         (kids (ir-children node))
+         (pointer (second kids))
+         (type-node (third kids))
+         (arms (cdddr kids)))
+    (multiple-value-bind (entries offset total align)
+        (and type-node (ir-enum-info type-node *c99-enums*))
+      (declare (ignore total align))
+      (cond
+        ((null entries)
+         (c99-fail (ir-span node)
+                   (format nil "the enum type ~A"
+                           (or (ir-symbol-name type-node) "in this position")))
+         '())
+        (t
+         (let ((lines '())
+               (terminated nil)
+               (first t))
+           (dolist (arm arms)
+             (unless terminated
+               (let* ((variant (ir-symbol-name (first (ir-children arm))))
+                      (entry (find variant entries :key #'first :test #'string=)))
+                 (cond
+                   ((equal variant "_")
+                    ;; A wildcard arm covers every remaining variant at once, so the chain
+                    ;; ends here rather than with a trap.
+                    (cond
+                      (first
+                       (setf lines (append lines
+                                           (c99-match-arm-lines arm pointer entries offset level))))
+                      (t
+                       (setf lines (append lines (list (format nil "~A} else {" indent))))
+                       (setf lines (append lines
+                                           (c99-match-arm-lines arm pointer entries offset (1+ level))))
+                       (setf lines (append lines (list (format nil "~A}" indent))))))
+                    (setf terminated t))
+                   ((null entry) nil)
+                   (t
+                    (setf lines
+                          (append lines
+                                  (list (format nil "~A~A (~A == ~D) {"
+                                                indent
+                                                (if first "if" "} else if")
+                                                (c99-enum-tag-text pointer)
+                                                (second entry)))))
+                    (setf first nil)
+                    (setf lines
+                          (append lines
+                                  (c99-match-arm-lines arm pointer entries offset (1+ level)))))))))
+           (append lines
+                   (if terminated
+                       '()
+                       (list (format nil "~A} else {" indent)
+                             (format nil "~A  drg_trap(\"match tag\");" indent)
+                             (format nil "~A}" indent))))))))))
+
 (defun c99-memory-statement-lines (name args node level)
   "The C99 statement line of one linear memory primitive used as an instruction.
    A store becomes the helper call with a semicolon, and a load becomes the same helper
@@ -758,6 +975,14 @@
             (list (format nil "~A(void)(~A);" indent (c99-array-access-expression node :load))))
            ((member head '("array-size" "array-len") :test #'string=)
             (list (format nil "~A(void)(~A);" indent (c99-array-const-text node head))))
+           ((member head '("enum-size" "enum-tag") :test #'string=)
+            (list (format nil "~A(void)(~A);" indent (c99-enum-const-text node head))))
+           ((string= head "enum-is")
+            (list (format nil "~A(void)(~A);" indent (c99-enum-access-expression node :is))))
+           ((string= head "enum-payload")
+            (list (format nil "~A(void)(~A);" indent (c99-enum-access-expression node :payload))))
+           ((string= head "enum-set") (c99-enum-set-lines node level))
+           ((string= head "match") (c99-match-lines node level))
            ((c99-arena-builtin-p head)
             (c99-arena-statement-lines head (rest kids) node level))
            ((or (string= head "binop") (string= head "unop")
@@ -1008,6 +1233,23 @@
             (push (cons name fields) result)))))
     (nreverse result)))
 
+(defun c99-collect-enums (members)
+  "An alist of enum type name to its ((variant . payload-type) ...) alist.
+   Every access recomputes the tag, the payload offset, and the total size through the
+   shared ir-enum-info helper of the checker, so the offsets an emitted access uses are
+   the ones docs/ABI.md section 4.3 fixes and never numbers read back out of the source."
+  (let ((result '())
+        (types-node (ir-member members "types")))
+    (when types-node
+      (dolist (entry (rest (ir-children types-node)))
+        (let* ((kids (ir-children entry))
+               (name (ir-symbol-name (second kids)))
+               (type-node (third kids))
+               (variants (and type-node (ir-enum-variants type-node))))
+          (when (and name variants)
+            (push (cons name variants) result)))))
+    (nreverse result)))
+
 (defun c99-collect-arrays (members)
   "An alist of array type name to its (element-type . length) declaration.
    Every access recomputes the stride and the total size through the shared
@@ -1222,6 +1464,7 @@
         (*c99-globals* nil)
         (*c99-types* nil)
         (*c99-arrays* nil)
+        (*c99-enums* nil)
         (*c99-loop-context* nil)
         (*c99-current-return* "unit"))
     (multiple-value-bind (ok check-diagnostics) (check-ir-module node)
@@ -1233,6 +1476,7 @@
       (setf *c99-globals* (c99-collect-globals members))
       (setf *c99-types* (c99-collect-types members))
       (setf *c99-arrays* (c99-collect-arrays members))
+      (setf *c99-enums* (c99-collect-enums members))
       (dolist (fn functions)
         (c99-check-function-types fn)
         (setf (c99-function-bindings fn)

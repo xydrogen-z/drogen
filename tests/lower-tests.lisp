@@ -421,6 +421,107 @@
       (expect-true "lower: a zero length array reports DRG-E4001"
                    (has-code-p diags "DRG-E4001")))))
 
+(defun lt-enum-source ()
+  "A surface module that declares one enum, writes a variant, and matches it."
+  (lt-source
+   "(module example/enums"
+   "  (version \"0.1\")"
+   "  (exports area tail-area)"
+   "  (imports)"
+   "  (def-enum shape (empty) (square i32) (rectwide i64))"
+   "  (def-fn area ((p i32) (n i32)) -> i32 ! (alloc)"
+   "    (let [(u unit (enum-set p shape square n))"
+   "          (sz i32 (enum-size shape))"
+   "          (tg i32 (enum-tag shape rectwide))"
+   "          (b bool (enum-is p shape square))"
+   "          (pl i32 (enum-payload p shape square))]"
+   "      (match p shape"
+   "        (empty 0i32)"
+   "        (square v (i32.add v 1i32))"
+   "        (rectwide w 0i32))))"
+   "  (def-fn tail-area ((p i32) (n i32)) -> i32 ! (alloc)"
+   "    (match p shape"
+   "      (empty 0i32)"
+   "      (square v (i32.add v 1i32))"
+   "      (rectwide w 0i32))))"))
+
+(defun lt-check-def-enum ()
+  (let ((source (lt-enum-source)))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower: def-enum reports no diagnostics" 0 (length diags))
+      (expect-true "lower: def-enum produces Core IR" (not (null ir)))
+      (when ir
+        (let ((text (drogen:print-node ir)))
+          (expect-true "lower: the enum type keeps its variants and payload types"
+                       (not (null (search "(enum (empty) (square i32) (rectwide i64))" text))))
+          (expect-true "lower: the enum type carries the computed byte size"
+                       (not (null (search "(size 16i32)" text))))
+          (expect-true "lower: the enum type carries the computed alignment"
+                       (not (null (search "(align 8i32)" text))))
+          (expect-true "lower: enum-set lowers to a Core IR instruction"
+                       (not (null (search "(enum-set " text))))
+          (expect-true "lower: enum-is lowers to a Core IR instruction"
+                       (not (null (search "(enum-is " text))))
+          (expect-true "lower: enum-size lowers to a Core IR instruction"
+                       (not (null (search "(enum-size " text))))
+          (expect-true "lower: enum-tag lowers to a Core IR instruction"
+                       (not (null (search "(enum-tag " text))))
+          (expect-true "lower: match lowers to a Core IR match"
+                       (not (null (search "(match " text))))
+          (expect-true "lower: an unbound variant arm carries the _ bind"
+                       (not (null (search "(empty _" text))))
+          (expect-true "lower: a payload variant arm carries its bind"
+                       (not (null (search "(square v" text))))
+          (expect-true "lower: enum-payload lowers to a Core IR instruction"
+                       (not (null (search "(enum-payload " text))))
+          (lt-expect-backends "lower: def-enum" ir)))
+      (multiple-value-bind (again again-diags) (drogen:lower-source source :file "lower-test.drg")
+        (expect-equal "lower: a second def-enum lowering reports no diagnostics"
+                      0 (length again-diags))
+        (expect-equal "lower: lowering a def-enum twice yields identical Core IR"
+                      (and ir (drogen:print-node ir))
+                      (and again (drogen:print-node again))))))
+  ;; A payload type that is not one of the scalar types of the v0.1 subset is rejected at
+  ;; stage lower rather than silently replaced by a guessed layout.
+  (let ((source (lt-source
+                 "(module example/bad-enum"
+                 "  (version \"0.1\")"
+                 "  (exports f)"
+                 "  (imports)"
+                 "  (def-enum bad (none) (thing bytes))"
+                 "  (def-fn f ((n i32)) -> i32 ! (pure) n))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-true "lower: a non scalar enum payload returns no Core IR" (null ir))
+      (expect-true "lower: a non scalar enum payload reports DRG-E4001"
+                   (has-code-p diags "DRG-E4001"))))
+  ;; A variant declared twice is rejected at stage lower.
+  (let ((source (lt-source
+                 "(module example/dup-enum"
+                 "  (version \"0.1\")"
+                 "  (exports f)"
+                 "  (imports)"
+                 "  (def-enum bad (a) (a))"
+                 "  (def-fn f ((n i32)) -> i32 ! (pure) n))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-true "lower: a duplicated enum variant returns no Core IR" (null ir))
+      (expect-true "lower: a duplicated enum variant reports DRG-E4001"
+                   (has-code-p diags "DRG-E4001"))))
+  ;; A match arm of a variant the enum does not declare is rejected at stage lower.
+  (let ((source (lt-source
+                 "(module example/bad-enum-arm"
+                 "  (version \"0.1\")"
+                 "  (exports f)"
+                 "  (imports)"
+                 "  (def-enum shape (empty) (square i32))"
+                 "  (def-fn f ((p i32)) -> i32 ! (alloc)"
+                 "    (match p shape"
+                 "      (empty 0i32)"
+                 "      (triangle 1i32))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-true "lower: a match arm of an undeclared variant returns no Core IR" (null ir))
+      (expect-true "lower: a match arm of an undeclared variant reports DRG-E4001"
+                   (has-code-p diags "DRG-E4001")))))
+
 ;;; -------------------------------------------------------------------------------------
 ;;; Entry point
 ;;; -------------------------------------------------------------------------------------
@@ -438,6 +539,7 @@
     (lt-check-arena-primitives)
     (lt-check-def-struct)
     (lt-check-def-array)
+    (lt-check-def-enum)
     (when (zerop *check-count*)
       (error "lowering checks produced no checks"))
     *check-count*))

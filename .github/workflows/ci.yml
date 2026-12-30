@@ -287,6 +287,27 @@ jobs:
             --eval '(drogen:main (list "build" "examples/arrays_demo.drg" "--target" "c" "-o" "/tmp/arrays_demo.c"))'
           gcc -std=c99 -Wall -Wextra -Werror -Iinclude -c /tmp/arrays_demo.c -o /tmp/arrays_demo.o
           rm -f /tmp/arrays_demo.o
+      - name: Compile the enums_demo example
+        run: |
+          set -euo pipefail
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "check" "examples/enums_demo.drg"))'
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "build" "examples/enums_demo.drg" "--target" "wasm" "-o" "/tmp/enums_demo.wasm"))'
+          node -e 'const fs=require("fs"); const b=fs.readFileSync(process.argv[1]); try { new WebAssembly.Module(b); console.log("Valid WASM:", process.argv[1], b.length, "bytes"); } catch (e) { console.error("Invalid WASM:", process.argv[1], e.message); process.exit(1); }' /tmp/enums_demo.wasm
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "build" "examples/enums_demo.drg" "--target" "c" "-o" "/tmp/enums_demo.c"))'
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -c /tmp/enums_demo.c -o /tmp/enums_demo.o
+          rm -f /tmp/enums_demo.o
       - name: Compile the stdlib core module
         run: |
           set -euo pipefail
@@ -452,6 +473,15 @@ jobs:
           set -euo pipefail
           gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_UNIT='"/tmp/arrays_demo.c"' tests/conformance/run_arrays_demo_c99.c -o /tmp/run_arrays_demo_c99
           /tmp/run_arrays_demo_c99
+      - name: Execute the emitted enums_demo Wasm module
+        run: |
+          set -euo pipefail
+          node tests/conformance/run_enums_demo_wasm.mjs /tmp
+      - name: Execute the emitted enums_demo C99 unit
+        run: |
+          set -euo pipefail
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_UNIT='"/tmp/enums_demo.c"' tests/conformance/run_enums_demo_c99.c -o /tmp/run_enums_demo_c99
+          /tmp/run_enums_demo_c99
       - name: Execute the stdlib core Wasm module
         run: |
           set -euo pipefail
@@ -523,6 +553,8 @@ jobs:
           rm -f /tmp/run_structs_demo_c99
           rm -f /tmp/arrays_demo.wasm /tmp/arrays_demo.c /tmp/arrays_demo.o
           rm -f /tmp/run_arrays_demo_c99
+          rm -f /tmp/enums_demo.wasm /tmp/enums_demo.c /tmp/enums_demo.o
+          rm -f /tmp/run_enums_demo_c99
           rm -f /tmp/run_pos_add /tmp/run_pos_branch /tmp/run_pos_call
           rm -f /tmp/run_math_utils_c99 /tmp/run_loops_c99 /tmp/run_float_math_c99
           rm -f /tmp/run_bitwise_ops_c99 /tmp/run_casts_c99

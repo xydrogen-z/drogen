@@ -62,6 +62,11 @@
   from the (def-array ...) members of the module before any function body is lowered, so
   an array access can be checked against it.")
 
+(defvar *lower-enum-table* nil
+  "An alist of surface enum name to its ((variant . payload-type) ...) alist. It is built
+  from the (def-enum ...) members of the module before any function body is lowered, so an
+  enum access or a match arm can be checked against it.")
+
 (defvar *lower-loop-bindings* nil
   "The Core IR types of the loop variables of the innermost enclosing surface loop, or
   nil when the form being lowered is not inside a loop body.")
@@ -81,7 +86,7 @@
   "The typed opcode operations whose Core IR result type is bool.")
 
 (defparameter *lower-unsupported-expression-heads*
-  '("match" "do" "try")
+  '("do" "try")
   "Surface expression heads that are outside the v0.1 lowering subset.")
 
 (defparameter *lower-memory-primitives*
@@ -307,6 +312,12 @@
           (lower-array-const-expr node env head))
          ((string= head "array-get") (lower-array-access-expr node env :load))
          ((string= head "array-set") (lower-array-access-expr node env :store))
+         ((member head '("enum-size" "enum-tag") :test #'string=)
+          (lower-enum-const-expr node env head))
+         ((string= head "enum-set") (lower-enum-access-expr node env :set))
+         ((string= head "enum-is") (lower-enum-access-expr node env :is))
+         ((string= head "enum-payload") (lower-enum-access-expr node env :payload))
+         ((string= head "match") (lower-match-expr node env wanted))
          ((lower-operator-name-p head) (lower-operator node env))
          (t (lower-call node env)))))))
 
@@ -658,6 +669,356 @@
                                 temp
                                 element)))))))))))))
 
+;;; -------------------------------------------------------------------------------------
+;;; Surface enum operations and the exhaustive match (issue #63)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; The six instructions of issue #63 are spelled the same way on the surface as in the
+;;; Core IR: (enum-size Name), (enum-tag Name Variant), (enum-is ptr Name Variant),
+;;; (enum-set ptr Name Variant [val]), (enum-payload ptr Name Variant), and the exhaustive
+;;; (match ptr Name (Variant [bind] body) ...). The enum type is named, never inferred, and
+;;; the name is checked against the (def-enum ...) member of the module before the form is
+;;; lowered.
+
+(defun lower-enum-variants (name)
+  "The ((variant . payload-type) ...) alist of the surface enum NAME, or nil."
+  (and (stringp name)
+       (cdr (assoc name *lower-enum-table* :test #'string=))))
+
+(defun lower-enum-payload-type (variants variant)
+  "The payload type text of VARIANT in the enum VARIANT alist, or nil."
+  (let ((entry (and variant (assoc variant variants :test #'string=))))
+    (and entry (cdr entry))))
+
+(defun lower-enum-const-expr (node env head)
+  "Lower a surface (enum-size Name) or (enum-tag Name Variant) into one Core IR instruction.
+   Both report a pure i32 constant, so the result is an i32 temporary that composes with
+   the arena primitives."
+  (declare (ignore env))
+  (let* ((kids (node-children node))
+         (type-node (second kids))
+         (variant-node (third kids))
+         (name (node-symbol-name type-node))
+         (variant (node-symbol-name variant-node))
+         (variants (and name (lower-enum-variants name)))
+         (wanted (if (string= head "enum-tag") 3 2)))
+    (cond
+      ((/= (length kids) wanted)
+       (lower-diag node
+                   :expected (if (= wanted 3) "(enum-tag Name Variant)" "(enum-size Name)")
+                   :found (lower-describe node)
+                   :message (format nil "An ~A form takes ~D operands." head (1- wanted))
+                   :repair-hint (if (= wanted 3)
+                                    "write (enum-tag Shape Square)"
+                                    "write (enum-size Shape)"))
+       (values '() nil nil))
+      ((null name)
+       (lower-diag type-node
+                   :expected "an enum type name symbol"
+                   :found (lower-describe type-node)
+                   :message (format nil "An ~A form must name an enum type." head)
+                   :repair-hint "write (enum-size Shape)")
+       (values '() nil nil))
+      ((null variants)
+       (lower-diag type-node
+                   :expected "an enum declared by def-enum in this module"
+                   :found name
+                   :message (format nil "The enum type ~A is not declared in this module." name)
+                   :repair-hint "declare it with (def-enum Name (Variant) ...)")
+       (values '() nil nil))
+      ((and (= wanted 3) (null (lower-enum-payload-type variants variant)))
+       (lower-diag (or variant-node type-node)
+                   :expected "a variant declared by the owning enum"
+                   :found (or variant (lower-describe variant-node))
+                   :message (format nil "The enum ~A declares no variant named ~A."
+                                    name (or variant (lower-describe variant-node)))
+                   :repair-hint "name a variant declared by the def-enum member")
+       (values '() nil nil))
+      (t
+       (let* ((temp (lower-fresh-temp "i32" node))
+              (instruction (lower-form
+                            (append (list (lower-sym head node) (lower-sym name node))
+                                    (if (= wanted 3) (list (lower-sym variant node)) '()))
+                            node)))
+         (values (list (lower-bind (ast-node-value temp) "i32" instruction node))
+                 temp
+                 "i32"))))))
+
+(defun lower-enum-access-expr (node env kind)
+  "Lower a surface (enum-is ptr Name Variant), (enum-payload ptr Name Variant), or
+   (enum-set ptr Name Variant [val]). KIND is :is, :payload, or :set. The pointer and the
+   stored payload are flattened into their own instructions first, so the Core IR
+   instruction the form lowers to takes atoms only."
+  (let* ((kids (node-children node))
+         (head (node-symbol-name (first kids)))
+         (pointer-node (second kids))
+         (type-node (third kids))
+         (variant-node (fourth kids))
+         (value-node (fifth kids))
+         (type-name (node-symbol-name type-node))
+         (variant-name (node-symbol-name variant-node))
+         (variants (and type-name (lower-enum-variants type-name)))
+         (payload (lower-enum-payload-type variants variant-name))
+         (store-p (eq kind :set)))
+    (cond
+      ((or (null type-name) (null variants))
+       (lower-diag (or type-node node)
+                   :expected "an enum declared by def-enum in this module"
+                   :found (or type-name (lower-describe type-node))
+                   :message (format nil "The enum type ~A is not declared in this module."
+                                    (or type-name (lower-describe type-node)))
+                   :repair-hint "declare it with (def-enum Name (Variant) ...)")
+       (values '() nil nil))
+      ((null payload)
+       (lower-diag (or variant-node node)
+                   :expected "a variant declared by the owning enum"
+                   :found (or variant-name (lower-describe variant-node))
+                   :message (format nil "The enum ~A declares no variant named ~A."
+                                    type-name (or variant-name (lower-describe variant-node)))
+                   :repair-hint "name a variant declared by the def-enum member")
+       (values '() nil nil))
+      ((and (eq kind :payload) (string= payload "unit"))
+       (lower-diag node
+                   :expected "a variant that carries a payload"
+                   :found variant-name
+                   :message (format nil "The variant ~A carries no payload to read." variant-name)
+                   :repair-hint "name a variant whose declaration carries a type")
+       (values '() nil nil))
+      ((and store-p (/= (length kids) (if (string= payload "unit") 4 5)))
+       (lower-diag node
+                   :expected (if (string= payload "unit")
+                                 "(enum-set ptr Name Variant)"
+                                 "(enum-set ptr Name Variant val)")
+                   :found (lower-describe node)
+                   :message (if (string= payload "unit")
+                                (format nil "The variant ~A carries no payload, so enum-set stores the tag alone." variant-name)
+                                (format nil "The variant ~A carries a ~A payload that enum-set must store." variant-name payload))
+                   :repair-hint (if (string= payload "unit")
+                                    "write (enum-set ptr Name Variant) without a value"
+                                    "write (enum-set ptr Name Variant value)"))
+       (values '() nil nil))
+      ((and (not store-p) (/= (length kids) 4))
+       (lower-diag node
+                   :expected (format nil "(~A ptr Name Variant)" head)
+                   :found (lower-describe node)
+                   :message (format nil "An ~A form takes a pointer, an enum type name, and a variant name." head)
+                   :repair-hint (format nil "write (~A ptr Shape Square)" head))
+       (values '() nil nil))
+      (t
+       (multiple-value-bind (pointer-instructions pointer-atoms)
+           (lower-argument-atoms (list pointer-node) env)
+         (multiple-value-bind (value-instructions value-atoms)
+             (if (and store-p (not (string= payload "unit")))
+                 (lower-argument-atoms (list value-node) env)
+                 (values '() '()))
+           (let ((pointer (first pointer-atoms))
+                 (value (first value-atoms)))
+             (cond
+               ((or (null pointer)
+                    (and store-p (not (string= payload "unit")) (null value)))
+                (values (append pointer-instructions value-instructions) nil nil))
+               (t
+                (let* ((form (lower-form
+                              (append (list (lower-sym head node)
+                                            pointer
+                                            (lower-sym type-name node)
+                                            (lower-sym variant-name node))
+                                      (if value (list value) '()))
+                              node))
+                       (instructions (append pointer-instructions value-instructions)))
+                  (if store-p
+                      (values (append instructions (list form)) (lower-unit node) "unit")
+                      (let* ((result (if (eq kind :is) "bool" payload))
+                             (temp (lower-fresh-temp result node)))
+                        (values (append instructions
+                                        (list (lower-bind (ast-node-value temp)
+                                                          result
+                                                          form
+                                                          node)))
+                                temp
+                                result)))))))))))))
+
+(defun lower-match-head (node env)
+  "The (values pointer-instructions pointer-atom type-name variants arms) of one surface
+   match form."
+  (let* ((kids (node-children node))
+         (pointer-node (second kids))
+         (type-node (third kids))
+         (arms (cdddr kids))
+         (type-name (node-symbol-name type-node))
+         (variants (and type-name (lower-enum-variants type-name))))
+    (cond
+      ((< (length kids) 3)
+       (lower-diag node
+                   :expected "(match ptr Name (Variant [bind] body) ...)"
+                   :found (lower-describe node)
+                   :message "A surface match takes a pointer, an enum type name, and its arms."
+                   :repair-hint "write (match ptr Shape (Square v v))")
+       (values '() nil nil nil nil))
+      ((null variants)
+       (lower-diag (or type-node node)
+                   :expected "an enum declared by def-enum in this module"
+                   :found (or type-name (lower-describe type-node))
+                   :message (format nil "The enum type ~A is not declared in this module."
+                                    (or type-name (lower-describe type-node)))
+                   :repair-hint "declare it with (def-enum Name (Variant) ...)")
+       (values '() nil nil nil nil))
+      (t
+       (multiple-value-bind (instructions atoms)
+           (lower-argument-atoms (list pointer-node) env)
+         (values instructions (first atoms) type-name variants arms))))))
+
+(defun lower-match-arm-parts (arm)
+  "The (values variant-name bind body-node) of one surface match arm.
+   An arm written (Variant body) binds nothing, and an arm written (Variant bind body)
+   binds the payload of the variant to the named symbol."
+  (let* ((kids (node-children arm))
+         (count (length kids)))
+    (cond
+      ((= count 2) (values (node-symbol-name (first kids)) nil (second kids)))
+      ((= count 3) (values (node-symbol-name (first kids))
+                           (node-symbol-name (second kids))
+                           (third kids)))
+      (t (values (node-symbol-name (first kids)) nil nil)))))
+
+(defun lower-match-arm-records (node env variants arms wanted tail-p)
+  "Lower every arm of one surface match in ENV.
+   Returns (values records ok-p) where each record is (variant bind instructions atom type)
+   in source order and BIND is `_` when the arm binds nothing."
+  (let ((records '())
+        (ok t))
+    (dolist (arm arms)
+      (multiple-value-bind (variant bind body-node) (lower-match-arm-parts arm)
+        (let ((payload (lower-enum-payload-type variants variant)))
+          (cond
+            ((null variant)
+             (lower-diag arm
+                         :expected "a match arm (Variant [bind] body)"
+                         :found (lower-describe arm)
+                         :message "A match arm must name its variant."
+                         :repair-hint "write (Variant body) or (Variant bind body)")
+             (setf ok nil))
+            ((null payload)
+             (lower-diag arm
+                         :expected "a variant declared by the owning enum"
+                         :found variant
+                         :message (format nil "The enum declares no variant named ~A." variant)
+                         :repair-hint "name a variant declared by the def-enum member")
+             (setf ok nil))
+            ((null body-node)
+             (lower-diag arm
+                         :expected "a match arm (Variant [bind] body)"
+                         :found (lower-describe arm)
+                         :message "A match arm requires a body expression."
+                         :repair-hint "write (Variant body) or (Variant bind body)")
+             (setf ok nil))
+            ((and bind (string= payload "unit"))
+             (lower-diag arm
+                         :expected "a variant that carries a payload"
+                         :found variant
+                         :message (format nil "The variant ~A carries no payload, so ~A cannot bind one." variant bind)
+                         :repair-hint "write the arm as (Variant body) when the variant carries no payload")
+             (setf ok nil))
+            (t
+             (let ((arm-env env))
+               (when bind
+                 (push (cons bind payload) *lower-locals*)
+                 (setf arm-env (cons (cons bind payload) env)))
+               (if tail-p
+                   (let ((instructions (lower-tail body-node arm-env)))
+                     (push (list variant (or bind "_") instructions nil "unit") records))
+                   (multiple-value-bind (body-instructions body-atom body-type)
+                       (lower-expr body-node arm-env wanted)
+                     (if (null body-atom)
+                         (setf ok nil)
+                         (push (list variant (or bind "_") body-instructions body-atom body-type)
+                               records))))))))))
+    (values (nreverse records) ok)))
+
+(defun lower-match-expr (node env wanted)
+  "Lower a surface (match ptr Name (Variant [bind] body) ...) in value position into one
+   Core IR match. Every arm assigns its value to one fresh temporary, exactly like the
+   value position if of lower-if, so the match itself stays a statement form."
+  (multiple-value-bind (pointer-instructions pointer-atom type-name variants arms)
+      (lower-match-head node env)
+    (cond
+      ((null pointer-atom) (values pointer-instructions nil nil))
+      ((null arms)
+       (lower-diag node
+                   :expected "at least one match arm"
+                   :found "no arm"
+                   :message "A surface match requires at least one arm."
+                   :repair-hint "add an arm for every variant of the enum")
+       (values pointer-instructions nil nil))
+      (t
+       (multiple-value-bind (records ok)
+           (lower-match-arm-records node env variants arms wanted nil)
+         (cond
+           ((or (not ok) (some (lambda (record) (null (fifth record))) records))
+            (values pointer-instructions nil nil))
+           (t
+            (let* ((type (or (fifth (first records)) wanted (fifth (first records))))
+                   (temp (lower-fresh-temp type node))
+                   (name (ast-node-value temp))
+                   (arm-nodes '()))
+              (dolist (record records)
+                (push (lower-form
+                       (append (list (lower-sym (first record) node)
+                                     (lower-sym (second record) node))
+                               (third record)
+                               (list (lower-bind name type (fourth record) node)))
+                       node)
+                      arm-nodes))
+              (values (append pointer-instructions
+                              (list (lower-form
+                                     (cons (lower-sym "match" node)
+                                           (cons pointer-atom
+                                                 (cons (lower-sym type-name node)
+                                                       (nreverse arm-nodes))))
+                                     node)))
+                      temp
+                      type)))))))))
+
+(defun lower-tail-match (node env)
+  "Lower a surface match whose arms all return, so the match ends the function.
+   Every arm is lowered in tail position, so each one ends with its own terminator."
+  (multiple-value-bind (pointer-instructions pointer-atom type-name variants arms)
+      (lower-match-head node env)
+    (cond
+      ((null pointer-atom) pointer-instructions)
+      ((null arms)
+       (lower-diag node
+                   :expected "at least one match arm"
+                   :found "no arm"
+                   :message "A surface match requires at least one arm."
+                   :repair-hint "add an arm for every variant of the enum")
+       pointer-instructions)
+      (t
+       (multiple-value-bind (records ok)
+           (lower-match-arm-records node env variants arms nil t)
+         (if (not ok)
+             pointer-instructions
+             (let ((arm-nodes '()))
+               (dolist (record records)
+                 (push (lower-form
+                        (append (list (lower-sym (first record) node)
+                                      (lower-sym (second record) node))
+                                (third record))
+                        node)
+                       arm-nodes))
+               (append pointer-instructions
+                       (list (lower-form
+                              (cons (lower-sym "match" node)
+                                    (cons pointer-atom
+                                          (cons (lower-sym type-name node)
+                                                (nreverse arm-nodes))))
+                              node))))))))))
+
+(defun lower-match-form-p (node)
+  "True when node is a surface (match ...) form."
+  (and (node-list-p node)
+       (equal "match" (node-symbol-name (first (node-children node))))))
+
 (defun lower-call (node env)
   "Lower a surface call (name arg ...) into ANF."
   (let* ((kids (node-children node))
@@ -992,6 +1353,7 @@
     ((lower-if-form-p node) (lower-tail-if node env))
     ((lower-loop-form-p node) (lower-tail-loop node env))
     ((lower-recur-form-p node) (lower-tail-recur node env))
+    ((lower-match-form-p node) (lower-tail-match node env))
     (t
      (multiple-value-bind (instructions atom) (lower-expr node env)
        (if (null atom)
@@ -1442,6 +1804,149 @@
                nil)
              (list name element length stride align total)))))))
 
+;;; -------------------------------------------------------------------------------------
+;;; Surface enum declarations (issue #63)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; The surface spelling of a tagged union is the top level module member
+;;;
+;;;   (def-enum Shape (Empty) (Square i32) (RectWide i64))
+;;;
+;;; It lowers to exactly one entry of the Core IR (types ...) member:
+;;;
+;;;   (ir-type Shape
+;;;     (enum (Empty) (Square i32) (RectWide i64))
+;;;     (layout (size 16) (align 8)))
+;;;
+;;; so the declaration states its variants, its tag order, and its bytes in one place, and
+;;; the layout is the deterministic one of docs/ABI.md section 4.3. The tag of a variant is
+;;; its zero based position in declaration order, so the layout can never be inferred
+;;; silently.
+
+(defun lower-def-enum-form-p (node)
+  "True when node is a surface (def-enum ...) member."
+  (and (node-list-p node)
+       (equal "def-enum" (node-symbol-name (first (node-children node))))))
+
+(defun lower-def-enum-variants (member rest-kids)
+  "The ((variant . payload-type) ...) alist of one (def-enum ...) member, or nil.
+   A variant whose name is not a symbol, whose payload is not a scalar type of the v0.1
+   subset, that carries more than one payload type, or that is declared twice is rejected
+   with DRG-E4001 at stage lower."
+  (let ((variants '())
+        (ok t))
+    (dolist (entry rest-kids)
+      (let* ((pair (node-children entry))
+             (name (node-symbol-name (first pair)))
+             (payload-node (second pair))
+             (payload (if payload-node (lower-type-name payload-node) "unit")))
+        (cond
+          ((not (node-list-p entry))
+           (lower-diag entry
+                       :expected "a variant declaration (Name) or (Name T)"
+                       :found (lower-describe entry)
+                       :message "A def-enum member lists its variants as (Name) or (Name T)."
+                       :repair-hint "write (def-enum Shape (Empty) (Square i32))")
+           (setf ok nil))
+          ((null name)
+           (lower-diag entry
+                       :expected "a variant name symbol"
+                       :found (lower-describe (first pair))
+                       :message "A variant declaration must start with a variant name."
+                       :repair-hint "write (Square i32)")
+           (setf ok nil))
+          ((rest (cddr pair))
+           (lower-diag entry
+                       :expected "at most one payload type"
+                       :found (lower-describe entry)
+                       :message (format nil "The variant ~A declares more than one payload type." name)
+                       :repair-hint "write at most one payload type: a variant carries one or none")
+           (setf ok nil))
+          ((and payload-node (null payload))
+           (lower-diag entry
+                       :expected "a scalar payload type"
+                       :found (lower-describe payload-node)
+                       :message (format nil "The payload of variant ~A is not a v0.1 scalar type." name)
+                       :repair-hint "use bool, i32, u32, i64, u64, f32, or f64, or write no payload")
+           (setf ok nil))
+          ((assoc name variants :test #'string=)
+           (lower-diag entry
+                       :expected "a distinct variant name"
+                       :found name
+                       :message (format nil "The variant ~A is declared twice in ~A."
+                                        name (or (node-symbol-name (second (node-children member)))
+                                                 "this enum"))
+                       :repair-hint "remove the duplicate variant declaration")
+           (setf ok nil))
+          (t (push (cons name payload) variants)))))
+    (and ok (nreverse variants))))
+
+(defun lower-def-enum-record (member)
+  "Parse one (def-enum Name (Variant) ...) member into a record, or nil.
+   The record is (name variants entries offset total align) where the tag, the payload
+   offset, and the size come from the shared ir-enum-layout helper of the checker, so the
+   declared layout can never disagree with the offsets an enum access reaches."
+  (let* ((kids (node-children member))
+         (name-node (second kids))
+         (name (node-symbol-name name-node))
+         (variants (lower-def-enum-variants member (cddr kids))))
+    (cond
+      ((null name)
+       (lower-diag name-node
+                   :expected "an enum name symbol"
+                   :found (lower-describe name-node)
+                   :message "A def-enum declaration must name the enum type."
+                   :repair-hint "write (def-enum Shape (Empty) (Square i32))")
+       nil)
+      ((null variants)
+       (lower-diag member
+                   :expected "at least one variant declaration"
+                   :found (format nil "~D valid variants" (length variants))
+                   :message (format nil "The enum ~A declares no usable variant." name)
+                   :repair-hint "declare at least one (Variant) or (Variant T) entry")
+       nil)
+      (t
+       (multiple-value-bind (entries offset total align) (ir-enum-layout variants)
+         (if (null total)
+             (progn
+               (lower-diag member
+                           :expected "variants carrying a scalar payload"
+                           :found name
+                           :message (format nil "The enum ~A has no deterministic layout." name)
+                           :repair-hint "use bool, i32, u32, i64, u64, f32, or f64 payloads")
+               nil)
+             (list name variants entries offset total align)))))))
+
+(defun lower-enum-type-form (record source)
+  "The Core IR (ir-type ...) declaration of one enum RECORD."
+  (destructuring-bind (name variants entries offset total align) record
+    (declare (ignore entries offset))
+    (lower-form
+     (list (lower-sym "ir-type" source)
+           (lower-sym name source)
+           (lower-form
+            (cons (lower-sym "enum" source)
+                  (mapcar (lambda (variant)
+                            (if (string= (cdr variant) "unit")
+                                (lower-form (list (lower-sym (car variant) source)) source)
+                                (lower-form (list (lower-sym (car variant) source)
+                                                  (lower-sym (cdr variant) source))
+                                            source)))
+                          variants))
+            source)
+           (lower-form
+            (list (lower-sym "layout" source)
+                  (lower-form
+                   (list (lower-sym "size" source)
+                         (lower-struct-int total source))
+                   source)
+                  (lower-form
+                   (list (lower-sym "align" source)
+                         (lower-struct-int align source))
+                   source))
+            source))
+     source)))
+
 (defun lower-struct-int (value source)
   "An i32 integer literal node holding VALUE with the span of SOURCE."
   (lower-make :int (list :value value :type "i32") source))
@@ -1519,9 +2024,10 @@
   (lower-form
    (cons (lower-sym "types" source)
          (mapcar (lambda (declaration)
-                   (if (eq (car declaration) :array)
-                       (lower-array-type-form (cdr declaration) source)
-                       (lower-struct-type-form (cdr declaration) source)))
+                   (case (car declaration)
+                     (:array (lower-array-type-form (cdr declaration) source))
+                     (:enum (lower-enum-type-form (cdr declaration) source))
+                     (t (lower-struct-type-form (cdr declaration) source))))
                  declarations))
    source))
 
@@ -1575,6 +2081,7 @@
          (records '())
          (declarations '())
          (arrays '())
+         (enums '())
          (table '()))
     (when (null name)
       (lower-diag name-node
@@ -1599,7 +2106,12 @@
         (let ((record (lower-def-array-record member)))
           (when record
             (push (cons :array record) declarations)
-            (push (cons (first record) (cons (second record) (third record))) arrays)))))
+            (push (cons (first record) (cons (second record) (third record))) arrays))))
+      (when (lower-def-enum-form-p member)
+        (let ((record (lower-def-enum-record member)))
+          (when record
+            (push (cons :enum record) declarations)
+            (push (cons (first record) (second record)) enums)))))
     (setf records (nreverse records))
     (setf declarations (nreverse declarations))
     (setf *lower-struct-table*
@@ -1608,6 +2120,7 @@
                   (remove-if-not (lambda (declaration) (eq (car declaration) :struct))
                                  declarations)))
     (setf *lower-array-table* (nreverse arrays))
+    (setf *lower-enum-table* (nreverse enums))
     (setf *lower-fn-table* (nreverse table))
     (dolist (member members)
       (let ((head (and (node-list-p member)
@@ -1628,14 +2141,14 @@
                          :found (lower-describe member)
                          :message "Imports are outside the v0.1 lowering subset."
                          :repair-hint "write an empty (imports) member")))
-          ((member head '("def-fn" "def-struct" "def-array") :test #'string=) nil)
+          ((member head '("def-fn" "def-struct" "def-array" "def-enum") :test #'string=) nil)
           (t
            (lower-diag member
-                       :expected '("version" "exports" "imports" "def-fn" "def-struct" "def-array")
+                       :expected '("version" "exports" "imports" "def-fn" "def-struct" "def-array" "def-enum")
                        :found head
                        :message (format nil "The surface member ~A is outside the v0.1 lowering subset."
                                         head)
-                       :repair-hint "use version, exports, imports, def-fn, def-struct, or def-array")))))
+                       :repair-hint "use version, exports, imports, def-fn, def-struct, def-array, or def-enum")))))
     (let* ((fn-nodes (mapcar #'lower-build-ir-fn records))
            (types-member (if declarations
                              (lower-types-member declarations node)
@@ -1671,6 +2184,7 @@
         (*lower-fn-table* nil)
         (*lower-struct-table* nil)
         (*lower-array-table* nil)
+        (*lower-enum-table* nil)
         (*lower-loop-bindings* nil))
     (multiple-value-bind (expanded trace expander-diagnostics) (expand-module nodes)
       (declare (ignore trace))

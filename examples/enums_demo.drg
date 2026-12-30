@@ -1,0 +1,182 @@
+;; enums_demo.drg: tagged union (enum) types and exhaustive match (issue #63).
+;;
+;; This is the dogfood example of issue #63. One enum type is declared in the Core IR
+;; (types ...) member with the layout of docs/ABI.md section 4.3 stated next to the type:
+;;
+;;   shape  (enum (empty) (square i32) (rectwide i64))  size 16, align 8
+;;
+;; The tag of a variant is its zero based index in declaration order, so empty is 0,
+;; square is 1, and rectwide is 2. The payload area starts at align-up(4, max_align) = 8
+;; because the widest payload is the eight byte i64 of rectwide, so the payload area is
+;; eight bytes long and the total size is align-up(8 + 8, 8) = 16. The four bytes at
+;; offsets 4..7 are padding.
+;;
+;; The six instructions of issue #63 appear here with their exact checked signatures:
+;;
+;;   (enum-size Name)                  -> i32  ! (pure)
+;;   (enum-tag Name Variant)           -> i32  ! (pure)
+;;   (enum-is ptr Name Variant)        -> bool ! (alloc)
+;;   (enum-set ptr Name Variant [val]) -> unit ! (alloc)
+;;   (enum-payload ptr Name Variant)   -> T    ! (alloc), traps when the tag disagrees
+;;   (match ptr Name (Variant bind body ...) ...) -> the shared arm type ! (alloc)
+;;
+;; The two constants read no memory and write no memory, so they are pure and compose with
+;; the arena: (alloc-bytes (enum-size shape)) allocates exactly 16 bytes. The four memory
+;; instructions reach the very same mem-load and mem-store opcodes and helpers a struct or
+;; an array reaches, so neither backend needs a new opcode or a new runtime helper.
+;;
+;; Both backends check the tag before a payload is read: Wasm compares the tag with
+;; i32.eq and traps through unreachable, and C99 reaches drg_trap. A match that does not
+;; cover every variant is rejected by the checker with DRG-E3005, which names the missing
+;; variants.
+;;
+;; tests/conformance/run_enums_demo_wasm.mjs and tests/conformance/run_enums_demo_c99.c
+;; execute both emitted artifacts and assert the same results for all three variants.
+;;
+;; Compile it straight from the command line:
+;;   drogen check examples/enums_demo.drg
+;;   drogen build examples/enums_demo.drg --target wasm -o enums_demo.wasm
+;;   drogen build examples/enums_demo.drg --target c -o enums_demo.c
+
+(ir-module enums-demo
+  (version "0.1")
+  (imports)
+  (globals)
+  (types
+    ;; The tag occupies offsets 0..3, the payload area starts at offset 8 because the
+    ;; widest payload is eight byte aligned, and the total size is 16.
+    (ir-type shape
+      (enum (empty) (square i32) (rectwide i64))
+      (layout (size 16i32) (align 8i32))))
+  (fns
+    ;; The total byte size of shape as a pure i32 constant: 16.
+    (ir-fn shape-size
+      (params)
+      (ret i32)
+      (effects pure)
+      (locals (n i32))
+      (body
+        (let n i32 (enum-size shape))
+        (return n)))
+    ;; The discriminant of empty as a pure i32 constant: 0.
+    (ir-fn empty-tag
+      (params)
+      (ret i32)
+      (effects pure)
+      (locals (n i32))
+      (body
+        (let n i32 (enum-tag shape empty))
+        (return n)))
+    ;; The discriminant of square as a pure i32 constant: 1.
+    (ir-fn square-tag
+      (params)
+      (ret i32)
+      (effects pure)
+      (locals (n i32))
+      (body
+        (let n i32 (enum-tag shape square))
+        (return n)))
+    ;; The discriminant of rectwide as a pure i32 constant: 2.
+    (ir-fn rectwide-tag
+      (params)
+      (ret i32)
+      (effects pure)
+      (locals (n i32))
+      (body
+        (let n i32 (enum-tag shape rectwide))
+        (return n)))
+    ;; Build the variant the index names and return the value an exhaustive match reads
+    ;; out of it: 0 for empty, wide + 100 for square, and wide + 1000 for rectwide. A
+    ;; payload stored at the wrong offset, or a tag that did not round trip, would not
+    ;; return these numbers.
+    (ir-fn shape-area
+      (params (which i32) (wide i32))
+      (ret i32)
+      (effects alloc)
+      (locals (m i32) (n i32) (p i32) (r i32) (c0 bool) (c1 bool) (w i64) (q i64) (w2 i32) (v i32))
+      (body
+        (let m i32 (arena-mark))
+        (let n i32 (enum-size shape))
+        (let p i32 (alloc-bytes n))
+        (let c0 bool (i32.eq which 0i32))
+        (let c1 bool (i32.eq which 1i32))
+        (let w i64 (i32.to-i64-s wide))
+        (if c0
+          (then (enum-set p shape empty))
+          (else
+            (if c1
+              (then (enum-set p shape square wide))
+              (else (enum-set p shape rectwide w)))))
+        (match p shape
+          (empty _ (let r i32 0i32))
+          (square v (let r i32 (i32.add v 100i32)))
+          (rectwide q (let w2 i32 (i64.to-i32-wrap q)) (let r i32 (i32.add w2 1000i32))))
+        (arena-reset m)
+        (return r)))
+    ;; The same three variants, read through a match in tail position instead of a match
+    ;; that assigns a temporary.
+    (ir-fn shape-weight
+      (params (which i32) (wide i32))
+      (ret i32)
+      (effects alloc)
+      (locals (m i32) (n i32) (p i32) (c0 bool) (c1 bool) (w i64) (q i64) (w2 i32) (r i32) (v i32))
+      (body
+        (let m i32 (arena-mark))
+        (let n i32 (enum-size shape))
+        (let p i32 (alloc-bytes n))
+        (let c0 bool (i32.eq which 0i32))
+        (let c1 bool (i32.eq which 1i32))
+        (let w i64 (i32.to-i64-s wide))
+        (if c0
+          (then (enum-set p shape empty))
+          (else
+            (if c1
+              (then (enum-set p shape square wide))
+              (else (enum-set p shape rectwide w)))))
+        (arena-reset m)
+        (match p shape
+          (empty _ (return 0i32))
+          (square v (let r i32 (i32.add v 100i32)) (return r))
+          (rectwide q (let w2 i32 (i64.to-i32-wrap q)) (let r i32 (i32.add w2 1000i32)) (return r)))))
+    ;; Return 1 when the variant the index names is square and 0 otherwise, using enum-is
+    ;; against the tag at offset 0.
+    (ir-fn is-square
+      (params (which i32))
+      (ret i32)
+      (effects alloc)
+      (locals (m i32) (n i32) (p i32) (b bool) (out i32) (c0 bool) (c1 bool))
+      (body
+        (let m i32 (arena-mark))
+        (let n i32 (enum-size shape))
+        (let p i32 (alloc-bytes n))
+        (let c0 bool (i32.eq which 0i32))
+        (let c1 bool (i32.eq which 1i32))
+        (if c0
+          (then (enum-set p shape empty))
+          (else
+            (if c1
+              (then (enum-set p shape square 9i32))
+              (else (enum-set p shape rectwide 9i64)))))
+        (let b bool (enum-is p shape square))
+        (if b
+          (then (let out i32 1i32))
+          (else (let out i32 0i32)))
+        (arena-reset m)
+        (return out)))
+    ;; Build one square with the payload 42 and read the payload straight back with
+    ;; enum-payload, which traps when the tag disagrees with the variant.
+    (ir-fn square-payload
+      (params)
+      (ret i32)
+      (effects alloc)
+      (locals (m i32) (n i32) (p i32) (v i32))
+      (body
+        (let m i32 (arena-mark))
+        (let n i32 (enum-size shape))
+        (let p i32 (alloc-bytes n))
+        (enum-set p shape square 42i32)
+        (let v i32 (enum-payload p shape square))
+        (arena-reset m)
+        (return v))))
+  (exports (shape-size) (empty-tag) (square-tag) (rectwide-tag) (shape-area)
+           (shape-weight) (is-square) (square-payload)))
