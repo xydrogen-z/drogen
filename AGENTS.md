@@ -8,7 +8,7 @@ Machine-oriented guide for AI agents working on or with Drogen.
 | --- | --- |
 | `drogen.asd` | ASDF system definitions for `drogen` and `drogen/tests`. |
 | `src/` | Compiler source root: packages, diagnostics, reader, printer, expander, checker,
-backends, and the CLI driver in `src/cli.lisp`. |
+backends, the test runner in `src/test-runner.lisp`, and the CLI driver in `src/cli.lisp`. |
 | `tests/` | Test root: `tests/package.lisp`, per-stage test files, conformance fixtures, and
 `tests/suite.lisp`. |
 | `examples/` | Compilable Drogen programs; `examples/math_utils.drg` is the surface dogfood example. |
@@ -72,8 +72,9 @@ Subcommands: `version`, `format <file>`, `check <file> [--diag-format json|sexp]
 `fix <file> [--apply] [--format json|sexp|text]`, `expand <file> [--trace]
 [--trace-format json|sexp]`, `build <file> --target wasm|c|wat -o <out> [--diag-format
 json|sexp] [--no-cache] [--cache-dir <dir>]`, `query <file> [--format json|sexp]`, `pkg
-verify [<dir>] [--format json|sexp]`, `mcp`, and `run <file> [--target wasm|c] [--fn
-<name>] [--args <v1,v2,...>] [--diag-format json|sexp]`.
+verify [<dir>] [--format json|sexp]`, `mcp`, `run <file> [--target wasm|c] [--fn
+<name>] [--args <v1,v2,...>] [--diag-format json|sexp]`, and `test <file> [--target
+wasm|c] [--format json|sexp|text] [--max-mem <pages>]`.
 
 `fix` drives the repair engine of `src/fix.lisp`. `drogen:apply-text-edits` applies a list
 of `(:span ... :replacement ...)` edits in reverse offset order and rejects every overlap,
@@ -99,6 +100,18 @@ comma separated integer `--args` values, and prints the returned value on stdout
 target instantiates the module with `node`, and the C target compiles a small driver with
 `cc`, `gcc`, or `clang`. Every artifact of one invocation lives in a scratch directory
 under `/tmp` (`TMPDIR`, `TEMP`) that is removed again before the command returns.
+
+`test` runs the built-in `(def-test name expr)` blocks of `src/test-runner.lisp`. A
+block body is a `bool` expression over the functions of the same module, and a repeated
+test name or a malformed block is `DRG-E3003`. Normal lowering strips every `def-test`
+member, so `check`, `build`, and `run` emit artifacts that carry no test code; the runner
+is the only consumer of the blocks and it drives them by synthesizing a module with one
+exported zero argument `bool` wrapper `__drg_test_<name>` per test. `drogen:extract-module-tests`
+returns the blocks of a read module in declaration order and `drogen:run-module-tests`
+returns the report text, the diagnostics of a rejected module, and the exit code. The
+report is the `text`, `json`, or `sexp` record of the `--format` option: `0` when every
+test passed, `1` when a test failed or the module was rejected, and `2` on invalid usage.
+`examples/tested_math.drg` is the surface example of the command.
 
 `check` and `build` accept two source surfaces and detect them from the parsed top level forms.
 A source whose top level form is `(module ...)`, optionally preceded by `def-macro` definitions,

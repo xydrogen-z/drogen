@@ -10,6 +10,16 @@ released from `docs/SPEC.md`.
 
 ### Added
 
+- Built-in `(def-test name expr)` blocks and the `drogen test` command (`#80`):
+  - A surface module may carry `(def-test name expr)` members whose body is a `bool`
+    expression over the functions of the same module; a repeated test name is `DRG-E3003`
+    (`examples/tested_math.drg`).
+  - Normal lowering strips every `def-test` member, so `check`, `build`, and `run` emit
+    artifacts that carry no test code and no `__drg_test_` symbol.
+  - `drogen test <file> [--target wasm|c] [--format json|sexp|text]` compiles the module
+    with one exported zero argument wrapper per test, runs them in declaration order, and
+    reports `PASS`/`FAIL` lines or the JSON and S-expression record, exiting `0` when every
+    test passed, `1` when one failed or the module was rejected, and `2` on invalid usage.
 - Dynamic linear memory growth (`#107`):
   - `(mem-pages)` and `(mem-grow delta)` Core IR primitives with the `alloc` effect, checked
     from the shared built-in table, lowered to `memory.size` and `memory.grow` on Wasm and to

@@ -1,0 +1,32 @@
+;; tested_math.drg: surface Drogen module with built-in def-test blocks (issue #80).
+;;
+;; The module declares three exported i32 functions and four (def-test name expr)
+;; members. The body of one def-test is a bool expression over the functions of the same
+;; module, and `drogen test` is the command that runs it:
+;;
+;;   drogen test examples/tested_math.drg
+;;   drogen test examples/tested_math.drg --target wasm --format json
+;;   drogen test examples/tested_math.drg --target c --format sexp
+;;
+;; The def-test members never reach an artifact: `drogen check`, `drogen build`, and
+;; `drogen run` strip them, so the wasm and the C output of this file are byte identical
+;; to the output of the same module with the tests removed.
+
+(module tested-math
+  (version "0.1")
+  (exports square cube abs-diff)
+  (imports)
+  (def-fn square ((x i32)) -> i32 ! (pure)
+    (i32.mul x x))
+  (def-fn cube ((x i32)) -> i32 ! (pure)
+    (i32.mul x (square x)))
+  (def-fn abs-diff ((a i32) (b i32)) -> i32 ! (pure)
+    (if (i32.lt a b) (i32.sub b a) (i32.sub a b)))
+  (def-test test-square-positive
+    (i32.eq (square 5i32) 25i32))
+  (def-test test-square-zero
+    (i32.eq (square 0i32) 0i32))
+  (def-test test-cube-calls-square
+    (i32.eq (cube 3i32) 27i32))
+  (def-test test-abs-diff-from-below
+    (i32.eq (abs-diff 3i32 9i32) 6i32)))

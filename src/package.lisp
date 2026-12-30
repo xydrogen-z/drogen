@@ -99,6 +99,9 @@
            #:apply-text-edits
            #:fix-source
            #:fix-diagnostics
+           ;; Built-in def-test blocks and the test runner (#80)
+           #:extract-module-tests
+           #:run-module-tests
            ;; Model Context Protocol tool server
            #:mcp-serve
            #:mcp-handle-line

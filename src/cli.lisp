@@ -38,7 +38,9 @@
                "  pkg verify [<dir>] [--format json|sexp]" (string #\Newline)
                "  mcp" (string #\Newline)
                "  run <file> [--target wasm|c] [--fn <name>] [--args <v1,v2,...>]"
-               " [--max-mem <pages>] [--diag-format json|sexp]" (string #\Newline))
+               " [--max-mem <pages>] [--diag-format json|sexp]" (string #\Newline)
+               "  test <file> [--target wasm|c] [--format json|sexp|text]"
+               " [--max-mem <pages>]" (string #\Newline))
   "The one line per command usage summary written to ERR on a usage error.")
 
 ;;; -------------------------------------------------------------------------------------
@@ -756,7 +758,8 @@ and 2 on invalid usage."
 
 (defun cli-run-ir-function (ir name)
   "The parameter names and return type of the function NAME in IR.
-   Returns (values names return-type), both nil when IR has no function NAME."
+   Returns (values names return-type found-p). found-p is nil when IR has no function
+   NAME; a zero argument function is found and yields an empty parameter list."
   (let ((fns (cli-run-ir-child ir "fns")))
     (when fns
       (dolist (fn (rest (node-children fns)))
@@ -770,8 +773,9 @@ and 2 on invalid usage."
                                 (and (node-list-p param)
                                      (node-symbol-name (first (node-children param)))))
                               (if params (rest (node-children params)) '()))
-                      (and ret (node-symbol-name (second (node-children ret))))))))))
-    (values nil nil)))
+                      (and ret (node-symbol-name (second (node-children ret))))
+                      t))))))
+    (values nil nil nil)))
 
 (defun cli-run-check-source (source file)
   "Validate SOURCE and return (values ir diagnostics).
@@ -959,7 +963,7 @@ and 2 on invalid usage."
                      (cli-run-check-source source file)
                    (if (null ir)
                        (progn (cli-emit-diagnostics check-diagnostics err diag-format) 1)
-                       (multiple-value-bind (params return-type)
+                       (multiple-value-bind (params return-type found-p)
                            (cli-run-ir-function ir fn-name)
                          (cond
                            ((not (member fn-name (cli-run-ir-exports ir) :test #'string=))
@@ -967,7 +971,7 @@ and 2 on invalid usage."
                              err
                              (concatenate 'string "function " fn-name
                                           " is not an export of the module")))
-                           ((null params)
+                           ((not found-p)
                             (cli-run-message
                              err
                              (concatenate 'string "module has no function " fn-name)))
@@ -981,6 +985,70 @@ and 2 on invalid usage."
                                             max-mem-pages))
                            (t (cli-run-wasm ir fn-name arg-values out err
                                             max-mem-pages)))))))))))))))))
+
+;;; -------------------------------------------------------------------------------------
+;;; test (#80)
+;;; -------------------------------------------------------------------------------------
+;;; The test subcommand runs every (def-test name expr) block of a source unit. The
+;;; extraction, the synthesized test module, and the report belong to src/test-runner.lisp;
+;;; the driver only owns the usage checks and the executor that runs one wrapper through
+;;; the same backend probe the run subcommand uses.
+
+(defun cli-test-executor (target max-mem-pages)
+  "The executor the test runner calls to run one wrapper function of the synthesized test
+   module. It returns (values :pass detail) when the wrapper returned true and
+   (values :fail detail) when it returned false or could not be executed at all."
+  (lambda (ir fn-name)
+    (let ((out (make-string-output-stream))
+          (err (make-string-output-stream)))
+      (let ((code (if (string= target "c")
+                      (cli-run-native ir fn-name '() "bool" out err max-mem-pages)
+                      (cli-run-wasm ir fn-name '() out err max-mem-pages))))
+        (if (/= code 0)
+            (values :error (string-trim '(#\Newline #\Space #\Return)
+                                        (get-output-stream-string err)))
+            (let ((text (string-trim '(#\Newline #\Space #\Return)
+                                     (get-output-stream-string out))))
+              (if (string= text "1")
+                  (values :pass "")
+                  (values :fail ""))))))))
+
+(defun cli-test (args out err)
+  "Run every def-test block of the source in ARGS and write the test report to OUT.
+The report is the human readable one by default and the JSON or S-expression one with
+--format. Structured diagnostics of a rejected source are written to ERR. Exit code 0
+when every test passed, 1 when any test failed or the source was rejected, and 2 on
+invalid usage or an unreadable file."
+  (let* ((file (first (cli-positionals args)))
+         (target (or (cli-option-value args "--target") "wasm"))
+         (record-format (or (cli-option-value args "--format") "text")))
+    (cond
+      ((null file) (cli-usage-error err "test: missing input file"))
+      ((not (member target '("wasm" "c") :test #'string=))
+       (cli-usage-error err "test: --target must be wasm or c"))
+      ((not (member record-format '("json" "sexp" "text") :test #'string=))
+       (cli-usage-error err "test: --format must be json, sexp, or text"))
+      (t
+       (multiple-value-bind (max-mem-ok max-mem-pages)
+           (cli-max-mem-pages args "test" err)
+         (if (not max-mem-ok)
+             (cli-usage-error err "test: --max-mem must be a positive page count")
+             (let ((source (cli-read-file file)))
+               (cond
+                 ((null source) (cli-no-file err "test" file))
+                 (t
+                  (multiple-value-bind (report diagnostics code)
+                      (run-module-tests source
+                                        :file file
+                                        :format record-format
+                                        :executor (cli-test-executor target max-mem-pages))
+                    (write-string report out)
+                    (when diagnostics
+                      (cli-emit-diagnostics diagnostics err
+                                            (if (string= record-format "sexp")
+                                                "sexp"
+                                                "json")))
+                    code))))))))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Public entry points
@@ -1005,6 +1073,7 @@ succeeded, 1 when a stage reported a diagnostic, and 2 on invalid usage."
       ((string= command "pkg") (cli-pkg rest out err))
       ((string= command "mcp") (cli-mcp rest out err))
       ((string= command "run") (cli-run-command rest out err))
+      ((string= command "test") (cli-test rest out err))
       (t (cli-usage-error err (concatenate 'string "unknown command " command))))))
 
 (defun main (&optional (args (uiop:command-line-arguments)))
