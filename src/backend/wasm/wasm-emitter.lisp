@@ -433,6 +433,10 @@
 (defvar *wasm-types* nil
   "An alist of struct type name to its field alist for the module being emitted.")
 
+(defvar *wasm-arrays* nil
+  "An alist of array type name to its (element-type . length) declaration for the module
+  being emitted.")
+
 (defparameter *wasm-io-import-module* "env"
   "The WebAssembly import module name of the capability gated io shim.")
 
@@ -770,6 +774,23 @@
             (push (cons name fields) result)))))
     (nreverse result)))
 
+(defun wasm-collect-arrays (members)
+  "An alist of array type name to its (element-type . length) declaration.
+   Every access recomputes the stride and the total size through the shared
+   ir-array-info helper of the checker, so the number an emitted access uses is the one
+   docs/ABI.md section 4.2 fixes and never a number read back out of the source."
+  (let ((result '())
+        (types-node (ir-member members "types")))
+    (when types-node
+      (dolist (entry (rest (ir-children types-node)))
+        (let* ((kids (ir-children entry))
+               (name (ir-symbol-name (second kids)))
+               (type-node (third kids))
+               (spec (and type-node (ir-array-spec-of type-node))))
+          (when (and name spec)
+            (push (cons name spec) result)))))
+    (nreverse result)))
+
 (defun wasm-collect-functions (members)
   "The wasm-function records of a module, in declaration order."
   (let ((result '())
@@ -881,6 +902,9 @@
       ((wasm-memory-builtin-p head) (wasm-lower-memory-primitive head (rest kids)))
       ((string= head "field-get") (wasm-lower-field-access node :load))
       ((string= head "struct-size") (wasm-lower-struct-size node))
+      ((string= head "array-get") (wasm-lower-array-access node :load))
+      ((member head '("array-size" "array-len") :test #'string=)
+       (wasm-lower-array-const node head))
       ((wasm-arena-builtin-p head) (wasm-lower-arena-primitive head (rest kids) node))
       ((string= head "const") (wasm-lower-const node))
       ((string= head "global-get") (wasm-lower-global-get node))
@@ -991,6 +1015,66 @@
                           (or (ir-symbol-name type-node) "in this position")))
        '())
       (t (list (list "i32.const" size))))))
+
+(defun wasm-lower-array-access (node kind)
+  "Lower (array-get pointer name index) or (array-set pointer name index value).
+   The index is checked with a single unsigned comparison: i32.ge_u catches both a
+   negative index and an index at or past N, and the guarded branch traps through
+   unreachable before any address arithmetic reaches memory. The element address is
+   pointer + index * stride of docs/ABI.md section 4.2, and the exact mem-load or
+   mem-store opcode of the element type transfers the element, so no new opcode is
+   introduced and the Memory section is written when an array is accessed."
+  (let* ((kids (ir-children node))
+         (pointer (second kids))
+         (type-node (third kids))
+         (index (fourth kids))
+         (value (fifth kids)))
+    (multiple-value-bind (element length stride align total)
+        (ir-array-info type-node *wasm-arrays*)
+      (declare (ignore align total))
+      (let ((spec (and element (ir-array-memory-op element kind))))
+        (cond
+          ((null spec)
+           (wasm-fail (ir-span node)
+                      (format nil "an array access of ~A"
+                              (or (ir-symbol-name type-node) "an array")))
+           '())
+          (t
+           (setf *wasm-memory-used* t)
+           (let ((instructions
+                   (append (wasm-lower-atom index "i32")
+                           (list (list "i32.const" length)
+                                 (list "i32.ge_u")
+                                 (list "if" :void)
+                                 (list "unreachable")
+                                 (list "end")))))
+             (setf instructions
+                   (append instructions
+                           (wasm-lower-atom pointer "i32")
+                           (wasm-lower-atom index "i32")
+                           (list (list "i32.const" stride)
+                                 (list "i32.mul")
+                                 (list "i32.add"))))
+             (when (eq kind :store)
+               (setf instructions
+                     (append instructions (wasm-lower-atom value element))))
+             (append instructions
+                     (list (list (ir-memory-op-wasm-mnemonic spec)
+                                 (ir-memory-op-wasm-align spec)))))))))))
+
+(defun wasm-lower-array-const (node head)
+  "Lower (array-size name) or (array-len name) to its i32 constant."
+  (let ((type-node (second (ir-children node))))
+    (multiple-value-bind (element length stride align total)
+        (and type-node (ir-array-info type-node *wasm-arrays*))
+      (declare (ignore element stride align))
+      (cond
+        ((null total)
+         (wasm-fail (ir-span node)
+                    (format nil "the array type ~A"
+                            (or (ir-symbol-name type-node) "in this position")))
+         '())
+        (t (list (list "i32.const" (if (string= head "array-len") length total))))))))
 
 (defun wasm-arena-builtin-return-type (name)
   "The Core IR return type of one arena primitive of issue #66."
@@ -1201,6 +1285,12 @@
           (wasm-lower-field-access node :store))
          ((string= head "struct-size")
           (append (wasm-lower-struct-size node) (list (list "drop"))))
+         ((string= head "array-set")
+          (wasm-lower-array-access node :store))
+         ((string= head "array-get")
+          (append (wasm-lower-array-access node :load) (list (list "drop"))))
+         ((member head '("array-size" "array-len") :test #'string=)
+          (append (wasm-lower-array-const node head) (list (list "drop"))))
          ((member head '("alloc" "load" "store" "tag-get"
                          "region-push" "region-pop")
                   :test #'string=)
@@ -1682,6 +1772,7 @@
         (*wasm-current-return* nil)
         (*wasm-memory-used* (if memory t nil))
         (*wasm-types* nil)
+        (*wasm-arrays* nil)
         (*wasm-io-import-p* nil)
         (*wasm-arena-used* nil)
         (*wasm-arena-alloc-index* nil)
@@ -1704,6 +1795,7 @@
         (setf *wasm-memory-used* t))
       (setf *wasm-globals* (wasm-collect-globals members))
       (setf *wasm-types* (wasm-collect-types members))
+      (setf *wasm-arrays* (wasm-collect-arrays members))
       (let* ((functions (wasm-collect-functions members))
              (helpers nil))
         (setf *wasm-functions* functions)

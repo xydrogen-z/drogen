@@ -476,6 +476,44 @@ declare `alloc` is `DRG-E3004`.
 The byte level consequences, including the padding bytes of the padding case
 `(struct (a i32) (b i64) (c i32))`, are specified in [ABI.md](ABI.md) section 4.1.
 
+#### 4.5.2 Array declarations and bounds-checked indexing (issue #62)
+
+A fixed-size array type is declared once in the `(types ...)` member, with its layout
+stated next to it (section 3.3):
+
+```
+(ir-type vec4
+  (array i32 4)
+  (layout (size 16) (align 4) (stride 4)))
+```
+
+On the surface the same declaration is one module member, and the layout member it
+lowers to is the deterministic one, never a number read back out of the source:
+
+```
+(def-array vec4 i32 4)
+```
+
+The element stride is `align-up(size-of(T), align-of(T))` and the total size is `N *
+stride`. Four instructions address an array in linear memory. A read or a write requires
+the `alloc` effect on the caller exactly like a `mem-load` or a `mem-store` primitive, and
+both trap when the index is outside `0 <= idx < N`; the two constants read no memory and
+are pure.
+
+| Instruction | Result | Effect | Notes |
+| --- | --- | --- | --- |
+| `(array-get ptr Type idx)` | the element type `T` | `alloc` | `ptr` and `idx` MUST be `i32`, and `Type` MUST name a declared array. Traps when `idx < 0` or `idx >= N`. |
+| `(array-set ptr Type idx value)` | `unit` | `alloc` | `value` MUST have the element type `T`. Traps when `idx < 0` or `idx >= N`. |
+| `(array-size Type)` | `i32` | none | The total byte size `N * stride` of `Type` as a constant. |
+| `(array-len Type)` | `i32` | none | The element count `N` of `Type` as a constant. |
+
+Element `i` lives at byte offset `i * stride` from the array base. An undeclared array
+type is `DRG-E3001`, a wrong operand count is `DRG-E3002`, a pointer, index, or value of
+the wrong type is `DRG-E3003`, and a caller that does not declare `alloc` is `DRG-E3004`.
+In the v0.1 subset the element type MUST be one of the scalar carriers of section 3.1.
+
+The byte level consequences are specified in [ABI.md](ABI.md) section 4.2.
+
 ### 4.6 Structured control flow and terminators
 
 Control flow is structured and matches WebAssembly block semantics, so a backend can copy
@@ -524,7 +562,8 @@ the nesting without building a control flow graph first.
 | `load`, `store` | `load` binds one, `store` none | none |
 | `alloc`, `region-push`, `region-pop` | `alloc` binds one | `alloc` |
 | `field-get`, `field-set`, `tag-get` | `field-get` and `tag-get` bind one, `field-set` none | `field-get` and `field-set` report `alloc` (section 4.5.1); `tag-get` reports none |
-| `struct-size` | one temporary | none |
+| `array-get`, `array-set` | `array-get` binds one, `array-set` none | `array-get` and `array-set` report `alloc` (section 4.5.2) |
+| `struct-size`, `array-size`, `array-len` | one temporary | none |
 | `if`, `block`, `loop` | none | union of the effects of their arms |
 | `return` | none | union of the effects of the returned expression that produced the atom |
 | `br`, `br-if`, `unreachable` | none | `unreachable` reports `panic`; the others report none |

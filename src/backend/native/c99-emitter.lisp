@@ -37,6 +37,10 @@
   "An alist of struct type name to its ((field-name . field-type) ...) field alist for the
   module being emitted.")
 
+(defvar *c99-arrays* nil
+  "An alist of array type name to its (element-type . length) declaration for the module
+  being emitted.")
+
 (defvar *c99-current-return* "unit"
   "The declared Core IR return type of the function that is currently being emitted.")
 
@@ -220,6 +224,9 @@
       ((c99-memory-builtin-p head) (c99-memory-expression head (rest kids) node))
       ((string= head "field-get") (c99-field-access-expression node :load))
       ((string= head "struct-size") (c99-struct-size-text node))
+      ((string= head "array-get") (c99-array-access-expression node :load))
+      ((member head '("array-size" "array-len") :test #'string=)
+       (c99-array-const-text node head))
       ((c99-arena-builtin-p head) (c99-arena-expression head (rest kids) node))
       ((string= head "const") (c99-const-expression node))
       ((string= head "global-get") (c99-global-expression node))
@@ -628,6 +635,52 @@
        "0")
       (t (format nil "~D" size)))))
 
+(defun c99-array-access-expression (node kind)
+  "The C99 expression text of (array-get pointer name index) or (array-set ...).
+   An array access is one bounds checked linear memory access: the address comes from
+   drg_array_addr(pointer, index, len, stride) of include/drogen_rt.h, which traps when
+   the index is outside 0 <= index < len before any address arithmetic reaches memory,
+   and the transfer reaches the very same drg_mem_load_<suffix> or drg_mem_store_<suffix>
+   helper a mem-load or a mem-store primitive reaches."
+  (let* ((kids (ir-children node))
+         (pointer (second kids))
+         (type-node (third kids))
+         (index (fourth kids))
+         (value (fifth kids)))
+    (multiple-value-bind (element length stride align total)
+        (ir-array-info type-node *c99-arrays*)
+      (declare (ignore align total))
+      (let* ((spec (and element (ir-array-memory-op element kind)))
+             (helper (and spec (c99-memory-helper-name (first spec)))))
+        (cond
+          ((null helper)
+           (c99-fail (ir-span node)
+                     (format nil "an array access of ~A"
+                             (or (ir-symbol-name type-node) "an array")))
+           "0")
+          (t
+           (let ((address (format nil "drg_array_addr(~A, ~A, ~Du, ~Du)"
+                                  (c99-expression pointer)
+                                  (c99-expression index)
+                                  length stride)))
+             (if (eq kind :store)
+                 (format nil "~A(~A, ~A)" helper address (c99-expression value))
+                 (format nil "~A(~A)" helper address)))))))))
+
+(defun c99-array-const-text (node head)
+  "The C99 integer text of (array-size name) or (array-len name)."
+  (let ((type-node (second (ir-children node))))
+    (multiple-value-bind (element length stride align total)
+        (and type-node (ir-array-info type-node *c99-arrays*))
+      (declare (ignore element stride align))
+      (cond
+        ((null total)
+         (c99-fail (ir-span node)
+                   (format nil "the array type ~A"
+                           (or (ir-symbol-name type-node) "in this position")))
+         "0")
+        (t (format nil "~D" (if (string= head "array-len") length total)))))))
+
 (defun c99-memory-statement-lines (name args node level)
   "The C99 statement line of one linear memory primitive used as an instruction.
    A store becomes the helper call with a semicolon, and a load becomes the same helper
@@ -699,6 +752,12 @@
             (list (format nil "~A(void)(~A);" indent (c99-field-access-expression node :load))))
            ((string= head "struct-size")
             (list (format nil "~A(void)(~A);" indent (c99-struct-size-text node))))
+           ((string= head "array-set")
+            (list (format nil "~A~A;" indent (c99-array-access-expression node :store))))
+           ((string= head "array-get")
+            (list (format nil "~A(void)(~A);" indent (c99-array-access-expression node :load))))
+           ((member head '("array-size" "array-len") :test #'string=)
+            (list (format nil "~A(void)(~A);" indent (c99-array-const-text node head))))
            ((c99-arena-builtin-p head)
             (c99-arena-statement-lines head (rest kids) node level))
            ((or (string= head "binop") (string= head "unop")
@@ -949,6 +1008,23 @@
             (push (cons name fields) result)))))
     (nreverse result)))
 
+(defun c99-collect-arrays (members)
+  "An alist of array type name to its (element-type . length) declaration.
+   Every access recomputes the stride and the total size through the shared
+   ir-array-info helper of the checker, so the number an emitted access uses is the one
+   docs/ABI.md section 4.2 fixes and never a number read back out of the source."
+  (let ((result '())
+        (types-node (ir-member members "types")))
+    (when types-node
+      (dolist (entry (rest (ir-children types-node)))
+        (let* ((kids (ir-children entry))
+               (name (ir-symbol-name (second kids)))
+               (type-node (third kids))
+               (spec (and type-node (ir-array-spec-of type-node))))
+          (when (and name spec)
+            (push (cons name spec) result)))))
+    (nreverse result)))
+
 (defun c99-collect-functions (members)
   "The c99-function records of a module, in declaration order."
   (let ((result '())
@@ -1145,6 +1221,7 @@
         (*c99-functions* nil)
         (*c99-globals* nil)
         (*c99-types* nil)
+        (*c99-arrays* nil)
         (*c99-loop-context* nil)
         (*c99-current-return* "unit"))
     (multiple-value-bind (ok check-diagnostics) (check-ir-module node)
@@ -1155,6 +1232,7 @@
       (setf *c99-functions* functions)
       (setf *c99-globals* (c99-collect-globals members))
       (setf *c99-types* (c99-collect-types members))
+      (setf *c99-arrays* (c99-collect-arrays members))
       (dolist (fn functions)
         (c99-check-function-types fn)
         (setf (c99-function-bindings fn)

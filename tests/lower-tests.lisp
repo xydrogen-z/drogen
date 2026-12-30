@@ -348,6 +348,80 @@
                    (has-code-p diags "DRG-E4001")))))
 
 ;;; -------------------------------------------------------------------------------------
+;;; Surface array declarations (issue #62)
+;;; -------------------------------------------------------------------------------------
+
+(defun lt-array-source ()
+  "A surface module that declares two arrays and indexes one of them."
+  (lt-source
+   "(module example/arrays"
+   "  (version \"0.1\")"
+   "  (exports sum)"
+   "  (imports)"
+   "  (def-array vec4 i32 4i32)"
+   "  (def-array pairs f64 2i32)"
+   "  (def-fn sum ((p i32) (i i32)) -> i32 ! (alloc)"
+   "    (let [(d unit (array-set p vec4 i 7i32))"
+   "          (v i32 (array-get p vec4 i))"
+   "          (n i32 (array-size vec4))"
+   "          (l i32 (array-len vec4))]"
+   "      v)))"))
+
+(defun lt-check-def-array ()
+  (let ((source (lt-array-source)))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower: def-array reports no diagnostics" 0 (length diags))
+      (expect-true "lower: def-array produces Core IR" (not (null ir)))
+      (when ir
+        (let ((text (drogen:print-node ir)))
+          (expect-true "lower: the array type keeps its element type and length"
+                       (not (null (search "(array i32 4i32)" text))))
+          (expect-true "lower: the array type carries the computed byte size"
+                       (not (null (search "(size 16i32)" text))))
+          (expect-true "lower: the array type carries the computed alignment"
+                       (not (null (search "(align 4i32)" text))))
+          (expect-true "lower: the array type carries the computed stride"
+                       (not (null (search "(stride 4i32)" text))))
+          (expect-true "lower: the f64 array carries its own stride"
+                       (not (null (search "(stride 8i32)" text))))
+          (expect-true "lower: array-set lowers to a Core IR instruction"
+                       (not (null (search "(array-set " text))))
+          (expect-true "lower: array-get lowers to a Core IR instruction"
+                       (not (null (search "(array-get " text))))
+          (lt-expect-backends "lower: def-array" ir)))
+      (multiple-value-bind (again again-diags) (drogen:lower-source source :file "lower-test.drg")
+        (expect-equal "lower: a second def-array lowering reports no diagnostics"
+                      0 (length again-diags))
+        (expect-equal "lower: lowering a def-array twice yields identical Core IR"
+                      (and ir (drogen:print-node ir))
+                      (and again (drogen:print-node again))))))
+  ;; An element type that is not one of the scalar types of the v0.1 subset is rejected
+  ;; at stage lower rather than silently replaced by a guessed stride.
+  (let ((source (lt-source
+                 "(module example/bad-array"
+                 "  (version \"0.1\")"
+                 "  (exports f)"
+                 "  (imports)"
+                 "  (def-array bad byte 4i32)"
+                 "  (def-fn f ((n i32)) -> i32 ! (pure) n))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-true "lower: a non scalar array element returns no Core IR" (null ir))
+      (expect-true "lower: a non scalar array element reports DRG-E4001"
+                   (has-code-p diags "DRG-E4001"))))
+  ;; A length that is not a positive integer is rejected.
+  (let ((source (lt-source
+                 "(module example/zero-array"
+                 "  (version \"0.1\")"
+                 "  (exports f)"
+                 "  (imports)"
+                 "  (def-array empty i32 0i32)"
+                 "  (def-fn f ((n i32)) -> i32 ! (pure) n))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-true "lower: a zero length array returns no Core IR" (null ir))
+      (expect-true "lower: a zero length array reports DRG-E4001"
+                   (has-code-p diags "DRG-E4001")))))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Entry point
 ;;; -------------------------------------------------------------------------------------
 
@@ -363,6 +437,7 @@
     (lt-check-unsupported)
     (lt-check-arena-primitives)
     (lt-check-def-struct)
+    (lt-check-def-array)
     (when (zerop *check-count*)
       (error "lowering checks produced no checks"))
     *check-count*))

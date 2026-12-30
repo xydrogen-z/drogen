@@ -844,6 +844,88 @@
                    (not (c99-contains-p "drg_mem_" source))))))
 
 ;;; -------------------------------------------------------------------------------------
+;;; Fixed-size array types and bounds-checked indexing (issue #62)
+;;; -------------------------------------------------------------------------------------
+
+(defun c99-arrays-module ()
+  "A module that declares one array and reads and writes its elements."
+  '(ir-module example/c99-arrays
+     (version "0.1")
+     (imports)
+     (globals)
+     (types
+       (ir-type vec4
+         (array i32 4)
+         (layout (size 16) (align 4) (stride 4))))
+     (fns
+       (ir-fn read-slot
+         (params (p i32) (i i32))
+         (ret i32)
+         (effects alloc)
+         (locals (%t0 i32) (%t1 i32) (%t2 i32))
+         (body
+           (array-set p vec4 i 7)
+           (let %t0 i32 (array-get p vec4 i))
+           (let %t1 i32 (array-size vec4))
+           (let %t2 i32 (array-len vec4))
+           (return %t0))))
+     (exports (read-slot))))
+
+(defun test-c99-array-access ()
+  (multiple-value-bind (source diagnostics) (c99-emit (c99-arrays-module))
+    (expect-equal "c99 arrays: no diagnostics" 0 (length diagnostics))
+    (expect-true "c99 arrays: emits C source" (and (stringp source) t))
+    ;; The element store reaches drg_mem_store_i32 at drg_array_addr(pointer, index, len,
+    ;; stride), the bounds checked address helper of include/drogen_rt.h.
+    (expect-true "c99 arrays: the element store reaches drg_mem_store_i32 at the guarded address"
+                 (c99-contains-p
+                  "drg_mem_store_i32(drg_array_addr(drg_v_p, drg_v_i, 4u, 4u), ((int32_t)7));"
+                  source))
+    ;; The element load is the mirror image through drg_mem_load_i32.
+    (expect-true "c99 arrays: the element load reaches drg_mem_load_i32 at the guarded address"
+                 (c99-contains-p
+                  "drg_mem_load_i32(drg_array_addr(drg_v_p, drg_v_i, 4u, 4u))"
+                  source))
+    ;; array-size folds to the total byte size and array-len folds to the element count.
+    (expect-true "c99 arrays: array-size folds to the byte size"
+                 (c99-contains-p "drg_v__x0025t1 = 16;" source))
+    (expect-true "c99 arrays: array-len folds to the element count"
+                 (c99-contains-p "drg_v__x0025t2 = 4;" source))
+    ;; The generated unit declares no aggregate type of its own: the layout lives in
+    ;; linear memory, never in a host array declaration.
+    (expect-true "c99 arrays: declares no host array type"
+                 (not (c99-contains-p "[4]" source)))
+    ;; The output is deterministic.
+    (multiple-value-bind (again again-diagnostics) (c99-emit (c99-arrays-module))
+      (expect-equal "c99 arrays: second run diagnostics" 0 (length again-diagnostics))
+      (expect-true "c99 arrays: byte identical across runs" (string= source again))))
+  ;; A module that declares an array but never accesses it reaches no helper at all.
+  (let ((form '(ir-module example/c99-array-size-only
+                 (version "0.1")
+                 (imports)
+                 (globals)
+                 (types
+                   (ir-type vec4
+                     (array i32 4)
+                     (layout (size 16) (align 4) (stride 4))))
+                 (fns
+                   (ir-fn size-of-vec4
+                     (params)
+                     (ret i32)
+                     (effects pure)
+                     (locals (%t0 i32))
+                     (body
+                       (let %t0 i32 (array-size vec4))
+                       (return %t0))))
+                 (exports (size-of-vec4)))))
+    (multiple-value-bind (source diagnostics) (c99-emit form)
+      (expect-equal "c99 array size: no diagnostics" 0 (length diagnostics))
+      (expect-true "c99 array size: folds the size of vec4 to 16"
+                   (c99-contains-p "drg_v__x0025t0 = 16;" source))
+      (expect-true "c99 array size: a pure array-size module reaches no memory helper"
+                   (not (c99-contains-p "drg_mem_" source))))))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Entry point
 ;;; -------------------------------------------------------------------------------------
 
@@ -864,4 +946,5 @@
     (test-c99-memory-widths)
     (test-c99-arena-primitives)
     (test-c99-struct-field-access)
+    (test-c99-array-access)
     *check-count*))

@@ -958,6 +958,112 @@
                      (not (member 5 (wasm-section-ids sections))))))))
 
 ;;; -------------------------------------------------------------------------------------
+;;; Fixed-size array types and bounds-checked indexing (issue #62)
+;;; -------------------------------------------------------------------------------------
+
+(defun wasm-arrays-module ()
+  "A module that declares one array and reads and writes its elements."
+  '(ir-module example/wasm-arrays
+     (version "0.1")
+     (imports)
+     (globals)
+     (types
+       (ir-type vec4
+         (array i32 4)
+         (layout (size 16) (align 4) (stride 4))))
+     (fns
+       (ir-fn read-slot
+         (params (p i32) (i i32))
+         (ret i32)
+         (effects alloc)
+         (locals (%t0 i32) (%t1 i32) (%t2 i32))
+         (body
+           (array-set p vec4 i 7)
+           (let %t0 i32 (array-get p vec4 i))
+           (let %t1 i32 (array-size vec4))
+           (let %t2 i32 (array-len vec4))
+           (return %t0))))
+     (exports (read-slot))))
+
+(defun test-wasm-array-access ()
+  (let ((form (wasm-arrays-module)))
+    (multiple-value-bind (bytes diagnostics) (wasm-emit form)
+      (expect-equal "wasm arrays: no diagnostics" 0 (length diagnostics))
+      (expect-true "wasm arrays: starts with the wasm magic and version 1"
+                   (wasm-magic-p bytes))
+      (multiple-value-bind (sections ok) (wasm-sections bytes)
+        (expect-true "wasm arrays: section lengths sum to the module length" ok)
+        ;; An array access reads linear memory, so the module gains a Memory section
+        ;; exactly like a module that calls a mem-load or a mem-store primitive.
+        (expect-equal "wasm arrays: the module gains a Memory section"
+                      (list 1 3 5 7 10)
+                      (wasm-section-ids sections))
+        (let ((body (wasm-section-payload bytes (find 10 sections :key #'first))))
+          ;; The bound check is one unsigned comparison: i32.const 4 (0x41 0x04), i32.ge_u
+          ;; (0x4F), then a void if (0x04 0x40) that traps through unreachable (0x00) and
+          ;; closes with end (0x0B). Unsigned ge_u catches both a negative index and an
+          ;; index past the end in a single instruction.
+          (expect-true "wasm arrays: the bound check is one unsigned i32.ge_u guard"
+                       (and (wasm-find-bytes body (vector #x41 #x04 #x4F #x04 #x40 #x00 #x0B)
+                                             0 (length body))
+                            t))
+          ;; The element address is ptr + idx * stride: i32.const 4 (0x41 0x04), i32.mul
+          ;; (0x6C), i32.add (0x6A), then the exact i32.load (0x28 0x02 0x00) of the type.
+          (expect-true "wasm arrays: the element address multiplies the index by the stride"
+                       (and (wasm-find-bytes body
+                                             (vector #x41 #x04 #x6C #x6A #x28 #x02 #x00)
+                                             0 (length body))
+                            t))
+          ;; The store is the mirror image and reaches i32.store with align 2 and offset 0.
+          (expect-true "wasm arrays: the array store emits i32.store with align 2 and offset 0"
+                       (and (wasm-find-bytes body (vector #x36 #x02 #x00) 0 (length body)) t))))
+      ;; The output is deterministic.
+      (multiple-value-bind (again again-diagnostics) (wasm-emit form)
+        (expect-equal "wasm arrays: second run diagnostics" 0 (length again-diagnostics))
+        (expect-true "wasm arrays: byte identical across runs" (equalp bytes again))))
+    ;; The two pure constants fold to their i32 literals.
+    (multiple-value-bind (text text-diagnostics) (drogen:emit-wat-module (ast form))
+      (expect-equal "wasm arrays wat: no diagnostics" 0 (length text-diagnostics))
+      (expect-true "wasm arrays wat: declares one page of linear memory"
+                   (and (search "  (memory 1)" text) t))
+      (expect-true "wasm arrays wat: renders the unsigned bound check"
+                   (and (search "i32.ge_u" text) t))
+      (expect-true "wasm arrays wat: renders the unreachable trap"
+                   (and (search "unreachable" text) t))
+      (expect-true "wasm arrays wat: renders the element load"
+                   (and (search "i32.load" text) t))
+      (expect-true "wasm arrays wat: renders the element store"
+                   (and (search "i32.store" text) t))
+      ;; array-size folds to 16 and array-len folds to 4.
+      (expect-true "wasm arrays wat: array-size folds to the byte size"
+                   (and (search "i32.const 16" text) t))))
+  ;; A module that declares an array but never accesses it writes no Memory section.
+  (let ((form '(ir-module example/wasm-array-size-only
+                 (version "0.1")
+                 (imports)
+                 (globals)
+                 (types
+                   (ir-type vec4
+                     (array i32 4)
+                     (layout (size 16) (align 4) (stride 4))))
+                 (fns
+                   (ir-fn size-of-vec4
+                     (params)
+                     (ret i32)
+                     (effects pure)
+                     (locals (%t0 i32))
+                     (body
+                       (let %t0 i32 (array-size vec4))
+                       (return %t0))))
+                 (exports (size-of-vec4)))))
+    (multiple-value-bind (bytes diagnostics) (wasm-emit form)
+      (expect-equal "wasm array size: no diagnostics" 0 (length diagnostics))
+      (multiple-value-bind (sections ok) (wasm-sections bytes)
+        (expect-true "wasm array size: framing holds" ok)
+        (expect-true "wasm array size: a pure array-size module writes no Memory section"
+                     (not (member 5 (wasm-section-ids sections))))))))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Unit typed let bindings (issue #121)
 ;;; -------------------------------------------------------------------------------------
 
@@ -1063,4 +1169,5 @@
     (test-wasm-arena-primitives)
     (test-wasm-unit-let-binding)
     (test-wasm-struct-field-access)
+    (test-wasm-array-access)
     *check-count*))

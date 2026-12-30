@@ -1,0 +1,173 @@
+;; arrays_demo.drg: fixed-size array types, bounds-checked indexing, and array constants
+;; (issue #62).
+;;
+;; This is the dogfood example of issue #62. Two fixed-size array types are declared in the
+;; Core IR (types ...) member with the layout of docs/ABI.md section 4.2 stated next to the
+;; type:
+;;
+;;   vec4   (array i32 4i32)   stride 4, size 16, align 4
+;;   pairs  (array f64 2i32)   stride 8, size 16, align 8
+;;
+;; The element stride is align-up(size-of(T), align-of(T)), computed by the shared
+;; ir-scalar-size-align and ir-align-up helpers of the checker, so a backend never uses a
+;; packed size. Element i lives at byte offset i * stride from the array base.
+;;
+;; The four instructions of issue #62 appear here with their exact checked signatures:
+;;
+;;   (array-size Name)              -> i32  ! (pure)
+;;   (array-len Name)               -> i32  ! (pure)
+;;   (array-get ptr Name idx)       -> T    ! (alloc), traps when idx < 0 or idx >= N
+;;   (array-set ptr Name idx val)   -> unit ! (alloc), traps when idx < 0 or idx >= N
+;;
+;; The two read and write instructions touch linear memory, so they require the alloc
+;; effect exactly like a mem-load or a mem-store primitive; the two constants read no
+;; memory, so they are pure and compose with the arena: (alloc-bytes (array-size vec4))
+;; allocates exactly 16 bytes.
+;;
+;; Both backends check the bound 0 <= idx < N before any address arithmetic reaches memory.
+;; Wasm compares the unsigned index against N with i32.ge_u, so one instruction catches
+;; both a negative index and an index past the end, and the guarded branch traps through
+;; unreachable. C99 reaches drg_array_addr of include/drogen_rt.h, which traps through
+;; drg_trap. Both then transfer the element with the very same mem-load or mem-store helper
+;; the scalar primitives use, so the two backends cannot disagree about a byte.
+;;
+;; tests/conformance/run_arrays_demo_wasm.mjs and
+;; tests/conformance/run_arrays_demo_c99.c execute both emitted artifacts and assert the
+;; same results, and the Wasm harness pins the out of bounds traps on idx = -1 and idx = N.
+;;
+;; Compile it straight from the command line:
+;;   drogen check examples/arrays_demo.drg
+;;   drogen build examples/arrays_demo.drg --target wasm -o arrays_demo.wasm
+;;   drogen build examples/arrays_demo.drg --target c -o arrays_demo.c
+
+(ir-module arrays-demo
+  (version "0.1")
+  (imports)
+  (globals)
+  (types
+    ;; Four i32 elements, stride 4, so element i is at offset i * 4 and the total size is
+    ;; 16 with alignment 4.
+    (ir-type vec4
+      (array i32 4i32)
+      (layout (size 16i32) (align 4i32) (stride 4i32)))
+    ;; Two f64 elements, stride 8, so element i is at offset i * 8 and the total size is
+    ;; 16 with alignment 8.
+    (ir-type pairs
+      (array f64 2i32)
+      (layout (size 16i32) (align 8i32) (stride 8i32))))
+  (fns
+    ;; The total byte size of vec4 as a pure i32 constant: 16.
+    (ir-fn vec4-size
+      (params)
+      (ret i32)
+      (effects pure)
+      (locals (n i32))
+      (body
+        (let n i32 (array-size vec4))
+        (return n)))
+    ;; The element count of vec4 as a pure i32 constant: 4.
+    (ir-fn vec4-len
+      (params)
+      (ret i32)
+      (effects pure)
+      (locals (n i32))
+      (body
+        (let n i32 (array-len vec4))
+        (return n)))
+    ;; The total byte size of pairs as a pure i32 constant: 16.
+    (ir-fn pairs-size
+      (params)
+      (ret i32)
+      (effects pure)
+      (locals (n i32))
+      (body
+        (let n i32 (array-size pairs))
+        (return n)))
+    ;; The element count of pairs as a pure i32 constant: 2.
+    (ir-fn pairs-len
+      (params)
+      (ret i32)
+      (effects pure)
+      (locals (n i32))
+      (body
+        (let n i32 (array-len pairs))
+        (return n)))
+    ;; Allocate one vec4, write 10, 20, 30, and 40 into its four slots, read all four back,
+    ;; reset the arena, and return their sum: 100. A stride that packed the elements or a
+    ;; mixed up element offset would not round trip every slot.
+    (ir-fn vec4-sum
+      (params)
+      (ret i32)
+      (effects alloc)
+      (locals (m i32) (n i32) (p i32) (a i32) (b i32) (c i32) (d i32) (s1 i32) (s2 i32)
+              (s i32))
+      (body
+        (let m i32 (arena-mark))
+        (let n i32 (array-size vec4))
+        (let p i32 (alloc-bytes n))
+        (array-set p vec4 0i32 10i32)
+        (array-set p vec4 1i32 20i32)
+        (array-set p vec4 2i32 30i32)
+        (array-set p vec4 3i32 40i32)
+        (let a i32 (array-get p vec4 0i32))
+        (let b i32 (array-get p vec4 1i32))
+        (let c i32 (array-get p vec4 2i32))
+        (let d i32 (array-get p vec4 3i32))
+        (arena-reset m)
+        (let s1 i32 (i32.add a b))
+        (let s2 i32 (i32.add s1 c))
+        (let s i32 (i32.add s2 d))
+        (return s)))
+    ;; Allocate one pairs, write two f64 elements, read both back, reset the arena, and
+    ;; return their truncated sum: 4. The f64 elements are eight bytes apart, so a packed
+    ;; layout would corrupt the first element when the second is written.
+    (ir-fn pairs-sum
+      (params)
+      (ret i32)
+      (effects alloc panic)
+      (locals (m i32) (n i32) (p i32) (x f64) (y f64) (s f64) (out i32))
+      (body
+        (let m i32 (arena-mark))
+        (let n i32 (array-size pairs))
+        (let p i32 (alloc-bytes n))
+        (array-set p pairs 0i32 1.5f64)
+        (array-set p pairs 1i32 2.5f64)
+        (let x f64 (array-get p pairs 0i32))
+        (let y f64 (array-get p pairs 1i32))
+        (arena-reset m)
+        (let s f64 (f64.add x y))
+        (let out i32 (f64.to-i32-trunc-s s))
+        (return out)))
+    ;; Read one slot of a fresh vec4 at the given index. An index inside 0 <= idx < 4
+    ;; returns the element, and idx = -1 or idx = 4 traps before any memory is touched.
+    (ir-fn vec4-get-at
+      (params (idx i32))
+      (ret i32)
+      (effects alloc)
+      (locals (m i32) (n i32) (p i32) (v i32))
+      (body
+        (let m i32 (arena-mark))
+        (let n i32 (array-size vec4))
+        (let p i32 (alloc-bytes n))
+        (array-set p vec4 2i32 77i32)
+        (let v i32 (array-get p vec4 idx))
+        (arena-reset m)
+        (return v)))
+    ;; Write one slot of a fresh vec4 at the given index and read it straight back. An
+    ;; index inside 0 <= idx < 4 returns the stored value, and idx = -1 or idx = 4 traps
+    ;; before any memory is touched.
+    (ir-fn vec4-set-at
+      (params (idx i32) (val i32))
+      (ret i32)
+      (effects alloc)
+      (locals (m i32) (n i32) (p i32) (v i32))
+      (body
+        (let m i32 (arena-mark))
+        (let n i32 (array-size vec4))
+        (let p i32 (alloc-bytes n))
+        (array-set p vec4 idx val)
+        (let v i32 (array-get p vec4 idx))
+        (arena-reset m)
+        (return v))))
+  (exports (vec4-size) (vec4-len) (pairs-size) (pairs-len) (vec4-sum) (pairs-sum)
+           (vec4-get-at) (vec4-set-at)))
