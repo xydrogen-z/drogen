@@ -2564,6 +2564,7 @@
     (test-checker-forward-reference)
     (test-checker-alloc-effect)
     (test-checker-global-get)
+    (test-checker-globals)
     (test-checker-source-module)
     (test-checker-source-block)
     (test-checker-unbound-symbol)
@@ -2807,3 +2808,224 @@
           (exports)))
     (expect-rejected "a function may not shadow the print-str built-in" diagnostics ok
                      "DRG-E3001")))
+
+;;; -------------------------------------------------------------------------------------
+;;; Module level constants and globals (issue #89)
+;;; -------------------------------------------------------------------------------------
+
+(defun test-checker-globals ()
+  ;; Every scalar global type is accepted, and a global-get reports no effect, so the
+  ;; pure function reads all five of them.
+  (expect-clean
+   "global-get reads i32, i64, u32, f64, and bool globals in a pure function"
+   '(ir-module example/globals
+      (version "0.1")
+      (imports)
+      (globals
+        (global limit i32 (init i32 42))
+        (global big i64 (init i64 (:int "i64" 9000000000)))
+        (global wide u32 (init u32 (:int "u32" 7)))
+        (global ratio f64 (init f64 (:float "f64" "1.5")))
+        (global flag bool (init bool (:bool t))))
+      (types)
+      (fns
+        (ir-fn pick
+          (params (n i32))
+          (ret i32)
+          (effects pure)
+          (locals (t0 i32) (t1 i64) (t2 u32) (t3 f64) (t4 bool))
+          (body
+            (let t0 i32 (global-get limit))
+            (let t1 i64 (global-get big))
+            (let t2 u32 (global-get wide))
+            (let t3 f64 (global-get ratio))
+            (let t4 bool (global-get flag))
+            (return t0))))
+      (exports)))
+  ;; A mutable global may be read and, with the alloc effect, written.
+  (expect-clean
+   "global-set writes a mutable global when the function declares alloc"
+   '(ir-module example/globals
+      (version "0.1")
+      (imports)
+      (globals (global counter i32 (init i32 0) (mut)))
+      (types)
+      (fns
+        (ir-fn bump
+          (params (n i32))
+          (ret i32)
+          (effects alloc)
+          (locals (t0 i32) (t1 i32))
+          (body
+            (let t0 i32 (global-get counter))
+            (let t1 i32 (binop i32.add t0 n))
+            (global-set counter t1)
+            (return t1))))
+      (exports)))
+  ;; Writing a global mutates module state, so it needs the alloc effect.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/globals
+          (version "0.1")
+          (imports)
+          (globals (global counter i32 (init i32 0) (mut)))
+          (types)
+          (fns
+            (ir-fn bump
+              (params (n i32))
+              (ret i32)
+              (effects pure)
+              (locals (t0 i32))
+              (body
+                (global-set counter n)
+                (return n))))
+          (exports)))
+    (expect-rejected "global-set without the alloc effect" diagnostics ok "DRG-E3004"))
+  ;; An immutable global is the def-const of docs/CORE_IR.md section 2.2 and stays read
+  ;; only even when the writing function declares alloc.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/globals
+          (version "0.1")
+          (imports)
+          (globals (global limit i32 (init i32 42)))
+          (types)
+          (fns
+            (ir-fn bump
+              (params (n i32))
+              (ret i32)
+              (effects alloc)
+              (locals (t0 i32))
+              (body
+                (global-set limit n)
+                (return n))))
+          (exports)))
+    (expect-rejected "global-set of an immutable global" diagnostics ok "DRG-E3003"))
+  ;; The value written into a global must have the declared type.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/globals
+          (version "0.1")
+          (imports)
+          (globals (global counter i32 (init i32 0) (mut)))
+          (types)
+          (fns
+            (ir-fn bump
+              (params (n bool))
+              (ret unit)
+              (effects alloc)
+              (locals)
+              (body
+                (global-set counter n)
+                (return (:unit)))))
+          (exports)))
+    (expect-rejected "global-set of a value of the wrong type" diagnostics ok "DRG-E3003"))
+  ;; A global-set takes exactly a name and a value.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/globals
+          (version "0.1")
+          (imports)
+          (globals (global counter i32 (init i32 0) (mut)))
+          (types)
+          (fns
+            (ir-fn bump
+              (params (n i32))
+              (ret unit)
+              (effects alloc)
+              (locals)
+              (body
+                (global-set counter)
+                (return (:unit)))))
+          (exports)))
+    (expect-rejected "global-set with one operand" diagnostics ok "DRG-E3002"))
+  ;; A global-set has to name a declared global.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/globals
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn bump
+              (params (n i32))
+              (ret unit)
+              (effects alloc)
+              (locals)
+              (body
+                (global-set missing n)
+                (return (:unit)))))
+          (exports)))
+    (expect-rejected "global-set of an undeclared global" diagnostics ok "DRG-E3001"))
+  ;; Two globals may not share a name.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/globals
+          (version "0.1")
+          (imports)
+          (globals
+            (global limit i32 (init i32 42))
+            (global limit i32 (init i32 7)))
+          (types)
+          (fns)
+          (exports)))
+    (expect-rejected "a duplicate global name" diagnostics ok "DRG-E3003"))
+  ;; The declared type of the initializer and the type of the initializer value must both
+  ;; equal the declared global type.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/globals
+          (version "0.1")
+          (imports)
+          (globals (global limit i32 (init i64 42)))
+          (types)
+          (fns)
+          (exports)))
+    (expect-rejected "an initializer whose declared type differs" diagnostics ok "DRG-E3003"))
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/globals
+          (version "0.1")
+          (imports)
+          (globals (global limit i32 (init i32 (:bool t))))
+          (types)
+          (fns)
+          (exports)))
+    (expect-rejected "an initializer value of the wrong type" diagnostics ok "DRG-E3003"))
+  ;; A global initializer is evaluated at module construction time, so it has to be a
+  ;; literal and may not read another binding or call a function.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/globals
+          (version "0.1")
+          (imports)
+          (globals
+            (global base i32 (init i32 1))
+            (global limit i32 (init i32 base)))
+          (types)
+          (fns)
+          (exports)))
+    (expect-rejected "a non-constant global initializer" diagnostics ok "DRG-E3003"))
+  ;; A global declaration without an initializer is rejected the same way.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/globals
+          (version "0.1")
+          (imports)
+          (globals (global limit i32))
+          (types)
+          (fns)
+          (exports)))
+    (expect-rejected "a global declaration without an initializer" diagnostics ok "DRG-E3003"))
+  ;; The mutability marker is either absent or the exact form (mut).
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/globals
+          (version "0.1")
+          (imports)
+          (globals (global counter i32 (init i32 0) (mutable)))
+          (types)
+          (fns)
+          (exports)))
+    (expect-rejected "a malformed mutability marker" diagnostics ok "DRG-E3003")))

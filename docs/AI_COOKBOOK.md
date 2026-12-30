@@ -34,6 +34,10 @@ never rely on inference.
   `f64.to-i32-trunc-s`.
 - `(mem-load-i32 addr)` -> `i32` and `(mem-store-i32 addr value)` -> `unit` need `! (alloc)`.
 - Calls are `(f arg ...)` for a `def-fn` of the same module; no imports exist.
+- `(def-const name T literal)` declares an immutable module constant and `(def-global name T
+  literal)` a mutable module global. A module constant is read with a bare symbol and needs
+  no effect. Writing a mutable global is `(global-set name value)`, which has type `unit`
+  and needs `! (alloc)`. Writing a `def-const` is rejected.
 
 ## 2. Core IR vs Surface Quick Rules
 
@@ -125,6 +129,19 @@ Linear memory needs `! (alloc)`. A surface `let` binding of a `unit` value compi
 backends, because a `unit` binding declares no variable and only the side effects of its
 initializer are emitted:
 
+Module constants need no effect to read, and a mutable global needs `! (alloc)` to write:
+
+```lisp
+(module globals (version "0.1") (exports limit-value counter-add) (imports)
+  (def-const limit-const i32 42i32)
+  (def-global counter i32 0i32)
+  (def-fn limit-value ((base i32)) -> i32 ! (pure) (i32.add base limit-const))
+  (def-fn counter-add ((n i32)) -> i32 ! (alloc)
+    (let [(old i32 counter)
+          (ignored unit (global-set counter (i32.add old n)))]
+      counter)))
+```
+
 ```lisp
 (ir-module example/memory (version "0.1") (imports) (globals) (types)
   (fns (ir-fn roundtrip-i32 (params (addr i32) (v i32)) (ret i32) (effects alloc)
@@ -152,3 +169,7 @@ Every io primitive needs `! (io)`. The surface spells `print-str`, `print-i64`,
 - The io primitives fail with `DRG-E3004` without `! (io)`; `print-i32` also fails with
   `DRG-E4001` outside Core IR.
 - The failing JSON status is `"error"`, never `"failed"`; parse `code` and `repair_hint`.
+- `(global-set name value)` fails with `DRG-E3004` without `! (alloc)`, with `DRG-E3003`
+  when `name` is an immutable `def-const`, and with `DRG-E3001` when no such global exists.
+- A `def-const` or `def-global` initializer must be a literal of the declared type, and a
+  name may only be declared once across `def-fn`, `def-const`, and `def-global`.

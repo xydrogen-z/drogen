@@ -34,7 +34,7 @@ declares every function of the module in declaration order, and renders one defi
 function.
 
 The supported Core IR subset is the same one the WebAssembly MVP backend renders: `const`,
-`let`, `binop`, `unop`, `call`, `global-get`, `if` with an else arm, `loop` with a
+`let`, `binop`, `unop`, `call`, `global-get`, `global-set`, `if` with an else arm, `loop` with a
 `(var T init)` header, `recur`, `return`, `unreachable`, the five capability gated io
 primitives of issue #74, and the fourteen linear memory primitives of the shared `*ir-memory-ops*` table of
 the checker, which issue #54 opened for `i32` and issue #65 generalized to every scalar

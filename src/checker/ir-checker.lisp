@@ -43,6 +43,7 @@
 (defstruct ir-module-env
   (fns '())
   (globals '())
+  (mutable-globals '())
   (types '())
   (fields '())
   (arrays '())
@@ -819,13 +820,23 @@
                                             :import-p t
                                             :node node)))))))
 
+(defun ir-global-mutable-marker-p (node)
+  "True when node is the (mut) marker that makes a Core IR global writable."
+  (and (ir-node-list-p node)
+       (equal "mut" (ir-head node))
+       (= 1 (length (ir-children node)))))
+
 (defun ir-collect-global (node)
-  "Parse one (global Name T (init ...)) declaration and register it."
+  "Parse one (global Name T (init ...)) declaration and register it.
+   A trailing (mut) marker of issue #89 declares the global mutable, so it may be written
+   by a global-set instruction; a global without it is the immutable constant of
+   docs/CORE_IR.md section 2.2."
   (let* ((kids (ir-children node))
          (name-node (second kids))
          (name (ir-symbol-name name-node))
          (type-node (third kids))
          (init-node (fourth kids))
+         (marker-node (fifth kids))
          (type (and type-node (ir-type-text type-node))))
     (cond
       ((null name)
@@ -836,29 +847,68 @@
                 :repair-hint "write (global Name type (init type literal))"))
       ((null type)
        (ir-type-fail type-node (format nil "The type of global ~A" name)))
+      ((assoc name (ir-module-env-globals *ir-module-env*) :test #'string=)
+       (ir-diag "DRG-E3003" (ir-span name-node)
+                :expected "a unique global name"
+                :found name
+                :message (format nil "The global name ~A is already declared in this module." name)
+                :repair-hint "rename the global or remove the duplicate declaration"))
+      ((and marker-node (not (ir-global-mutable-marker-p marker-node)))
+       (ir-diag "DRG-E3003" (ir-span marker-node)
+                :expected "(mut)"
+                :found (ir-describe marker-node)
+                :message (format nil "The mutability marker of global ~A is malformed." name)
+                :repair-hint "write (mut) after the initializer, or omit it for a constant"))
       (t
-       (when init-node
-         (let* ((init-kids (ir-children init-node))
-                (init-type-node (second init-kids))
-                (value-node (third init-kids))
-                (init-type (and init-type-node (ir-type-text init-type-node)))
-                (value-type (and value-node (ir-literal-type value-node))))
-           (cond
-             ((and init-type (not (string= init-type type)))
-              (ir-diag "DRG-E3003" (ir-span init-node)
-                       :expected type
-                       :found init-type
-                       :message (format nil "The initializer of global ~A has type ~A where ~A is declared."
-                                        name init-type type)
-                       :repair-hint (format nil "initialize the global with a ~A literal" type)))
-             ((and value-type (not (string= value-type type)))
-              (ir-diag "DRG-E3003" (ir-span value-node)
-                       :expected type
-                       :found value-type
-                       :message (format nil "The initializer value of global ~A has type ~A where ~A is declared."
-                                        name value-type type)
-                       :repair-hint (format nil "use a ~A literal" type))))))
-       (push (cons name type) (ir-module-env-globals *ir-module-env*))))))
+       (cond
+         ((null init-node)
+          (ir-diag "DRG-E3003" (ir-span node)
+                   :expected "(init type literal)"
+                   :found (ir-describe init-node)
+                   :message (format nil "The global ~A has no initializer." name)
+                   :repair-hint (format nil "write (init ~A 0) with a constant initializer" type)))
+         (t
+          (let* ((init-kids (ir-children init-node))
+                 (init-type-node (second init-kids))
+                 (value-node (third init-kids))
+                 (init-type (and init-type-node (ir-type-text init-type-node)))
+                 (value-type (and value-node (ir-literal-type value-node))))
+            (cond
+              ((not (ir-node-list-p init-node))
+               (ir-diag "DRG-E3003" (ir-span init-node)
+                        :expected "(init type literal)"
+                        :found (ir-describe init-node)
+                        :message (format nil "The initializer of global ~A is not an init form." name)
+                        :repair-hint (format nil "write (init ~A 0) with a constant initializer" type)))
+              ((and init-type (not (string= init-type type)))
+               (ir-diag "DRG-E3003" (ir-span init-node)
+                        :expected type
+                        :found init-type
+                        :message (format nil "The initializer of global ~A has type ~A where ~A is declared."
+                                         name init-type type)
+                        :repair-hint (format nil "initialize the global with a ~A literal" type)))
+              ((null value-node)
+               (ir-diag "DRG-E3003" (ir-span init-node)
+                        :expected "an initializer literal"
+                        :found (ir-describe value-node)
+                        :message (format nil "The initializer of global ~A has no value." name)
+                        :repair-hint (format nil "write (init ~A <literal>)" type)))
+              ((null value-type)
+               (ir-diag "DRG-E3003" (ir-span value-node)
+                        :expected "a constant initializer"
+                        :found (ir-describe value-node)
+                        :message (format nil "The initializer of global ~A is not a constant literal." name)
+                        :repair-hint (format nil "initialize the global with a ~A literal" type)))
+              ((not (string= value-type type))
+               (ir-diag "DRG-E3003" (ir-span value-node)
+                        :expected type
+                        :found value-type
+                        :message (format nil "The initializer value of global ~A has type ~A where ~A is declared."
+                                         name value-type type)
+                        :repair-hint (format nil "use a ~A literal" type)))))))
+       (push (cons name type) (ir-module-env-globals *ir-module-env*))
+       (when (and marker-node (ir-global-mutable-marker-p marker-node))
+         (push name (ir-module-env-mutable-globals *ir-module-env*)))))))
 
 (defun ir-type-fields (type-node)
   "The label and type alist of a struct or enum type node."
@@ -1570,6 +1620,7 @@
                scope))
       ((string= head "alloc") (values (ir-check-alloc node scope labels sig) scope))
       ((string= head "global-get") (values (ir-check-global-get node) scope))
+      ((string= head "global-set") (values (ir-check-global-set node scope labels sig) scope))
       ((string= head "br") (ir-check-br node labels) (values "unit" scope))
       ((string= head "br-if") (ir-check-br-if node scope labels sig) (values "unit" scope))
       ((string= head "unreachable")
@@ -2117,6 +2168,57 @@
                                      name))
        nil)
       (t (cdr entry)))))
+
+(defun ir-check-global-set (node scope labels sig)
+  "Check (global-set Name value) and return the unit type.
+   Writing a module global mutates a location shared by the whole module, so it requires
+   the alloc effect of docs/CORE_IR.md section 5 exactly like a mem-store, and the target
+   must be the mutable (global Name T (init T literal) (mut)) declaration of issue #89."
+  (declare (ignore labels))
+  (ir-require-effect "alloc" (ir-span node) sig "global-set")
+  (let* ((kids (ir-children node))
+         (operands (rest kids))
+         (name-node (first operands))
+         (value-node (second operands))
+         (name (ir-symbol-name name-node))
+         (entry (and name
+                     (assoc name (ir-module-env-globals *ir-module-env*) :test #'string=))))
+    (cond
+      ((/= (length operands) 2)
+       (ir-diag "DRG-E3002" (ir-span node)
+                :expected "(global-set Name value)"
+                :found (format nil "~D operands" (length operands))
+                :message "A global-set instruction takes exactly a global name and a value."
+                :repair-hint "write (global-set Name value)"))
+      ((null name)
+       (ir-diag "DRG-E3003" (ir-span name-node)
+                :expected "a global name symbol"
+                :found (ir-describe name-node)
+                :message "A global-set instruction must name a global."
+                :repair-hint "write (global-set Name value)"))
+      ((null entry)
+       (ir-diag "DRG-E3001" (ir-span name-node)
+                :expected "a declared global"
+                :found name
+                :message (format nil "Global ~A is not declared in this module." name)
+                :repair-hint (format nil "declare (global ~A type (init type literal) (mut)) in (globals ...)"
+                                     name)))
+      ((not (member name (ir-module-env-mutable-globals *ir-module-env*) :test #'string=))
+       (ir-diag "DRG-E3003" (ir-span name-node)
+                :expected "a mutable global"
+                :found "an immutable constant"
+                :message (format nil "Global ~A is an immutable constant and cannot be written." name)
+                :repair-hint (format nil "declare ~A with the (mut) marker to make it writable" name)))
+      (t
+       (let ((value-type (and value-node (ir-atom-type value-node scope sig))))
+         (when (and value-type (not (string= value-type (cdr entry))))
+           (ir-diag "DRG-E3003" (ir-span value-node)
+                    :expected (cdr entry)
+                    :found value-type
+                    :message (format nil "The global ~A of type ~A receives a ~A value."
+                                     name (cdr entry) value-type)
+                    :repair-hint (format nil "write a ~A value" (cdr entry)))))))
+    "unit"))
 
 (defun ir-check-load (node scope labels sig)
   "Check (load type (align n) (offset n) pointer) and return the accessed type."

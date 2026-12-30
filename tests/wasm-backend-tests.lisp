@@ -164,7 +164,9 @@
       (expect-true "wasm branch: starts with the wasm magic and version 1" (wasm-magic-p bytes))
       (multiple-value-bind (sections ok) (wasm-sections bytes)
         (expect-true "wasm branch: section lengths sum to the module length" ok)
-        (expect-equal "wasm branch: canonical section order" (list 1 3 7 10)
+        ;; The module declares the global Limit, so the Global section 6 of issue #89 sits
+        ;; between the Function and Export sections.
+        (expect-equal "wasm branch: canonical section order" (list 1 3 6 7 10)
                       (wasm-section-ids sections)))
       (multiple-value-bind (again again-diagnostics) (wasm-emit form)
         (expect-equal "wasm branch: second run diagnostics" 0 (length again-diagnostics))
@@ -1354,6 +1356,7 @@
     (test-wasm-numeric-conversions)
     (test-wasm-memory-widths)
     (test-wasm-arena-primitives)
+    (test-wasm-globals)
     (test-wasm-unit-let-binding)
     (test-wasm-struct-field-access)
     (test-wasm-array-access)
@@ -1569,3 +1572,119 @@
       (let ((export-payload (wasm-section-payload bytes (find 7 sections :key #'first))))
         (expect-true "wasm io legacy print-i32: no memory export appears"
                      (not (search "memory" (map 'string #'code-char export-payload))))))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Module level constants and globals (issue #89)
+;;; -------------------------------------------------------------------------------------
+
+(defun wasm-globals-module ()
+  "A module with one immutable constant, one mutable global, and an arena read, so the
+   Global section holds the arena bump pointer at index 0 followed by the two module
+   globals."
+  '(ir-module example/wasm-globals
+     (version "0.1")
+     (imports)
+     (globals
+       (global limit i32 (init i32 42))
+       (global counter i32 (init i32 0) (mut)))
+     (types)
+     (fns
+       (ir-fn bump
+         (params (n i32))
+         (ret i32)
+         (effects alloc)
+         (locals (%t0 i32) (%t1 i32) (%m i32) (%c i32))
+         (body
+           (let %m i32 (arena-mark))
+           (let %c i32 (global-get limit))
+           (let %t0 i32 (global-get counter))
+           (let %t1 i32 (binop i32.add %t0 %c))
+           (global-set counter %t1)
+           (return %t1))))
+     (exports (bump))))
+
+(defun wasm-globals-only-module ()
+  "A module with two immutable globals and no arena, so the module globals take the first
+   two global indices."
+  '(ir-module example/wasm-globals-only
+     (version "0.1")
+     (imports)
+     (globals
+       (global limit i32 (init i32 42))
+       (global big i64 (init i64 (:int "i64" 1))))
+     (types)
+     (fns
+       (ir-fn pick
+         (params (n i32))
+         (ret i32)
+         (effects pure)
+         (locals (%t0 i32) (%t1 i64))
+         (body
+           (let %t0 i32 (global-get limit))
+           (let %t1 i64 (global-get big))
+           (return %t0))))
+     (exports (pick))))
+
+(defun test-wasm-globals ()
+  ;; The Global section carries the arena bump pointer first and the module globals after
+  ;; it, so every arena instruction keeps naming global index zero.
+  (let ((form (wasm-globals-module)))
+    (multiple-value-bind (bytes diagnostics) (wasm-emit form)
+      (expect-equal "wasm globals: no diagnostics" 0 (length diagnostics))
+      (expect-true "wasm globals: starts with the wasm magic and version 1"
+                   (wasm-magic-p bytes))
+      (multiple-value-bind (sections ok) (wasm-sections bytes)
+        (expect-true "wasm globals: section lengths sum to the module length" ok)
+        (expect-equal "wasm globals: Global section sits between memory and export"
+                      (list 1 3 5 6 7 10)
+                      (wasm-section-ids sections))
+        (let ((global-section (find 6 sections :key #'first)))
+          (expect-true "wasm globals: the Global section is written"
+                       (not (null global-section)))
+          ;; Three globals: the mutable i32 bump pointer initialized to 8, the immutable
+          ;; i32 constant 42, and the mutable i32 global initialized to 0.
+          (expect-true "wasm globals: the Global section lists the arena global then both module globals"
+                       (equalp (vector #x03
+                                       #x7F #x01 #x41 #x08 #x0B
+                                       #x7F #x00 #x41 #x2A #x0B
+                                       #x7F #x01 #x41 #x00 #x0B)
+                               (wasm-section-payload bytes global-section)))))
+      (multiple-value-bind (again again-diagnostics) (wasm-emit form)
+        (expect-equal "wasm globals: second run diagnostics" 0 (length again-diagnostics))
+        (expect-true "wasm globals: byte identical across runs" (equalp bytes again))))
+    (multiple-value-bind (text text-diagnostics) (drogen:emit-wat-module (ast form))
+      (expect-equal "wasm globals wat: no diagnostics" 0 (length text-diagnostics))
+      (expect-true "wasm globals wat: declares the immutable constant global"
+                   (and (search "(global $limit (i32) (i32.const 42))" text) t))
+      (expect-true "wasm globals wat: declares the mutable global"
+                   (and (search "(global $counter (mut i32) (i32.const 0))" text) t))
+      (expect-true "wasm globals wat: reads the constant by name"
+                   (and (search "global.get $limit" text) t))
+      (expect-true "wasm globals wat: writes the mutable global by name"
+                   (and (search "global.set $counter" text) t))
+      (expect-true "wasm globals wat: still names the arena bump pointer"
+                   (and (search "global.get $__drg_heap_ptr" text) t))))
+  ;; A module without an arena starts its module globals at global index zero: the i32
+  ;; constant is mut=0, the i64 one is mut=0 with an i64.const initializer.
+  (multiple-value-bind (bytes diagnostics) (wasm-emit (wasm-globals-only-module))
+    (expect-equal "wasm globals only: no diagnostics" 0 (length diagnostics))
+    (multiple-value-bind (sections ok) (wasm-sections bytes)
+      (expect-true "wasm globals only: framing holds" ok)
+      (expect-equal "wasm globals only: no Memory section, one Global section"
+                    (list 1 3 6 7 10)
+                    (wasm-section-ids sections))
+      (let ((global-section (find 6 sections :key #'first)))
+        (expect-true "wasm globals only: both immutable constants are listed"
+                     (equalp (vector #x02
+                                     #x7F #x00 #x41 #x2A #x0B
+                                     #x7E #x00 #x42 #x01 #x0B)
+                             (wasm-section-payload bytes global-section))))))
+  ;; A module that declares no global and never touches the arena keeps its exact bytes:
+  ;; neither a Memory nor a Global section is written.
+  (multiple-value-bind (bytes diagnostics) (wasm-emit (wasm-add-module))
+    (expect-equal "wasm globals: a global free module diagnostics" 0 (length diagnostics))
+    (multiple-value-bind (sections ok) (wasm-sections bytes)
+      (expect-true "wasm globals: global free module framing holds" ok)
+      (expect-equal "wasm globals: a global free module writes no Global section"
+                    (list 1 3 7 10)
+                    (wasm-section-ids sections)))))

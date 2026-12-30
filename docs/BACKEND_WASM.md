@@ -64,7 +64,8 @@ refused with `DRG-E4001`.
 | `loop` with a `(var T init)` header | the initializers, then a void `loop`, the body, and `end` |
 | `recur` | the new values, then `local.set` for every loop variable, then `br` |
 | `br`, `br-if` | `br`, `br_if` |
-| `global-get` | the literal initializer of the global |
+| `global-get` | `global.get` of the index the Global section gives the global |
+| `global-set` | the value, then `global.set` of the index of the mutable global |
 | `print-i32`, `call print-i32` | the argument, then `call` of the `env.print_i32` import |
 | `print-str`, `call print-str` | the fat pointer into a scratch i32 local, then the payload offset at byte 0 and the length at byte 4, then `call` of the `env.print_str` import |
 | `print-i64`, `call print-i64` | the argument, then `call` of the `env.print_i64` import |
@@ -198,13 +199,22 @@ followed by the version `#x01 #x00 #x00 #x00`. Sections follow in ascending id o
 | Import | 2 | the module uses any capability gated io primitive of section 2.4 |
 | Function | 3 | the module declares at least one function |
 | Memory | 5 | the caller passes `:memory t` to `emit-wasm-module`, the module uses any load or store of `*ir-memory-ops*`, uses a view primitive or literal of section 2.7, or calls any arena primitive of section 2.6 |
-| Global | 6 | the module calls any arena primitive of section 2.6, which declares the one mutable bump pointer global initialized to the heap base |
+| Global | 6 | the module declares at least one global in `(globals ...)`, or calls any arena primitive of section 2.6 |
 | Export | 7 | the module exports at least one function, or the module uses `print-str` and therefore exports its memory under the name `memory` |
 | Code | 10 | the module declares at least one function |
 | Data | 11 | the module carries at least one string or bytes literal of section 2.7, which writes one active segment at byte offset 8 |
 
 Each section is the id byte, the unsigned LEB128 length of the payload, and the payload.
 The Import section is id 2, so it sits between the Type and the Function section.
+
+The Global section of issue #89 holds the arena bump pointer of issue #66 first, when the
+module needs it, so that global keeps index 0 and every arena instruction of the emitter
+keeps naming it. The module level globals follow in declaration order, which gives each
+one the index its `global.get` and `global.set` instructions carry. One entry is the value
+type byte, the mutability byte (`#x01` for a mutable `def-global`, `#x00` for an immutable
+`def-const`), the const instruction of the initializer literal, and `#x0B`. A module that
+declares no global and never touches the arena writes no Global section and keeps its
+bytes unchanged.
 Function signatures in the Type section are deduplicated in first appearance order, so two
 functions with the same parameter and return types share one type entry. The Export
 section lists exported functions in the declaration order of the `(exports ...)` member.
@@ -278,6 +288,7 @@ that the section lengths sum exactly to the length of the module.
 | view primitives and static data | section 11 Data section with one active segment at byte offset 8, the descriptor bytes of the interned literals, determinism, and the WAT data line |
 | arena primitives | `alloc-bytes`, `arena-mark`, and `arena-reset` place sections 5 and 6 between the function and export sections, encode one mutable `i32` global initialized to `8`, append the `$__drg_alloc_bytes` and `$__drg_arena_reset` helpers, render `(global $__drg_heap_ptr (mut i32) (i32.const 8))` in the WAT text, and stay deterministic |
 | pure module without the arena | no section 6 and no internal helper, so a pure module and a memory only module keep their bytes unchanged |
+| module globals of issue #89 | the Global section lists the arena bump pointer at index 0 followed by every module global in declaration order, an immutable `def-const` as `mut=0` and a mutable `def-global` as `mut=1`, the WAT text names each one, and a module without globals keeps its bytes unchanged |
 | unsupported type | `DRG-E4001` at stage `backend-wasm`, no bytes emitted |
 | encoders | unsigned and signed LEB128 boundary values, names, IEEE-754 bytes |
 

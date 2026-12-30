@@ -73,6 +73,14 @@
   "The Core IR types of the loop variables of the innermost enclosing surface loop, or
   nil when the form being lowered is not inside a loop body.")
 
+(defvar *lower-const-table* nil
+  "An alist of module level global name to its (name type mutable) record of issue #89,
+  in declaration order. It is built from the (def-const ...) and (def-global ...) members of
+  the module before any function body is lowered, so a symbol reference can be resolved to
+  the global-get instruction it lowers to and a write can be checked against the mutability
+  of the global it names. A def-const of Issue #89 is an immutable global and a def-global
+  is a mutable one.")
+
 (defparameter *lower-scalar-types*
   '("unit" "bool" "i32" "i64" "u32" "u64" "f32" "f64" "str" "bytes")
   "The Core IR scalar type names the v0.1 lowering subset understands.")
@@ -148,10 +156,15 @@
   "The source span of node when it is an AST node, otherwise nil."
   (and node (ast-node-p node) (ast-node-span node)))
 
-(defun lower-diag (node &key expected found (message "") repair-hint)
-  "Record one DRG-E4001 diagnostic of stage lower and return nil."
+(defun lower-diag (node &key expected found (message "") repair-hint (code "DRG-E4001"))
+  "Record one diagnostic of stage lower and return nil.
+   The default code is DRG-E4001, the code of a node outside the implemented subset. A
+   form the surface subset does implement but that is malformed, such as the def-const
+   and global-set forms of issue #89, passes the stable code of the matching checker
+   class instead: DRG-E3002 for a wrong number of operands and DRG-E3003 for a type or
+   initializer error."
   (push (make-diagnostic :severity :error
-                         :code "DRG-E4001"
+                         :code code
                          :stage "lower"
                          :span (lower-span-of node)
                          :expected expected
@@ -280,17 +293,95 @@
     (:bytes "bytes")
     (:symbol
      (let* ((name (node-symbol-name node))
-            (entry (assoc name env :test #'string=)))
-       (if entry
-           (cdr entry)
-           (progn
-             (lower-diag node
-                         :expected "a parameter or a let binding in scope"
-                         :found name
-                         :message (format nil "Surface symbol ~A has no binding in scope." name)
-                         :repair-hint "declare it as a parameter or bind it with let")
-             nil))))
+            (entry (assoc name env :test #'string=))
+            (const (lower-const-lookup name)))
+       (cond
+         (entry (cdr entry))
+         (const (second const))
+         (t
+          (lower-diag node
+                      :expected "a parameter, a let binding, or a module constant in scope"
+                      :found name
+                      :message (format nil "Surface symbol ~A has no binding in scope." name)
+                      :repair-hint "declare it as a parameter, bind it with let, or declare it with def-const")
+          nil))))
     (otherwise nil)))
+
+;;; -------------------------------------------------------------------------------------
+;;; Module level constants and globals (issue #89)
+;;; -------------------------------------------------------------------------------------
+
+(defun lower-const-lookup (name)
+  "The (name type mutable) record of the module global called NAME, or nil."
+  (and (stringp name)
+       (assoc name *lower-const-table* :test #'string=)))
+
+(defun lower-global-get-expr (node const)
+  "Lower the surface symbol NODE that names the module global CONST into one Core IR
+   (let %tN T (global-get Name)) binding. Reading a global reports no effect, so a pure
+   function may do it."
+  (let* ((name (first const))
+         (type (second const))
+         (temp (lower-fresh-temp type node))
+         (instruction (lower-form (list (lower-sym "global-get" node)
+                                        (lower-sym name node))
+                                  node)))
+    (values (list (lower-bind (ast-node-value temp) type instruction node))
+            temp
+            type)))
+
+(defun lower-global-set-expr (node env)
+  "Lower the surface form (global-set Name value) into one Core IR global-set.
+   A write mutates module state, so the checker requires the alloc effect of the calling
+   function before it accepts the instruction."
+  (let* ((kids (node-children node))
+         (operands (rest kids))
+         (name-node (first operands))
+         (value-node (second operands))
+         (name (node-symbol-name name-node))
+         (const (lower-const-lookup name)))
+    (cond
+      ((/= (length operands) 2)
+       (lower-diag node
+                   :expected "(global-set Name value)"
+                   :found (format nil "~D operands" (length operands))
+                   :message "A surface global-set form takes a global name and a value."
+                   :repair-hint "write (global-set Name value)"
+                   :code "DRG-E3002")
+       (values '() nil nil))
+      ((null name)
+       (lower-diag node
+                   :expected "a module global name"
+                   :found (lower-describe name-node)
+                   :message "A surface global-set form must name a global."
+                   :repair-hint "write (global-set Name value)"
+                   :code "DRG-E3003")
+       (values '() nil nil))
+      ((null const)
+       (lower-diag name-node
+                   :expected "a global declared in this module"
+                   :found name
+                   :message (format nil "Global ~A is not declared in this module." name)
+                   :repair-hint "declare it with def-global before writing it"
+                   :code "DRG-E3003")
+       (values '() nil nil))
+      ((null (third const))
+       (lower-diag name-node
+                   :expected "a mutable global"
+                   :found "an immutable def-const"
+                   :message (format nil "Global ~A is an immutable def-const and cannot be written." name)
+                   :repair-hint "declare it with def-global to make it writable"
+                   :code "DRG-E3003")
+       (values '() nil nil))
+      (t
+       (multiple-value-bind (value-instructions value-atom) (lower-expr value-node env)
+         (let ((instruction (lower-form (list (lower-sym "global-set" node)
+                                              (lower-sym (first const) node)
+                                              value-atom)
+                                        node)))
+           (values (append value-instructions (list instruction))
+                   (lower-unit node)
+                   "unit")))))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Expression lowering
@@ -308,7 +399,11 @@
   (cond
     ((null node) (values '() nil nil))
     ((not (node-list-p node))
-     (values '() node (lower-atom-type node env)))
+     (let ((const (and (eq :symbol (ast-node-kind node))
+                       (lower-const-lookup (node-symbol-name node)))))
+       (if const
+           (lower-global-get-expr node const)
+           (values '() node (lower-atom-type node env)))))
     (t
      (let* ((kids (node-children node))
             (head (node-symbol-name (first kids))))
@@ -345,6 +440,7 @@
                       :repair-hint "use literals, symbol references, typed operators, calls, let, and if")
           (values '() nil nil))
          ((lower-memory-primitive-p head) (lower-memory-primitive node env))
+         ((string= head "global-set") (lower-global-set-expr node env))
          ((string= head "slice-get") (lower-slice-get-expr node env))
          ((string= head "struct-size") (lower-struct-size-expr node env))
          ((string= head "field-get") (lower-field-access-expr node env :load))
@@ -2334,6 +2430,118 @@
         (when converted (push converted entries))))
     (lower-form (cons (lower-sym "exports" source) (nreverse entries)) source)))
 
+;;; -------------------------------------------------------------------------------------
+;;; Surface module constants and globals (issue #89)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; The surface spells the two module level bindings as
+;;;
+;;;   (def-const name T value)    an immutable constant of docs/SPEC.md section 4.3
+;;;   (def-global name T value)   a mutable global that a global-set may write
+;;;
+;;; Both lower to one (global Name T (init T literal)) entry of the Core IR (globals ...)
+;;; member, and a def-global adds the (mut) marker of docs/CORE_IR.md section 2.2 so the
+;;; checker accepts a global-set of it. Reading either one is a bare symbol reference in
+;;; surface source, which lowers to the explicit (let %tN T (global-get Name)) instruction
+;;; that reports no effect.
+;;; -------------------------------------------------------------------------------------
+
+(defun lower-def-global-form-p (node)
+  "True when node is a surface (def-const ...) or (def-global ...) member."
+  (and (node-list-p node)
+       (not (null (member (node-symbol-name (first (node-children node)))
+                          '("def-const" "def-global")
+                          :test #'string=)))))
+
+(defun lower-global-literal-type (node)
+  "The Core IR type text of the literal node, or nil when node is not a literal.
+   A global initializer has to be evaluated at module construction time, so only literals
+   are accepted."
+  (case (and node (ast-node-kind node))
+    (:int (getf (ast-node-value node) :type))
+    (:float (getf (ast-node-value node) :type))
+    (:bool "bool")
+    (:unit "unit")
+    (:string "str")
+    (:bytes "bytes")
+    (otherwise nil)))
+
+(defun lower-def-global-record (node)
+  "Parse one (def-const name T value) or (def-global name T value) member into the record
+   (name type mutable member value-node), or nil when it was rejected with a diagnostic."
+  (let* ((kids (node-children node))
+         (head (node-symbol-name (first kids)))
+         (mutable (equal head "def-global"))
+         (operands (rest kids))
+         (name-node (first operands))
+         (type-node (second operands))
+         (value-node (third operands))
+         (name (node-symbol-name name-node))
+         (type (lower-type-name type-node))
+         (literal-type (lower-global-literal-type value-node)))
+    (cond
+      ((/= (length operands) 3)
+       (lower-diag node
+                   :expected (format nil "(~A name type literal)" head)
+                   :found (format nil "~D operands" (length operands))
+                   :message (format nil "A ~A declaration takes a name, a type, and an initializer."
+                                    head)
+                   :repair-hint (format nil "write (~A limit i32 42i32)" head)
+                   :code "DRG-E3002")
+       nil)
+      ((null name)
+       (lower-diag name-node
+                   :expected "a global name symbol"
+                   :found (lower-describe name-node)
+                   :message (format nil "A ~A declaration must start with a name." head)
+                   :repair-hint (format nil "write (~A limit i32 42i32)" head)
+                   :code "DRG-E3003")
+       nil)
+      ((null type)
+       (lower-diag type-node
+                   :expected "a scalar type such as i32, i64, u32, f64, or bool"
+                   :found (lower-describe type-node)
+                   :message (format nil "The declared type of ~A is not a v0.1 scalar type." name)
+                   :repair-hint "declare the global with a scalar type such as i32"
+                   :code "DRG-E3003")
+       nil)
+      ((null literal-type)
+       (lower-diag value-node
+                   :expected "a constant literal initializer"
+                   :found (lower-describe value-node)
+                   :message (format nil "The initializer of ~A must be a constant literal." name)
+                   :repair-hint (format nil "initialize ~A with a literal such as 42i32" name)
+                   :code "DRG-E3003")
+       nil)
+      ((not (string= type literal-type))
+       (lower-diag value-node
+                   :expected type
+                   :found literal-type
+                   :message (format nil "The initializer of ~A has type ~A where ~A is declared."
+                                    name literal-type type)
+                   :repair-hint (format nil "initialize ~A with a ~A literal" name type)
+                   :code "DRG-E3003")
+       nil)
+      (t (list name type mutable node value-node)))))
+
+(defun lower-global-entry (record source)
+  "The Core IR (global Name T (init T literal)) entry of one surface global RECORD.
+   A def-global record adds the trailing (mut) marker of issue #89."
+  (destructuring-bind (name type mutable member value-node) record
+    (declare (ignore member))
+    (let ((entries (list (lower-sym "global" source)
+                         (lower-sym name source)
+                         (lower-sym type source)
+                         (lower-form (list (lower-sym "init" source)
+                                           (lower-sym type source)
+                                           value-node)
+                                     source))))
+      (lower-form (if mutable
+                      (append entries (list (lower-form (list (lower-sym "mut" source))
+                                                        source)))
+                      entries)
+                  source))))
+
 (defun lower-module-node (node)
   "Lower one surface (module ...) node into one Core IR (ir-module ...) node."
   (let* ((kids (node-children node))
@@ -2346,6 +2554,7 @@
          (declarations '())
          (arrays '())
          (enums '())
+         (globals '())
          (table '()))
     (when (null name)
       (lower-diag name-node
@@ -2375,7 +2584,35 @@
         (let ((record (lower-def-enum-record member)))
           (when record
             (push (cons :enum record) declarations)
-            (push (cons (first record) (second record)) enums)))))
+            (push (cons (first record) (second record)) enums))))
+      (when (lower-def-global-form-p member)
+        (let ((record (lower-def-global-record member)))
+          (when record
+            (push record globals)))))
+    (setf globals (nreverse globals))
+    (let ((seen '()))
+      (dolist (record globals)
+        (cond
+          ((assoc (first record) records :test #'string=)
+           (lower-diag (fourth record)
+                       :expected "a distinct module level name"
+                       :found (first record)
+                       :message (format nil "The name ~A is already declared by def-fn in this module."
+                                        (first record))
+                       :repair-hint "rename the constant or the function"
+                       :code "DRG-E3003"))
+          ((member (first record) seen :test #'string=)
+           (lower-diag (fourth record)
+                       :expected "a distinct module level name"
+                       :found (first record)
+                       :message (format nil "The name ~A is declared by two module globals."
+                                        (first record))
+                       :repair-hint "rename one of the two globals or remove it"
+                       :code "DRG-E3003"))
+          (t (push (first record) seen)))))
+    (setf *lower-const-table* (mapcar (lambda (record)
+                                        (list (first record) (second record) (third record)))
+                                      globals))
     (setf records (nreverse records))
     (setf declarations (nreverse declarations))
     (setf *lower-struct-table*
@@ -2405,14 +2642,17 @@
                          :found (lower-describe member)
                          :message "Imports are outside the v0.1 lowering subset."
                          :repair-hint "write an empty (imports) member")))
-          ((member head '("def-fn" "def-struct" "def-array" "def-enum") :test #'string=) nil)
+          ((member head '("def-fn" "def-struct" "def-array" "def-enum" "def-const" "def-global")
+                   :test #'string=)
+           nil)
           (t
            (lower-diag member
-                       :expected '("version" "exports" "imports" "def-fn" "def-struct" "def-array" "def-enum")
+                       :expected '("version" "exports" "imports" "def-fn" "def-struct" "def-array"
+                                   "def-enum" "def-const" "def-global")
                        :found head
                        :message (format nil "The surface member ~A is outside the v0.1 lowering subset."
                                         head)
-                       :repair-hint "use version, exports, imports, def-fn, def-struct, def-array, or def-enum")))))
+                       :repair-hint "use version, exports, imports, def-fn, def-struct, def-array, def-enum, def-const, or def-global")))))
     (let* ((fn-nodes (mapcar #'lower-build-ir-fn records))
            (types-member (if declarations
                              (lower-types-member declarations node)
@@ -2426,7 +2666,10 @@
              (lower-sym name node)
              version-member
              (lower-form (list (lower-sym "imports" node)) node)
-             (lower-form (list (lower-sym "globals" node)) node)
+             (lower-form (cons (lower-sym "globals" node)
+                               (mapcar (lambda (record) (lower-global-entry record node))
+                                       globals))
+                         node)
              types-member
              (lower-form (cons (lower-sym "fns" node) fn-nodes) node)
              (lower-exports-member exports-node node))
@@ -2449,6 +2692,7 @@
         (*lower-struct-table* nil)
         (*lower-array-table* nil)
         (*lower-enum-table* nil)
+        (*lower-const-table* nil)
         (*lower-loop-bindings* nil))
     (multiple-value-bind (expanded trace expander-diagnostics) (expand-module nodes)
       (declare (ignore trace))
