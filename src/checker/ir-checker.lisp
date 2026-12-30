@@ -520,6 +520,41 @@
                        :effects '("alloc")
                        :import-p t)))
 
+;;; -------------------------------------------------------------------------------------
+;;; Deterministic arena primitives (issue #66)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; The arena of issue #66 is the deterministic bump allocator of the 64 KiB linear memory
+;;; page. Address 0..7 is the null sentinel of docs/ABI.md, so the heap pointer starts at
+;;; 8 and every allocation is eight byte aligned. The three primitives are:
+;;;
+;;;   (alloc-bytes size)  (size i32) -> i32  ! (alloc)
+;;;   (arena-mark)        () -> i32          ! (alloc)
+;;;   (arena-reset mark)  (mark i32) -> unit ! (alloc)
+;;;
+;;; All three require the alloc effect on the caller, exactly like the linear memory
+;;; primitives of *ir-memory-ops*, because they mutate the shared heap pointer.
+
+(defparameter *ir-arena-builtins*
+  '(;; name param-types return-type
+    ("alloc-bytes" (("size" . "i32")) "i32")
+    ("arena-mark" () "i32")
+    ("arena-reset" (("mark" . "i32")) "unit"))
+  "The arena primitives of issue #66: the name, the ordered parameters, and the return type.")
+
+(defun ir-arena-builtin-p (name)
+  "True when name is one of the arena primitives of issue #66."
+  (and (stringp name)
+       (not (null (assoc name *ir-arena-builtins* :test #'string=)))))
+
+(defun ir-arena-builtin-signature (entry)
+  "The built-in signature of one *ir-arena-builtins* entry."
+  (make-ir-signature :name (first entry)
+                     :params (second entry)
+                     :ret (third entry)
+                     :effects '("alloc")
+                     :import-p t))
+
 (defparameter *ir-builtins*
   (append
    (list (cons "print-i32"
@@ -531,7 +566,10 @@
    ;; every linear memory primitive of issue #54 and issue #65, generated from the
    ;; single shared table, so a new width is registered in exactly one place
    (mapcar (lambda (spec) (cons (first spec) (ir-memory-op-signature spec)))
-           *ir-memory-ops*))
+           *ir-memory-ops*)
+   ;; every arena primitive of issue #66, generated from the shared arena table
+   (mapcar (lambda (entry) (cons (first entry) (ir-arena-builtin-signature entry)))
+           *ir-arena-builtins*))
   "The built-in functions of v0.1 Core IR, keyed by name.")
 
 (defun ir-builtin-signature (name)
@@ -994,6 +1032,8 @@
       ((string= head "call") (values (ir-check-call node scope labels sig) scope))
       ((string= head "print-i32") (values (ir-check-builtin-form head node scope labels sig) scope))
       ((ir-memory-op-spec head)
+       (values (ir-check-builtin-form head node scope labels sig) scope))
+      ((ir-arena-builtin-p head)
        (values (ir-check-builtin-form head node scope labels sig) scope))
       ((string= head "binop")
        (values (ir-check-binop (ir-symbol-name (second kids)) (cddr kids) node scope labels sig)

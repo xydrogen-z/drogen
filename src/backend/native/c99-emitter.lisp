@@ -214,6 +214,7 @@
       ((string= head "unop") (c99-operator-expression (ir-symbol-name (second kids)) (cddr kids) node))
       ((string= head "call") (c99-call-expression node))
       ((c99-memory-builtin-p head) (c99-memory-expression head (rest kids) node))
+      ((c99-arena-builtin-p head) (c99-arena-expression head (rest kids) node))
       ((string= head "const") (c99-const-expression node))
       ((string= head "global-get") (c99-global-expression node))
       ((string= head "if") (c99-if-expression node))
@@ -233,6 +234,7 @@
        (c99-fail (ir-span node) "a call without a callee name")
        "0")
       ((c99-memory-builtin-p name) (c99-memory-expression name args node))
+      ((c99-arena-builtin-p name) (c99-arena-expression name args node))
       ((null callee)
        (c99-diag "DRG-E4001" (ir-span node)
                  :expected "a function declared in this module"
@@ -537,6 +539,48 @@
       (t
        (format nil "~A(~{~A~^, ~})" head (mapcar #'c99-expression args))))))
 
+(defparameter *c99-arena-builtins*
+  '(("alloc-bytes" "drg_arena_alloc_bytes" 1 "i32")
+    ("arena-mark" "drg_arena_mark" 0 "i32")
+    ("arena-reset" "drg_arena_reset" 1 "unit"))
+  "The arena primitives of issue #66: the Core IR name, the include/drogen_rt.h helper, the
+  argument count, and the Core IR return type of each one.")
+
+(defun c99-arena-builtin-p (name)
+  "True when name is one of the arena primitives of issue #66."
+  (and (stringp name)
+       (not (null (assoc name *c99-arena-builtins* :test #'string=)))))
+
+(defun c99-arena-entry (name)
+  "The *c99-arena-builtins* entry of name, or nil."
+  (assoc name *c99-arena-builtins* :test #'string=))
+
+(defun c99-arena-expression (name args node)
+  "The C99 expression text of one arena primitive call.
+   alloc-bytes reaches drg_arena_alloc_bytes, arena-mark reaches drg_arena_mark, and
+   arena-reset reaches drg_arena_reset. Every one of them bumps or rewinds the same heap
+   pointer inside the 64 KiB page of include/drogen_rt.h and traps through drg_trap on a
+   negative size, an exhausted page, or an out of range mark."
+  (let ((entry (c99-arena-entry name)))
+    (cond
+      ((null entry) "0")
+      ((/= (length args) (third entry))
+       (c99-fail (ir-span node)
+                 (format nil "~A with ~D arguments" name (length args)))
+       "0")
+      (t
+       (format nil "~A(~{~A~^, ~})" (second entry) (mapcar #'c99-expression args))))))
+
+(defun c99-arena-statement-lines (name args node level)
+  "The C99 statement line of one arena primitive used as an instruction.
+   arena-reset returns unit and becomes a bare call, while alloc-bytes and arena-mark return
+   an i32 and are discarded by a void cast, which keeps the -Wall -Wextra -Werror build
+   clean."
+  (let ((text (c99-arena-expression name args node)))
+    (if (equal (fourth (c99-arena-entry name)) "unit")
+        (list (format nil "~A~A;" (c99-indent level) text))
+        (list (format nil "~A(void)(~A);" (c99-indent level) text)))))
+
 (defun c99-memory-statement-lines (name args node level)
   "The C99 statement line of one linear memory primitive used as an instruction.
    A store becomes the helper call with a semicolon, and a load becomes the same helper
@@ -595,11 +639,15 @@
                  (list (c99-io-print-line (third kids) level)))
                 ((c99-memory-builtin-p callee)
                  (c99-memory-statement-lines callee (cddr kids) node level))
+                ((c99-arena-builtin-p callee)
+                 (c99-arena-statement-lines callee (cddr kids) node level))
                 (t (list (format nil "~A(void)(~A);" indent (c99-call-expression node)))))))
            ((c99-io-builtin-p head)
             (list (c99-io-print-line (second kids) level)))
            ((c99-memory-builtin-p head)
             (c99-memory-statement-lines head (rest kids) node level))
+           ((c99-arena-builtin-p head)
+            (c99-arena-statement-lines head (rest kids) node level))
            ((or (string= head "binop") (string= head "unop")
                 (string= head "global-get") (find #\. head))
             (list (format nil "~A(void)(~A);" indent (c99-instruction-expression node))))

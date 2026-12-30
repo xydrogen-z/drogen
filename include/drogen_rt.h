@@ -57,6 +57,14 @@ DRG_MAYBE_UNUSED static inline void drg_trap(const char *msg) {
 
 DRG_MAYBE_UNUSED static uint8_t drg_mem[DRG_MEM_SIZE];
 
+/* The bump pointer of the deterministic arena of issue #66. Addresses 0..7 are the null
+ * sentinel of docs/ABI.md, so the heap pointer starts at 8 and every allocation is eight
+ * byte aligned inside the same 64 KiB page the memory primitives address. */
+
+#define DRG_HEAP_BASE 8u
+
+DRG_MAYBE_UNUSED static uint32_t drg_heap_ptr = DRG_HEAP_BASE;
+
 DRG_MAYBE_UNUSED static inline void drg_mem_store_i32(int32_t addr, int32_t val) {
   if (addr < 0 || (size_t)addr + 4u > (size_t)DRG_MEM_SIZE) {
     drg_trap("mem-store-i32 OOB");
@@ -403,6 +411,48 @@ typedef struct drg_arena {
 } drg_arena;
 
 #define DRG_ARENA_ALIGNMENT 8u
+
+/* ---------------------------------------------------------------------------------------
+ * Deterministic arena bump allocator (issue #66)
+ *
+ * The three helpers below are the runtime half of the alloc-bytes, arena-mark, and
+ * arena-reset primitives of Core IR. They bump one file scope pointer inside the same
+ * 64 KiB page the memory primitives address, they align every allocation up to eight
+ * bytes, and they report both a negative request and an exhausted page through drg_trap,
+ * so an allocation failure is always a deterministic trap. These three helpers bump one
+ * file scope pointer, so the arena needs no caller owned descriptor: the caller owns only
+ * the returned offsets, and arena-reset hands a whole suffix of the page back to the next
+ * allocation.
+ * ------------------------------------------------------------------------------------- */
+
+DRG_MAYBE_UNUSED static inline int32_t drg_arena_alloc_bytes(int32_t size) {
+  uint32_t aligned;
+  uint32_t next;
+  if (size < 0) {
+    drg_trap("alloc-bytes: negative size");
+  }
+  aligned = (drg_heap_ptr + 7u) & ~(uint32_t)7u;
+  if (aligned > DRG_MEM_SIZE || (uint32_t)size > DRG_MEM_SIZE - aligned) {
+    drg_trap("alloc-bytes: out of memory");
+  }
+  next = aligned + (uint32_t)size;
+  if (next < aligned) {
+    drg_trap("alloc-bytes: out of memory");
+  }
+  drg_heap_ptr = next;
+  return (int32_t)aligned;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_arena_mark(void) {
+  return (int32_t)drg_heap_ptr;
+}
+
+DRG_MAYBE_UNUSED static inline void drg_arena_reset(int32_t mark) {
+  if (mark < (int32_t)DRG_HEAP_BASE || (uint32_t)mark > drg_heap_ptr) {
+    drg_trap("arena-reset: mark out of range");
+  }
+  drg_heap_ptr = (uint32_t)mark;
+}
 
 DRG_MAYBE_UNUSED static inline void *drg_arena_alloc(drg_arena *arena, size_t size) {
   size_t mask = (size_t)(DRG_ARENA_ALIGNMENT - 1u);

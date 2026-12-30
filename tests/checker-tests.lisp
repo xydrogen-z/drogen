@@ -1056,6 +1056,164 @@
                                     (format nil "mem-load-~A" (subseq name 10)))))))
                       drogen::*ir-memory-ops*)))
 
+;; The arena primitives of issue #66 are the deterministic bump allocator of the 64 KiB
+;; linear memory page. All three require the alloc effect on the caller, they take the
+;; exact number and type of arguments of their built-in signature, and a call that breaks
+;; one of those rules reports the same structured code a call of any other built-in does.
+(defun test-checker-arena-primitives ()
+  ;; The shared table registers the three names with the alloc effect, so the checker and
+  ;; both backends read one signature.
+  (dolist (name '("alloc-bytes" "arena-mark" "arena-reset"))
+    (let ((callee (drogen::ir-builtin-signature name)))
+      (expect-true (format nil "arena built-in ~A is registered" name)
+                   (not (null callee)))
+      (expect-true (format nil "arena built-in ~A requires the alloc effect" name)
+                   (and (member "alloc" (drogen::ir-signature-effects callee) :test #'string=) t))))
+  (expect-true "the arena table holds three primitives"
+               (= 3 (length drogen::*ir-arena-builtins*)))
+  ;; A pure caller of any of them is rejected with the missing alloc effect.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/pure-arena
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn bump
+              (params (n i32))
+              (ret i32)
+              (effects pure)
+              (locals (p i32))
+              (body
+                (let p i32 (alloc-bytes n))
+                (return p))))
+          (exports)))
+    (expect-rejected "pure caller of alloc-bytes" diagnostics ok "DRG-E3004")
+    (expect-diagnostic-fields "pure caller of alloc-bytes" diagnostics))
+  ;; A mark below the null sentinel and an allocation that does not fit are reported by
+  ;; the run time, not by the checker, so an alloc caller is accepted.
+  (expect-clean
+   "alloc caller of every arena primitive"
+   '(ir-module example/alloc-arena
+      (version "0.1")
+      (imports)
+      (globals)
+      (types)
+      (fns
+        (ir-fn round-trip
+          (params (n i32))
+          (ret i32)
+          (effects alloc)
+          (locals (m i32) (p1 i32) (p2 i32) (d i32))
+          (body
+            (let m i32 (arena-mark))
+            (let p1 i32 (alloc-bytes n))
+            (let p2 i32 (alloc-bytes 1))
+            (arena-reset m)
+            (let d i32 (i32.sub p2 p1))
+            (return d))))
+      (exports)))
+  ;; The same calls through the call form check identically.
+  (expect-clean
+   "alloc caller of the arena primitives through the call form"
+   '(ir-module example/call-arena
+      (version "0.1")
+      (imports)
+      (globals)
+      (types)
+      (fns
+        (ir-fn mark-only
+          (params)
+          (ret i32)
+          (effects alloc)
+          (locals (m i32))
+          (body
+            (let m i32 (call arena-mark))
+            (return m))))
+      (exports)))
+  ;; The argument count of each primitive is its built-in signature, so a wrong count is
+  ;; reported with DRG-E3002 exactly like a wrong count on a memory primitive.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/arena-arity
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn bad-mark
+              (params (extra i32))
+              (ret i32)
+              (effects alloc)
+              (locals (m i32))
+              (body
+                (let m i32 (arena-mark extra))
+                (return m))))
+          (exports)))
+    (expect-rejected "arena-mark with one argument" diagnostics ok "DRG-E3002")
+    (expect-diagnostic-fields "arena-mark with one argument" diagnostics))
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/arena-reset-arity
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn bad-reset
+              (params)
+              (ret i32)
+              (effects alloc)
+              (locals (m i32))
+              (body
+                (arena-reset)
+                (let m i32 0)
+                (return m))))
+          (exports)))
+    (expect-rejected "arena-reset with no argument" diagnostics ok "DRG-E3002")
+    (expect-diagnostic-fields "arena-reset with no argument" diagnostics))
+  ;; A size of the wrong type is reported with DRG-E3003.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/arena-type
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn bad-size
+              (params (n i64))
+              (ret i32)
+              (effects alloc)
+              (locals (p i32))
+              (body
+                (let p i32 (alloc-bytes n))
+                (return p))))
+          (exports)))
+    (expect-rejected "alloc-bytes with an i64 size" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "alloc-bytes with an i64 size" diagnostics))
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/arena-reset-type
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn bad-mark
+              (params (mark i64))
+              (ret i32)
+              (effects alloc)
+              (locals (m i32))
+              (body
+                (arena-reset mark)
+                (let m i32 0)
+                (return m))))
+          (exports)))
+    (expect-rejected "arena-reset with an i64 mark" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "arena-reset with an i64 mark" diagnostics)))
+
 ;;; -------------------------------------------------------------------------------------
 ;;; Entry point
 ;;; -------------------------------------------------------------------------------------
@@ -1084,4 +1242,5 @@
     (test-checker-diagnostic-order)
     (test-checker-numeric-conversions)
     (test-checker-memory-widths)
+    (test-checker-arena-primitives)
     *check-count*))

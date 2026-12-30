@@ -752,6 +752,112 @@
                       drogen::*ir-memory-ops*)))
 
 ;;; -------------------------------------------------------------------------------------
+;;; Deterministic arena bump allocator (issue #66)
+;;; -------------------------------------------------------------------------------------
+
+(defun wasm-arena-module ()
+  "A module that calls all three arena primitives of issue #66."
+  '(ir-module example/wasm-arena
+     (version "0.1")
+     (imports)
+     (globals)
+     (types)
+     (fns
+       (ir-fn bump
+         (params (n i32))
+         (ret i32)
+         (effects alloc)
+         (locals (%m i32) (%p i32))
+         (body
+           (let %m i32 (arena-mark))
+           (let %p i32 (alloc-bytes n))
+           (arena-reset %m)
+           (return %p))))
+     (exports (bump))))
+
+(defun wasm-mark-only-module ()
+  "A module that only reads the arena mark, so it needs no helper function."
+  '(ir-module example/wasm-arena-mark
+     (version "0.1")
+     (imports)
+     (globals)
+     (types)
+     (fns
+       (ir-fn cur
+         (params)
+         (ret i32)
+         (effects alloc)
+         (locals (%m i32))
+         (body
+           (let %m i32 (arena-mark))
+           (return %m))))
+     (exports (cur))))
+
+(defun test-wasm-arena-primitives ()
+  (let ((form (wasm-arena-module)))
+    (multiple-value-bind (bytes diagnostics) (wasm-emit form)
+      (expect-equal "wasm arena: no diagnostics" 0 (length diagnostics))
+      (expect-true "wasm arena: starts with the wasm magic and version 1"
+                   (wasm-magic-p bytes))
+      (multiple-value-bind (sections ok) (wasm-sections bytes)
+        (expect-true "wasm arena: section lengths sum to the module length" ok)
+        ;; The Global section of the bump pointer sits between the Memory section and the
+        ;; Export section, so the section order stays Type, Function, Memory, Global,
+        ;; Export, Code.
+        (expect-equal "wasm arena: Memory and Global sit between function and export"
+                      (list 1 3 5 6 7 10)
+                      (wasm-section-ids sections))
+        (let ((global-section (find 6 sections :key #'first)))
+          (expect-true "wasm arena: the Global section is written"
+                       (not (null global-section)))
+          ;; One i32 global, mutable, initialized by i32.const 8.
+          (expect-true "wasm arena: one mutable i32 global initialized to the heap base 8"
+                       (equalp (vector #x01 #x7F #x01 #x41 #x08 #x0B)
+                               (wasm-section-payload bytes global-section)))))
+      (multiple-value-bind (again again-diagnostics) (wasm-emit form)
+        (expect-equal "wasm arena: second run diagnostics" 0 (length again-diagnostics))
+        (expect-true "wasm arena: byte identical across runs" (equalp bytes again))))
+    (multiple-value-bind (text text-diagnostics) (drogen:emit-wat-module (ast form))
+      (expect-equal "wasm arena wat: no diagnostics" 0 (length text-diagnostics))
+      (expect-true "wasm arena wat: declares the bump pointer global"
+                   (and (search "(global $__drg_heap_ptr (mut i32) (i32.const 8))" text) t))
+      (expect-true "wasm arena wat: declares the alloc helper"
+                   (and (search "(func $__drg_alloc_bytes" text) t))
+      (expect-true "wasm arena wat: declares the reset helper"
+                   (and (search "(func $__drg_arena_reset" text) t))
+      (expect-true "wasm arena wat: reads the bump pointer"
+                   (and (search "global.get $__drg_heap_ptr" text) t))))
+  ;; A module that only calls arena-mark needs the sections but neither helper.
+  (multiple-value-bind (bytes diagnostics) (wasm-emit (wasm-mark-only-module))
+    (expect-equal "wasm arena mark: no diagnostics" 0 (length diagnostics))
+    (multiple-value-bind (sections ok) (wasm-sections bytes)
+      (expect-true "wasm arena mark: section framing holds" ok)
+      (expect-equal "wasm arena mark: only the Memory and Global sections are added"
+                    (list 1 3 5 6 7 10)
+                    (wasm-section-ids sections))))
+  ;; A memory only module keeps its bytes unchanged: no Global section.
+  (multiple-value-bind (bytes diagnostics) (wasm-emit (wasm-memory-widths-module))
+    (expect-equal "wasm arena: memory widths diagnostics" 0 (length diagnostics))
+    (multiple-value-bind (sections ok) (wasm-sections bytes)
+      (expect-true "wasm arena: memory widths framing holds" ok)
+      (expect-true "wasm arena: a memory only module writes no Global section"
+                   (not (member 6 (wasm-section-ids sections))))))
+  ;; A pure module stays byte identical: no Memory section and no Global section.
+  (multiple-value-bind (bytes diagnostics) (wasm-emit (wasm-add-module))
+    (expect-equal "wasm arena: pure module diagnostics" 0 (length diagnostics))
+    (multiple-value-bind (sections ok) (wasm-sections bytes)
+      (expect-true "wasm arena: pure module framing holds" ok)
+      (expect-true "wasm arena: a pure module writes no Memory section"
+                   (not (member 5 (wasm-section-ids sections))))
+      (expect-true "wasm arena: a pure module writes no Global section"
+                   (not (member 6 (wasm-section-ids sections))))))
+  ;; The two new opcodes are in the shared opcode table.
+  (expect-true "wasm arena: global.get is in the opcode table"
+               (= #x23 (cdr (assoc "global.get" drogen::*wasm-opcodes* :test #'string=))))
+  (expect-true "wasm arena: global.set is in the opcode table"
+               (= #x24 (cdr (assoc "global.set" drogen::*wasm-opcodes* :test #'string=)))))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Entry point
 ;;; -------------------------------------------------------------------------------------
 
@@ -772,4 +878,5 @@
     (test-wasm-leb128-encoders)
     (test-wasm-numeric-conversions)
     (test-wasm-memory-widths)
+    (test-wasm-arena-primitives)
     *check-count*))

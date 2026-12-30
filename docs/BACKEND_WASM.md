@@ -187,6 +187,37 @@ with one memory whose minimum is one page of 64 KiB, and the WAT text declares
 and declares no memory, so every pure, io, and loop module emitted before issue #54 stays
 byte identical.
 
+### 2.6 Deterministic arena primitives
+
+Issue #66 added the deterministic arena bump allocator on top of that page. Per
+`docs/ABI.md`, addresses `0..7` are the null sentinel, so the bump pointer starts at
+`DRG_HEAP_BASE` `8` and every allocation is eight byte aligned inside the 64 KiB page. All
+three primitives require the `alloc` effect on the calling function, so the checker reports
+`DRG-E3004` for a `pure` caller, `DRG-E3002` for a wrong argument count, and `DRG-E3003`
+for an argument of the wrong type:
+
+| Core IR form | Result | WebAssembly |
+| --- | --- | --- |
+| `(alloc-bytes size)` | `i32` | the size, then `call $__drg_alloc_bytes` |
+| `(arena-mark)` | `i32` | `global.get 0` |
+| `(arena-reset mark)` | `unit` | the mark, then `call $__drg_arena_reset` |
+
+The bump pointer is the single mutable `i32` global at index 0, initialized by
+`i32.const 8`. `alloc-bytes` and `arena-reset` need scratch space that is not a caller
+local, so each is lowered to one internal helper function appended after the user
+functions: `$__drg_alloc_bytes (param i32) (result i32)` with one `i32` local for the
+aligned mark, and `$__drg_arena_reset (param i32)`. `arena-mark` needs no scratch space
+and is a bare `global.get`. The helpers use `global.get` (`#x23`) and `global.set`
+(`#x24`), and both trap through `unreachable`: `alloc-bytes` on a negative size, on an
+aligned mark above the page, and on a size that does not fit in the page, and
+`arena-reset` on a mark below `8` or above the current bump pointer.
+
+A module that calls any arena primitive writes section 5 with the same single page of 64
+KiB and section 6 with the one mutable global, so its section order stays Type, Function,
+Memory, Global, Export, Code. A module that never calls one writes neither section 6 nor
+any helper, so every module emitted before issue #66 stays byte identical and a memory
+only module still writes only section 5.
+
 ## 3. Binary Layout
 
 The emitter writes the eight byte header first: the magic bytes `#x00 #x61 #x73 #x6D`
@@ -197,7 +228,8 @@ followed by the version `#x01 #x00 #x00 #x00`. Sections follow in ascending id o
 | Type | 1 | the module declares at least one function, or uses `print-i32` |
 | Import | 2 | the module uses the capability gated `print-i32` shim |
 | Function | 3 | the module declares at least one function |
-| Memory | 5 | the caller passes `:memory t` to `emit-wasm-module`, or the module uses any load or store of `*ir-memory-ops*` |
+| Memory | 5 | the caller passes `:memory t` to `emit-wasm-module`, the module uses any load or store of `*ir-memory-ops*`, or the module calls any arena primitive of section 2.6 |
+| Global | 6 | the module calls any arena primitive of section 2.6, which declares the one mutable bump pointer global |
 | Export | 7 | the module exports at least one function |
 | Code | 10 | the module declares at least one function |
 
@@ -271,6 +303,8 @@ that the section lengths sum exactly to the length of the module.
 | memory primitives | `mem-store-i32` and `mem-load-i32` emit section 5 between the function and export sections, encode `i32.store` and `i32.load` with align 2 and offset 0, render `(memory 1)` in the WAT text, and stay deterministic |
 | memory widths | every load and store of `*ir-memory-ops*` encodes its exact opcode, alignment exponent (`0`, `2`, or `3`), and offset 0, places section 5 between the function and export sections, and stays deterministic |
 | pure module without memory | no section 5 and no `(memory ...)` declaration, so the section order stays `1 3 7 10` |
+| arena primitives | `alloc-bytes`, `arena-mark`, and `arena-reset` place sections 5 and 6 between the function and export sections, encode one mutable `i32` global initialized to `8`, append the `$__drg_alloc_bytes` and `$__drg_arena_reset` helpers, render `(global $__drg_heap_ptr (mut i32) (i32.const 8))` in the WAT text, and stay deterministic |
+| pure module without the arena | no section 6 and no internal helper, so a pure module and a memory only module keep their bytes unchanged |
 | unsupported type | `DRG-E4001` at stage `backend-wasm`, no bytes emitted |
 | encoders | unsigned and signed LEB128 boundary values, names, IEEE-754 bytes |
 
