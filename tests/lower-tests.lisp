@@ -267,15 +267,18 @@
                (drogen::lower-memory-primitive-p "arena-reset"))
   (expect-true "lower: the primitive table keeps the linear memory primitives"
                (drogen::lower-memory-primitive-p "mem-load-i32"))
-  (let ((form '(module example/arena
-                 (version "0.1")
-                 (exports bump)
-                 (imports)
-                 (def-fn bump ((n i32)) -> i32 ! (alloc)
-                   (let [(m i32 (arena-mark))
-                         (p i32 (alloc-bytes n))]
-                     p)))))
-    (multiple-value-bind (ir diags) (lt-lower-ast form)
+  ;; The surface binding list uses square brackets, so the fixture is a Drogen source
+  ;; string rather than a quoted Common Lisp form, exactly like the fixtures above.
+  (let ((source (lt-source
+                 "(module example/arena"
+                 "  (version \"0.1\")"
+                 "  (exports bump)"
+                 "  (imports)"
+                 "  (def-fn bump ((n i32)) -> i32 ! (alloc)"
+                 "    (let [(m i32 (arena-mark))"
+                 "          (p i32 (alloc-bytes n))]"
+                 "      p)))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
       (expect-equal "lower: the arena primitives report no diagnostics" 0 (length diags))
       (expect-true "lower: the arena primitives produce Core IR" (not (null ir)))
       (lt-expect-backends "lower: the arena primitives" ir))))
