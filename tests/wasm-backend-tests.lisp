@@ -1146,6 +1146,113 @@
                     (wasm-diagnostic-codes diagnostics)))))
 
 ;;; -------------------------------------------------------------------------------------
+;;; Tagged unions and the exhaustive match (issue #63)
+;;; -------------------------------------------------------------------------------------
+
+(defun wasm-enums-module ()
+  "A module that declares one enum, writes a variant, and matches it exhaustively."
+  '(ir-module example/wasm-enums
+     (version "0.1")
+     (imports)
+     (globals)
+     (types
+       (ir-type shape
+         (enum (empty) (square i32) (rectwide i64))
+         (layout (size 16) (align 8))))
+     (fns
+       (ir-fn read-variant
+         (params (p i32) (v i32))
+         (ret i32)
+         (effects alloc)
+         (locals (%t0 i32) (%t1 i32) (%t2 i32) (c i32) (b bool) (x i32) (y i64))
+         (body
+           (enum-set p shape square v)
+           (let b bool (enum-is p shape square))
+           (let %t0 i32 (enum-size shape))
+           (let %t1 i32 (enum-tag shape rectwide))
+           (let %t2 i32 (enum-payload p shape square))
+           (match p shape
+             (empty _ (let c i32 0))
+             (square x (let c i32 x))
+             (rectwide y (let c i32 0)))
+           (return c))))
+     (exports (read-variant))))
+
+(defun test-wasm-enum-access ()
+  (let ((form (wasm-enums-module)))
+    (multiple-value-bind (bytes diagnostics) (wasm-emit form)
+      (expect-equal "wasm enums: no diagnostics" 0 (length diagnostics))
+      (expect-true "wasm enums: starts with the wasm magic and version 1"
+                   (wasm-magic-p bytes))
+      (multiple-value-bind (sections ok) (wasm-sections bytes)
+        (expect-true "wasm enums: section lengths sum to the module length" ok)
+        ;; An enum access reads linear memory, so the module gains a Memory section
+        ;; exactly like a module that calls a mem-load or a mem-store primitive.
+        (expect-equal "wasm enums: the module gains a Memory section"
+                      (list 1 3 5 7 10)
+                      (wasm-section-ids sections))
+        (let ((body (wasm-section-payload bytes (find 10 sections :key #'first))))
+          ;; The tag is written at offset 0: local.get, i32.const 0 (0x41 0x00), i32.add
+          ;; (0x6A), i32.const 1 (0x41 0x01), then i32.store (0x36) with align 2 and
+          ;; offset 0.
+          (expect-true "wasm enums: the tag is stored at offset 0"
+                       (and (wasm-find-bytes body (vector #x41 #x00 #x6A #x41 #x01 #x36 #x02 #x00)
+                                             0 (length body))
+                            t))
+          ;; The eight byte payload alignment puts the payload area at offset 8, so the
+          ;; payload store addresses i32.const 8 (0x41 0x08) plus i32.add (0x6A), and the
+          ;; tag comparison is one i32.eq (0x46) against the discriminant.
+          (expect-true "wasm enums: the payload is stored at the payload offset 8"
+                       (and (wasm-find-bytes body (vector #x41 #x08 #x6A) 0 (length body))
+                            t))
+          (expect-true "wasm enums: the payload store is one i32.store"
+                       (and (wasm-find-bytes body (vector #x36 #x02 #x00) 0 (length body)) t))
+          (expect-true "wasm enums: the variant test is one i32.eq against the tag"
+                       (and (wasm-find-bytes body (vector #x28 #x02 #x00 #x41 #x01 #x46)
+                                             0 (length body))
+                            t))
+          ;; The match arms are one if/else chain, closed by an unreachable trap for a
+          ;; tag no arm covers: the trap is the unreachable (0x00) byte before the ends.
+          (expect-true "wasm enums: the match ends in an unreachable trap"
+                       (and (wasm-find-bytes body (vector #x00 #x0B) 0 (length body)) t))))
+      ;; The output is deterministic.
+      (multiple-value-bind (again again-diagnostics) (wasm-emit form)
+        (expect-equal "wasm enums: second run diagnostics" 0 (length again-diagnostics))
+        (expect-true "wasm enums: byte identical across runs" (equalp bytes again))))
+    ;; The two pure constants fold to their i32 literals 16 and 2.
+    (multiple-value-bind (text text-diagnostics) (drogen:emit-wat-module (ast form))
+      (expect-equal "wasm enums wat: no diagnostics" 0 (length text-diagnostics))
+      (expect-true "wasm enums wat: enum-size folds to 16"
+                   (and (search "i32.const 16" text) t))
+      (expect-true "wasm enums wat: enum-tag folds to 2"
+                   (and (search "i32.const 2" text) t))
+      (expect-true "wasm enums wat: the payload read is an i64.load at offset 8"
+                   (and (search "i64.load" text) t))
+      (expect-true "wasm enums wat: the forbid tag trap is an unreachable"
+                   (and (search "unreachable" text) t))))
+  ;; An enum type that is not declared is reported by the backend rather than emitted as
+  ;; a guessed tag.
+  (let ((form '(ir-module example/wasm-enum-missing
+                 (version "0.1")
+                 (imports)
+                 (globals)
+                 (types)
+                 (fns
+                   (ir-fn bad
+                     (params)
+                     (ret i32)
+                     (effects pure)
+                     (locals (n i32))
+                     (body
+                       (let n i32 (enum-size missing))
+                       (return n))))
+                 (exports (bad)))))
+    (multiple-value-bind (bytes diagnostics) (wasm-emit form)
+      (expect-true "wasm enums: an undeclared enum emits no binary" (null bytes))
+      (expect-true "wasm enums: an undeclared enum reports a diagnostic"
+                   (not (null diagnostics))))))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Entry point
 ;;; -------------------------------------------------------------------------------------
 
@@ -1170,4 +1277,5 @@
     (test-wasm-unit-let-binding)
     (test-wasm-struct-field-access)
     (test-wasm-array-access)
+    (test-wasm-enum-access)
     *check-count*))

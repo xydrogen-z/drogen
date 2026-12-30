@@ -280,8 +280,11 @@ For an `enum` with variants carrying at most one payload, the layout is:
 
 1. Byte offset 0: an `i32` tag, equal to the zero-based variant index in declaration
    order.
-2. Byte offset 4, aligned to the maximum alignment over all variant payload types: the
-   payload area, sized and aligned like a `struct` of the payload types.
+2. Byte offset `align-up(4, max_align)`, where `max_align` is the maximum alignment over
+   all variant payload types and never less than 4: the payload area, sized like a
+   `struct` of the payload types.
+3. Total size `align-up(payload_offset + payload_size, max_align)`, and the enum
+   alignment is `max_align`.
 
 Example layout, written directly in the Core IR `types` member:
 
@@ -513,6 +516,53 @@ the wrong type is `DRG-E3003`, and a caller that does not declare `alloc` is `DR
 In the v0.1 subset the element type MUST be one of the scalar carriers of section 3.1.
 
 The byte level consequences are specified in [ABI.md](ABI.md) section 4.2.
+
+#### 4.5.3 Tagged unions and exhaustive match (issue #63)
+
+An enum type is declared once in the `(types ...)` member, with its layout stated next to
+it (section 3.3):
+
+```
+(ir-type shape
+  (enum (empty) (square i32) (rectwide i64))
+  (layout (size 16) (align 8)))
+```
+
+On the surface the same declaration is one module member, and the layout member it
+lowers to is the deterministic one, never a number read back out of the source:
+
+```
+(def-enum shape (empty) (square i32) (rectwide i64))
+```
+
+A variant written `(Name)` carries no payload and a variant written `(Name T)` carries one
+scalar payload of type `T`. The tag is the zero-based declaration index, so the first
+declared variant has tag `0`. A memory instruction requires the `alloc` effect on the
+caller exactly like a `mem-load` or a `mem-store` primitive, and the two constants read no
+memory and are pure.
+
+| Instruction | Result | Effect | Notes |
+| --- | --- | --- | --- |
+| `(enum-set ptr Type Variant [val])` | `unit` | `alloc` | Writes the tag at offset 0 and, when the variant carries a payload, the payload at the payload offset. `val` MUST have the payload type and MUST be present exactly when the variant carries a payload. |
+| `(enum-is ptr Type Variant)` | `bool` | `alloc` | Compares the tag at offset 0 with the discriminant of `Variant`. |
+| `(enum-payload ptr Type Variant)` | the payload type of `Variant` | `alloc` | Traps when the tag at offset 0 disagrees with the discriminant of `Variant`, else reads the payload at the payload offset. |
+| `(enum-size Type)` | `i32` | none | The total byte size of `Type` as a constant. |
+| `(enum-tag Type Variant)` | `i32` | none | The zero-based discriminant of `Variant` as a constant. |
+| `(match ptr Type (Variant bind body ...) ...)` | the shared arm type | `alloc` | Exhaustive over the declared variants. |
+
+Each `match` arm names one variant, the symbol its payload binds to (`_` when the arm
+binds nothing), and one or more instructions. A wildcard arm names `_` as its variant and
+covers every remaining variant at once. On the surface an arm written `(Variant body)`
+binds nothing and an arm written `(Variant bind body)` binds the payload of the variant.
+
+A `match` that does not cover every declared variant and has no wildcard arm is
+`DRG-E3005`, and the diagnostic names the missing variants. An unknown variant, an
+unknown type name, and a duplicated arm are `DRG-E3001`, arms that disagree on their type
+are `DRG-E3003`, and a caller that does not declare `alloc` is `DRG-E3004`. A
+`match` lowers to a chain of tag comparisons over the same `mem-load-i32` opcode or helper
+a struct or an array reaches, so neither backend needs a new opcode or runtime helper.
+
+The byte level consequences are specified in [ABI.md](ABI.md) section 4.3.
 
 ### 4.6 Structured control flow and terminators
 

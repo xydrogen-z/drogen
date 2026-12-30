@@ -437,6 +437,10 @@
   "An alist of array type name to its (element-type . length) declaration for the module
   being emitted.")
 
+(defvar *wasm-enums* nil
+  "An alist of enum type name to its ((variant . payload-type) ...) alist for the module
+  being emitted.")
+
 (defparameter *wasm-io-import-module* "env"
   "The WebAssembly import module name of the capability gated io shim.")
 
@@ -774,6 +778,23 @@
             (push (cons name fields) result)))))
     (nreverse result)))
 
+(defun wasm-collect-enums (members)
+  "An alist of enum type name to its ((variant . payload-type) ...) alist.
+   Every access recomputes the tag, the payload offset, and the total size through the
+   shared ir-enum-info helper of the checker, so the offsets an emitted access uses are
+   the ones docs/ABI.md section 4.3 fixes and never numbers read back out of the source."
+  (let ((result '())
+        (types-node (ir-member members "types")))
+    (when types-node
+      (dolist (entry (rest (ir-children types-node)))
+        (let* ((kids (ir-children entry))
+               (name (ir-symbol-name (second kids)))
+               (type-node (third kids))
+               (variants (and type-node (ir-enum-variants type-node))))
+          (when (and name variants)
+            (push (cons name variants) result)))))
+    (nreverse result)))
+
 (defun wasm-collect-arrays (members)
   "An alist of array type name to its (element-type . length) declaration.
    Every access recomputes the stride and the total size through the shared
@@ -905,6 +926,10 @@
       ((string= head "array-get") (wasm-lower-array-access node :load))
       ((member head '("array-size" "array-len") :test #'string=)
        (wasm-lower-array-const node head))
+      ((member head '("enum-size" "enum-tag") :test #'string=)
+       (wasm-lower-enum-const node head))
+      ((string= head "enum-is") (wasm-lower-enum-access node :is))
+      ((string= head "enum-payload") (wasm-lower-enum-access node :payload))
       ((wasm-arena-builtin-p head) (wasm-lower-arena-primitive head (rest kids) node))
       ((string= head "const") (wasm-lower-const node))
       ((string= head "global-get") (wasm-lower-global-get node))
@@ -1075,6 +1100,184 @@
                             (or (ir-symbol-name type-node) "in this position")))
          '())
         (t (list (list "i32.const" (if (string= head "array-len") length total))))))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Enum lowering (issue #63)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; An enum of docs/ABI.md section 4.3 is addressed through the very same linear memory
+;;; primitives a struct or an array reaches: the tag is an i32 at offset 0 and the payload
+;;; is one mem-load or mem-store at the payload offset the shared ir-enum-info helper
+;;; computes. No new WebAssembly opcode is introduced, and every instruction sets the
+;;; memory flag so the module writes its Memory section.
+
+(defun wasm-memory-transfer (type-name kind)
+  "The *ir-memory-ops* entry that transfers one scalar of TYPE-NAME in linear memory."
+  (let ((spec (ir-field-memory-op type-name kind)))
+    (and spec
+         (list (ir-memory-op-wasm-mnemonic spec) (ir-memory-op-wasm-align spec)))))
+
+(defun wasm-lower-enum-tag-load (pointer)
+  "Instructions that push the i32 discriminant tag at offset 0 of the enum at POINTER."
+  (setf *wasm-memory-used* t)
+  (append (wasm-lower-atom pointer "i32")
+          (list (list "i32.const" 0) (list "i32.add")
+                (wasm-memory-transfer "i32" :load))))
+
+(defun wasm-lower-enum-const (node head)
+  "Lower (enum-size name) or (enum-tag name variant) to its pure i32 constant."
+  (let* ((kids (ir-children node))
+         (type-node (second kids))
+         (variant (ir-symbol-name (third kids))))
+    (multiple-value-bind (entries offset total align)
+        (and type-node (ir-enum-info type-node *wasm-enums*))
+      (declare (ignore offset align))
+      (cond
+        ((null entries)
+         (wasm-fail (ir-span node)
+                    (format nil "the enum type ~A"
+                            (or (ir-symbol-name type-node) "in this position")))
+         '())
+        ((string= head "enum-size") (list (list "i32.const" total)))
+        (t
+         (let ((entry (find variant entries :key #'first :test #'string=)))
+           (if entry
+               (list (list "i32.const" (second entry)))
+               (progn
+                 (wasm-fail (ir-span node)
+                            (format nil "the variant ~A" (or variant "in this position")))
+                 '()))))))))
+
+(defun wasm-lower-enum-access (node kind)
+  "Lower (enum-is ptr name variant), (enum-payload ptr name variant), or
+   (enum-set ptr name variant [value]). KIND is :is, :payload, or :set.
+   enum-is compares the tag at offset 0 with the discriminant, enum-set writes the tag and
+   then the payload, and enum-payload traps through unreachable when the tag disagrees
+   before the payload is read."
+  (let* ((kids (ir-children node))
+         (pointer (second kids))
+         (type-node (third kids))
+         (variant (ir-symbol-name (fourth kids)))
+         (value (fifth kids)))
+    (multiple-value-bind (entries offset total align)
+        (and type-node (ir-enum-info type-node *wasm-enums*))
+      (declare (ignore total align))
+      (let ((entry (and entries (find variant entries :key #'first :test #'string=))))
+        (cond
+          ((null entry)
+           (wasm-fail (ir-span node)
+                      (format nil "an enum access of ~A.~A"
+                              (or (ir-symbol-name type-node) "an enum")
+                              (or variant "in this position")))
+           '())
+          (t
+           (setf *wasm-memory-used* t)
+           (let ((tag (second entry))
+                 (payload (third entry))
+                 (instructions '()))
+             (cond
+               ((eq kind :is)
+                (append (wasm-lower-enum-tag-load pointer)
+                        (list (list "i32.const" tag) (list "i32.eq"))))
+               ((eq kind :set)
+                (setf instructions
+                      (append (wasm-lower-atom pointer "i32")
+                              (list (list "i32.const" 0) (list "i32.add")
+                                    (list "i32.const" tag)
+                                    (wasm-memory-transfer "i32" :store))))
+                (unless (string= payload "unit")
+                  (setf instructions
+                        (append instructions
+                                (wasm-lower-atom pointer "i32")
+                                (list (list "i32.const" offset) (list "i32.add"))
+                                (wasm-lower-atom value payload)
+                                (list (wasm-memory-transfer payload :store)))))
+                instructions)
+               (t
+                (let ((mismatch (list (list "if" :void) (list "unreachable") (list "end"))))
+                  (append (wasm-lower-enum-tag-load pointer)
+                          (list (list "i32.const" tag) (list "i32.ne"))
+                          mismatch
+                          (wasm-lower-atom pointer "i32")
+                          (list (list "i32.const" offset) (list "i32.add"))
+                          (list (wasm-memory-transfer payload :load)))))))))))))
+
+(defun wasm-match-arm-body (arm pointer entries offset)
+  "The lowered instructions of one match arm, including the payload load that binds the
+   payload to the local the arm names."
+  (let* ((kids (ir-children arm))
+         (variant (ir-symbol-name (first kids)))
+         (bind (ir-symbol-name (second kids)))
+         (body (cddr kids))
+         (entry (find variant entries :key #'first :test #'string=))
+         (instructions '()))
+    (when (and entry bind (not (string= bind "_")) (not (string= (third entry) "unit")))
+      (let ((transfer (wasm-memory-transfer (third entry) :load))
+            (slot (cdr (assoc bind *wasm-local-table* :test #'string=))))
+        (cond
+          ((null transfer) nil)
+          ((null slot)
+           (wasm-diag "DRG-E4001" (ir-span arm)
+                      :expected "a binding declared in (locals ...)"
+                      :found bind
+                      :message (format nil "The match bind ~A has no WebAssembly local slot." bind)
+                      :repair-hint "list every binding in the locals member of the ir-fn"))
+          (t
+           (setf *wasm-memory-used* t)
+           (setf instructions
+                 (append (wasm-lower-atom pointer "i32")
+                         (list (list "i32.const" offset) (list "i32.add"))
+                         (list transfer)
+                         (list (list "local.set" slot))))))))
+    (append instructions (wasm-lower-body body))))
+
+(defun wasm-lower-match (node)
+  "Lower an exhaustive (match ptr Name arm ...) into a nested if/else chain.
+   Every arm but a wildcard arm becomes one tag comparison and one guarded if block, and a
+   match without a wildcard arm traps through unreachable on the tag that no arm covers,
+   exactly as reading a tag outside the declared range is a trap in docs/ABI.md
+   section 4.3. No new WebAssembly opcode is introduced."
+  (let* ((kids (ir-children node))
+         (pointer (second kids))
+         (type-node (third kids))
+         (arms (cdddr kids)))
+    (multiple-value-bind (entries offset total align) (ir-enum-info type-node *wasm-enums*)
+      (declare (ignore total align))
+      (cond
+        ((null entries)
+         (wasm-fail (ir-span node)
+                    (format nil "the enum type ~A"
+                            (or (ir-symbol-name type-node) "in this position")))
+         '())
+        (t
+         (setf *wasm-memory-used* t)
+         (let ((instructions '())
+               (depth 0)
+               (terminated nil))
+           (dolist (arm arms)
+             (unless terminated
+               (let* ((variant (ir-symbol-name (first (ir-children arm))))
+                      (entry (find variant entries :key #'first :test #'string=)))
+                 (cond
+                   ((equal variant "_")
+                    (setf instructions
+                          (append instructions
+                                  (wasm-match-arm-body arm pointer entries offset)))
+                    (setf terminated t))
+                   ((null entry) nil)
+                   (t
+                    (setf instructions
+                          (append instructions
+                                  (wasm-lower-enum-tag-load pointer)
+                                  (list (list "i32.const" (second entry)) (list "i32.eq"))
+                                  (list (list "if" :void))
+                                  (wasm-match-arm-body arm pointer entries offset)
+                                  (list (list "else"))))
+                    (setf depth (1+ depth)))))))
+           (unless terminated
+             (setf instructions (append instructions (list (list "unreachable")))))
+           (append instructions
+                   (make-list depth :initial-element (list "end")))))))))
 
 (defun wasm-arena-builtin-return-type (name)
   "The Core IR return type of one arena primitive of issue #66."
@@ -1291,6 +1494,16 @@
           (append (wasm-lower-array-access node :load) (list (list "drop"))))
          ((member head '("array-size" "array-len") :test #'string=)
           (append (wasm-lower-array-const node head) (list (list "drop"))))
+         ((member head '("enum-size" "enum-tag") :test #'string=)
+          (append (wasm-lower-enum-const node head) (list (list "drop"))))
+         ((string= head "enum-is")
+          (append (wasm-lower-enum-access node :is) (list (list "drop"))))
+         ((string= head "enum-payload")
+          (append (wasm-lower-enum-access node :payload) (list (list "drop"))))
+         ((string= head "enum-set")
+          (wasm-lower-enum-access node :set))
+         ((string= head "match")
+          (wasm-lower-match node))
          ((member head '("alloc" "load" "store" "tag-get"
                          "region-push" "region-pop")
                   :test #'string=)
@@ -1773,6 +1986,7 @@
         (*wasm-memory-used* (if memory t nil))
         (*wasm-types* nil)
         (*wasm-arrays* nil)
+        (*wasm-enums* nil)
         (*wasm-io-import-p* nil)
         (*wasm-arena-used* nil)
         (*wasm-arena-alloc-index* nil)
@@ -1796,6 +2010,7 @@
       (setf *wasm-globals* (wasm-collect-globals members))
       (setf *wasm-types* (wasm-collect-types members))
       (setf *wasm-arrays* (wasm-collect-arrays members))
+      (setf *wasm-enums* (wasm-collect-enums members))
       (let* ((functions (wasm-collect-functions members))
              (helpers nil))
         (setf *wasm-functions* functions)

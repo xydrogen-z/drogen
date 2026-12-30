@@ -926,6 +926,111 @@
                    (not (c99-contains-p "drg_mem_" source))))))
 
 ;;; -------------------------------------------------------------------------------------
+;;; Tagged unions and the exhaustive match (issue #63)
+;;; -------------------------------------------------------------------------------------
+
+(defun c99-enums-module ()
+  "A module that declares one enum, writes a variant, and matches it exhaustively."
+  '(ir-module example/c99-enums
+     (version "0.1")
+     (imports)
+     (globals)
+     (types
+       (ir-type shape
+         (enum (empty) (square i32) (rectwide i64))
+         (layout (size 16) (align 8))))
+     (fns
+       (ir-fn read-variant
+         (params (p i32) (v i32))
+         (ret i32)
+         (effects alloc)
+         (locals (%t0 i32) (%t1 i32) (%t2 i32) (c i32) (b bool) (x i32) (y i64))
+         (body
+           (enum-set p shape square v)
+           (let b bool (enum-is p shape square))
+           (let %t0 i32 (enum-size shape))
+           (let %t1 i32 (enum-tag shape rectwide))
+           (let %t2 i32 (enum-payload p shape square))
+           (match p shape
+             (empty _ (let c i32 0))
+             (square x (let c i32 x))
+             (rectwide y (let c i32 0)))
+           (return c))))
+     (exports (read-variant))))
+
+(defun test-c99-enum-access ()
+  (multiple-value-bind (source diagnostics) (c99-emit (c99-enums-module))
+    (expect-equal "c99 enums: no diagnostics" 0 (length diagnostics))
+    (expect-true "c99 enums: emits C source" (and (stringp source) t))
+    ;; The tag is written at offset 0 through the same drg_mem_store_i32 helper a struct
+    ;; field or an array element reaches.
+    (expect-true "c99 enums: the tag is stored at offset 0"
+                 (c99-contains-p
+                  "drg_mem_store_i32(drg_i32_add(drg_v_p, 0), 1);"
+                  source))
+    ;; The eight byte payload alignment puts the payload area at offset 8, not at 4.
+    (expect-true "c99 enums: the i32 payload is stored at offset 8"
+                 (c99-contains-p
+                  "drg_mem_store_i32(drg_i32_add(drg_v_p, 8), drg_v_v);"
+                  source))
+    ;; enum-is compares the tag at offset 0 with the discriminant of the variant.
+    (expect-true "c99 enums: enum-is compares the tag with the discriminant"
+                 (c99-contains-p
+                  "(drg_mem_load_i32(drg_i32_add(drg_v_p, 0)) == 1)"
+                  source))
+    ;; enum-payload traps through drg_trap when the tag disagrees before it loads.
+    (expect-true "c99 enums: enum-payload guards its load with drg_trap"
+                 (c99-contains-p
+                  "((drg_mem_load_i32(drg_i32_add(drg_v_p, 0)) == 1) ? drg_mem_load_i32(drg_i32_add(drg_v_p, 8)) : (drg_trap(\"enum-payload tag mismatch\"), (int32_t)0))"
+                  source))
+    ;; enum-size folds to the total byte size 16 and enum-tag to the discriminant 2.
+    (expect-true "c99 enums: enum-size folds to the byte size"
+                 (c99-contains-p "drg_v__x0025t0 = 16;" source))
+    (expect-true "c99 enums: enum-tag folds to the discriminant"
+                 (c99-contains-p "drg_v__x0025t1 = 2;" source))
+    ;; The match is one if/else chain over the tag, and its last arm falls through to a
+    ;; trap so a tag outside the declared range can never be read silently.
+    (expect-true "c99 enums: the match opens with the first tag comparison"
+                 (c99-contains-p
+                  "if (drg_mem_load_i32(drg_i32_add(drg_v_p, 0)) == 0) {"
+                  source))
+    (expect-true "c99 enums: the match chains its arms with else if"
+                 (c99-contains-p
+                  "} else if (drg_mem_load_i32(drg_i32_add(drg_v_p, 0)) == 1) {"
+                  source))
+    (expect-true "c99 enums: the match ends in a trap for an uncovered tag"
+                 (c99-contains-p "drg_trap(\"match tag\");" source))
+    ;; The bind of an arm reads the payload at the payload offset of the variant.
+    (expect-true "c99 enums: the square arm binds the payload read"
+                 (c99-contains-p "drg_v_x = drg_mem_load_i32(drg_i32_add(drg_v_p, 8));"
+                                 source))
+    ;; The output is deterministic.
+    (multiple-value-bind (again again-diagnostics) (c99-emit (c99-enums-module))
+      (expect-equal "c99 enums: second run diagnostics" 0 (length again-diagnostics))
+      (expect-true "c99 enums: byte identical across runs" (string= source again))))
+  ;; An enum type that is not declared is reported by the backend rather than emitted as
+  ;; a guessed tag.
+  (let ((form '(ir-module example/c99-enum-missing
+                 (version "0.1")
+                 (imports)
+                 (globals)
+                 (types)
+                 (fns
+                   (ir-fn bad
+                     (params)
+                     (ret i32)
+                     (effects pure)
+                     (locals (n i32))
+                     (body
+                       (let n i32 (enum-size missing))
+                       (return n))))
+                 (exports (bad)))))
+    (multiple-value-bind (source diagnostics) (c99-emit form)
+      (expect-true "c99 enums: an undeclared enum emits no source" (null source))
+      (expect-true "c99 enums: an undeclared enum reports a diagnostic"
+                   (not (null diagnostics))))))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Entry point
 ;;; -------------------------------------------------------------------------------------
 
@@ -947,4 +1052,5 @@
     (test-c99-arena-primitives)
     (test-c99-struct-field-access)
     (test-c99-array-access)
+    (test-c99-enum-access)
     *check-count*))

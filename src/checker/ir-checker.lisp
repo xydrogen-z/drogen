@@ -45,7 +45,8 @@
   (globals '())
   (types '())
   (fields '())
-  (arrays '()))
+  (arrays '())
+  (enums '()))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; AST helpers
@@ -904,13 +905,27 @@
       ((null type)
        (ir-type-fail type-node (format nil "The definition of type ~A" name)))
       (t
-       (when layout-node (ir-check-declared-layout name type-node layout-node))
-       (when layout-node (ir-check-declared-array-layout name type-node layout-node))
+       (let ((head (and type-node (ir-head type-node))))
+         (when layout-node
+           (cond
+             ((and head (string= head "struct"))
+              (ir-check-declared-layout name type-node layout-node))
+             ((and head (string= head "array"))
+              (ir-check-declared-array-layout name type-node layout-node))
+             ((and head (string= head "enum"))
+              (ir-check-declared-enum-layout name type-node layout-node)))))
        (push (cons name type) (ir-module-env-types *ir-module-env*))
-       (push (cons name (ir-type-fields type-node)) (ir-module-env-fields *ir-module-env*))
+       ;; A struct field table belongs to a struct alone: an enum has variants, not
+       ;; fields, and the enum layout of issue #63 is read from the enums registry.
+       (let ((head (and type-node (ir-head type-node))))
+         (when (and head (string= head "struct"))
+           (push (cons name (ir-type-fields type-node)) (ir-module-env-fields *ir-module-env*))))
        (let ((spec (ir-array-spec-of type-node)))
          (when spec
-           (push (cons name spec) (ir-module-env-arrays *ir-module-env*))))))))
+           (push (cons name spec) (ir-module-env-arrays *ir-module-env*))))
+       (let ((variants (ir-enum-variants type-node)))
+         (when variants
+           (push (cons name variants) (ir-module-env-enums *ir-module-env*))))))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Deterministic aggregate layout (issue #61)
@@ -1142,6 +1157,158 @@
                                          declared-stride name stride)
                         :repair-hint (format nil "state (stride ~D) or remove the layout member" stride))))))))))
 
+;;; -------------------------------------------------------------------------------------
+;;; Tagged union layout (issue #63)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; An enum of docs/ABI.md section 4.3 is a tagged union whose variants carry at most one
+;;; scalar payload. Its layout is stated once, here, as a pure function of the variant
+;;; payload types in declaration order:
+;;;
+;;;   1. Byte offset 0 is an i32 tag, the little endian zero based variant index.
+;;;   2. max_align is the maximum alignment over the payload types and never below 4, and
+;;;      the payload area starts at align-up(4, max_align).
+;;;   3. The payload area is max over the payload sizes rounded up to max_align, and the
+;;;      total size is align-up(payload_offset + payload_area, max_align).
+;;;
+;;; The checker, the surface lowerer, and both backends call these helpers, so the offset
+;;; an enum access reaches, the byte size an enum-size reports, and the discriminant an
+;;; enum-tag reports can never disagree.
+;;;
+;;; A declaration names the enum type and states its variants:
+;;;
+;;;   (ir-type Shape
+;;;     (enum (Empty) (Square i32) (RectWide i64))
+;;;     (layout (size 16) (align 8)))
+;;;
+;;; so the six instructions of issue #63 take the declared type name:
+;;;
+;;;   (enum-size Name)                  -> i32  ! (pure)
+;;;   (enum-tag Name Variant)           -> i32  ! (pure)
+;;;   (enum-is ptr Name Variant)        -> bool ! (alloc)
+;;;   (enum-set ptr Name Variant [val]) -> unit ! (alloc)
+;;;   (enum-payload ptr Name Variant)   -> T    ! (alloc), traps when the tag disagrees
+;;;   (match ptr Name (Variant bind body ...) ...) -> the shared arm type ! (alloc)
+
+(defun ir-enum-variants (type-node)
+  "The ((variant-name . payload-type) ...) alist of a literal (enum ...) type node, or nil.
+   A variant written (Name) carries the unit payload, and a variant written (Name T)
+   carries one scalar payload of type T."
+  (let ((head (ir-head type-node)))
+    (when (and head (string= head "enum"))
+      (ir-type-fields type-node))))
+
+(defun ir-enum-decl-for (type-node &optional enums-table)
+  "The ((variant-name . payload-type) ...) alist of the enum type TYPE-NODE, or nil.
+   TYPE-NODE is a type name symbol or string resolved in ENUMS-TABLE, which defaults to
+   the enums declared by the module being checked, or a literal (enum ...) node."
+  (let ((name (cond ((stringp type-node) type-node)
+                    ((ir-symbol-name type-node)))))
+    (cond
+      (name
+       (let ((table (or enums-table
+                        (and *ir-module-env* (ir-module-env-enums *ir-module-env*)))))
+         (cdr (and table (assoc name table :test #'string=)))))
+      ((ir-node-list-p type-node) (ir-enum-variants type-node))
+      (t nil))))
+
+(defun ir-enum-layout (variants)
+  "The deterministic layout of the enum VARIANTS in declaration order.
+   VARIANTS is the ((variant-name . payload-type) ...) alist of one enum. Returns
+   (values entries payload-offset total align) where entries is a list of
+   (variant-name tag payload-type payload-size payload-align) in declaration order, tag is
+   the zero based discriminant, total is the byte size including the padding, and align is
+   the enum alignment. Returns (values nil nil nil nil) when a payload type has no scalar
+   layout."
+  (let ((entries '())
+        (area 0)
+        (max-align 4)
+        (tag 0))
+    (dolist (variant variants)
+      (multiple-value-bind (size align) (ir-scalar-size-align (cdr variant))
+        (when (null size)
+          (return-from ir-enum-layout (values nil nil nil nil)))
+        (let ((capped (min align *ir-max-align*)))
+          (push (list (car variant) tag (cdr variant) size capped) entries)
+          (setf area (max area size))
+          (setf max-align (max max-align capped))))
+      (setf tag (1+ tag)))
+    (let* ((offset (ir-align-up 4 max-align))
+           (payload-area (ir-align-up area max-align))
+           (total (ir-align-up (+ offset payload-area) max-align)))
+      (values (nreverse entries) offset total max-align))))
+
+(defun ir-enum-info (type-node &optional enums-table)
+  "The (values entries payload-offset total align) of the enum type TYPE-NODE.
+   Returns (values nil nil nil nil) when TYPE-NODE is not a declared enum type."
+  (let ((variants (ir-enum-decl-for type-node enums-table)))
+    (if (null variants)
+        (values nil nil nil nil)
+        (ir-enum-layout variants))))
+
+(defun ir-enum-variant-entry (type-node variant &optional enums-table)
+  "The (variant-name tag payload-type payload-size payload-align) entry of VARIANT in the
+   enum type TYPE-NODE, or nil when TYPE-NODE is not an enum or declares no such variant."
+  (multiple-value-bind (entries offset total align) (ir-enum-info type-node enums-table)
+    (declare (ignore offset total align))
+    (find variant (or entries '()) :key #'first :test #'string=)))
+
+(defun ir-enum-size-of (type-node &optional enums-table)
+  "The total byte size of the enum type TYPE-NODE, or nil when it is not an enum."
+  (let ((variants (ir-enum-decl-for type-node enums-table)))
+    (if variants
+        (nth-value 2 (ir-enum-layout variants))
+        nil)))
+
+(defun ir-enum-tag-of (type-node variant &optional enums-table)
+  "The zero based discriminant of VARIANT in the enum type TYPE-NODE, or nil."
+  (let ((entry (ir-enum-variant-entry type-node variant enums-table)))
+    (and entry (second entry))))
+
+(defun ir-enum-payload-offset (type-node &optional enums-table)
+  "The byte offset of the payload area of the enum type TYPE-NODE, or nil."
+  (nth-value 1 (ir-enum-info type-node enums-table)))
+
+(defun ir-enum-payload-carrier (variant-entry)
+  "The scalar carrier type of the payload of one enum variant ENTRY, or nil.
+   The unit payload of a variant carries no bytes in linear memory."
+  (let ((payload (third variant-entry)))
+    (when (and (stringp payload) (not (string= payload "unit")))
+      (ir-field-carrier-type payload))))
+
+(defun ir-check-declared-enum-layout (name type-node layout-node)
+  "Report DRG-E3003 when the declared (layout ...) member of one enum type disagrees
+   with the deterministic layout of docs/ABI.md section 4.3.
+   A layout member is optional. When it is present it MUST state the byte size and the
+   alignment that the shared ir-enum-layout helper computes, so a hand written declaration
+   can never drift from the offsets an enum access reaches."
+  (let ((variants (ir-enum-variants type-node)))
+    (when variants
+      (multiple-value-bind (entries offset total align) (ir-enum-layout variants)
+        (declare (ignore entries offset))
+        (when total
+          (let ((declared-size nil)
+                (declared-align nil))
+            (dolist (entry (rest (ir-children layout-node)))
+              (cond
+                ((equal "size" (ir-head entry)) (setf declared-size (ir-layout-int (second (ir-children entry)))))
+                ((equal "align" (ir-head entry)) (setf declared-align (ir-layout-int (second (ir-children entry)))))))
+            (cond
+              ((and declared-size (/= declared-size total))
+               (ir-diag "DRG-E3003" (ir-span layout-node)
+                        :expected total
+                        :found declared-size
+                        :message (format nil "The declared size ~D of ~A disagrees with the deterministic enum size ~D."
+                                         declared-size name total)
+                        :repair-hint (format nil "state (size ~D) or remove the layout member" total)))
+              ((and declared-align (/= declared-align align))
+               (ir-diag "DRG-E3003" (ir-span layout-node)
+                        :expected align
+                        :found declared-align
+                        :message (format nil "The declared alignment ~D of ~A disagrees with the deterministic enum alignment ~D."
+                                         declared-align name align)
+                        :repair-hint (format nil "state (align ~D) or remove the layout member" align))))))))))
+
 (defun ir-check-export (node)
   "Check one (name) or (name (capability tag)) export entry."
   (let* ((kids (ir-children node))
@@ -1367,6 +1534,16 @@
        (values (ir-check-array-get node scope labels sig) scope))
       ((string= head "array-set")
        (values (ir-check-array-set node scope labels sig) scope))
+      ((string= head "enum-size") (values (ir-check-enum-size node) scope))
+      ((string= head "enum-tag") (values (ir-check-enum-tag node) scope))
+      ((string= head "enum-is")
+       (values (ir-check-enum-is node scope labels sig) scope))
+      ((string= head "enum-set")
+       (values (ir-check-enum-set node scope labels sig) scope))
+      ((string= head "enum-payload")
+       (values (ir-check-enum-payload node scope labels sig) scope))
+      ((string= head "match")
+       (values (ir-check-match node scope labels sig) scope))
       ((string= head "tag-get") (values "i32" scope))
       ((string= head "region-push")
        (ir-require-effect "alloc" (ir-span node) sig "region-push")
@@ -2119,6 +2296,334 @@
        (ir-require-effect "alloc" (ir-span node) sig "array-set")
        (ir-check-array-operands node scope sig :store)))
     "unit"))
+
+;;; -------------------------------------------------------------------------------------
+;;; Enum instructions and the exhaustive match (issue #63)
+;;; -------------------------------------------------------------------------------------
+
+(defun ir-enum-instruction-info (node type-node)
+  "The (values entries payload-offset total align) of one enum instruction.
+   Reports DRG-E3001 when TYPE-NODE does not name a declared enum type."
+  (let ((info (and type-node (ir-enum-info type-node))))
+    (if info
+        info
+        (progn
+          (ir-diag "DRG-E3001" (ir-span (or type-node node))
+                   :expected "an enum type name declared in this module"
+                   :found (ir-describe type-node)
+                   :message (format nil "The enum type ~A is not declared in this module."
+                                    (or (ir-symbol-name type-node) "in this position"))
+                   :repair-hint "declare it with (types (ir-type Name (enum (Variant) ...) (layout ...)))")
+          nil))))
+
+(defun ir-enum-variant-check (node type-node variant-node)
+  "The variant entry that VARIANT-NODE names in the enum type TYPE-NODE, or nil.
+   Reports DRG-E3001 when the enum declares no such variant."
+  (let* ((variant (ir-symbol-name variant-node))
+         (entry (and variant (ir-enum-variant-entry type-node variant))))
+    (cond
+      ((null variant)
+       (ir-diag "DRG-E3001" (ir-span variant-node)
+                :expected "a declared enum variant name"
+                :found (ir-describe variant-node)
+                :message (format nil "An ~A instruction requires a variant name." (ir-head node))
+                :repair-hint "name one variant declared by the enum type")
+       nil)
+      ((null entry)
+       (ir-diag "DRG-E3001" (ir-span variant-node)
+                :expected "a declared enum variant name"
+                :found variant
+                :message (format nil "The enum ~A declares no variant named ~A."
+                                 (or (ir-symbol-name type-node) "in this position") variant)
+                :repair-hint "name a variant declared by the enum type")
+       nil)
+      ((eq payload-node :missing) entry)
+      (t entry))))
+
+(defun ir-check-enum-size (node)
+  "Check (enum-size Name) and return the i32 type.
+   enum-size reads no memory and writes no memory, so it is a pure instruction: it is the
+   total byte size of docs/ABI.md section 4.3 as a constant, ready for (alloc-bytes ...)."
+  (let* ((kids (ir-children node))
+         (type-node (second kids)))
+    (cond
+      ((/= (length kids) 2)
+       (ir-diag "DRG-E3002" (ir-span node)
+                :expected "(enum-size Name)"
+                :found (format nil "~D operands" (1- (length kids)))
+                :message "An enum-size instruction takes exactly one enum type name."
+                :repair-hint "write (enum-size Shape)"))
+      (t (ir-enum-instruction-info node type-node)))
+    "i32"))
+
+(defun ir-check-enum-tag (node)
+  "Check (enum-tag Name Variant) and return the i32 type.
+   The discriminant is the zero based variant index in declaration order, so enum-tag is a
+   pure constant exactly like enum-size."
+  (let ((kids (ir-children node)))
+    (cond
+      ((/= (length kids) 3)
+       (ir-diag "DRG-E3002" (ir-span node)
+                :expected "(enum-tag Name Variant)"
+                :found (format nil "~D operands" (1- (length kids)))
+                :message "An enum-tag instruction takes an enum type name and a variant name."
+                :repair-hint "write (enum-tag Shape Square)"))
+      ((ir-enum-instruction-info node (second kids))
+       (ir-enum-variant-check node (second kids) (third kids))))
+    "i32"))
+
+(defun ir-check-enum-memory-operands (node scope sig kind)
+  "Validate the pointer, the enum type, the variant, and the stored value shared by
+   enum-is, enum-set, and enum-payload, and return the enum variant entry, or nil.
+   Every enum instruction that reaches linear memory requires the alloc effect."
+  (let* ((kids (ir-children node))
+         (head (ir-head node))
+         (pointer (second kids))
+         (value (fifth kids))
+         (pointer-type (and pointer (ir-atom-type pointer scope sig))))
+    (ir-require-effect "alloc" (ir-span node) sig head)
+    (when (and pointer-type (not (string= pointer-type "i32")))
+      (ir-diag "DRG-E3003" (ir-span pointer)
+               :expected "i32"
+               :found pointer-type
+               :message (format nil "An ~A pointer must have type i32." head)
+               :repair-hint "pass an i32 pointer"))
+    (let ((entry (ir-enum-variant-check node (third kids) (fourth kids))))
+      (when (and entry (eq kind :store))
+        (let ((payload (third entry)))
+          (cond
+            ((string= payload "unit")
+             (when value
+               (ir-diag "DRG-E3002" (ir-span value)
+                        :expected "no payload value"
+                        :found (ir-describe value)
+                        :message (format nil "The variant ~A carries no payload, so enum-set stores the tag alone."
+                                         (first entry))
+                        :repair-hint "write (enum-set ptr Name Variant) without a value")))
+            ((null value)
+             (ir-diag "DRG-E3002" (ir-span node)
+                      :expected "a payload value"
+                      :found "no value"
+                      :message (format nil "The variant ~A carries a ~A payload that enum-set must store."
+                                       (first entry) payload)
+                      :repair-hint (format nil "write (enum-set ptr Name ~A value)" (first entry))))
+            (t
+             (let ((value-type (ir-atom-type value scope sig)))
+               (when (and value-type (not (string= value-type payload)))
+                 (ir-diag "DRG-E3003" (ir-span value)
+                          :expected payload
+                          :found value-type
+                          :message (format nil "The stored payload has type ~A where the variant ~A carries ~A."
+                                           value-type (first entry) payload)
+                          :repair-hint (format nil "store a ~A payload value" payload))))))))
+      entry)))
+
+(defun ir-check-enum-is (node scope labels sig)
+  "Check (enum-is ptr Name Variant) and return bool.
+   The check compares the tag at offset 0 with the zero based discriminant, so it reads
+   linear memory and therefore requires the alloc effect."
+  (declare (ignore labels))
+  (let ((kids (ir-children node)))
+    (cond
+      ((/= (length kids) 4)
+       (ir-diag "DRG-E3002" (ir-span node)
+                :expected "(enum-is ptr Name Variant)"
+                :found (format nil "~D operands" (1- (length kids)))
+                :message "An enum-is instruction takes a pointer, an enum type name, and a variant name."
+                :repair-hint "write (enum-is ptr Shape Square)"))
+      (t (ir-check-enum-memory-operands node scope sig :load)))
+    "bool"))
+
+(defun ir-check-enum-set (node scope labels sig)
+  "Check (enum-set ptr Name Variant [val]) and return unit."
+  (declare (ignore labels))
+  (let ((kids (ir-children node)))
+    (cond
+      ((not (member (length kids) '(4 5)))
+       (ir-diag "DRG-E3002" (ir-span node)
+                :expected "(enum-set ptr Name Variant [val])"
+                :found (format nil "~D operands" (1- (length kids)))
+                :message "An enum-set instruction takes a pointer, an enum type name, a variant name, and, when the variant carries a payload, one value."
+                :repair-hint "write (enum-set ptr Shape Square value)"))
+      (t (ir-check-enum-memory-operands node scope sig :store)))
+    "unit"))
+
+(defun ir-check-enum-payload (node scope labels sig)
+  "Check (enum-payload ptr Name Variant) and return the payload type of the variant.
+   Reading a payload whose tag disagrees with the variant is a trap, exactly as reading a
+   tag outside the declared range is a trap in docs/ABI.md section 4.3."
+  (declare (ignore labels))
+  (let ((kids (ir-children node)))
+    (cond
+      ((/= (length kids) 4)
+       (ir-diag "DRG-E3002" (ir-span node)
+                :expected "(enum-payload ptr Name Variant)"
+                :found (format nil "~D operands" (1- (length kids)))
+                :message "An enum-payload instruction takes a pointer, an enum type name, and a variant name."
+                :repair-hint "write (enum-payload ptr Shape Square)")
+       "unit")
+      (t
+       (let ((entry (ir-check-enum-memory-operands node scope sig :load)))
+         (cond
+           ((null entry) "unit")
+           ((string= (third entry) "unit")
+            (ir-diag "DRG-E3003" (ir-span node)
+                     :expected "a variant that carries a payload"
+                     :found (first entry)
+                     :message (format nil "The variant ~A carries no payload to read." (first entry))
+                     :repair-hint "name a variant whose declaration carries a type")
+            "unit")
+           (t (third entry))))))))
+
+(defun ir-match-arm-parts (arm)
+  "The (values variant bind body) of one match arm (Variant bind instr ...).
+   VARIANT is `_` for the wildcard arm, and BIND is `_` when the arm binds nothing."
+  (let ((kids (ir-children arm)))
+    (values (ir-symbol-name (first kids))
+            (ir-symbol-name (second kids))
+            (cddr kids))))
+
+(defun ir-check-match-arm (arm scope labels sig enum-type)
+  "The (values variant-name type) of one checked match arm, or (values nil nil)."
+  (multiple-value-bind (variant bind body) (ir-match-arm-parts arm)
+    (cond
+      ((null variant)
+       (ir-diag "DRG-E3001" (ir-span arm)
+                :expected "a match arm (Variant bind body ...)"
+                :found (ir-describe arm)
+                :message "A match arm must start with a variant name or the wildcard _."
+                :repair-hint "write each arm as (Variant bind body ...) or (_ _ body ...)")
+       (values nil nil))
+      ((string= variant "_")
+       (values "_" (ir-check-match-body arm body scope labels sig)))
+      (t
+       (let ((entry (ir-enum-variant-entry enum-type variant)))
+         (cond
+           ((null entry)
+            (ir-diag "DRG-E3001" (ir-span arm)
+                     :expected "a declared enum variant name"
+                     :found variant
+                     :message (format nil "The enum ~A declares no variant named ~A."
+                                      (or (ir-symbol-name enum-type) "in this position") variant)
+                     :repair-hint "name a variant declared by the enum type")
+            (values nil nil))
+           ((null bind)
+            (ir-diag "DRG-E3001" (ir-span arm)
+                     :expected "a binding name or _"
+                     :found (ir-describe arm)
+                     :message (format nil "Every match arm names the binding of its payload, or _ when it binds nothing.")
+                     :repair-hint "write the arm as (Variant _ body ...) when the payload is not read")
+            (values nil nil))
+           ((and (not (string= bind "_")) (string= (third entry) "unit"))
+            (ir-diag "DRG-E3003" (ir-span arm)
+                     :expected "_"
+                     :found bind
+                     :message (format nil "The variant ~A carries no payload, so ~A cannot bind one."
+                                      variant bind)
+                     :repair-hint "write _ as the bind of a variant without a payload")
+            (values nil nil))
+           (t
+            (let ((body-scope (if (string= bind "_")
+                                  scope
+                                  (cons (cons bind (third entry)) scope))))
+              (values variant
+                      (ir-check-match-body arm body body-scope labels sig))))))))))
+
+(defun ir-check-match-body (arm body scope labels sig)
+  "Check the instruction sequence BODY of one match arm and return its type."
+  (cond
+    ((null body)
+     (ir-diag "DRG-E3002" (ir-span arm)
+              :expected "a match arm body"
+              :found "no body instruction"
+              :message "A match arm requires at least one instruction."
+              :repair-hint "end the arm with a value or a return instruction")
+     nil)
+    (t (ir-check-sequence body scope labels sig))))
+
+(defun ir-check-match-coverage (node arms enum-type)
+  "Report DRG-E3005 when the arms of NODE do not cover every declared variant.
+   A wildcard arm covers every variant at once. The missing variant names are listed in
+   the diagnostic message and in the repair hint, in declaration order."
+  (unless (member "_" arms :test #'string=)
+    (let ((missing '()))
+      (dolist (variant (ir-enum-decl-for enum-type))
+        (unless (member (first variant) arms :test #'string=)
+          (push (first variant) missing)))
+      (when missing
+        (setf missing (nreverse missing))
+        (ir-diag "DRG-E3005" (ir-span node)
+                 :expected (mapcar #'first (ir-enum-decl-for enum-type))
+                 :found arms
+                 :message (format nil "The match on ~A does not cover every variant; missing variant~P ~{~A~^, ~}."
+                                  (or (ir-symbol-name enum-type) "an enum")
+                                  (length missing) missing)
+                 :repair-hint (format nil "add an arm for ~{~A~^, ~}, or add a wildcard (_ _ body ...)"
+                                      missing)))))
+  nil)
+
+(defun ir-check-match (node scope labels sig)
+  "Check an exhaustive (match ptr Name (Variant bind body ...) ...) and return its type.
+   Every declared variant of the enum must be covered by an arm, or by a wildcard arm, and
+   every arm must produce the same type. The match reads the tag and the payload from
+   linear memory, so it requires the alloc effect."
+  (let* ((kids (ir-children node))
+         (pointer (second kids))
+         (type-node (third kids))
+         (arms (cdddr kids))
+         (pointer-type (and pointer (ir-atom-type pointer scope sig))))
+    (cond
+      ((< (length kids) 3)
+       (ir-diag "DRG-E3002" (ir-span node)
+                :expected "(match ptr Name (Variant bind body ...) ...)"
+                :found (format nil "~D operands" (1- (length kids)))
+                :message "A match instruction takes a pointer, an enum type name, and its arms."
+                :repair-hint "write (match ptr Shape (Square v v))")
+       nil)
+      (t
+       (ir-require-effect "alloc" (ir-span node) sig "match")
+       (when (and pointer-type (not (string= pointer-type "i32")))
+         (ir-diag "DRG-E3003" (ir-span pointer)
+                  :expected "i32"
+                  :found pointer-type
+                  :message "A match pointer must have type i32."
+                  :repair-hint "pass an i32 pointer"))
+       (if (null (ir-enum-instruction-info node type-node))
+           nil
+           (progn
+             (when (null arms)
+               (ir-diag "DRG-E3002" (ir-span node)
+                        :expected "at least one match arm"
+                        :found "no arm"
+                        :message "A match instruction requires at least one arm."
+                        :repair-hint "add an arm for every variant of the enum"))
+             (let ((names '())
+                   (type nil))
+               (dolist (arm arms)
+                 (multiple-value-bind (variant arm-type)
+                     (ir-check-match-arm arm scope labels sig type-node)
+                   (cond
+                     ((null variant) nil)
+                     ((member variant names :test #'string=)
+                      (ir-diag "DRG-E3001" (ir-span arm)
+                               :expected "a distinct match arm per variant"
+                               :found variant
+                               :message (format nil "The match arm ~A is already declared in this match." variant)
+                               :repair-hint "remove the duplicate arm or merge the two bodies"))
+                     (t
+                      (push variant names)
+                      (cond
+                        ((null arm-type) nil)
+                        ((null type) (setf type arm-type))
+                        ((not (string= type arm-type))
+                         (ir-diag "DRG-E3003" (ir-span arm)
+                                  :expected type
+                                  :found arm-type
+                                  :message (format nil "The match arms disagree: the ~A arm has type ~A where ~A is required."
+                                                   variant arm-type type)
+                                  :repair-hint (format nil "make every arm produce a ~A value" type))))))))
+               (ir-check-match-coverage node names type-node)
+               type)))))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Structured control flow

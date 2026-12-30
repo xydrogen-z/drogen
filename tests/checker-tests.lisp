@@ -1754,6 +1754,434 @@
     (expect-diagnostic-fields "a declared array stride that disagrees" diagnostics)))
 
 ;;; -------------------------------------------------------------------------------------
+;;; Tagged unions and the exhaustive match (issue #63)
+;;; -------------------------------------------------------------------------------------
+
+(defun test-checker-enum-layout ()
+  ;; The shape example of docs/ABI.md section 4.3: (empty) has no payload, (square i32)
+  ;; carries a four byte payload, and (rectwide i64) carries an eight byte payload. The
+  ;; tag is the declaration index, the payload area starts at align-up(4, 8) = 8, and the
+  ;; total size is align-up(8 + 8, 8) = 16 with alignment 8.
+  (multiple-value-bind (entries offset total align)
+      (drogen::ir-enum-layout '(("empty" . "unit") ("square" . "i32") ("rectwide" . "i64")))
+    (expect-equal "shape enum entries"
+                  '(("empty" 0 "unit" 0 1) ("square" 1 "i32" 4 4) ("rectwide" 2 "i64" 8 8))
+                  entries)
+    (expect-equal "shape enum payload offset" 8 offset)
+    (expect-equal "shape enum size" 16 total)
+    (expect-equal "shape enum align" 8 align))
+  ;; The shape example of docs/CORE_IR.md section 3.3: two i32 payloads and one empty
+  ;; variant. max_align stays 4, so the payload offset is 4 and the total size is 8.
+  (multiple-value-bind (entries offset total align)
+      (drogen::ir-enum-layout '(("small" . "i32") ("big" . "i32") ("none" . "unit")))
+    (expect-equal "core ir enum entries"
+                  '(("small" 0 "i32" 4 4) ("big" 1 "i32" 4 4) ("none" 2 "unit" 0 1))
+                  entries)
+    (expect-equal "core ir enum payload offset" 4 offset)
+    (expect-equal "core ir enum size" 8 total)
+    (expect-equal "core ir enum align" 4 align))
+  ;; An enum whose variants all carry no payload is a four byte tag and nothing else.
+  (multiple-value-bind (entries offset total align)
+      (drogen::ir-enum-layout '(("a" . "unit") ("b" . "unit")))
+    (expect-equal "unit enum entry count" 2 (length entries))
+    (expect-equal "unit enum payload offset" 4 offset)
+    (expect-equal "unit enum size" 4 total)
+    (expect-equal "unit enum align" 4 align))
+  ;; The eight byte payload alignment pads the tag: (a i64) and (b i32) put the payload
+  ;; area at offset 8, not at offset 4.
+  (multiple-value-bind (entries offset total align)
+      (drogen::ir-enum-layout '(("a" . "i64") ("b" . "i32")))
+    (declare (ignore entries))
+    (expect-equal "padded enum payload offset" 8 offset)
+    (expect-equal "padded enum size" 16 total)
+    (expect-equal "padded enum align" 8 align))
+  ;; A payload type without a scalar layout rejects the whole layout rather than guessing.
+  (multiple-value-bind (entries offset total align)
+      (drogen::ir-enum-layout '(("a" . "i32") ("b" . "(struct (x i32))")))
+    (expect-true "an unsized enum payload yields no entries" (null entries))
+    (expect-true "an unsized enum payload yields no offset" (null offset))
+    (expect-true "an unsized enum payload yields no size" (null total))
+    (expect-true "an unsized enum payload yields no alignment" (null align)))
+  ;; The enum helpers report the tag, the payload offset, and the size of one declaration.
+  (let ((enums '( ("shape" ("empty" . "unit") ("square" . "i32") ("rectwide" . "i64")) )))
+    (expect-equal "enum helper tag of rectwide" 2
+                  (drogen::ir-enum-tag-of "shape" "rectwide" enums))
+    (expect-equal "enum helper payload offset" 8
+                  (drogen::ir-enum-payload-offset "shape" enums))
+    (expect-equal "enum helper size" 16
+                  (drogen::ir-enum-size-of "shape" enums))
+    (expect-true "enum helper yields no tag for an unknown variant"
+                 (null (drogen::ir-enum-tag-of "shape" "triangle" enums)))
+    (expect-true "enum helper yields no size for a name that is not an enum"
+                 (null (drogen::ir-enum-size-of "point" enums)))))
+
+(defun test-checker-enum-access ()
+  ;; A declared enum with the deterministic layout, one write per variant, a tag read, a
+  ;; variant test, a payload read, and an exhaustive match are all accepted.
+  (expect-clean
+   "enum declarations, enum-set, enum-is, enum-payload, and match"
+   '(ir-module example/enums
+      (version "0.1")
+      (imports)
+      (globals)
+      (types
+        (ir-type shape
+          (enum (empty) (square i32) (rectwide i64))
+          (layout (size 16) (align 8))))
+      (fns
+        (ir-fn constants
+          (params)
+          (ret i32)
+          (effects pure)
+          (locals (n i32))
+          (body
+            (let n i32 (enum-size shape))
+            (let n i32 (enum-tag shape square))
+            (return n)))
+        (ir-fn round-trip
+          (params (p i32) (v i32))
+          (ret i32)
+          (effects alloc)
+          (locals (b bool) (w i32) (c i32))
+          (body
+            (enum-set p shape empty)
+            (enum-set p shape square v)
+            (let b bool (enum-is p shape square))
+            (enum-set p shape square v)
+            (let w i32 (enum-payload p shape square))
+            (match p shape
+              (empty _ (let c i32 (:int "i32" 0)))
+              (square x (let c i32 x))
+              (rectwide y (let c i32 (:int "i32" 0))))
+            (return w))))
+      (exports (constants) (round-trip))))
+  ;; A wildcard arm covers every remaining variant, so a match with one arm and a
+  ;; wildcard arm is exhaustive.
+  (expect-clean
+   "a wildcard match arm covers the remaining variants"
+   '(ir-module example/enums-wildcard
+      (version "0.1")
+      (imports)
+      (globals)
+      (types
+        (ir-type shape
+          (enum (empty) (square i32))
+          (layout (size 8) (align 4))))
+      (fns
+        (ir-fn fallback
+          (params (p i32))
+          (ret i32)
+          (effects alloc)
+          (locals (c i32))
+          (body
+            (match p shape
+              (empty _ (let c i32 (:int "i32" 0)))
+              (_ _ (let c i32 (:int "i32" 1))))
+            (return c))))
+      (exports (fallback))))
+  ;; A match that misses a declared variant is DRG-E3005, and the diagnostic names the
+  ;; missing variant in both its message and its repair hint.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/enums-missing-variant
+          (version "0.1")
+          (imports)
+          (globals)
+          (types
+            (ir-type shape
+              (enum (empty) (square i32) (rectwide i64))
+              (layout (size 16) (align 8))))
+          (fns
+            (ir-fn partial
+              (params (p i32))
+              (ret i32)
+              (effects alloc)
+              (locals (c i32))
+              (body
+                (match p shape
+                  (empty _ (let c i32 (:int "i32" 0)))
+                  (square v (let c i32 v)))
+                (return c))))
+          (exports)))
+    (expect-rejected "a non-exhaustive match" diagnostics ok "DRG-E3005")
+    (expect-diagnostic-fields "a non-exhaustive match" diagnostics)
+    (let ((text (find-if (lambda (diag) (string= "DRG-E3005" (drogen:diagnostic-code diag)))
+                         diagnostics)))
+      (expect-true "the DRG-E3005 message names the missing variant"
+                   (and text
+                        (not (null (search "rectwide" (drogen:diagnostic-message text))))))
+      (expect-true "the DRG-E3005 repair hint names the missing variant"
+                   (and text
+                        (not (null (search "rectwide" (drogen:diagnostic-repair-hint text))))))))
+  ;; Two missing variants are named in declaration order.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/enums-two-missing
+          (version "0.1")
+          (imports)
+          (globals)
+          (types
+            (ir-type shape
+              (enum (empty) (square i32) (rectwide i64))
+              (layout (size 16) (align 8))))
+          (fns
+            (ir-fn partial
+              (params (p i32))
+              (ret i32)
+              (effects alloc)
+              (locals (c i32))
+              (body
+                (match p shape
+                  (empty _ (let c i32 (:int "i32" 0))))
+                (return c))))
+          (exports)))
+    (expect-rejected "a match with two missing variants" diagnostics ok "DRG-E3005")
+    (let ((text (find-if (lambda (diag) (string= "DRG-E3005" (drogen:diagnostic-code diag)))
+                         diagnostics)))
+      (expect-true "the DRG-E3005 message names both missing variants"
+                   (and text
+                        (not (null (search "square, rectwide"
+                                           (drogen:diagnostic-message text))))))))
+  ;; An arm that names a variant the enum does not declare is DRG-E3001.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/enums-unknown-variant
+          (version "0.1")
+          (imports)
+          (globals)
+          (types
+            (ir-type shape
+              (enum (empty) (square i32))
+              (layout (size 8) (align 4))))
+          (fns
+            (ir-fn bad
+              (params (p i32))
+              (ret i32)
+              (effects alloc)
+              (locals (c i32))
+              (body
+                (match p shape
+                  (empty _ (let c i32 (:int "i32" 0)))
+                  (square v (let c i32 v))
+                  (triangle _ (let c i32 (:int "i32" 0))))
+                (return c))))
+          (exports)))
+    (expect-rejected "a match arm of an undeclared variant" diagnostics ok "DRG-E3001")
+    (expect-diagnostic-fields "a match arm of an undeclared variant" diagnostics))
+  ;; Two arms for the same variant are DRG-E3001.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/enums-duplicate-arm
+          (version "0.1")
+          (imports)
+          (globals)
+          (types
+            (ir-type shape
+              (enum (empty) (square i32))
+              (layout (size 8) (align 4))))
+          (fns
+            (ir-fn bad
+              (params (p i32))
+              (ret i32)
+              (effects alloc)
+              (locals (c i32))
+              (body
+                (match p shape
+                  (empty _ (let c i32 (:int "i32" 0)))
+                  (empty _ (let c i32 (:int "i32" 1)))
+                  (square v (let c i32 v)))
+                (return c))))
+          (exports)))
+    (expect-rejected "a duplicated match arm" diagnostics ok "DRG-E3001")
+    (expect-diagnostic-fields "a duplicated match arm" diagnostics))
+  ;; Arms that disagree on their type are DRG-E3003.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/enums-arm-type
+          (version "0.1")
+          (imports)
+          (globals)
+          (types
+            (ir-type shape
+              (enum (empty) (square i32))
+              (layout (size 8) (align 4))))
+          (fns
+            (ir-fn bad
+              (params (p i32))
+              (ret i32)
+              (effects alloc)
+              (locals (c i32) (d i64))
+              (body
+                (match p shape
+                  (empty _ (let c i32 (:int "i32" 0)))
+                  (square v (let d i64 (:int "i64" 1))))
+                (return c))))
+          (exports)))
+    (expect-rejected "match arms of different types" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "match arms of different types" diagnostics))
+  ;; A match reads linear memory, so a pure caller is DRG-E3004.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/enums-pure-match
+          (version "0.1")
+          (imports)
+          (globals)
+          (types
+            (ir-type shape
+              (enum (empty) (square i32))
+              (layout (size 8) (align 4))))
+          (fns
+            (ir-fn bad
+              (params (p i32))
+              (ret i32)
+              (effects pure)
+              (locals (c i32))
+              (body
+                (match p shape
+                  (empty _ (let c i32 (:int "i32" 0)))
+                  (square v (let c i32 v)))
+                (return c))))
+          (exports)))
+    (expect-rejected "a pure caller of match" diagnostics ok "DRG-E3004")
+    (expect-diagnostic-fields "a pure caller of match" diagnostics))
+  ;; A pure caller of enum-is is DRG-E3004 as well.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/enums-pure-is
+          (version "0.1")
+          (imports)
+          (globals)
+          (types
+            (ir-type shape
+              (enum (empty) (square i32))
+              (layout (size 8) (align 4))))
+          (fns
+            (ir-fn bad
+              (params (p i32))
+              (ret bool)
+              (effects pure)
+              (locals (b bool))
+              (body
+                (let b bool (enum-is p shape square))
+                (return b))))
+          (exports)))
+    (expect-rejected "a pure caller of enum-is" diagnostics ok "DRG-E3004")
+    (expect-diagnostic-fields "a pure caller of enum-is" diagnostics))
+  ;; A variant that carries no payload has nothing to read with enum-payload.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/enums-unit-payload
+          (version "0.1")
+          (imports)
+          (globals)
+          (types
+            (ir-type shape
+              (enum (empty) (square i32))
+              (layout (size 8) (align 4))))
+          (fns
+            (ir-fn bad
+              (params (p i32))
+              (ret i32)
+              (effects alloc)
+              (locals (v i32))
+              (body
+                (let v i32 (enum-payload p shape empty))
+                (return v))))
+          (exports)))
+    (expect-rejected "enum-payload of a variant without a payload" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "enum-payload of a variant without a payload" diagnostics))
+  ;; A stored payload of the wrong type is DRG-E3003.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/enums-wrong-payload
+          (version "0.1")
+          (imports)
+          (globals)
+          (types
+            (ir-type shape
+              (enum (empty) (square i32))
+              (layout (size 8) (align 4))))
+          (fns
+            (ir-fn bad
+              (params (p i32) (v i64))
+              (ret i32)
+              (effects alloc)
+              (locals (c i32))
+              (body
+                (enum-set p shape square v)
+                (return (:int "i32" 0)))))
+          (exports)))
+    (expect-rejected "enum-set of an i64 into an i32 payload" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "enum-set of an i64 into an i32 payload" diagnostics))
+  ;; An enum name that is not declared is DRG-E3001.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/enums-unknown-name
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn bad
+              (params)
+              (ret i32)
+              (effects pure)
+              (locals (n i32))
+              (body
+                (let n i32 (enum-size missing))
+                (return n))))
+          (exports)))
+    (expect-rejected "enum-size of an undeclared type" diagnostics ok "DRG-E3001")
+    (expect-diagnostic-fields "enum-size of an undeclared type" diagnostics))
+  ;; A declared enum layout that disagrees with the deterministic one is DRG-E3003, and
+  ;; the eight byte payload alignment is what makes the size 16 rather than 12.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/enums-bad-layout
+          (version "0.1")
+          (imports)
+          (globals)
+          (types
+            (ir-type shape
+              (enum (empty) (square i32) (rectwide i64))
+              (layout (size 12) (align 8))))
+          (fns
+            (ir-fn f
+              (params)
+              (ret i32)
+              (effects pure)
+              (locals (n i32))
+              (body
+                (let n i32 (enum-size shape))
+                (return n))))
+          (exports)))
+    (expect-rejected "a declared enum size that disagrees" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "a declared enum size that disagrees" diagnostics))
+  ;; A declared enum alignment that disagrees is DRG-E3003 as well.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/enums-bad-align
+          (version "0.1")
+          (imports)
+          (globals)
+          (types
+            (ir-type shape
+              (enum (empty) (square i32) (rectwide i64))
+              (layout (size 16) (align 4))))
+          (fns
+            (ir-fn f
+              (params)
+              (ret i32)
+              (effects pure)
+              (locals (n i32))
+              (body
+                (let n i32 (enum-size shape))
+                (return n))))
+          (exports)))
+    (expect-rejected "a declared enum alignment that disagrees" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "a declared enum alignment that disagrees" diagnostics)))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Entry point
 ;;; -------------------------------------------------------------------------------------
 
@@ -1786,4 +2214,6 @@
     (test-checker-struct-access)
     (test-checker-array-layout)
     (test-checker-array-access)
+    (test-checker-enum-layout)
+    (test-checker-enum-access)
     *check-count*))

@@ -7,7 +7,7 @@
 | License | `AGPL-3.0-or-later` |
 | Provenance | Cleanroom, original work. No third-party source, compiler tables, or emitter tables. |
 | Issue | #68 (Specify deterministic memory layout and ABI) |
-| Implementation state | Partially implemented. The scalar carriers, the `print-i32` hook, the 64 KiB linear memory primitives, the deterministic arena, the C99 identifier escaping, the `drg_trap` path, the struct layout of section 4.1 with its `field-get`, `field-set`, and `struct-size` instructions, and the fixed-size array layout of section 4.2 with its `array-get`, `array-set`, `array-size`, and `array-len` instructions exist today. Aggregate values, views, fat pointers, and multi-module imports named below are planned. |
+| Implementation state | Partially implemented. The scalar carriers, the `print-i32` hook, the 64 KiB linear memory primitives, the deterministic arena, the C99 identifier escaping, the `drg_trap` path, the struct layout of section 4.1 with its `field-get`, `field-set`, and `struct-size` instructions, the fixed-size array layout of section 4.2 with its `array-get`, `array-set`, `array-size`, and `array-len` instructions, and the tagged union layout of section 4.3 with its `enum-set`, `enum-is`, `enum-payload`, `enum-size`, `enum-tag`, and exhaustive `match` instructions exist today. Aggregate values, views, fat pointers, and multi-module imports named below are planned. |
 | Depends on | `docs/CORE_IR.md` (v0.1 draft), `docs/BACKEND_WASM.md` (v0.1), `docs/BACKEND_NATIVE.md` (v0.1 draft) |
 
 This document is the normative application binary interface of Drogen. It fixes how every
@@ -37,12 +37,13 @@ of both backends and covered by the test suite, or it is planned and refused.
 | `unit` return convention | Implemented (v0.1) | Implemented (v0.1) | section 6.4 |
 | Struct layout of section 4.1 with `field-get`, `field-set`, and `struct-size` (issue #61) | Implemented (v0.1) | Implemented (v0.1) | section 4.1, `docs/CORE_IR.md` section 4.5.1 |
 | Fixed-size array layout of section 4.2 with `array-get`, `array-set`, `array-size`, and `array-len` (issue #62) | Implemented (v0.1) | Implemented (v0.1) | section 4.2, `docs/CORE_IR.md` section 4.5.2 |
+| Tagged union layout of section 4.3 with `enum-set`, `enum-is`, `enum-payload`, `enum-size`, `enum-tag`, and the exhaustive `match` (issue #63) | Implemented (v0.1) | Implemented (v0.1) | section 4.3, `docs/CORE_IR.md` section 4.5.3 |
 
 ### 0.2 Planned target ABI
 
 | Feature | State | Refusal today |
 | --- | --- | --- |
-| Aggregate values as operands, and `tuple`, `enum`, `opt`, `res` (a fixed-size array of scalar elements is addressed only through the four instructions of section 0.1) | Planned (sections 4 and 5) | `DRG-E4001` |
+| Aggregate values as operands, and `tuple`, `opt`, `res` (a fixed-size array, a struct, and an enum of scalar payloads are addressed only through the instructions of section 0.1) | Planned (sections 4 and 5) | `DRG-E4001` |
 | Views: `str`, `bytes`, `slice<T>` | Planned (section 5) | `DRG-E4001` |
 | Fat pointer passing and aggregate passing rules | Planned (section 6.5) | `DRG-E4001` |
 | Multi-module imports and export naming convention | Planned (section 6.3) | `DRG-E4001` |
