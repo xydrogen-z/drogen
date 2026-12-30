@@ -42,9 +42,11 @@ checker diagnostics, so a rejected module never produces a partial `.wasm` file.
 | `u64` | `i64` | `#x7E` |
 | `f32` | `f32` | `#x7D` |
 | `f64` | `f64` | `#x7C` |
+| `str`, `bytes` | `i32` address of the fat pointer descriptor | `#x7F` |
+| `(slice T)` | `i32` address of the fat pointer descriptor | `#x7F` |
 
-`str`, `bytes`, and every compound type (`ptr`, `slice`, `array`, `struct`, `enum`, `opt`,
-`res`, `tuple`) are refused with `DRG-E4001`.
+The remaining compound types (`ptr`, `array`, `struct`, `enum`, `opt`, `res`, `tuple`) are
+refused with `DRG-E4001`.
 
 ### 2.2 Instructions
 
@@ -113,7 +115,7 @@ its own arms.
 - `alloc`, `region-push`, `region-pop`, `load`, `store`, `field-get`, `field-set`, and
   `tag-get`. These need the linear memory model of `docs/CORE_IR.md` section 3.5, which
   the MVP subset does not cover yet.
-- `str`, `bytes`, string literals, bytes literals, and every compound type.
+- Every compound type other than `(slice T)`.
 - A value producing `if` whose result type the backend cannot determine, which means an
   `if` that is the value of an untyped binding.
 
@@ -218,6 +220,29 @@ Memory, Global, Export, Code. A module that never calls one writes neither secti
 any helper, so every module emitted before issue #66 stays byte identical and a memory
 only module still writes only section 5.
 
+### 2.7 Static data region and view primitives (issue #67)
+
+Every distinct string literal (encoded as UTF-8) and bytes literal is interned once in the
+static data region of docs/ABI.md section 5. The region starts at byte offset 8 and holds,
+for each literal in first occurrence order, its payload bytes followed by the eight byte
+fat pointer descriptor (ptr: u32, len: u32). The bump heap base is align-up(end of the
+region, 8), so an arena allocation can never overwrite a literal. A module with literals
+writes Data section 11 with one active segment, flags 0, placing the whole blob at byte
+offset 8, and the Global section of the bump pointer is initialized to the same heap base.
+
+The literal expression yields the i32 address of its descriptor. The view primitives of
+issue #67 load it:
+
+| Core IR form | WebAssembly opcodes emitted |
+| --- | --- |
+| `(str-len s)`, `(bytes-len b)`, `(slice-len s)` | the address, `i32.const 4`, `i32.add`, `i32.load` align 2 |
+| `(bytes-get b i)` | `i`, the length load, `i32.ge_u`, a void `if` with `unreachable`, then the payload offset, `i32.add`, `i32.load8_u` align 0 |
+| `(slice-get s i)` | the same unsigned bounds check against the length, then the payload offset plus `i * stride`, then the element `i32.load` of its type |
+
+The unsigned `i32.ge_u` catches both a negative index and an index at or past the length,
+and the guarded branch traps through `unreachable` before any address arithmetic reaches
+memory.
+
 ## 3. Binary Layout
 
 The emitter writes the eight byte header first: the magic bytes `#x00 #x61 #x73 #x6D`
@@ -228,10 +253,11 @@ followed by the version `#x01 #x00 #x00 #x00`. Sections follow in ascending id o
 | Type | 1 | the module declares at least one function, or uses `print-i32` |
 | Import | 2 | the module uses the capability gated `print-i32` shim |
 | Function | 3 | the module declares at least one function |
-| Memory | 5 | the caller passes `:memory t` to `emit-wasm-module`, the module uses any load or store of `*ir-memory-ops*`, or the module calls any arena primitive of section 2.6 |
-| Global | 6 | the module calls any arena primitive of section 2.6, which declares the one mutable bump pointer global |
+| Memory | 5 | the caller passes `:memory t` to `emit-wasm-module`, the module uses any load or store of `*ir-memory-ops*`, uses a view primitive or literal of section 2.7, or calls any arena primitive of section 2.6 |
+| Global | 6 | the module calls any arena primitive of section 2.6, which declares the one mutable bump pointer global initialized to the heap base |
 | Export | 7 | the module exports at least one function |
 | Code | 10 | the module declares at least one function |
+| Data | 11 | the module carries at least one string or bytes literal of section 2.7, which writes one active segment at byte offset 8 |
 
 Each section is the id byte, the unsigned LEB128 length of the payload, and the payload.
 The Import section is id 2, so it sits between the Type and the Function section.
@@ -303,6 +329,7 @@ that the section lengths sum exactly to the length of the module.
 | memory primitives | `mem-store-i32` and `mem-load-i32` emit section 5 between the function and export sections, encode `i32.store` and `i32.load` with align 2 and offset 0, render `(memory 1)` in the WAT text, and stay deterministic |
 | memory widths | every load and store of `*ir-memory-ops*` encodes its exact opcode, alignment exponent (`0`, `2`, or `3`), and offset 0, places section 5 between the function and export sections, and stays deterministic |
 | pure module without memory | no section 5 and no `(memory ...)` declaration, so the section order stays `1 3 7 10` |
+| view primitives and static data | section 11 Data section with one active segment at byte offset 8, the descriptor bytes of the interned literals, determinism, and the WAT data line |
 | arena primitives | `alloc-bytes`, `arena-mark`, and `arena-reset` place sections 5 and 6 between the function and export sections, encode one mutable `i32` global initialized to `8`, append the `$__drg_alloc_bytes` and `$__drg_arena_reset` helpers, render `(global $__drg_heap_ptr (mut i32) (i32.const 8))` in the WAT text, and stay deterministic |
 | pure module without the arena | no section 6 and no internal helper, so a pure module and a memory only module keep their bytes unchanged |
 | unsupported type | `DRG-E4001` at stage `backend-wasm`, no bytes emitted |

@@ -7,7 +7,7 @@
 | License | `AGPL-3.0-or-later` |
 | Provenance | Cleanroom, original work. No third-party source, compiler tables, or emitter tables. |
 | Issue | #68 (Specify deterministic memory layout and ABI) |
-| Implementation state | Partially implemented. The scalar carriers, the `print-i32` hook, the 64 KiB linear memory primitives, the deterministic arena, the C99 identifier escaping, the `drg_trap` path, the struct layout of section 4.1 with its `field-get`, `field-set`, and `struct-size` instructions, the fixed-size array layout of section 4.2 with its `array-get`, `array-set`, `array-size`, and `array-len` instructions, and the tagged union layout of section 4.3 with its `enum-set`, `enum-is`, `enum-payload`, `enum-size`, `enum-tag`, and exhaustive `match` instructions exist today. Aggregate values, views, fat pointers, and multi-module imports named below are planned. |
+| Implementation state | Partially implemented. The scalar carriers, the `print-i32` hook, the 64 KiB linear memory primitives, the deterministic arena, the C99 identifier escaping, the `drg_trap` path, the struct layout of section 4.1 with its `field-get`, `field-set`, and `struct-size` instructions, the fixed-size array layout of section 4.2 with its `array-get`, `array-set`, `array-size`, and `array-len` instructions, and the tagged union layout of section 4.3 with its `enum-set`, `enum-is`, `enum-payload`, `enum-size`, `enum-tag`, and exhaustive `match` instructions, and the fat pointer view layout of section 5 with its static data region and the `str-len`, `bytes-len`, `bytes-get`, `slice-len`, and `slice-get` primitives of issue #67 exist today. Aggregate values and multi-module imports named below are planned. |
 | Depends on | `docs/CORE_IR.md` (v0.1 draft), `docs/BACKEND_WASM.md` (v0.1), `docs/BACKEND_NATIVE.md` (v0.1 draft) |
 
 This document is the normative application binary interface of Drogen. It fixes how every
@@ -38,16 +38,16 @@ of both backends and covered by the test suite, or it is planned and refused.
 | Struct layout of section 4.1 with `field-get`, `field-set`, and `struct-size` (issue #61) | Implemented (v0.1) | Implemented (v0.1) | section 4.1, `docs/CORE_IR.md` section 4.5.1 |
 | Fixed-size array layout of section 4.2 with `array-get`, `array-set`, `array-size`, and `array-len` (issue #62) | Implemented (v0.1) | Implemented (v0.1) | section 4.2, `docs/CORE_IR.md` section 4.5.2 |
 | Tagged union layout of section 4.3 with `enum-set`, `enum-is`, `enum-payload`, `enum-size`, `enum-tag`, and the exhaustive `match` (issue #63) | Implemented (v0.1) | Implemented (v0.1) | section 4.3, `docs/CORE_IR.md` section 4.5.3 |
+| Fat pointer views `str`, `bytes`, `slice<T>` of section 5 with the static data region and the `str-len`, `bytes-len`, `bytes-get`, `slice-len`, and `slice-get` primitives (issue #67) | Implemented (v0.1) | Implemented (v0.1) | section 5, `docs/BACKEND_WASM.md` |
 
 ### 0.2 Planned target ABI
 
 | Feature | State | Refusal today |
 | --- | --- | --- |
 | Aggregate values as operands, and `tuple`, `opt`, `res` (a fixed-size array, a struct, and an enum of scalar payloads are addressed only through the instructions of section 0.1) | Planned (sections 4 and 5) | `DRG-E4001` |
-| Views: `str`, `bytes`, `slice<T>` | Planned (section 5) | `DRG-E4001` |
 | Fat pointer passing and aggregate passing rules | Planned (section 6.5) | `DRG-E4001` |
 | Multi-module imports and export naming convention | Planned (section 6.3) | `DRG-E4001` |
-| Arena and region allocation, static data region | Planned (sections 3.3 and 4) | `DRG-E4001` |
+| Arena and region allocation beyond the implemented bump arena, and the `region-push` and `region-pop` instructions | Planned (sections 3.3 and 4) | `DRG-E4001` |
 | Capability namespaces beyond `io` | Planned (section 7.2) | `DRG-E4001` |
 | `i8` and `u8` byte lanes | Planned (section 2) | `DRG-E4001` |
 
@@ -167,14 +167,21 @@ The guard is a convention in v0.1, not an enforced check: the two implemented pr
 bounds check the four bytes against the page and therefore accept address `0` today.
 Reserving bytes `0..7` is part of the planned region map below.
 
-### 3.3 Region map (planned)
+### 3.3 Region map
 
 | Range | Region | Contents |
 | --- | --- | --- |
 | `0x0000` - `0x0003` | null guard | reserved, never allocated and never the target of a legal access |
 | `0x0004` - `0x0007` | alignment pad | keeps the first allocatable address 8-byte aligned |
-| `0x0008` - `0xBFFF` | static data | globals, string and bytes literals, module level `(region name (size N) (align A))` arenas |
-| `0xC000` - `0xFFFF` | call arena | bump region stack for `region-push`, `region-pop`, and `alloc` |
+| `0x0008` - heap base - 1 | static data | the interned payload bytes and eight byte fat pointer descriptors of every string and bytes literal (issue #67) |
+| heap base - `0xFFFF` | bump arena | the shared bump pointer of `alloc-bytes`, `arena-mark`, and `arena-reset` |
+
+The static data region starts at byte 8 and holds one copy of every distinct literal in first
+occurrence order, each payload followed by its fat pointer descriptor. The bump heap base is
+`align-up(end of static data, 8)`, so the arena can never overwrite a literal. A module without
+literals keeps the heap base at `8`, and a module that never calls an arena primitive keeps no
+mutable global at all. The planned module level `(region name (size N) (align A))` arenas and
+the `region-push` and `region-pop` instructions are not implemented yet.
 
 The bump region rule is the one of `docs/CORE_IR.md` section 3.5: an `alloc` returns the
 current bump position of its region aligned up to the alignment of the allocated type and
@@ -319,7 +326,7 @@ the C99 backend calls `drg_tagged_make_<T>` of `include/drogen_rt.h`, which reac
 `drg_arena_alloc_bytes` helper and the same `drg_mem_store_*` helpers. No new opcode and no
 new runtime behaviour exists beyond them.
 
-## 5. Fat Pointers: `str`, `bytes`, `slice<T>` (Planned)
+## 5. Fat Pointers: `str`, `bytes`, `slice<T>` (Implemented)
 
 The three view types share one canonical carrier, the fat pointer, a pair of 32-bit words.
 Its layout is the view layout of `docs/CORE_IR.md` section 3.2 and is now fixed byte by
@@ -350,8 +357,8 @@ Passing rules:
 
 | Boundary | Rule |
 | --- | --- |
-| WebAssembly | the pair is passed as two `i32` parameters in order `ptr`, `len`. Until multi-value returns are used, a returned view is written by the callee into a caller-provided buffer and the caller reads the same two words from it. A backend that later returns the pair as a two-value block result MUST return `ptr` first and `len` second, so the byte layout never changes. |
-| C99 | the pair is passed as two separate `uint32_t` parameters, `ptr` then `len`, never as a struct, so no host struct layout is depended on. When a single value is required, the carrier is `typedef struct { uint32_t ptr; uint32_t len; } drg_fat_ptr;`, whose layout is exactly the table above and is only ever transferred with `memcpy`. |
+| WebAssembly | the eight byte fat pointer lives in the static data region (for a literal) or in the bump arena (for a value a program builds with `alloc-bytes` and `mem-store-i32`), and a view value is the `i32` byte offset of that descriptor. Because the v0.1 carrier is one `i32`, a view is passed and returned like any other `i32` pointer, and multi-value returns are not needed. `str-len`, `bytes-len`, and `slice-len` load the `len` word at offset 4, and `bytes-get` and `slice-get` load the `ptr` word at offset 0 and bounds check the index against `len`. |
+| C99 | a view value is the `int32_t` byte offset of the same descriptor. The helpers `drg_fat_len`, `drg_bytes_get`, and `drg_slice_addr` of `include/drogen_rt.h` read the two words through `drg_mem_load_*` and trap through `drg_trap` on an out of range index, so the addresses and bytes agree with the WebAssembly backend. The `typedef struct { uint32_t ptr; uint32_t len; } drg_fat_ptr;` layout is exactly the table above and is only ever transferred with `memcpy`. |
 
 ## 6. Function Calling Convention and Name Mangling
 

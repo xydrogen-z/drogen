@@ -353,6 +353,11 @@
     ((or (string= type-text "i64") (string= type-text "u64")) #x7E)
     ((string= type-text "f32") #x7D)
     ((string= type-text "f64") #x7C)
+    ;; A str, bytes, or (slice T) value of issue #67 is an i32 offset of an eight byte
+    ;; fat pointer descriptor in the static data region, so its WebAssembly value type is
+    ;; i32 and the payload bytes are addressed through that descriptor.
+    ((member type-text '("str" "bytes") :test #'string=) #x7F)
+    ((not (null (ir-slice-element-type type-text))) #x7F)
     ;; An (opt T) value and a (res T E) value are tagged unions carried by an i32 pointer
     ;; to linear memory, exactly like an enum value of issue #63, so their WebAssembly
     ;; value type is i32 and the payload bytes live behind that address.
@@ -460,6 +465,16 @@
 (defvar *wasm-enums* nil
   "An alist of enum type name to its ((variant . payload-type) ...) alist for the module
   being emitted.")
+
+(defvar *wasm-data-entries* nil
+  "The static data layout entries of issue #67 for the module being emitted.")
+
+(defvar *wasm-local-types* nil
+  "The (name . type) bindings of the function being emitted, for type directed lowering.")
+
+(defvar *wasm-data-blob* nil
+  "The static data blob of issue #67 placed at byte offset 8, or nil when the module has
+  no literals.")
 
 (defparameter *wasm-opt-res-constructors* '("opt/none" "opt/some" "res/ok" "res/err")
   "The four opt and res constructor instructions of issue #64. Every one of them allocates
@@ -936,12 +951,17 @@
           (wasm-fail (ir-span node) (format nil "a float literal of type ~A" type))
           '()))))
     ((eq :unit (ast-node-kind node)) '())
-    ((eq :string (ast-node-kind node))
-     (wasm-fail (ir-span node) "a string literal")
-     '())
-    ((eq :bytes (ast-node-kind node))
-     (wasm-fail (ir-span node) "a bytes literal")
-     '())
+    ((member (ast-node-kind node) '(:string :bytes) :test #'eq)
+     (let ((address (ir-data-descriptor node *wasm-data-entries*)))
+       (cond
+         ((null address)
+          (wasm-fail (ir-span node)
+                     (format nil "a ~(~A~) literal outside the static data region"
+                             (ast-node-kind node)))
+          '())
+         (t
+          (setf *wasm-memory-used* t)
+          (list (list "i32.const" address))))))
     ((ir-node-list-p node) (wasm-lower-expression node wanted))
     (t
      (wasm-fail (ir-span node) (format nil "an unsupported ~(~A~) atom" (ast-node-kind node)))
@@ -970,6 +990,9 @@
       ((string= head "enum-payload") (wasm-lower-enum-access node :payload))
       ((wasm-opt-res-constructor-p head) (wasm-lower-opt-res-constructor node))
       ((wasm-arena-builtin-p head) (wasm-lower-arena-primitive head (rest kids) node))
+      ((member head '("str-len" "bytes-len" "slice-len" "bytes-get" "slice-get")
+               :test #'string=)
+       (wasm-lower-view-primitive node))
       ((string= head "const") (wasm-lower-const node))
       ((string= head "global-get") (wasm-lower-global-get node))
       ((string= head "if") (wasm-lower-if-value node wanted))
@@ -1493,6 +1516,98 @@
             (setf instructions (append instructions (wasm-lower-atom arg "i32"))))
           (append instructions (list (list "call" index)))))))))
 
+;;; -------------------------------------------------------------------------------------
+;;; View primitives (issue #67)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; A str, bytes, or (slice T) value is an i32 address of the eight byte fat pointer
+;;; descriptor that docs/ABI.md section 5 fixes: the payload offset at byte 0 and the
+;;; length at byte 4. str-len, bytes-len, and slice-len load the length word. bytes-get
+;;; loads the length, traps through unreachable when the unsigned index is at or past it,
+;;; and then loads the addressed byte with i32.load8_u. slice-get does the same with the
+;;; element stride of docs/ABI.md section 4.2 and the element mem-load opcode. Every one
+;;; of them sets the memory flag so the Memory section is written.
+
+(defun wasm-atom-type-text (node)
+  "The Core IR type text of the atom NODE in the function being emitted, or nil."
+  (cond
+    ((null node) nil)
+    ((ir-symbol-name node)
+     (let ((entry (assoc (ir-symbol-name node) *wasm-local-types* :test #'string=)))
+       (and entry (cdr entry))))
+    ((eq :string (ast-node-kind node)) "str")
+    ((eq :bytes (ast-node-kind node)) "bytes")
+    (t nil)))
+
+(defun wasm-lower-view-length (node)
+  "Lower one view length instruction to a load of the length word at offset 4."
+  (let ((view (second (ir-children node))))
+    (setf *wasm-memory-used* t)
+    (append (wasm-lower-atom view "i32")
+            (list (list "i32.const" 4)
+                  (list "i32.add")
+                  (list "i32.load" 2)))))
+
+(defun wasm-lower-view-bounds-check (view index)
+  "Lower INDEX, push the length of VIEW, and trap unless index < len (unsigned)."
+  (append (wasm-lower-atom index "i32")
+          (wasm-lower-atom view "i32")
+          (list (list "i32.const" 4)
+                (list "i32.add")
+                (list "i32.load" 2))
+          (list (list "i32.ge_u")
+                (list "if" :void)
+                (list "unreachable")
+                (list "end"))))
+
+(defun wasm-lower-view-payload-address (view index stride)
+  "Push the payload offset of VIEW plus INDEX times STRIDE."
+  (append (wasm-lower-atom view "i32")
+          (list (list "i32.load" 2))
+          (wasm-lower-atom index "i32")
+          (if (= stride 1)
+              nil
+              (list (list "i32.const" stride)
+                    (list "i32.mul")))
+          (list (list "i32.add"))))
+
+(defun wasm-lower-view-primitive (node)
+  "Lower one view primitive of issue #67."
+  (let ((head (ir-head node))
+        (kids (ir-children node)))
+    (setf *wasm-memory-used* t)
+    (cond
+      ((member head '("str-len" "bytes-len" "slice-len") :test #'string=)
+       (wasm-lower-view-length node))
+      ((string= head "bytes-get")
+       (let ((view (second kids))
+             (index (third kids)))
+         (append (wasm-lower-view-bounds-check view index)
+                 (wasm-lower-view-payload-address view index 1)
+                 (list (list "i32.load8_u" 0)))))
+      ((string= head "slice-get")
+       (let* ((view (second kids))
+              (index (third kids))
+              (view-type (wasm-atom-type-text view))
+              (element (and view-type (ir-slice-element-type view-type))))
+         (multiple-value-bind (size align) (ir-scalar-size-align element)
+           (let ((spec (and size (ir-field-memory-op element :load)))
+                 (stride (and size (ir-align-up size (min align *ir-max-align*)))))
+             (cond
+               ((or (null spec) (null stride))
+                (wasm-fail (ir-span node)
+                           (format nil "a slice-get of element type ~A"
+                                   (or element "unknown")))
+                '())
+               (t
+                (append (wasm-lower-view-bounds-check view index)
+                        (wasm-lower-view-payload-address view index stride)
+                        (list (list (ir-memory-op-wasm-mnemonic spec)
+                                    (ir-memory-op-wasm-align spec))))))))))
+      (t
+       (wasm-fail (ir-span node) (format nil "the view primitive ~A" head))
+       '()))))
+
 (defun wasm-lower-call (node)
   "Lower (call name arg ...) to instructions that leave the result on the stack."
   (let* ((kids (ir-children node))
@@ -1684,6 +1799,9 @@
           (wasm-lower-match node))
          ((wasm-opt-res-constructor-p head)
           (append (wasm-lower-opt-res-constructor node) (list (list "drop"))))
+         ((member head '("str-len" "bytes-len" "slice-len" "bytes-get" "slice-get")
+                  :test #'string=)
+          (append (wasm-lower-view-primitive node) (list (list "drop"))))
          ((string= head "try")
           (wasm-lower-try node))
          ((member head '("alloc" "load" "store" "tag-get"
@@ -2013,6 +2131,8 @@
    lowered and recorded on the function record, so the local declaration prefix of the
    emitted body declares them after every named slot."
   (let ((*wasm-local-table* (wasm-local-table fn))
+        (*wasm-local-types* (append (wasm-function-params fn)
+                                    (wasm-function-locals fn)))
         (*wasm-labels* nil)
         (*wasm-loop-context* nil)
         (*wasm-temp-count* 0)
@@ -2160,10 +2280,11 @@
 
 (defun wasm-compile-module (node &key memory)
   "Validate and lower one Core IR module node.
-   Returns (values functions exports ok-p diagnostics memory-used io-import arena-used).
-   arena-used is true when the module calls an arena primitive of issue #66, so the
-   Memory and Global sections of the bump allocator have to be written; a module that
-   never calls one keeps its bytes unchanged."
+   Returns (values functions exports ok-p diagnostics memory-used io-import arena-used
+   data-blob). arena-used is true when the module calls an arena primitive of issue #66,
+   so the Memory and Global sections of the bump allocator have to be written; data-blob
+   is the static data blob of issue #67 placed at byte offset 8, or nil when the module
+   has no literals. A module that never touches linear memory keeps its bytes unchanged."
   (let ((*wasm-diagnostics* nil)
         (*wasm-functions* nil)
         (*wasm-globals* nil)
@@ -2175,6 +2296,8 @@
         (*wasm-types* nil)
         (*wasm-arrays* nil)
         (*wasm-enums* nil)
+        (*wasm-data-entries* nil)
+        (*wasm-data-blob* nil)
         (*wasm-io-import-p* nil)
         (*wasm-arena-used* nil)
         (*wasm-arena-alloc-index* nil)
@@ -2182,7 +2305,7 @@
     (multiple-value-bind (check-ok check-diagnostics) (check-ir-module node)
       (unless check-ok
         (return-from wasm-compile-module
-          (values nil nil nil check-diagnostics *wasm-memory-used* nil nil))))
+          (values nil nil nil check-diagnostics *wasm-memory-used* nil nil nil))))
     (let* ((members (if (ir-node-list-p node) (cddr (ir-children node)) '()))
            (imports-node (ir-member members "imports")))
       (when (and imports-node (rest (ir-children imports-node)))
@@ -2191,35 +2314,43 @@
                    :found "one or more import declarations"
                    :message "Imported functions are not supported by the WebAssembly MVP backend yet."
                    :repair-hint "remove the imports member or inline the imported function"))
-      (setf *wasm-io-import-p* (wasm-module-uses-io-p node))
-      (setf *wasm-arena-used* (wasm-module-uses-arena-p node))
-      (when *wasm-arena-used*
-        (setf *wasm-memory-used* t))
-      (setf *wasm-globals* (wasm-collect-globals members))
-      (setf *wasm-types* (wasm-collect-types members))
-      (setf *wasm-arrays* (wasm-collect-arrays members))
-      (setf *wasm-enums* (wasm-collect-enums members))
-      (let* ((functions (wasm-collect-functions members))
-             (helpers nil))
-        (setf *wasm-functions* functions)
-        (let ((index (if *wasm-io-import-p* (1+ *wasm-io-import-index*) 0)))
-          (dolist (fn functions)
-            (setf (wasm-function-index fn) index)
-            (setf index (1+ index)))
-          ;; The internal arena helpers take the indices after the last user function, so
-          ;; they are created before any body is lowered and their calls can name them.
-          (setf helpers (wasm-arena-helper-functions node index)))
-        (dolist (fn functions)
-          (wasm-check-function-types fn)
-          (wasm-lower-function fn))
-        (let* ((all (append functions helpers))
-               (exports (wasm-collect-exports members functions)))
-          (setf *wasm-functions* all)
-          (if *wasm-diagnostics*
-              (values nil nil nil (ir-sort-diagnostics *wasm-diagnostics*) *wasm-memory-used*
-                      *wasm-io-import-p* *wasm-arena-used*)
-              (values all exports t nil *wasm-memory-used* *wasm-io-import-p*
-                      *wasm-arena-used*)))))))
+      (let* ((fns-node (ir-member members "fns"))
+             (literals (if fns-node (ir-collect-data-literals fns-node) '())))
+        (multiple-value-bind (entries blob heap-base) (ir-data-layout literals)
+          (setf *wasm-data-entries* entries)
+          (setf *wasm-data-blob* (if (plusp (length blob)) blob nil))
+          (let ((*wasm-heap-base* heap-base))
+            (setf *wasm-io-import-p* (wasm-module-uses-io-p node))
+            (setf *wasm-arena-used* (wasm-module-uses-arena-p node))
+            (when (or *wasm-arena-used* *wasm-data-blob*)
+              (setf *wasm-memory-used* t))
+            (setf *wasm-globals* (wasm-collect-globals members))
+            (setf *wasm-types* (wasm-collect-types members))
+            (setf *wasm-arrays* (wasm-collect-arrays members))
+            (setf *wasm-enums* (wasm-collect-enums members))
+            (let* ((functions (wasm-collect-functions members))
+                   (helpers nil))
+              (setf *wasm-functions* functions)
+              (let ((index (if *wasm-io-import-p* (1+ *wasm-io-import-index*) 0)))
+                (dolist (fn functions)
+                  (setf (wasm-function-index fn) index)
+                  (setf index (1+ index)))
+                ;; The internal arena helpers take the indices after the last user
+                ;; function, so they are created before any body is lowered and their
+                ;; calls can name them.
+                (setf helpers (wasm-arena-helper-functions node index)))
+              (dolist (fn functions)
+                (wasm-check-function-types fn)
+                (wasm-lower-function fn))
+              (let* ((all (append functions helpers))
+                     (exports (wasm-collect-exports members functions)))
+                (setf *wasm-functions* all)
+                (if *wasm-diagnostics*
+                    (values nil nil nil (ir-sort-diagnostics *wasm-diagnostics*)
+                            *wasm-memory-used* *wasm-io-import-p* *wasm-arena-used*
+                            *wasm-data-blob*)
+                    (values all exports t nil *wasm-memory-used* *wasm-io-import-p*
+                            *wasm-arena-used* *wasm-data-blob*))))))))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Binary encoding of lowered instructions
@@ -2340,6 +2471,19 @@
     (wasm-append-bytes payload (encode-u32-leb128 1))
     (wasm-finish payload)))
 
+(defun wasm-data-section (blob)
+  "The Data section payload (section id 11) of issue #67: one active segment
+   placing the static data blob at byte offset 8, below the bump heap base."
+  (let ((payload (wasm-buffer (+ 16 (length blob)))))
+    (wasm-append-bytes payload (encode-u32-leb128 1))
+    (wasm-push-byte payload #x00)
+    (wasm-push-byte payload (cdr (assoc "i32.const" *wasm-opcodes* :test #'string=)))
+    (wasm-append-bytes payload (encode-s32-leb128 8))
+    (wasm-push-byte payload (cdr (assoc "end" *wasm-opcodes* :test #'string=)))
+    (wasm-append-bytes payload (encode-u32-leb128 (length blob)))
+    (wasm-append-bytes payload blob)
+    (wasm-finish payload)))
+
 (defun wasm-export-section (exports)
   "The Export section payload: the exported functions in declaration order."
   (let ((payload (wasm-buffer 32)))
@@ -2360,7 +2504,7 @@
         (wasm-append-bytes payload body)))
     (wasm-finish payload)))
 
-(defun wasm-assemble-module (functions exports memory io-import &optional arena)
+(defun wasm-assemble-module (functions exports memory io-import &optional arena data)
   "Assemble the complete WebAssembly MVP binary of one lowered module.
    io-import is true when the module calls the capability gated print_i32 shim. It adds
    Import section 2 and puts the (i32) -> () signature first in the Type section, so the
@@ -2390,11 +2534,14 @@
     (when memory
       (wasm-append-bytes out (encode-section 5 (wasm-memory-section))))
     (when arena
-      (wasm-append-bytes out (encode-section 6 (wasm-global-section))))
+      (let ((*wasm-heap-base* (if data (+ 8 (length data)) 8)))
+        (wasm-append-bytes out (encode-section 6 (wasm-global-section)))))
     (when exports
       (wasm-append-bytes out (encode-section 7 (wasm-export-section exports))))
     (when functions
       (wasm-append-bytes out (encode-section 10 (wasm-code-section functions))))
+    (when data
+      (wasm-append-bytes out (encode-section 11 (wasm-data-section data))))
     (wasm-finish out)))
 
 ;;; -------------------------------------------------------------------------------------
@@ -2514,7 +2661,7 @@
     (push "  )" lines)
     (nreverse lines)))
 
-(defun wasm-wat-text (functions exports io-import memory &optional arena)
+(defun wasm-wat-text (functions exports io-import memory &optional arena data)
   "The deterministic WebAssembly text of one lowered module.
    io-import declares the capability gated env.print_i32 import, and the defined function
    type and call indices of the module then follow the import at index zero. memory
@@ -2543,6 +2690,10 @@
         (setf index (1+ index))))
     (when memory
       (push "  (memory 1)" lines))
+    (when data
+      (push (format nil "  (data (i32.const 8) \"~{~2,'0x~}\")"
+                    (coerce data 'list))
+            lines))
     (when arena
       (push (format nil "  (global $~A (mut i32) (i32.const ~D))"
                     (wasm-wat-id *wasm-arena-global-name*)
@@ -2571,23 +2722,29 @@
    Returns (values bytes diagnostics). bytes is nil when any diagnostic was recorded, so
    a failed emission never yields a partial module. memory requests one 64 KiB page of
    linear memory in the Memory section."
-  (multiple-value-bind (functions exports ok diagnostics memory-used io-import arena-used)
+  (multiple-value-bind (functions exports ok diagnostics memory-used io-import arena-used
+                        data-blob)
       (wasm-compile-module node :memory memory)
     (if (not ok)
         (values nil diagnostics)
-        (values (wasm-assemble-module functions exports memory-used io-import arena-used)
+        (values (wasm-assemble-module functions exports memory-used io-import arena-used
+                                       data-blob)
                 nil))))
 
 (defun emit-wat-module (node)
   "Emit deterministic WebAssembly text for one validated Core IR module node.
    Returns (values text diagnostics). text is nil when any diagnostic was recorded."
-  (multiple-value-bind (functions exports ok diagnostics memory-used io-import arena-used)
+  (multiple-value-bind (functions exports ok diagnostics memory-used io-import arena-used
+                        data-blob)
       (wasm-compile-module node)
     (if (not ok)
         (values nil diagnostics)
         (let ((*wasm-functions* functions)
-              (*wasm-io-import-p* io-import))
-          (values (wasm-wat-text functions exports io-import memory-used arena-used) nil)))))
+              (*wasm-io-import-p* io-import)
+              (*wasm-heap-base* (if data-blob (+ 8 (length data-blob)) 8)))
+          (values (wasm-wat-text functions exports io-import memory-used arena-used
+                                  data-blob)
+                  nil)))))
 
 (defun emit-wasm-source (source &key (file "<input>"))
   "Read, validate, and emit WebAssembly MVP bytes for Core IR source text.

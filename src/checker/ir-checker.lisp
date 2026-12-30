@@ -238,6 +238,7 @@
        (cond
          ((member name *ir-scalar-types* :test #'string=) name)
          ((not (null (nth-value 0 (ir-opt-res-parts name)))) name)
+         ((not (null (ir-slice-element-type name))) name)
          (t nil))))
     ((ir-node-list-p node) (ir-compound-type node))
     (t nil)))
@@ -1555,6 +1556,11 @@
        (values (ir-check-array-get node scope labels sig) scope))
       ((string= head "array-set")
        (values (ir-check-array-set node scope labels sig) scope))
+      ((string= head "str-len") (values (ir-check-str-len node scope sig) scope))
+      ((string= head "bytes-len") (values (ir-check-bytes-len node scope sig) scope))
+      ((string= head "bytes-get") (values (ir-check-bytes-get node scope labels sig) scope))
+      ((string= head "slice-len") (values (ir-check-slice-len node scope sig) scope))
+      ((string= head "slice-get") (values (ir-check-slice-get node scope labels sig) scope))
       ((string= head "enum-size") (values (ir-check-enum-size node) scope))
       ((string= head "enum-tag") (values (ir-check-enum-tag node) scope))
       ((string= head "enum-is")
@@ -2323,6 +2329,125 @@
     "unit"))
 
 ;;; -------------------------------------------------------------------------------------
+;;; View primitives (issue #67)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; A str, bytes, and (slice T) value is a fat pointer held in the static data region of
+;;; docs/ABI.md section 5. The five checked primitives of issue #67 read it:
+;;;
+;;;   (str-len s)          (s str)             -> i32 ! (alloc)
+;;;   (bytes-len b)        (b bytes)           -> i32 ! (alloc)
+;;;   (bytes-get b idx)    (b bytes)(i32)      -> u32 ! (alloc), traps on OOB index
+;;;   (slice-len s)        (s (slice T))       -> i32 ! (alloc)
+;;;   (slice-get s idx)    (s (slice T))(i32)  -> T ! (alloc), traps on OOB index
+
+(defun ir-check-view-arg-count (node expected form)
+  "Report DRG-E3002 when NODE does not carry EXPECTED operands."
+  (let ((count (1- (length (ir-children node)))))
+    (when (/= count expected)
+      (ir-diag "DRG-E3002" (ir-span node)
+               :expected (format nil "~D operands" expected)
+               :found (format nil "~D operands" count)
+               :message (format nil "The instruction ~A takes exactly ~D operands."
+                                (ir-head node) expected)
+               :repair-hint (format nil "write (~A)" form)))
+    (= count expected)))
+
+(defun ir-check-view-atom-type (arg scope sig)
+  "The type text of the atom ARG in SCOPE."
+  (and arg (ir-atom-type arg scope sig)))
+
+(defun ir-check-str-len (node scope sig)
+  "Check (str-len s) and return the i32 type."
+  (ir-require-effect "alloc" (ir-span node) sig "str-len")
+  (when (ir-check-view-arg-count node 1 "str-len s")
+    (let ((type (ir-check-view-atom-type (second (ir-children node)) scope sig)))
+      (when (and type (not (string= type "str")))
+        (ir-diag "DRG-E3003" (ir-span (second (ir-children node)))
+                 :expected "str"
+                 :found type
+                 :message "The operand of str-len must have type str."
+                 :repair-hint "pass a str operand"))))
+  "i32")
+
+(defun ir-check-bytes-len (node scope sig)
+  "Check (bytes-len b) and return the i32 type."
+  (ir-require-effect "alloc" (ir-span node) sig "bytes-len")
+  (when (ir-check-view-arg-count node 1 "bytes-len b")
+    (let ((type (ir-check-view-atom-type (second (ir-children node)) scope sig)))
+      (when (and type (not (string= type "bytes")))
+        (ir-diag "DRG-E3003" (ir-span (second (ir-children node)))
+                 :expected "bytes"
+                 :found type
+                 :message "The operand of bytes-len must have type bytes."
+                 :repair-hint "pass a bytes operand"))))
+  "i32")
+
+(defun ir-check-bytes-get (node scope labels sig)
+  "Check (bytes-get b idx) and return the u32 type."
+  (declare (ignore labels))
+  (ir-require-effect "alloc" (ir-span node) sig "bytes-get")
+  (when (ir-check-view-arg-count node 2 "bytes-get b idx")
+    (let* ((kids (ir-children node))
+           (type (ir-check-view-atom-type (second kids) scope sig))
+           (index (third kids))
+           (index-type (ir-check-view-atom-type index scope sig)))
+      (when (and type (not (string= type "bytes")))
+        (ir-diag "DRG-E3003" (ir-span (second kids))
+                 :expected "bytes"
+                 :found type
+                 :message "The view operand of bytes-get must have type bytes."
+                 :repair-hint "pass a bytes operand"))
+      (when (and index-type (not (string= index-type "i32")))
+        (ir-diag "DRG-E3003" (ir-span index)
+                 :expected "i32"
+                 :found index-type
+                 :message "The index operand of bytes-get must have type i32."
+                 :repair-hint "pass an i32 index"))))
+  "u32")
+
+(defun ir-check-slice-len (node scope sig)
+  "Check (slice-len s) and return the i32 type."
+  (ir-require-effect "alloc" (ir-span node) sig "slice-len")
+  (when (ir-check-view-arg-count node 1 "slice-len s")
+    (let* ((arg (second (ir-children node)))
+           (type (ir-check-view-atom-type arg scope sig)))
+      (when (and type (null (ir-slice-element-type type)))
+        (ir-diag "DRG-E3003" (ir-span arg)
+                 :expected "(slice T)"
+                 :found type
+                 :message "The operand of slice-len must have a slice type."
+                 :repair-hint "pass a (slice T) operand"))))
+  "i32")
+
+(defun ir-check-slice-get (node scope labels sig)
+  "Check (slice-get s idx) and return the element type of the slice."
+  (declare (ignore labels))
+  (ir-require-effect "alloc" (ir-span node) sig "slice-get")
+  (let ((element nil))
+    (when (ir-check-view-arg-count node 2 "slice-get s idx")
+      (let* ((kids (ir-children node))
+             (arg (second kids))
+             (type (ir-check-view-atom-type arg scope sig))
+             (index (third kids))
+             (index-type (ir-check-view-atom-type index scope sig)))
+        (cond
+          ((and type (null (ir-slice-element-type type)))
+           (ir-diag "DRG-E3003" (ir-span arg)
+                    :expected "(slice T)"
+                    :found type
+                    :message "The view operand of slice-get must have a slice type."
+                    :repair-hint "pass a (slice T) operand"))
+          (type (setf element (ir-slice-element-type type))))
+        (when (and index-type (not (string= index-type "i32")))
+          (ir-diag "DRG-E3003" (ir-span index)
+                   :expected "i32"
+                   :found index-type
+                   :message "The index operand of slice-get must have type i32."
+                   :repair-hint "pass an i32 index"))))
+    (or element "unit")))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Enum instructions and the exhaustive match (issue #63)
 ;;; -------------------------------------------------------------------------------------
 
@@ -2738,6 +2863,17 @@
         ((and head (string= head "res") (= (length parts) 3))
          (values :res (second parts) (third parts)))
         (t nil)))))
+
+(defun ir-slice-element-type (type-text)
+  "The element type text of a (slice T) type text, or nil when it is not a slice type."
+  (when (and (stringp type-text)
+             (> (length type-text) 1)
+             (char= (char type-text 0) #\()
+             (char= (char type-text (1- (length type-text))) #\)))
+    (let* ((parts (ir-canonical-type-parts (subseq type-text 1 (1- (length type-text)))))
+           (head (first parts)))
+      (when (and head (string= head "slice") (= (length parts) 2))
+        (second parts)))))
 
 (defun ir-opt-res-variants (type-text)
   "The ((variant-name . payload-type) ...) alist of an (opt T) or (res T E) type text.
@@ -3219,3 +3355,118 @@
               (unless node-ok (setf ok nil))
               (setf diagnostics (append diagnostics node-diagnostics))))
           (values ok (ir-sort-diagnostics diagnostics))))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Static data layout for views (issue #67)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; Every string and bytes literal is interned once in the static data region of
+;;; docs/ABI.md section 5. The region starts at byte 8, the first address past the null
+;;; guard, and holds the payload bytes of each distinct literal followed by its eight byte
+;;; fat pointer descriptor (ptr: u32, len: u32). The bump heap base is aligned up to eight
+;;; bytes above the end of the region, so an arena allocation can never overwrite static
+;;; data. The layout is a pure function of the distinct literal bytes in first occurrence
+;;; order, so the WebAssembly and C99 backends agree on every address.
+
+(defun ir-utf8-bytes (string)
+  "The UTF-8 encoding of STRING as a simple vector of unsigned bytes."
+  (let ((buffer (make-array 0 :element-type '(unsigned-byte 8)
+                              :adjustable t :fill-pointer 0)))
+    (flet ((push-byte (byte)
+             (vector-push-extend (logand byte #xFF) buffer)))
+      (loop for character across string
+            for code = (char-code character)
+            do (cond
+                 ((< code #x80) (push-byte code))
+                 ((< code #x800)
+                  (push-byte (logior #xC0 (ash code -6)))
+                  (push-byte (logior #x80 (logand code #x3F))))
+                 ((< code #x10000)
+                  (push-byte (logior #xE0 (ash code -12)))
+                  (push-byte (logior #x80 (logand (ash code -6) #x3F)))
+                  (push-byte (logior #x80 (logand code #x3F))))
+                 (t
+                  (push-byte (logior #xF0 (ash code -18)))
+                  (push-byte (logior #x80 (logand (ash code -12) #x3F)))
+                  (push-byte (logior #x80 (logand (ash code -6) #x3F)))
+                  (push-byte (logior #x80 (logand code #x3F)))))))
+    (let* ((n (length buffer))
+           (result (make-array n :element-type '(unsigned-byte 8))))
+      (loop for i from 0 below n do (setf (aref result i) (aref buffer i)))
+      result)))
+
+(defun ir-literal-bytes (node)
+  "The byte vector of one string or bytes literal node, or nil when NODE is not one."
+  (case (ast-node-kind node)
+    (:string (ir-utf8-bytes (ast-node-value node)))
+    (:bytes
+     (let* ((items (ast-node-value node))
+            (n (length items))
+            (result (make-array n :element-type '(unsigned-byte 8))))
+       (loop for i from 0 below n
+             do (setf (aref result i) (logand (nth i items) #xFF)))
+       result))
+    (otherwise nil)))
+
+(defun ir-collect-data-literals (node)
+  "The distinct literal byte vectors of NODE in first occurrence order."
+  (let ((seen '()))
+    (labels ((walk (n)
+               (cond
+                 ((null n) nil)
+                 ((not (ast-node-p n)) nil)
+                 ((member (ast-node-kind n) '(:string :bytes))
+                  (let ((bytes (ir-literal-bytes n)))
+                    (unless (some (lambda (entry) (equalp entry bytes)) seen)
+                      (setf seen (append seen (list bytes))))))
+                 ((ir-node-list-p n)
+                  (dolist (kid (ast-node-value n)) (walk kid))))))
+      (walk node))
+    seen))
+
+(defun ir-data-layout (literals)
+  "The (values entries blob heap-base) of the static data layout.
+   ENTRIES is a list of (bytes payload-address descriptor-address) in layout order,
+   BLOB is the byte vector placed at offset 8, and HEAP-BASE is the aligned bump heap
+   base above the region."
+  (let ((cursor 8)
+        (entries '()))
+    (dolist (bytes literals)
+      (let* ((len (length bytes))
+             (payload (if (> len 0) cursor 0))
+             (descriptor nil))
+        (when (> len 0)
+          (setf cursor (+ cursor len)))
+        (setf cursor (ir-align-up cursor 4))
+        (setf descriptor cursor)
+        (setf cursor (+ cursor 8))
+        (push (list bytes payload descriptor) entries)))
+    (let* ((heap-base (ir-align-up cursor 8))
+           (blob (make-array (- heap-base 8)
+                             :element-type '(unsigned-byte 8)
+                             :initial-element 0)))
+      (dolist (entry entries)
+        (let* ((bytes (first entry))
+               (payload (second entry))
+               (descriptor (third entry))
+               (len (length bytes)))
+          (when (> len 0)
+            (loop for i from 0 below len
+                  do (setf (aref blob (+ (- payload 8) i)) (aref bytes i))))
+          (let ((base (- descriptor 8)))
+            (loop for i from 0 below 4
+                  do (setf (aref blob (+ base i))
+                           (logand (ash payload (* -8 i)) #xFF))
+                     (setf (aref blob (+ base 4 i))
+                           (logand (ash len (* -8 i)) #xFF))))))
+      (values (nreverse entries) blob heap-base))))
+
+(defun ir-data-entry-for (bytes entries)
+  "The data layout entry whose payload bytes equal BYTES, or nil."
+  (find bytes entries :key #'first :test #'equalp))
+
+(defun ir-data-descriptor (node entries)
+  "The descriptor address of a literal NODE in ENTRIES, or nil."
+  (let* ((bytes (and node (ast-node-p node) (ir-literal-bytes node)))
+         (entry (and bytes (ir-data-entry-for bytes entries))))
+    (and entry (third entry))))

@@ -113,7 +113,10 @@ passes land.
 
 The deterministic arena bump allocator of issue #66 sits on top of that page. Per
 `docs/ABI.md`, addresses `0..7` are the null sentinel, so the bump pointer starts at
-`DRG_HEAP_BASE` `8` and every allocation is eight byte aligned. All three primitives
+`DRG_HEAP_BASE` `8` and every allocation is eight byte aligned. For a module with literal
+static data of issue #67 the emitted module local `drg_data_init` raises both
+`drg_heap_base` and `drg_heap_ptr` above the static data region before any function runs,
+so an allocation can never overwrite a literal. All three primitives
 require the `alloc` effect on the calling function, and each lowers to the helper of the
 same name in `include/drogen_rt.h`: `(alloc-bytes size)` lowers to the expression
 `drg_arena_alloc_bytes(size)`, `(arena-mark)` lowers to `drg_arena_mark()`, and
@@ -122,6 +125,18 @@ through `drg_trap` on a negative size, on an aligned mark above the page, and on
 that does not fit in the page, and the reset traps on a mark below `8` or above the current
 bump pointer, so an allocation failure is always a deterministic trap. The caller owned
 drg_arena struct and drg_arena_alloc helper stay in the header unchanged.
+
+The static data region and view primitives of issue #67 are emitted by the C99 backend.
+Every distinct string (UTF-8) and bytes literal is interned once into the module local
+`drg_data_blob`, which `drg_data_init` copies to byte offset 8 of `drg_mem` and then
+raises the bump heap base above the region. The blob holds each payload followed by its
+eight byte fat pointer descriptor of docs/ABI.md section 5, and the emitter and the Wasm
+backend use the same deterministic layout helper, so the descriptor and payload addresses
+agree. A literal lowers to its descriptor address, and the five primitives reach
+`include/drogen_rt.h`: `str-len`, `bytes-len`, and `slice-len` lower to
+`drg_fat_len(fat)`, `bytes-get` lowers to `drg_bytes_get(fat, idx)`, and `slice-get` lowers
+to `drg_mem_load_<type>(drg_slice_addr(fat, idx, stride))`. Every helper bounds checks the
+descriptor and the index and traps through `drg_trap` on an out of range index.
 
 Still planned: the arena and region emission passes of `alloc`, `load`, `store`, `field-get`,
 `field-set`, and `tag-get`, the labelled control flow of `block`, `loop` with a label, `br`,
@@ -274,9 +289,10 @@ ABI and FFI notes:
 - The native ABI is the platform C ABI with fixed-width scalars from `<stdint.h>`:
   `int32_t`, `uint32_t`, `int64_t`, `uint64_t`, `float`, `double`, and `int32_t` for
   `bool` carrying only `0` or `1`. `unit` has no carrier and is `void`.
-- View types (`str`, `bytes`, `(slice T)`) are a two-field value of `ptr` and `len`. The
-  emitter passes them as two arguments rather than a struct, so no host struct layout is
-  ever depended on.
+- View types (`str`, `bytes`, `(slice T)`) are an eight byte two-field value of `ptr` and
+  `len` stored in linear memory. In the implemented v0.1 subset a view value is the
+  `int32_t` address of that descriptor, so no host struct layout is depended on and the
+  carrier matches the WebAssembly backend exactly.
 - Aggregates cross the ABI boundary as an `i32` linear memory offset, never as a C
   struct.
 - `ffi` imports are declared by the module, so the generated unit emits the matching

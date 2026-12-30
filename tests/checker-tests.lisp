@@ -2590,4 +2590,92 @@
     (test-checker-opt-res-constructors)
     (test-checker-opt-res-match)
     (test-checker-try)
+    (test-checker-view-primitives)
     *check-count*))
+
+;;; -------------------------------------------------------------------------------------
+;;; View primitives (issue #67)
+;;; -------------------------------------------------------------------------------------
+
+(defun test-checker-view-primitives ()
+  (expect-clean
+   "str, bytes, and slice view primitives"
+   '(ir-module example/views
+      (version "0.1")
+      (imports)
+      (globals)
+      (types)
+      (fns
+        (ir-fn lens
+          (params (s str) (b bytes) (sl (slice i32)))
+          (ret i32)
+          (effects alloc)
+          (locals (a i32) (c i32) (d i32) (e u32) (f i32))
+          (body
+            (let a i32 (str-len s))
+            (let c i32 (bytes-len b))
+            (let d i32 (slice-len sl))
+            (let e u32 (bytes-get b a))
+            (let f i32 (slice-get sl (:int "i32" 0)))
+            (return f))))
+      (exports (lens))))
+  ;; An arity error is DRG-E3002.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/views-arity
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn bad
+              (params (b bytes))
+              (ret u32)
+              (effects alloc)
+              (locals (e u32))
+              (body
+                (let e u32 (bytes-get b))
+                (return e))))
+          (exports (bad))))
+    (expect-rejected "view arity mismatch" diagnostics ok "DRG-E3002")
+    (expect-diagnostic-fields "view arity mismatch" diagnostics))
+  ;; A wrong operand type is DRG-E3003.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/views-type
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn bad
+              (params (b bytes))
+              (ret i32)
+              (effects alloc)
+              (locals (n i32))
+              (body
+                (let n i32 (str-len b))
+                (return n))))
+          (exports (bad))))
+    (expect-rejected "view type mismatch" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "view type mismatch" diagnostics))
+  ;; A missing alloc effect is DRG-E3004.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/views-effect
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn bad
+              (params (s str))
+              (ret i32)
+              (effects pure)
+              (locals (n i32))
+              (body
+                (let n i32 (str-len s))
+                (return n))))
+          (exports (bad))))
+    (expect-rejected "view undeclared alloc effect" diagnostics ok "DRG-E3004")
+    (expect-diagnostic-fields "view undeclared alloc effect" diagnostics)))

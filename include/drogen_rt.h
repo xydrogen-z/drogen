@@ -65,6 +65,13 @@ DRG_MAYBE_UNUSED static uint8_t drg_mem[DRG_MEM_SIZE];
 
 DRG_MAYBE_UNUSED static uint32_t drg_heap_ptr = DRG_HEAP_BASE;
 
+/* The base of the allocatable region. It is DRG_HEAP_BASE for a module without static
+ * data, and a module with literals raises it above the static data region at start-up
+ * through its own module local init helper, so an arena allocation can never overwrite a
+ * string or bytes literal. */
+
+DRG_MAYBE_UNUSED static uint32_t drg_heap_base = DRG_HEAP_BASE;
+
 DRG_MAYBE_UNUSED static inline void drg_mem_store_i32(int32_t addr, int32_t val) {
   if (addr < 0 || (size_t)addr + 4u > (size_t)DRG_MEM_SIZE) {
     drg_trap("mem-store-i32 OOB");
@@ -230,6 +237,36 @@ DRG_MAYBE_UNUSED static inline int32_t drg_array_addr(int32_t ptr, int32_t idx,
     drg_trap("array index out of bounds");
   }
   return drg_i32_add(ptr, (int32_t)((uint32_t)idx * stride));
+}
+
+/* ---------------------------------------------------------------------------------------
+ * Fat pointer view helpers (issue #67)
+ *
+ * A str, bytes, or (slice T) value is the address of an eight byte fat pointer descriptor
+ * in the static data region of docs/ABI.md section 5: the payload offset is a little
+ * endian u32 at byte 0 and the length is a little endian u32 at byte 4. Every helper
+ * bounds checks the descriptor itself through the memory primitives and traps on an
+ * out of range index before any address arithmetic reaches memory.
+ * ------------------------------------------------------------------------------------- */
+
+DRG_MAYBE_UNUSED static inline uint32_t drg_fat_len(int32_t fat) {
+  return drg_mem_load_u32(drg_i32_add(fat, 4));
+}
+
+DRG_MAYBE_UNUSED static inline uint32_t drg_bytes_get(int32_t fat, int32_t idx) {
+  uint32_t len = drg_fat_len(fat);
+  int32_t ptr = drg_mem_load_i32(fat);
+  if (idx < 0 || (uint32_t)idx >= len) {
+    drg_trap("bytes-get: index out of bounds");
+  }
+  return drg_mem_load_u8(drg_i32_add(ptr, idx));
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_slice_addr(int32_t fat, int32_t idx,
+                                                      uint32_t stride) {
+  uint32_t len = drg_fat_len(fat);
+  int32_t ptr = drg_mem_load_i32(fat);
+  return drg_array_addr(ptr, idx, len, stride);
 }
 
 DRG_MAYBE_UNUSED static inline int32_t drg_i32_div_s(int32_t a, int32_t b) {
@@ -464,7 +501,7 @@ DRG_MAYBE_UNUSED static inline int32_t drg_arena_mark(void) {
 }
 
 DRG_MAYBE_UNUSED static inline void drg_arena_reset(int32_t mark) {
-  if (mark < (int32_t)DRG_HEAP_BASE || (uint32_t)mark > drg_heap_ptr) {
+  if (mark < (int32_t)drg_heap_base || (uint32_t)mark > drg_heap_ptr) {
     drg_trap("arena-reset: mark out of range");
   }
   drg_heap_ptr = (uint32_t)mark;

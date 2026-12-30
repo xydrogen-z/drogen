@@ -1123,4 +1123,60 @@
     (test-c99-array-access)
     (test-c99-enum-access)
     (test-c99-opt-res-try)
+    (test-c99-view-primitives)
     *check-count*))
+
+;;; -------------------------------------------------------------------------------------
+;;; View primitives and the static data region (issue #67)
+;;; -------------------------------------------------------------------------------------
+
+(defun c99-view-module ()
+  "A module with a string literal, a bytes literal, and the view length primitives."
+  '(ir-module example/views
+     (version "0.1")
+     (imports)
+     (globals)
+     (types)
+     (fns
+       (ir-fn strl
+         (params (x i32))
+         (ret i32)
+         (effects alloc)
+         (locals (n i32))
+         (body
+           (let n i32 (str-len "hi"))
+           (return n)))
+       (ir-fn bg
+         (params (i i32))
+         (ret u32)
+         (effects alloc)
+         (locals (b u32))
+         (body
+           (let b u32 (bytes-get (:bytes 1 2 3) i))
+           (return b))))
+     (exports (strl) (bg))))
+
+(defun test-c99-view-primitives ()
+  (multiple-value-bind (source diagnostics) (c99-emit (c99-view-module))
+    (expect-equal "c99 views: no diagnostics" 0 (length diagnostics))
+    (expect-true "c99 views: emits a translation unit"
+                 (and (stringp source) (> (length source) 0)))
+    ;; The static data blob holds "hi" plus its descriptor and the bytes literal, and the
+    ;; module local init helper raises the bump heap base above the region.
+    (expect-true "c99 views: the static data blob is declared"
+                 (c99-contains-p "static const uint8_t drg_data_blob[24]" source))
+    (expect-true "c99 views: the init helper copies the blob at byte offset 8"
+                 (c99-contains-p "memcpy(&drg_mem[8], drg_data_blob, (size_t)24);" source))
+    (expect-true "c99 views: the init helper raises the heap base above the data"
+                 (c99-contains-p "drg_heap_base = 32u;" source))
+    (expect-true "c99 views: every function calls the init helper"
+                 (c99-contains-p "drg_data_init();" source))
+    ;; The view primitives reach the include/drogen_rt.h fat pointer helpers.
+    (expect-true "c99 views: str-len reaches drg_fat_len"
+                 (c99-contains-p "drg_fat_len(((int32_t)12))" source))
+    (expect-true "c99 views: bytes-get reaches drg_bytes_get"
+                 (c99-contains-p "drg_bytes_get(((int32_t)24), drg_v_i)" source))
+    (multiple-value-bind (again again-diagnostics) (c99-emit (c99-view-module))
+      (expect-equal "c99 views: second run diagnostics" 0 (length again-diagnostics))
+      (expect-true "c99 views: byte identical across runs"
+                   (string= source again)))))

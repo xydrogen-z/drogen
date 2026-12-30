@@ -45,6 +45,16 @@
   "An alist of array type name to its (element-type . length) declaration for the module
   being emitted.")
 
+(defvar *c99-data-entries* nil
+  "The static data layout entries of issue #67 for the module being emitted.")
+
+(defvar *c99-data-blob* nil
+  "The static data blob of issue #67 placed at byte offset 8, or nil when the module has
+  no literals.")
+
+(defvar *c99-local-types* nil
+  "The (name . type) bindings of the function being emitted, for type directed lowering.")
+
 (defvar *c99-temp-index* 0
   "The monotonic scratch counter of the function under emission. A try form of issue #64
   evaluates its operand once into a block scoped temporary before it compares the tag, so
@@ -115,6 +125,10 @@
     ((string= type-text "f64") "double")
     ((string= type-text "bool") "int32_t")
     ((string= type-text "unit") "void")
+    ;; A str, bytes, or (slice T) value of issue #67 is the int32_t address of an eight
+    ;; byte fat pointer descriptor in the static data region.
+    ((member type-text '("str" "bytes") :test #'string=) "int32_t")
+    ((not (null (ir-slice-element-type type-text))) "int32_t")
     ;; An (opt T) value and a (res T E) value are tagged unions carried by an i32 pointer
     ;; to linear memory, exactly like an enum value of issue #63, so their C99 type is the
     ;; int32_t address the constructors of issue #64 hand back.
@@ -202,6 +216,10 @@
             (c99-integer-text value type))))
     (:bool (if (ast-node-value node) "1" "0"))
     (:float (c99-float-text node (getf (ast-node-value node) :type)))
+    (:string (let ((address (ir-data-descriptor node *c99-data-entries*)))
+               (and address (format nil "((int32_t)~D)" address))))
+    (:bytes (let ((address (ir-data-descriptor node *c99-data-entries*)))
+              (and address (format nil "((int32_t)~D)" address))))
     (otherwise nil)))
 
 ;;; -------------------------------------------------------------------------------------
@@ -218,7 +236,7 @@
      (c99-variable (ir-symbol-name node)))
     ((ir-node-list-p node)
      (c99-instruction-expression node))
-    ((member (ast-node-kind node) '(:int :bool :float) :test #'eq)
+    ((member (ast-node-kind node) '(:int :bool :float :string :bytes) :test #'eq)
      (or (c99-literal-expression node)
          (progn
            (c99-fail (ir-span node)
@@ -250,6 +268,9 @@
        (c99-enum-const-text node head))
       ((string= head "enum-is") (c99-enum-access-expression node :is))
       ((string= head "enum-payload") (c99-enum-access-expression node :payload))
+      ((member head '("str-len" "bytes-len" "slice-len" "bytes-get" "slice-get")
+               :test #'string=)
+       (c99-view-expression node))
       ((c99-opt-res-constructor-p head) (c99-opt-res-constructor-text node))
       ((c99-arena-builtin-p head) (c99-arena-expression head (rest kids) node))
       ((string= head "const") (c99-const-expression node))
@@ -575,6 +596,50 @@
        "0")
       (t
        (format nil "~A(~{~A~^, ~})" head (mapcar #'c99-expression args))))))
+
+(defun c99-atom-type-text (node)
+  "The Core IR type text of the atom NODE in the function being emitted, or nil."
+  (cond
+    ((null node) nil)
+    ((ir-symbol-name node)
+     (let ((entry (assoc (ir-symbol-name node) *c99-local-types* :test #'string=)))
+       (and entry (cdr entry))))
+    ((eq :string (ast-node-kind node)) "str")
+    ((eq :bytes (ast-node-kind node)) "bytes")
+    (t nil)))
+
+(defun c99-view-expression (node)
+  "The C99 expression text of one view primitive of issue #67."
+  (let ((head (ir-head node))
+        (kids (ir-children node)))
+    (cond
+      ((member head '("str-len" "bytes-len" "slice-len") :test #'string=)
+       (format nil "drg_fat_len(~A)" (c99-expression (second kids))))
+      ((string= head "bytes-get")
+       (format nil "drg_bytes_get(~A, ~A)"
+               (c99-expression (second kids))
+               (c99-expression (third kids))))
+      ((string= head "slice-get")
+       (let* ((view (second kids))
+              (index (third kids))
+              (view-type (c99-atom-type-text view))
+              (element (and view-type (ir-slice-element-type view-type))))
+         (multiple-value-bind (size align) (ir-scalar-size-align element)
+           (let* ((spec (and size (ir-field-memory-op element :load)))
+                  (helper (and spec (c99-memory-helper-name (first spec))))
+                  (stride (and size (ir-align-up size (min align *ir-max-align*)))))
+             (cond
+               ((or (null helper) (null stride))
+                (c99-fail (ir-span node)
+                          (format nil "a slice-get of element type ~A"
+                                  (or element "unknown")))
+                "0")
+               (t
+                (format nil "~A(drg_slice_addr(~A, ~A, ~Du))"
+                        helper (c99-expression view) (c99-expression index) stride)))))))
+      (t
+       (c99-fail (ir-span node) (format nil "the view primitive ~A" head))
+       "0"))))
 
 (defparameter *c99-arena-builtins*
   '(("alloc-bytes" "drg_arena_alloc_bytes" 1 "i32")
@@ -1132,6 +1197,9 @@
             (list (format nil "~A(void)(~A);" indent (c99-enum-const-text node head))))
            ((string= head "enum-is")
             (list (format nil "~A(void)(~A);" indent (c99-enum-access-expression node :is))))
+           ((member head '("str-len" "bytes-len" "slice-len" "bytes-get" "slice-get")
+                    :test #'string=)
+            (list (format nil "~A(void)(~A);" indent (c99-view-expression node))))
            ((string= head "enum-payload")
             (list (format nil "~A(void)(~A);" indent (c99-enum-access-expression node :payload))))
            ((string= head "enum-set") (c99-enum-set-lines node level))
@@ -1573,7 +1641,11 @@
   (let ((lines '())
         (declarations (c99-declaration-list fn))
         (*c99-temp-index* 0)
+        (*c99-local-types* (append (c99-function-params fn)
+                                   (c99-function-locals fn)))
         (*c99-current-return* (c99-function-return-type fn)))
+    (when *c99-data-blob*
+      (push "  drg_data_init();" lines))
     (dolist (binding declarations)
       (unless (c99-param-declared-p fn (car binding))
         (push (format nil "  ~A ~A = 0;"
@@ -1590,13 +1662,41 @@
           lines)
     (nreverse lines)))
 
-(defun c99-module-text (functions)
+(defun c99-data-lines (blob)
+  "The C99 declarations of the static data region of issue #67 and its idempotent init
+   helper. The helper copies the blob to byte offset 8 of drg_mem and raises the bump
+   heap base above the region, so an arena allocation can never overwrite static data."
+  (let ((lines '())
+        (n (length blob))
+        (hex '()))
+    (loop for i from 0 below n
+          do (push (format nil "0x~2,'0x" (aref blob i)) hex))
+    (push "/* Deterministic static data region of issue #67, placed at byte offset 8. */" lines)
+    (push (format nil "static const uint8_t drg_data_blob[~D] = { ~{~A~^, ~} };"
+                  n (nreverse hex))
+          lines)
+    (push "static int drg_data_ready = 0;" lines)
+    (push "DRG_MAYBE_UNUSED static void drg_data_init(void) {" lines)
+    (push "  if (!drg_data_ready) {" lines)
+    (push (format nil "    memcpy(&drg_mem[8], drg_data_blob, (size_t)~D);" n) lines)
+    (push (format nil "    drg_heap_base = ~Du;" (+ 8 n)) lines)
+    (push (format nil "    drg_heap_ptr = ~Du;" (+ 8 n)) lines)
+    (push "    drg_data_ready = 1;" lines)
+    (push "  }" lines)
+    (push "}" lines)
+    (nreverse lines)))
+
+(defun c99-module-text (functions data-blob)
   "The deterministic C99 translation unit of one lowered module."
   (let ((lines '()))
     (push "/* Generated by Drogen v0.1 (cleanroom C99 backend) */" lines)
     (push "" lines)
     (push "#include \"drogen_rt.h\"" lines)
     (push "" lines)
+    (when data-blob
+      (dolist (line (c99-data-lines data-blob))
+        (push line lines))
+      (push "" lines))
     (push "/* Forward declarations of every function of the module. */" lines)
     (dolist (fn functions)
       (push (format nil "~A;" (c99-function-signature fn)) lines))
@@ -1622,6 +1722,9 @@
         (*c99-types* nil)
         (*c99-arrays* nil)
         (*c99-enums* nil)
+        (*c99-data-entries* nil)
+        (*c99-data-blob* nil)
+        (*c99-local-types* nil)
         (*c99-loop-context* nil)
         (*c99-current-return* "unit"))
     (multiple-value-bind (ok check-diagnostics) (check-ir-module node)
@@ -1634,6 +1737,11 @@
       (setf *c99-types* (c99-collect-types members))
       (setf *c99-arrays* (c99-collect-arrays members))
       (setf *c99-enums* (c99-collect-enums members))
+      (let* ((fns-node (ir-member members "fns"))
+             (literals (if fns-node (ir-collect-data-literals fns-node) '())))
+        (multiple-value-bind (entries blob) (ir-data-layout literals)
+          (setf *c99-data-entries* entries)
+          (setf *c99-data-blob* (if (plusp (length blob)) blob nil))))
       (dolist (fn functions)
         (c99-check-function-types fn)
         (setf (c99-function-bindings fn)
@@ -1646,7 +1754,7 @@
         (setf (c99-function-lines fn) (c99-function-body-lines fn)))
       (if *c99-diagnostics*
           (values nil (ir-sort-diagnostics *c99-diagnostics*))
-          (values (c99-module-text functions) nil)))))
+          (values (c99-module-text functions *c99-data-blob*) nil)))))
 
 (defun emit-c99-source (source &key (file "<input>"))
   "Read, validate, and emit C99 source for Core IR source text.

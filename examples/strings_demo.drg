@@ -1,0 +1,159 @@
+;; strings_demo.drg: UTF-8 str and byte slice fat pointers and the static data region
+;; (issue #67).
+;;
+;; This is the dogfood example of issue #67. A str, bytes, or (slice T) value is an eight
+;; byte fat pointer descriptor placed in the static data region of docs/ABI.md section 5:
+;;
+;;   offset 0: ptr: u32   the byte offset of the payload in linear memory
+;;   offset 4: len: u32   the byte count for str and bytes, the element count for slice
+;;
+;; Every distinct string or bytes literal is interned once, so two occurrences of the same
+;; literal share one descriptor and one payload. The static data region starts at byte 8
+;; and the bump heap base is aligned up above the region, so an arena allocation can never
+;; overwrite a literal.
+;;
+;; The five checked primitives of issue #67 appear here:
+;;
+;;   (str-len s)          (s str)             -> i32 ! (alloc)
+;;   (bytes-len b)        (b bytes)           -> i32 ! (alloc)
+;;   (bytes-get b idx)    (b bytes)(i32)      -> u32 ! (alloc), traps on OOB index
+;;   (slice-len s)        (s (slice T))       -> i32 ! (alloc)
+;;   (slice-get s idx)    (s (slice T))(i32)  -> T ! (alloc), traps on OOB index
+;;
+;; The literal "caf\u{00e9}" is written with an ASCII source escape and occupies five UTF-8
+;; bytes: 63 61 66 c3 a9. The harnesses assert the same lengths, byte contents, slice
+;; indexing, and out of bounds traps on both backends.
+;;
+;; Compile it straight from the command line:
+;;   drogen check examples/strings_demo.drg
+;;   drogen build examples/strings_demo.drg --target wasm -o strings_demo.wasm
+;;   drogen build examples/strings_demo.drg --target c -o strings_demo.c
+
+(ir-module strings-demo
+  (version "0.1")
+  (imports)
+  (globals)
+  (types)
+  (fns
+    ;; The length of the ASCII literal "hello" is 5.
+    (ir-fn hellolen
+      (params (x i32))
+      (ret i32)
+      (effects alloc)
+      (locals (n i32) (out i32))
+      (body
+        (let n i32 (str-len "hello"))
+        (let out i32 (i32.add n x))
+        (return out)))
+    ;; The literal "caf\u{00e9}" is five UTF-8 bytes, not four characters.
+    (ir-fn utf8len
+      (params (x i32))
+      (ret i32)
+      (effects alloc)
+      (locals (n i32) (out i32))
+      (body
+        (let n i32 (str-len "caf\u{00e9}"))
+        (let out i32 (i32.add n x))
+        (return out)))
+    ;; The same literal twice is interned once: the two occurrences share one descriptor.
+    (ir-fn duplen
+      (params (x i32))
+      (ret i32)
+      (effects alloc)
+      (locals (a i32) (b i32) (bx i32) (out i32))
+      (body
+        (let a i32 (str-len "repeat"))
+        (let b i32 (str-len "repeat"))
+        (let bx i32 (i32.add b x))
+        (let out i32 (i32.add a bx))
+        (return out)))
+    ;; The byte length of the four byte literal #b[1 2 3 255] is 4.
+    (ir-fn bytelen
+      (params (x i32))
+      (ret i32)
+      (effects alloc)
+      (locals (n i32) (out i32))
+      (body
+        (let n i32 (bytes-len #b[1 2 3 255]))
+        (let out i32 (i32.add n x))
+        (return out)))
+    ;; Read one byte of #b[1 2 3 255]. An index of 0, 1, 2, or 3 returns that byte and any
+    ;; other index, including a negative one, traps before memory is touched.
+    (ir-fn byteat
+      (params (i i32))
+      (ret u32)
+      (effects alloc)
+      (locals (b u32))
+      (body
+        (let b u32 (bytes-get #b[1 2 3 255] i))
+        (return b)))
+    ;; Build a three element (slice i32) in the arena and return the address of its fat
+    ;; pointer descriptor. The values are 10, 20, and 30 at stride 4.
+    (ir-fn slicebuild
+      (params (x i32))
+      (ret i32)
+      (effects alloc)
+      (locals (data i32) (desc i32) (t1 i32) (t2 i32) (out i32))
+      (body
+        (let data i32 (alloc-bytes 12i32))
+        (let desc i32 (alloc-bytes 8i32))
+        (mem-store-i32 data 10i32)
+        (let t1 i32 (i32.add data 4i32))
+        (mem-store-i32 t1 20i32)
+        (let t2 i32 (i32.add data 8i32))
+        (mem-store-i32 t2 30i32)
+        (mem-store-i32 desc data)
+        (let t1 i32 (i32.add desc 4i32))
+        (mem-store-i32 t1 3i32)
+        (let out i32 (i32.add desc x))
+        (return out)))
+    ;; The element count plus the three elements of a (slice i32): 3 + 10 + 20 + 30 = 63.
+    (ir-fn slicesum
+      (params (s (slice i32)))
+      (ret i32)
+      (effects alloc)
+      (locals (n i32) (a i32) (b i32) (c i32) (ab i32) (abc i32) (out i32))
+      (body
+        (let n i32 (slice-len s))
+        (let a i32 (slice-get s 0i32))
+        (let b i32 (slice-get s 1i32))
+        (let c i32 (slice-get s 2i32))
+        (let ab i32 (i32.add a b))
+        (let abc i32 (i32.add ab c))
+        (let out i32 (i32.add n abc))
+        (return out)))
+    ;; Read one element of a (slice i32). An index of 0, 1, or 2 returns that element and
+    ;; any other index traps.
+    (ir-fn sliceat
+      (params (s (slice i32)) (i i32))
+      (ret i32)
+      (effects alloc)
+      (locals (v i32))
+      (body
+        (let v i32 (slice-get s i))
+        (return v)))
+    ;; Allocate and write eight zero bytes through the arena, then read a static literal
+    ;; byte again. Because the bump heap base sits above the static data region the literal
+    ;; is untouched and the byte is still 8.
+    (ir-fn heapsafe
+      (params (x i32))
+      (ret u32)
+      (effects alloc)
+      (locals (p i32) (b u32))
+      (body
+        (let p i32 (alloc-bytes 8i32))
+        (mem-store-i32 p x)
+        (let b u32 (bytes-get #b[7 8 9] 1i32))
+        (return b)))
+    ;; The current arena mark, which is the heap base above the static data region.
+    (ir-fn heapmark
+      (params (x i32))
+      (ret i32)
+      (effects alloc)
+      (locals (m i32) (out i32))
+      (body
+        (let m i32 (arena-mark))
+        (let out i32 (i32.add m x))
+        (return out))))
+  (exports (hellolen) (utf8len) (duplen) (bytelen) (byteat) (slicebuild) (slicesum)
+           (sliceat) (heapsafe) (heapmark)))
