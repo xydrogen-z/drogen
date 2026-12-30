@@ -6,22 +6,34 @@
 source (.drg)
     |
     v
-canonical reader
+canonical reader                      src/reader/
     |
     v
-macro expander
+macro expander                        src/expander/
     |
     v
-surface to Core IR lowering
+multi-module loader and linker        src/modules/loader.lisp
     |
     v
-Typed Core IR
+generic monomorphization              src/generics.lisp
     |
     v
-static type/effect checker
+surface to Core IR lowering           src/lower/
     |
     v
-WebAssembly MVP / native backend
+Typed Core IR                         src/reader/ast.lisp
+    |
+    v
+static type/effect checker            src/checker/
+    |
+    v
+optional Core IR passes               src/opt/optimize.lisp, src/opt/fuel.lisp
+    |
+    +--> WebAssembly MVP / WAT        src/backend/wasm/
+    +--> portable C99                 src/backend/native/
+    |
+    v
+optional deterministic source map     src/sourcemap.lisp
 ```
 
 Every stage is deterministic: the same input must produce the same output bytes on every run and on
@@ -29,29 +41,43 @@ every machine.
 
 ## Components
 
-| Stage | Planned directory | Current status | Tracking issue |
+| Stage | Directory | Current status | Tracking issue |
 | --- | --- | --- | --- |
-| Language specification v0.1 | none (documents) | Planned | #3 |
-| Structured diagnostic schema | none (documents) | Planned | #4 |
-| Structured diagnostics runtime | `src/diagnostics.lisp` | Implemented (v0.1) | #5 |
-| Structured diagnostic serialization | `src/diagnostics-format.lisp` | Implemented (v0.1) | #23 |
-| Canonical reader | `src/reader/` | Implemented (v0.1) | #5 |
-| Canonical printer | `src/printer/` | Implemented (v0.1) | #5 |
-| Hygienic macro expander | `src/expander/` | Implemented (v0.1) | #24 |
-| Typed Core IR | `src/ir/` | Planned | #7 |
-| Surface to Core IR lowering | `src/lower/` | Implemented (v0.1 subset) | #35 |
-| IR validator and type/effect checker | `src/checker/` | Implemented (v0.1) | #8 |
-| WebAssembly MVP backend emitter | `src/backend/wasm/` | Implemented (v0.1 MVP) | #9 |
-| C99 native backend emitter and runtime header | `src/backend/native/`, `include/` | Implemented (v0.1 MVP) | #25 |
-| End-to-end conformance test harness | `tests/conformance/` | Implemented (v0.1) | #11 |
-| Command line driver | `src/cli.lisp` | Implemented (v0.1) | #26 |
-| Backend artifact verification in CI | `.github/workflows/ci.yml` | Implemented (v0.1) | #27 |
-| Deterministic memory layout and ABI specification | none (documents) | Specification (v0.1 draft), see [ABI.md](ABI.md) | #68 |
-| Package manifest and lockfile verification | `src/pkg.lisp` | Implemented (v0.1), see [PACKAGES.md](PACKAGES.md) | #102 |
-| Deterministic multi-module loader and linker | `src/modules/loader.lisp` | Implemented (v0.1 subset), see SPEC.md section 4.6 | #69 |
-| Deterministic fuel metering | `src/opt/fuel.lisp` | Implemented (v0.1), see SPEC.md section 8.1 | #96 |
-| Deterministic FFI declarations and C ABI binding | `src/lower/lower.lisp`, `src/checker/ir-checker.lisp`, both backends | Implemented (v0.1), see [FFI.md](FFI.md) | #76 |
-| Capability gated fs and env host shims | `src/checker/ir-checker.lisp`, `src/lower/lower.lisp`, both backends | Implemented (v0.1), see [CAPABILITIES.md](CAPABILITIES.md) | #75 |
+| Language specification | none (documents) | Done, see [SPEC.md](SPEC.md) | #3 |
+| Structured diagnostic schema | none (documents) | Done, see [DIAGNOSTICS.md](DIAGNOSTICS.md) | #4 |
+| Structured diagnostics runtime | `src/diagnostics.lisp` | Implemented | #5 |
+| Structured diagnostic serialization | `src/diagnostics-format.lisp` | Implemented | #23 |
+| Canonical reader | `src/reader/` | Implemented | #5 |
+| Canonical printer | `src/printer/` | Implemented | #5 |
+| Hygienic macro expander | `src/expander/` | Implemented | #24, #71 |
+| AST hashing and metadata query | `src/query.lisp` | Implemented | #78 |
+| Typed Core IR node representation | `src/reader/ast.lisp` | Implemented | #7 |
+| Parametric generic monomorphization | `src/generics.lisp` | Implemented | #87 |
+| Surface to Core IR lowering | `src/lower/` | Implemented | #35 |
+| IR validator and type/effect checker | `src/checker/` | Implemented | #8 |
+| Core IR optimization (constant folding, DCE) | `src/opt/optimize.lisp` | Implemented | #72 |
+| Deterministic fuel metering | `src/opt/fuel.lisp` | Implemented | #96 |
+| Deterministic multi-module loader and linker | `src/modules/loader.lisp` | Implemented | #69 |
+| WebAssembly MVP backend emitter and WAT writer | `src/backend/wasm/` | Implemented | #9 |
+| C99 native backend emitter and runtime header | `src/backend/native/`, `include/` | Implemented | #25 |
+| Deterministic source maps | `src/sourcemap.lisp` | Implemented | #104 |
+| End-to-end conformance test harness | `tests/conformance/` | Implemented | #11 |
+| Differential Wasm-vs-C99 execution oracle | `tests/conformance/` | Implemented | #98 |
+| Deterministic compiler fuzz harness | `tests/fuzz-tests.lisp` | Implemented | #97 |
+| Test-block extractor and runner | `src/test-runner.lisp` | Implemented | #80 |
+| Command line driver | `src/cli.lisp` | Implemented | #26, #81, #79 |
+| Machine actionable repair engine | `src/fix.lisp` | Implemented | #79 |
+| Incremental content addressed build cache | `src/cache.lisp` | Implemented | #110 |
+| Model Context Protocol tool server | `src/mcp/server.lisp` | Implemented | #103 |
+| Package manifest and lockfile verification | `src/pkg.lisp` | Implemented, see [PACKAGES.md](PACKAGES.md) | #102 |
+| Deterministic memory layout and ABI specification | none (documents) | Done, see [ABI.md](ABI.md) | #68 |
+| Deterministic FFI declarations and C ABI binding | `src/lower/lower.lisp`, `src/checker/ir-checker.lisp`, both backends | Implemented, see [FFI.md](FFI.md) | #76 |
+| Capability gated fs and env host shims | `src/checker/ir-checker.lisp`, `src/lower/lower.lisp`, both backends | Implemented, see [CAPABILITIES.md](CAPABILITIES.md) | #75 |
+| Executable contract annotations | `src/lower/lower.lisp`, both backends | Implemented | #77 |
+| Standard library modules | `stdlib/` | Implemented | #73, #91, #92, #93, #94 |
+| Self-hosted stage-1 reader and printer | `selfhost/` | Implemented (Milestone M1) | #108 |
+| Self-hosted stage-1 checker and Wasm emitter | `selfhost/` | In progress, not merged | #109 |
+| Closures and first-class lambdas | `src/reader/`, `src/lower/`, both backends | In progress, not merged | #88 |
 
 Implemented today: the ASDF scaffold (`src/package.lisp`, `tests/package.lisp`, `tests/suite.lisp`),
 the structured diagnostics runtime (`src/diagnostics.lisp`), the canonical diagnostic
@@ -84,13 +110,16 @@ temporaries that are declared in the `locals` member of their function. A
 function and lowers to the Core IR `(loop [(var T init) ...] body ...)`, whose
 `(recur expr ...)` forms the checker validates against the innermost loop header and both
 backends render as a real loop back edge. Every other surface construct is rejected with DRG-E4001 at stage
-`lower`. The IR builder of #7 is still planned. The
-WebAssembly backend implements the MVP subset of [BACKEND_WASM.md](BACKEND_WASM.md) only, and
-the C99 backend implements the MVP subset of [BACKEND_NATIVE.md](BACKEND_NATIVE.md) only. Both
+`lower`. The lowering pass also covers the aggregate types (`struct`, `array`, `enum`,
+`opt`, `res`, `try`), the `str` and `slice` views, `def-const` and module globals,
+`def-extern`, the executable contract clauses, `match`, and the multi-module `imports`
+member. The
+WebAssembly backend implements the subset of [BACKEND_WASM.md](BACKEND_WASM.md) it documents, and
+the C99 backend implements the subset of [BACKEND_NATIVE.md](BACKEND_NATIVE.md) it documents. Both
 backends share the same supported Core IR instruction set, and each rejects every other
-construct with a structured DRG-E4001 diagnostic. The command line driver of #26 exposes the
-`version`, `format`, `check`, `expand`, `build`, `query`, `pkg`, and `run` subcommands through
-`drogen:cli-run` and `drogen:main`. The package module of #102
+construct with a structured DRG-E4001 diagnostic. The command line driver of #26 exposes every
+subcommand through `drogen:cli-run` and `drogen:main`: `version`, `format`, `check`, `fix`,
+`expand`, `build`, `query`, `pkg verify`, `mcp`, `run`, and `test`. The package module of #102
 (`src/pkg.lisp`, specified in [PACKAGES.md](PACKAGES.md)) reads the content addressed
 manifest `drogen.pkg.drg` and lockfile `drogen.lock` with the same canonical reader and
 recomputes every SHA-256 digest with the implementation of `src/query.lisp`, so

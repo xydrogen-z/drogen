@@ -6,7 +6,7 @@
 
 <br>
 
-[![Release](https://img.shields.io/github/v/release/xydrogen-z/drogen?style=flat-square&color=00d2d3)](https://github.com/xydrogen-z/drogen/releases/tag/v0.1.0)
+[![Release](https://img.shields.io/github/v/release/xydrogen-z/drogen?style=flat-square&color=00d2d3)](https://github.com/xydrogen-z/drogen/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/xydrogen-z/drogen/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/xydrogen-z/drogen/actions/workflows/ci.yml)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-6c5ce7?style=flat-square)](LICENSE)
 [![Bootstrap: Common Lisp (SBCL)](https://img.shields.io/badge/bootstrap-Common%20Lisp%20(SBCL)-3b82f6?style=flat-square)](docs/ARCHITECTURE.md)
@@ -14,7 +14,7 @@
 
 **A cleanroom, AI-native Lisp programming language designed for deterministic compilation, explicit effects, and machine-readable diagnostics.**
 
-[Example](#example) · [Quick start](#quick-start) · [CLI](#command-line) · [Documentation](#documentation) · [Roadmap](docs/ROADMAP.md) · [Releases](https://github.com/xydrogen-z/drogen/releases)
+[Example](#example) | [Quick start](#quick-start) | [CLI](#command-line) | [Documentation](#documentation) | [Roadmap](docs/ROADMAP.md) | [Releases](https://github.com/xydrogen-z/drogen/releases)
 
 </div>
 
@@ -25,7 +25,7 @@
 Drogen optimizes for **unambiguous generation and verification by AI agents** rather than human syntactic sugar:
 
 - **Canonical syntax:** Regular, prefix-only S-expressions with source spans and zero read-time magic or operator-precedence surprises.
-- **Explicit types and effects:** Scalar types (`i32`, `i64`, `u32`, `u64`, `f32`, `f64`, `bool`, `unit`) and declared capabilities (`pure`, `io`, `alloc`) with static validation in Core IR.
+- **Explicit types and effects:** Scalar types (`i32`, `i64`, `u32`, `u64`, `f32`, `f64`, `bool`, `unit`), aggregate types (`struct`, `array`, `enum`, `opt`, `res`), and declared capabilities (`pure`, `io`, `alloc`, `panic`, `fs`, `env`, `ffi`) with static validation in Core IR.
 - **Deterministic builds:** Same source yields byte-identical output, independent of hash iteration order, host locale, or timestamps.
 - **Structured diagnostics:** Stable error codes with JSON and S-expression envelopes ready for automated repair loops instead of prose stderr.
 - **Portable backends:** Cleanroom WebAssembly MVP emitter (plus WAT text output) and strict portable C99 emitter with `include/drogen_rt.h`.
@@ -36,8 +36,11 @@ Drogen optimizes for **unambiguous generation and verification by AI agents** ra
 source (.drg)
   -> canonical reader (src/reader/)
   -> hygienic macro expander (src/expander/)
+  -> multi-module loader and linker (src/modules/loader.lisp)
+  -> generic monomorphization (src/generics.lisp)
   -> surface to Core IR lowering (src/lower/)
   -> static type and effect checker (src/checker/)
+  -> optional Core IR passes (src/opt/)
   -> WebAssembly MVP (src/backend/wasm/) | C99 (src/backend/native/)
 ```
 
@@ -68,14 +71,18 @@ drogen build examples/math_utils.drg --target wasm -o math_utils.wasm
 drogen build examples/math_utils.drg --target c -o math_utils.c
 ```
 
-Both emitted artifacts for `examples/math_utils.drg`, `examples/float_math.drg`, and `examples/loops.drg` are compiled and executed in CI (`verify-backends`) using Node.js for WebAssembly and `gcc -std=c99 -Wall -Wextra -Werror` for C99.
+Both emitted artifacts of every example and standard library module are compiled and executed in CI (`verify-backends`) using Node.js for WebAssembly and `gcc -std=c99 -Wall -Wextra -Werror` for C99: 25 Wasm harnesses and 27 C99 harnesses under `tests/conformance/`, plus the differential Wasm-vs-C99 oracle, the seeded fuzz suite, and the reproducible byte-identical build job.
 
-## Current status (`v0.1.0`)
+## Current status
 
-- End-to-end bootstrap compiler implemented in Common Lisp (SBCL), with zero SBCL warnings in CI.
-- Implemented stages: canonical reader and printer, structured diagnostics runtime with JSON and S-expression serializers, hygienic macro expander with expansion traces, surface to Core IR lowering, Typed Core IR validator and static type/effect checker, dotted operator symbols (`i32.add`, `f64.mul`, ...), structured `loop`/`recur`, capability-gated `print-i32` (`io`), 64 KiB linear memory `mem-load-i32`/`mem-store-i32` (`alloc`), WebAssembly MVP/WAT backend, portable C99 backend, and CLI driver.
-- Prebuilt Linux x64 binary and `drogen_rt.h` are published on the [v0.1.0 release page](https://github.com/xydrogen-z/drogen/releases/tag/v0.1.0).
-- Known limitations are tracked in [CHANGELOG.md](CHANGELOG.md); upcoming work (aggregate types, strings, modules, stdlib, self-hosting) is tracked in [GitHub issues](https://github.com/xydrogen-z/drogen/issues) and [docs/ROADMAP.md](docs/ROADMAP.md).
+- End-to-end bootstrap compiler implemented in Common Lisp (SBCL), with zero SBCL warnings in CI and **4,366 checks** passing across the SBCL test suite.
+- Implemented stages: canonical reader and printer, structured diagnostics runtime with JSON and S-expression serializers, hygienic macro expander with multi-clause patterns and expansion traces, deterministic multi-module loader and linker, parametric generic monomorphization, surface to Core IR lowering, Typed Core IR validator with static type and effect checking, deterministic Core IR optimization (constant folding, dead-code elimination), deterministic fuel metering, WebAssembly MVP/WAT backend, and portable C99 backend.
+- Implemented language surface: scalar types, dotted operator symbols (`i32.add`, `f64.mul`, ...), bitwise and remainder operators, explicit numeric conversions, structured `loop`/`recur`, `def-const` and typed module globals, `struct` with `field-get`/`field-set`/`struct-size`, fixed-size `array` with bounds-checked indexing, tagged-union `enum` with exhaustive `match`, `opt`/`res` with explicit `try` propagation, UTF-8 `str` and byte `slice` fat pointers over a static data region, first-class function references with `call-indirect`, `def-extern` FFI declarations, executable `pre`/`post`/`invariant` contracts, and explicit effect and capability declarations (`pure`, `io`, `alloc`, `panic`, `fs`, `env`, `ffi`).
+- Implemented tooling: `drogen check`, `format`, `fix`, `expand`, `build`, `run`, `test`, `query`, `pkg verify`, and the `mcp` stdio tool server; a content addressed build cache, deterministic source maps with trap backtraces, and structured JSON and S-expression diagnostics for every stage.
+- Implemented standard library: `stdlib/core.drg`, `stdlib/str.drg`, `stdlib/math.drg`, `stdlib/collections.drg`, `stdlib/hash.drg`, `stdlib/json.drg`, and `stdlib/sexp.drg`, each pinned by a live Wasm and C99 conformance harness. 23 example programs under `examples/` and 7 standard library modules under `stdlib/`, backed by 25 Wasm and 27 C99 execution harnesses under `tests/conformance/`.
+- Self-hosting: milestone M1 of [docs/SELF_HOSTING.md](docs/SELF_HOSTING.md) is done, so the stage-1 reader and printer (`selfhost/reader.drg`, `selfhost/printer.drg`) match the stage-0 `format` output byte for byte. Closures (`#88`) and the self-hosted checker and WebAssembly emitter (`#109`) are in progress and not merged.
+- Prebuilt `linux-x64`, `macos-arm64`, and `windows-x64` binaries, `drogen_rt.h`, and `SHA256SUMS.txt` are published on the [release page](https://github.com/xydrogen-z/drogen/releases), with one-line installers for every platform.
+- Known limitations are tracked in [CHANGELOG.md](CHANGELOG.md). The **v1.0.0 Readiness Checklist**, including the remaining gates, lives in [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Quick start
 
@@ -99,7 +106,7 @@ Prebuilt binaries are published for `linux-x64`, `macos-arm64` and `windows-x64`
 
 ### Run from source (requires SBCL)
 
-Run the full conformance and unit test suite:
+Run the full conformance and unit test suite, which reports **4,366 checks**:
 
 ```sh
 sbcl --non-interactive \
@@ -108,6 +115,10 @@ sbcl --non-interactive \
   --eval '(asdf:load-system "drogen")' \
   --eval '(asdf:test-system "drogen")'
 ```
+
+A dozen or more of those checks come from the conformance harnesses that compile and execute
+both emitted artifacts of the `examples/` and `stdlib/` modules, including the differentially
+compared Wasm and C99 pairs.
 
 ### Build the standalone CLI
 
@@ -327,7 +338,13 @@ its command line counterpart reports. Register the built binary with an MCP clie
 | [docs/BACKEND_WASM.md](docs/BACKEND_WASM.md) | WebAssembly MVP emitter design and encodings. |
 | [docs/BACKEND_NATIVE.md](docs/BACKEND_NATIVE.md) | Portable C99 backend strategy and runtime header. |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Compiler pipeline overview and stage status. |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | Staged milestones linked to GitHub issues. |
+| [docs/ABI.md](docs/ABI.md) | Deterministic memory layout, calling convention, and host import ABI. |
+| [docs/CAPABILITIES.md](docs/CAPABILITIES.md) | Effect lattice, capability tokens, and the `fs` and `env` host shims. |
+| [docs/FFI.md](docs/FFI.md) | Deterministic `def-extern` declarations and C ABI binding. |
+| [docs/PACKAGES.md](docs/PACKAGES.md) | Content addressed package manifest, lockfile, and `pkg verify` rules. |
+| [docs/SELF_HOSTING.md](docs/SELF_HOSTING.md) | Self-hosting bootstrap stages, milestones, and fixed-point protocol. |
+| [docs/CONCURRENCY.md](docs/CONCURRENCY.md) | Specified (not implemented) structured concurrency and actor model. |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | Staged milestones linked to GitHub issues, plus the v1.0.0 readiness checklist. |
 | [docs/CLEANROOM.md](docs/CLEANROOM.md) | Cleanroom provenance and implementation rules. |
 | [SECURITY.md](SECURITY.md) | Security policy, supported versions, vulnerability reporting, supply chain, and execution threat model. |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Issue/PR workflow, commit author policy, and checks. |

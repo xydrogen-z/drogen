@@ -2,12 +2,12 @@
 
 | Field | Value |
 | --- | --- |
-| Status | Specification (v0.1 draft) |
+| Status | Specification and implementation (v0.1) |
 | Version | 0.1 |
 | License | `AGPL-3.0-or-later` |
 | Provenance | Cleanroom, original work. No third-party source, compiler tables, or emitter tables. |
 | Issue | #7 (Specify Typed Core IR and explicit effect/capability tags) |
-| Implementation state | Partially implemented. The Core IR validator and static type and effect checker (`src/checker/ir-checker.lisp`) exists and is covered by `tests/checker-tests.lisp`. The IR builder and every lowering pass are planned, and no backend reads the IR yet. |
+| Implementation state | Implemented. The surface to Core IR lowering pass is `src/lower/lower.lisp`, the validator and static type and effect checker is `src/checker/ir-checker.lisp`, the optional Core IR passes are `src/opt/optimize.lisp` and `src/opt/fuel.lisp`, and both backends of `src/backend/wasm/` and `src/backend/native/` consume the IR. The Core IR is represented by the generic s-expression node of `src/reader/ast.lisp`, so the reader, the lowerer, the checker, and both backends share one node type. Everything is covered by the SBCL test suite (`tests/checker-tests.lisp`, `tests/lower-tests.lisp`, `tests/opt-tests.lisp`, `tests/fuel-tests.lisp`, and both backend test files). |
 
 This document is the normative specification of the Drogen Typed Core IR. The Core IR is
 the single intermediate representation that every Drogen frontend stage produces and that

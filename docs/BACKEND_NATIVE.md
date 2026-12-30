@@ -2,13 +2,13 @@
 
 | Field | Value |
 | --- | --- |
-| Status | Design Proposal / Decision Doc (v0.1 draft) with an implemented v0.1 MVP subset |
+| Status | Design Proposal / Decision Doc, with an implemented C99 backend |
 | Version | 0.1 |
 | License | `AGPL-3.0-or-later` |
 | Provenance | Cleanroom, original work. No third-party source, compiler tables, or emitter tables. |
 | Issue | #10 (Design native compilation backend strategy) |
-| Implementation state | Implemented (v0.1 MVP) for the C99 emitter and the runtime header. Every other stage named here is planned or in design. |
-| Depends on | `docs/CORE_IR.md` (v0.1 draft), `docs/SPEC.md` (v0.1 draft), `docs/DIAGNOSTICS.md` (v0.1 draft) |
+| Implementation state | Implemented for the C99 emitter and the runtime header. Section 0 is the normative record of what the C99 backend renders today. The Rust, LLVM, and direct machine code strategies evaluated below remain rejected alternatives, not plans. |
+| Depends on | `docs/CORE_IR.md`, `docs/SPEC.md`, `docs/DIAGNOSTICS.md` |
 
 This document is a decision proposal, not a normative specification. It evaluates three
 concrete strategies for compiling the Drogen Typed Core IR to native machine code and
@@ -33,12 +33,15 @@ when the module is rejected. The emitted unit starts with the fixed banner
 declares every function of the module in declaration order, and renders one definition per
 function.
 
-The supported Core IR subset is the same one the WebAssembly MVP backend renders: `const`,
-`let`, `binop`, `unop`, `call`, `global-get`, `global-set`, `if` with an else arm, `loop` with a
-`(var T init)` header, `recur`, `return`, `unreachable`, the five capability gated io
-primitives of issue #74, and the fourteen linear memory primitives of the shared `*ir-memory-ops*` table of
-the checker, which issue #54 opened for `i32` and issue #65 generalized to every scalar
-width. Every other node becomes a structured `DRG-E4001` diagnostic at stage
+The supported Core IR subset is the same one the WebAssembly backend renders: `const`,
+`let`, `binop`, `unop`, `call`, `fn-ref`, `call-indirect`, `global-get`, `global-set`, `if`
+with an else arm, `loop` with a `(var T init)` header, `recur`, `try`, `match`, `return`,
+`unreachable`, the five capability gated io primitives of issue #74, the five `fs` and `env`
+host shims of issue #75, the `def-extern` calls of issue #76, `mem-pages` and `mem-grow` of
+issue #107, `alloc-bytes`, `arena-mark`, `arena-reset`, the struct, array, enum, and tag
+instructions, the fat pointer primitives, `(fuel-tick)` of issue #96, and the fourteen linear
+memory primitives of the shared `*ir-memory-ops*` table of the checker, which issue #54
+opened for `i32` and issue #65 generalized to every scalar width. Every other node becomes a structured `DRG-E4001` diagnostic at stage
 `backend-native`. Mapping of Core IR types to C99 types: `i32` to `int32_t`, `i64` to
 `int64_t`, `u32` to `uint32_t`, `u64` to `uint64_t`, `f32` to `float`, `f64` to `double`,
 `bool` to `int32_t`, `unit` to `void`, and a function type `(fn (T...) R (effects ...))`
@@ -222,11 +225,22 @@ agree. A literal lowers to its descriptor address, and the five primitives reach
 to `drg_mem_load_<type>(drg_slice_addr(fat, idx, stride))`. Every helper bounds checks the
 descriptor and the index and traps through `drg_trap` on an out of range index.
 
-Still planned: the arena and region emission passes of `alloc`, `load`, `store`, `field-get`,
-`field-set`, and `tag-get`, the labelled control flow of `block`, `loop` with a label, `br`,
-and `br-if`, the full effect and capability hook table of section 5.3, the host compiler driver, and the
-reproducibility and differential conformance harnesses. The emitter does not spawn a C compiler, does not link,
-and does not produce an executable today.
+Also implemented: the aggregate layouts of `docs/ABI.md` section 4 (`field-get`, `field-set`,
+`struct-size`, `array-get`, `array-set`, `array-size`, `array-len`, `enum-set`, `enum-is`,
+`enum-payload`, `enum-size`, `enum-tag`, the `opt` and `res` constructors, and exhaustive
+`match`), the deterministic arena (`alloc-bytes`, `arena-mark`, `arena-reset`) with
+`memory.grow` through `drg_mem_grow` (#107), the fat pointer views `str`, `bytes`, and
+`slice`, the executable contract traps of issue #77, the `def-extern` foreign calls of
+issue #76, the `fs` and `env` host shims of issue #75 (reaching `drg_fs_read_file`,
+`drg_fs_write_file`, `drg_env_argc`, `drg_env_get_arg`, and `drg_env_get_var`), and the
+`(fuel-tick)` node the fuel pass of issue #96 inserts.
+
+Still planned: the `region`, `region-push`, and `region-pop` arenas of section 3.3, the
+labelled control flow of `block`, `br`, and `br-if`, the full effect and capability hook
+table of section 5.3 (`drg_host`), and every non-C99 strategy the decision document
+evaluates. The emitter itself does not spawn a C compiler, does not link, and does not
+produce an executable: `drogen run --target c` and the conformance harnesses drive `cc`,
+`gcc`, or `clang` around the emitted unit.
 
 ## 1. Requirements and Evaluation Criteria
 

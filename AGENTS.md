@@ -84,7 +84,7 @@ Any code, specification, or IR proposal for Drogen must preserve these invariant
 5. Verify hygiene and run the SBCL test suite before pushing.
 6. Open the pull request against `main` and reference `Closes #N`.
 
-Local test command, identical to CI:
+Local test command, identical to CI (4,366 checks today):
 
 ```
 sbcl --non-interactive --eval '(require :asdf)' --eval '(push (truename ".") asdf:*central-registry*)' --eval '(asdf:load-system "drogen")' --eval '(asdf:test-system "drogen")'
@@ -222,8 +222,11 @@ Point an MCP client at the built image:
 - `;;;; SPDX-License-Identifier: AGPL-3.0-or-later` on line 1 of every `.lisp` and `.asd` file.
 - No personal absolute paths in files, commits, pull request bodies, or reports.
 - No em-dashes in files, commits, pull request bodies, or reports.
-- Never claim an unimplemented feature exists. Only the ASDF scaffold and CI exist today; mark
-  every compiler stage as planned or in design until it is actually implemented and tested.
+- Never claim an unimplemented feature exists. Every stage of the pipeline is implemented and
+  pinned by tests on `main`; a feature that is specified but not implemented (closures of issue
+  #88, the self-hosted checker and Wasm emitter of issue #109, the concurrency of
+  `docs/CONCURRENCY.md`) MUST be named as planned or in progress. `docs/ROADMAP.md` holds the
+  normative **v1.0.0 Readiness Checklist** of what is verified and what still gates the release.
 
 ## References
 

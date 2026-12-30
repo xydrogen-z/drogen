@@ -2,15 +2,15 @@
 
 | Field | Value |
 | --- | --- |
-| Status | Specification / Roadmap Plan (v0.1 draft) |
+| Status | Specification with milestone M1 implemented (#108); milestones M2 and M3 are planned |
 | Version | 0.1 |
 | License | `AGPL-3.0-or-later` |
 | Provenance | Cleanroom, original work. No third-party source, compiler tables, or emitter tables. |
 | Issue | #84 (Write self-hosting bootstrap specification) |
 | Depends on | `docs/ARCHITECTURE.md`, `docs/CORE_IR.md`, `docs/ABI.md` |
 
-This document specifies the planned self-hosting bootstrap of the Drogen compiler. It fixes
-the stage definitions, the required language features, the planned module layout of
+This document specifies the self-hosting bootstrap of the Drogen compiler. It fixes
+the stage definitions, the required language features, the module layout of
 `selfhost/`, the fixed-point verification protocol, and the exit criteria for every
 self-hosting milestone.
 
@@ -92,9 +92,11 @@ Rules:
 ## 3. Required Language Feature Checklist
 
 The self-hosted compiler cannot be written until every feature below exists in the stage-0
-compiler, is specified, and is covered by tests. Each row maps to one open tracking issue.
-The state column below is the state at the time of writing; an issue landing does not by
-itself complete this checklist until the feature is documented and tested.
+compiler, is specified, and is covered by tests. Each row maps to one tracking issue. Every
+row below is **merged on `main`** and pinned by the SBCL test suite, so the feature
+checklist is satisfied apart from the closures row noted at the end of this section; an issue
+landing does not by itself complete this checklist until the feature is documented and
+tested.
 
 ### 3.1 Aggregates
 
@@ -138,6 +140,16 @@ itself complete this checklist until the feature is documented and tested.
 | --- | --- | --- |
 | Reproducible build SHA-256 verification job in CI | #99 | The fixed-point gate of section 5 |
 | Differential Wasm-vs-C99 execution oracle in CI | #98 | Proving Stage 1 Wasm and Stage 1 C99 agree on every fixture |
+
+### 3.6 Closures
+
+| Feature | Issue | Needed for |
+| --- | --- | --- |
+| Closures and first-class lambdas | #88 | Visitor callbacks the stage-1 checker and emitter want to pass around |
+
+Closures of issue #88 are **not merged**. The stage-1 reader and printer of milestone M1 do
+not need them, which is why M1 landed first; the stage-1 checker and Wasm emitter of
+milestones M2 and M3 are gated on them.
 
 The self-hosted compiler MUST NOT use a feature that is still marked planned in
 `docs/ABI.md` or refused with `DRG-E4001` by either backend. The checklist is complete only

@@ -1,10 +1,13 @@
 # Drogen Structured Diagnostic Specification
 
-**Version:** 0.1 (Draft)
-**Status:** Specification (v0.1 draft). Normative text only. The serialization of these
-records into the two canonical encodings is implemented for v0.1 in
-`src/diagnostics-format.lisp`, see section 7. The compiler stages that produce the
-records are only partly implemented, so no complete diagnostic pipeline exists yet.
+**Version:** 0.2
+**Status:** Implemented. Normative text plus the coverage matrix of section 4.8, which names
+the `src/` emitter and the `tests/` assertion of every registered code. The serialization of
+these records into the two canonical encodings is implemented in
+`src/diagnostics-format.lisp`, see section 7, and every compiler stage of the pipeline
+(`src/reader/`, `src/expander/`, `src/generics.lisp`, `src/lower/`, `src/checker/`,
+`src/modules/loader.lisp`, both backends, `src/pkg.lisp`, `src/fix.lisp`, `src/cache.lisp`,
+`src/sourcemap.lisp`) produces records in the one envelope of section 2.
 **License:** `AGPL-3.0-or-later` (SPDX identifier). This document is an original
 cleanroom work product written for the Drogen project and is distributed under the same
 license as the rest of the repository. See `LICENSE`.
@@ -584,8 +587,8 @@ function of each occurrence. Reserved codes are tracked by issue.
 | `DRG-E3005` | `non-exhaustive-match` | Implemented | `src/checker/ir-checker.lisp`: `ir-check-match`, `ir-check-match-coverage` | `tests/checker-tests.lisp`: `test-checker-enum-access` |
 | `DRG-E3006` | `invalid-recur-target` | Implemented | `src/checker/ir-checker.lisp`: `ir-check-br`, `ir-check-labelled`, `ir-check-recur` | `tests/checker-tests.lisp`: `test-checker-loop-recur`, `test-checker-invalid-branch-label` |
 | `DRG-E4001` | `unsupported-ir-node` | Implemented | `src/backend/wasm/wasm-emitter.lisp`: `wasm-fail`, `wasm-type-fail`, `wasm-compile-module` and lowering helpers; `src/backend/native/c99-emitter.lisp`: `c99-fail`, `c99-type-fail`, `emit-c99-source` and lowering helpers; `src/lower/lower.lisp`: `lower-diag`; `src/cli.lisp`: `cli-form-count-diagnostic` | `tests/lower-tests.lisp`: `lt-check-unsupported`, `lt-check-recur-outside-loop`; `tests/wasm-backend-tests.lisp`: `test-wasm-rejects-invalid-ir` |
-| `DRG-E4002` | `linear-memory-error` | Reserved (issues #65, #66) | None yet | None yet |
-| `DRG-E4003` | `determinism-verification-failure` | Reserved (issue #99) | None yet | None yet |
+| `DRG-E4002` | `linear-memory-error` | Reserved | None yet (a linear memory overflow traps at runtime through `drg_trap` or Wasm `unreachable`, it does not raise this code) | None yet |
+| `DRG-E4003` | `determinism-verification-failure` | Reserved | None yet (reproducible builds of #99 are verified by the CI job, which exits non-zero rather than emitting this code) | None yet |
 | `DRG-E5001` | `missing-manifest` | Implemented | `src/pkg.lisp`: `pkg-load-manifest` | `tests/pkg-tests.lisp`: `pkg-test-missing-files` |
 | `DRG-E5002` | `malformed-manifest` | Implemented | `src/pkg.lisp`: `pkg-shape-error`, `pkg-member-string`, `pkg-member-pairs`, `pkg-parse-dep-form`, `pkg-parse-manifest-members`, `pkg-parse-manifest` | `tests/pkg-tests.lisp`: `pkg-test-malformed-manifest` |
 | `DRG-E5003` | `missing-lockfile` | Implemented | `src/pkg.lisp`: `pkg-load-lock` | `tests/pkg-tests.lisp`: `pkg-test-missing-files` |
@@ -601,9 +604,9 @@ function of each occurrence. Reserved codes are tracked by issue.
 | `DRG-E6005` | `malformed-import` | Implemented | `src/modules/loader.lisp`: `module-parse-imports`, `module-read-file` | `tests/modules-tests.lisp`: `modules-test-malformed-import` |
 | `DRG-E6006` | `link-collision` | Implemented | `src/modules/loader.lisp`: `module-link-collision-diagnostic`, `module-load-file` | `tests/modules-tests.lisp`: `modules-test-link-collision` |
 
-Twenty seven codes are registered: one unspecified default, six reader, three expander, six
-IR and checker, three backend, and eight packaging. Twenty five are implemented and
-covered; two are reserved. The coverage audit is checked in both directions: every code literal that
+Thirty three codes are registered: one unspecified default, six reader, three expander, six
+IR and checker, three backend, eight packaging, and six multi-module loader. Thirty one are
+implemented and covered; two (`DRG-E4002` and `DRG-E4003`) are reserved. The coverage audit is checked in both directions: every code literal that
 appears in `src/` appears in this matrix, and every row marked `Implemented` names an
 emitter site that exists in `src/` and a test that exists in `tests/`.
 

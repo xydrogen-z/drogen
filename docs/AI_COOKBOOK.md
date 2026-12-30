@@ -1,14 +1,21 @@
 # Drogen AI Agent Cookbook
 
 Compact reference for AI agents that write or repair Drogen source. **Scope:** only what this
-tree implements today: the v0.1 surface language, the v0.1 Core IR, and the CLI. Everything
-else in `docs/SPEC.md` (`do`, views, fat pointers, multi-module imports, `ffi`) is planned
-and rejected with `DRG-E4001`. Determinism and explicit types and effects are invariants:
+tree implements today: the surface language, the Core IR, and the CLI. Anything outside that
+subset is refused with `DRG-E4001`. Determinism and explicit types and effects are invariants:
 never rely on inference.
 
-`struct`, `array`, `enum` with an exhaustive `match`, and `(opt T)` / `(res T E)` with the
-`opt/none`, `opt/some`, `res/ok`, `res/err` constructors and an explicit
-`(try e (x T) (er E) body)` propagation are implemented and accepted.
+Implemented and accepted: `struct`, `array`, `enum` with an exhaustive `match`, `(opt T)` and
+`(res T E)` with the `opt/none`, `opt/some`, `res/ok`, `res/err` constructors and an explicit
+`(try e (x T) (er E) body)` propagation, `str` and byte `slice` views, `def-const` and
+`def-global`, `def-extern` FFI declarations, `def-test` blocks, `pre`/`post`/`invariant`
+contracts, parametric generics, multi-module `imports`, and first-class function references
+with `call-indirect`.
+
+Still specified but **not** implemented, and refused with `DRG-E4001` or `DRG-E3003`: `do`,
+views other than `str`/`slice`, `(tuple ...)`, `i8`, recursive types, the
+`region`/`region-push`/`region-pop` arenas, the concurrency constructs of
+[CONCURRENCY.md](CONCURRENCY.md), and the closures of issue #88.
 
 ## 1. Grammar and Surface Cheat-Sheet
 
@@ -17,11 +24,13 @@ never rely on inference.
   (def-fn <name> ((<p> <T>) ...) -> <T> ! (<effects>) <expr>))
 ```
 
-- Exports may be empty: `(exports)`. `(imports)` is required and always empty in v0.1.
+- Exports may be empty: `(exports)`. `(imports)` is required; write `(imports)` for a single-module
+  program, or `(imports (alias "relative/path.drg") ...)` to import another file.
 - Effects: `! (pure)`, `! (io)`, `! (alloc)`, `! (panic)`, `! (ffi)`, `! (fs)`, `! (env)`; a set
   is `! (io panic)`.
-- Types: `i32 i64 u32 u64 f32 f64 bool unit`, plus `(opt T)` and `(res T E)` whose payloads
-  are one of those scalar types.
+- Types: `i32 i64 u32 u64 f32 f64 bool unit`, `(opt T)`, `(res T E)`, `(array T N)`, `(slice T)`,
+  `(str)`, a declared `def-struct` or `def-enum` name, and the generic type parameters of the
+  enclosing declaration.
 - Literals always carry a type: `42i32`, `0i64`, `1.5f64`, `#t`, `#f`, `#unit`; a bare `42`
   is `DRG-E1005`.
 - `(let [(x i32 expr) (y bool expr)] body)`; every binding names its type.
@@ -38,7 +47,9 @@ never rely on inference.
   grows it by `delta` pages and returns the previous count, or `-1i32` past the ceiling;
   both need `! (alloc)`. `(alloc-bytes n)` grows the memory by itself, so a caller never
   has to grow it before an allocation.
-- Calls are `(f arg ...)` for a `def-fn` of the same module; no imports exist.
+- Calls are `(f arg ...)` for a `def-fn` of the same module, `(alias/f arg ...)` for an imported
+  module, or `(call-indirect (fn (...) -> ...) index arg ...)` for a first-class function
+  reference taken with `(fn-ref f)`.
 - `(def-const name T literal)` declares an immutable module constant and `(def-global name T
   literal)` a mutable module global. A module constant is read with a bare symbol and needs
   no effect. Writing a mutable global is `(global-set name value)`, which has type `unit`
@@ -64,8 +75,12 @@ never rely on inference.
 | `drogen check <file> [--diag-format json\|sexp]` | Read, expand, lower, check. |
 | `drogen fix <file> [--apply] [--format json\|sexp\|text]` | Propose the safe repairs (bare literals, missing effect tags, formatting drift) and write them with `--apply`. |
 | `drogen expand <file> [--trace] [--trace-format json\|sexp]` | Print the expanded surface, with the expansion trace when `--trace` is given. |
-| `drogen build <file> --target wasm\|c\|wat -o <out> [--max-mem <pages>] [--max-fuel <ticks>]` | Emit a backend artifact. `--max-fuel` meters the program so it traps instead of hanging. |
-| `drogen run <file> [--target wasm\|c] [--fn <name>] [--args <v1,v2,...>] [--max-fuel <ticks>]` | Compile, call one export, print the value. |
+| `drogen build <file> --target wasm\|c\|wat -o <out> [--max-mem <pages>] [--max-fuel <ticks>] [--diag-format json\|sexp] [--contracts check\|strip] [--emit-sourcemap <path>] [--no-cache] [--cache-dir <dir>]` | Emit a backend artifact. `--max-fuel` meters the program so it traps instead of hanging; `--contracts strip` drops contract clauses; `--emit-sourcemap` writes a deterministic map and bypasses the cache. |
+| `drogen run <file> [--target wasm\|c] [--fn <name>] [--args <v1,v2,...>] [--max-mem <pages>] [--max-fuel <ticks>] [--contracts check\|strip]` | Compile, call one export, print the value. |
+| `drogen test <file> [--target wasm\|c] [--format json\|sexp\|text] [--max-mem <pages>] [--contracts check\|strip]` | Run every `(def-test name expr)` block and report one line per block. |
+| `drogen query <file> [--format json\|sexp]` | Print the deterministic AST digest and metadata of a module. |
+| `drogen pkg verify [<dir>] [--format json\|sexp]` | Check a package root against its manifest and lockfile. |
+| `drogen mcp` | Serve the Model Context Protocol tool server on stdin and stdout. |
 
 Exit codes: `0` success, `1` diagnostics, `2` invalid usage. The JSON envelope is
 `{"schema_version","status","diagnostics"}` with `status` `"ok"` or `"error"`.
@@ -88,7 +103,7 @@ Exit codes: `0` success, `1` diagnostics, `2` invalid usage. The JSON envelope i
 | `DRG-E3003` | Type mismatch or malformed form. | Match the required type; add a cast. |
 | `DRG-E3004` | A used effect is not declared. | Add `! (panic)`, `! (alloc)`, or `! (io)`. |
 | `DRG-E3006` | Bad label, or `recur` outside a loop. | Move `recur` into a `loop` body. |
-| `DRG-E4001` | Node outside the implemented subset. | Drop `do` and the other planned forms; use the implemented subset. |
+| `DRG-E4001` | Node outside the implemented subset. | Use only the implemented surface of section 5; drop `do`, `tuple`, `region` forms, and concurrency forms. |
 
 `DRG-E0000` is the unspecified default. `DRG-E4002` and `DRG-E4003` are reserved and never
 emitted today.
@@ -183,6 +198,63 @@ the host operation failed or the resource does not exist, and a buffer argument 
 A caller that does not declare `fs` or `env` is rejected with `DRG-E3004`, and an export of
 such a function carries `(capability fs)` or `(capability env)`. See
 `examples/fs_env_demo.drg`.
+
+Aggregate types, `match`, and `str` views:
+
+```lisp
+(module agg (version "0.1") (exports point-bytes) (imports)
+  (def-struct point (x i32) (y i32))
+  (def-enum shape (dot) (line i32))
+  (def-fn point-bytes () -> i32 ! (pure) (struct-size point)))
+```
+
+- `(struct-size T)` is `pure`. `(field-get ptr T field)` and `(field-set ptr T field v)`
+  address the value `ptr` in linear memory and need `! (alloc)`; so do `array-get`,
+  `array-set`, `enum-set`, `enum-is`, `enum-payload`, `enum-size`, `enum-tag`, and `match`.
+- `match` is exhaustive: a missing variant is `DRG-E3005`. `(opt T)` and `(res T E)` are
+  ordinary tagged unions whose discriminants are fixed by declaration order, so `match`,
+  `enum-set`, `enum-is`, `enum-payload`, `enum-size`, and `enum-tag` accept an `(opt T)` or a
+  `(res T E)` type node in place of a declared enum name.
+- See `examples/structs_demo.drg`, `examples/arrays_demo.drg`, `examples/enums_demo.drg`,
+  `examples/errors_demo.drg`, and `examples/strings_demo.drg` for the complete Core IR
+  spellings.
+
+Contracts, generics, `def-test`, and imports:
+
+```lisp
+(module demo (version "0.1") (exports safe-sub identity pair-size) (imports)
+  (def-struct pair [a b] (first a) (second b))
+  (def-fn safe-sub ((a i32) (b i32)) -> i32 ! (panic)
+    (pre (i32.ge a b))
+    (post (i32.ge result 0i32))
+    (i32.sub a b))
+  (def-fn identity [t] ((x t)) -> t ! (pure) x)
+  (def-fn square ((n i32)) -> i32 ! (pure) (i32.mul n n))
+  (def-fn pair-size () -> i32 ! (pure)
+    (struct-size (pair [i32 i64])))
+  (def-test test-square-positive (i32.eq (square 5i32) 25i32)))
+```
+
+- A contract predicate has type `bool`; `result` is bound inside a `post`, and a loop body may
+  carry leading `(invariant expr)` clauses. `--contracts check` (the default) lowers every
+  clause to a trap and requires `! (panic)`; `--contracts strip` removes them so the artifact
+  matches the contract-free function byte for byte.
+- A generic declaration takes its type parameters in a square bracket list after its name
+  (`(def-fn identity [t] ...)`), and every instantiation spells its type arguments the same
+  way (`(identity [i32] 42i32)`). There is no inference. A wrong type argument count is
+  `DRG-E3002`; an unknown generic, an unknown type argument, or a repeated type parameter is
+  `DRG-E3003`. A specialization's mangled name is the name, two underscores, and the type
+  arguments joined by underscores.
+- `(def-test name expr)` declares a `bool` expression over the module's own functions. Normal
+  lowering strips every block, so `check`, `build`, and `run` never see test code. A repeated
+  test name is `DRG-E3003`.
+- `(imports (alias "relative/path.drg") ...)` loads each reachable file once, orders the graph
+  deterministically, mangles imported declarations to `<module>__<name>`, and reports
+  `DRG-E6001` for a missing file, `DRG-E6002` for a cycle, `DRG-E6003` for a call of an
+  unexported name, `DRG-E6004` for an ambiguous call, `DRG-E6005` for a malformed entry, and
+  `DRG-E6006` for a link collision.
+- `(def-extern name ((p T) ...) -> R ! (ffi) "c_symbol")` declares a foreign function. Every
+  call site must declare the `ffi` effect. See [FFI.md](FFI.md).
 
 ## 6. Common Agent Pitfalls
 

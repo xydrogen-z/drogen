@@ -2,13 +2,13 @@
 
 | Field | Value |
 | --- | --- |
-| Status | Implemented (v0.1 MVP subset) |
+| Status | Implemented |
 | Version | 0.1 |
 | License | `AGPL-3.0-or-later` |
 | Provenance | Cleanroom, original work. No third-party source, compiler tables, or emitter tables. |
 | Issue | #9 (Implement cleanroom WebAssembly MVP backend emitter) |
-| Implementation state | Implemented in `src/backend/wasm/wasm-emitter.lisp` and covered by `tests/wasm-backend-tests.lisp`. Only the MVP subset listed below is implemented. |
-| Depends on | `docs/CORE_IR.md` (v0.1 draft), `docs/DIAGNOSTICS.md` (v0.1 draft) |
+| Implementation state | Implemented in `src/backend/wasm/wasm-emitter.lisp` and covered by `tests/wasm-backend-tests.lisp` plus the Wasm half of every `tests/conformance/run_*_wasm.mjs` harness. Section 2 is the normative record of what the emitter renders today. |
+| Depends on | `docs/CORE_IR.md`, `docs/DIAGNOSTICS.md` |
 
 This document describes the WebAssembly MVP backend emitter that issue #9 adds. It states
 exactly which Core IR constructs the emitter accepts, which binary sections it writes, and
@@ -46,7 +46,9 @@ checker diagnostics, so a rejected module never produces a partial `.wasm` file.
 | `(slice T)` | `i32` address of the fat pointer descriptor | `#x7F` |
 | `(fn (T...) R (effects ...))` | `i32` funcref table slot | `#x7F` |
 
-The remaining compound types (`ptr`, `array`, `struct`, `enum`, `opt`, `res`, `tuple`) are
+A declared `struct`, `array`, or `enum` name, and the `(opt T)` and `(res T E)` types, are
+addressed through `i32` pointers into linear memory and are carried as `i32`, following the
+layouts of `docs/ABI.md` section 4. The remaining compound types (`ptr` and `tuple`) are
 refused with `DRG-E4001`.
 
 ### 2.2 Instructions
@@ -122,10 +124,14 @@ its own arms.
 - Import declarations written by the module. The only imports the emitter ever writes are
   the capability gated io hooks of section 2.4, so a module with `(imports ...)` entries is
   still refused.
-- `alloc`, `region-push`, `region-pop`, `load`, `store`, `field-get`, `field-set`, and
-  `tag-get`. These need the linear memory model of `docs/CORE_IR.md` section 3.5, which
-  the MVP subset does not cover yet.
-- Every compound type other than `(slice T)`.
+- `region-push`, `region-pop`, `load`, `store`, and `tag-get`. The implemented memory
+  model is `alloc-bytes`, `arena-mark`, `arena-reset`, `mem-pages`, `mem-grow`, the
+  fourteen `*ir-memory-ops*` primitives, and the aggregate instructions of `field-get`,
+  `field-set`, `struct-size`, `array-get`, `array-set`, `array-size`, `array-len`,
+  `enum-set`, `enum-is`, `enum-payload`, `enum-size`, `enum-tag`, the `opt` and `res`
+  constructors, and exhaustive `match`. The `region` forms of `docs/CORE_IR.md` section 3.5
+  have no Core IR lowering anywhere in the tree.
+- `ptr` and `tuple` types.
 - A value producing `if` whose result type the backend cannot determine, which means an
   `if` that is the value of an untyped binding.
 
