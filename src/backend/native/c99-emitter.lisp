@@ -63,6 +63,16 @@
 (defvar *c99-local-types* nil
   "The (name . type) bindings of the function being emitted, for type directed lowering.")
 
+(defvar *c99-fn-table* nil
+  "An alist of function name to its function reference table slot for the module being
+  emitted, in declaration order, or nil when the module never mentions fn-ref or
+  call-indirect.")
+
+(defvar *c99-dispatch-groups* nil
+  "The dispatch records of issue #70 for the module being emitted, one per distinct
+  indirect call signature in first use order. Each record is (group-index signature
+  entries), where entries is a list of (slot . c99-function-record) pairs.")
+
 (defvar *c99-temp-index* 0
   "The monotonic scratch counter of the function under emission. A try form of issue #64
   evaluates its operand once into a block scoped temporary before it compares the tag, so
@@ -141,6 +151,10 @@
     ;; to linear memory, exactly like an enum value of issue #63, so their C99 type is the
     ;; int32_t address the constructors of issue #64 hand back.
     ((not (null (nth-value 0 (ir-opt-res-parts type-text)))) "int32_t")
+    ;; A function reference of issue #70 is the int32_t slot of one entry of the module
+    ;; function table, and a call-indirect dispatches through the matching typed
+    ;; dispatch function, so a (fn ...) value carries an int32_t slot index.
+    ((nth-value 3 (ir-fn-type-parts type-text)) "int32_t")
     (t nil)))
 
 ;;; -------------------------------------------------------------------------------------
@@ -266,6 +280,8 @@
       ((string= head "binop") (c99-operator-expression (ir-symbol-name (second kids)) (cddr kids) node))
       ((string= head "unop") (c99-operator-expression (ir-symbol-name (second kids)) (cddr kids) node))
       ((string= head "call") (c99-call-expression node))
+      ((string= head "fn-ref") (c99-fn-ref-text node))
+      ((string= head "call-indirect") (c99-call-indirect-expression node))
       ((c99-io-builtin-p head) (c99-io-expression head (rest kids) node))
       ((c99-memory-builtin-p head) (c99-memory-expression head (rest kids) node))
       ((string= head "field-get") (c99-field-access-expression node :load))
@@ -290,6 +306,68 @@
       (t
        (c99-fail (ir-span node) (format nil "the instruction ~A in value position" head))
        "0"))))
+
+(defun c99-fn-table-slot (name)
+  "The function reference table slot of the function called NAME, or nil."
+  (cdr (assoc name *c99-fn-table* :test #'string=)))
+
+(defun c99-fn-ref-text (node)
+  "The C99 int32_t constant of the table slot of a (fn-ref name) node."
+  (let* ((name (ir-symbol-name (second (ir-children node))))
+         (slot (and name (c99-fn-table-slot name))))
+    (cond
+      ((null name)
+       (c99-fail (ir-span node) "a function reference without a name")
+       "0")
+      ((null slot)
+       (c99-diag "DRG-E4001" (ir-span node)
+                 :expected "a function referenced by the module"
+                 :found name
+                 :message (format nil "The function ~A has no function reference slot." name)
+                 :repair-hint "reference a function declared in (fns ...)")
+       "0")
+      (t (format nil "~D" slot)))))
+
+(defun c99-call-indirect-signature (node)
+  "The (params ret) signature key of the callee NODE of a call-indirect, or nil."
+  (let ((type (cond
+                ((ir-symbol-name node) (c99-atom-type-text node))
+                ((and (ir-node-list-p node) (equal "fn-ref" (ir-head node)))
+                 (let* ((name (ir-symbol-name (second (ir-children node))))
+                        (fn (and name (c99-find-function name))))
+                   (and fn (ir-fn-type-text (mapcar #'cdr (c99-function-params fn))
+                                            (c99-function-return-type fn)
+                                            '("pure"))))))))
+    (multiple-value-bind (params ret effects ok) (ir-fn-type-parts type)
+      (declare (ignore effects))
+      (when ok (list params ret)))))
+
+(defun c99-call-indirect-group (node)
+  "The dispatch record of the callee signature of the call-indirect NODE, or nil."
+  (let ((key (c99-call-indirect-signature (second (ir-children node)))))
+    (and key (find key *c99-dispatch-groups* :key #'second :test #'equal))))
+
+(defun c99-call-indirect-expression (node)
+  "C99 expression text for (call-indirect callee arg ...)."
+  (let* ((kids (ir-children node))
+         (callee (second kids))
+         (args (cddr kids))
+         (group (c99-call-indirect-group node)))
+    (cond
+      ((null callee)
+       (c99-fail (ir-span node) "a call-indirect without a callee operand")
+       "0")
+      ((null group)
+       (c99-diag "DRG-E4001" (ir-span node)
+                 :expected "a call_indirect signature with a dispatch table"
+                 :found "an unregistered callback signature"
+                 :message "The signature of the indirect callee has no dispatch table."
+                 :repair-hint "reference a function of the same signature with fn-ref")
+       "0")
+      (t
+       (format nil "drg_fnty_~D_apply(~{~A~^, ~})"
+               (first group)
+               (cons (c99-expression callee) (mapcar #'c99-expression args)))))))
 
 (defun c99-call-expression (node)
   "C99 expression text for (call name arg ...)."
@@ -1261,6 +1339,14 @@
                 ((c99-arena-builtin-p callee)
                  (c99-arena-statement-lines callee (cddr kids) node level))
                 (t (list (format nil "~A(void)(~A);" indent (c99-call-expression node)))))))
+           ((string= head "call-indirect")
+            (let ((text (c99-instruction-expression node))
+                  (group (c99-call-indirect-group node)))
+              (if (or (null group) (string= (second (second group)) "unit"))
+                  (list (format nil "~A~A;" indent text))
+                  (list (format nil "~A(void)(~A);" indent text)))))
+           ((string= head "fn-ref")
+            (list (format nil "~A(void)(~A);" indent (c99-instruction-expression node))))
            ((c99-io-builtin-p head)
             (list (c99-io-statement-line head (rest kids) node level)))
            ((c99-memory-builtin-p head)
@@ -1614,6 +1700,95 @@
                   result)))))
     (nreverse result)))
 
+(defun c99-collect-fn-refs (node functions)
+  "An alist of function name to its function reference table slot for the module NODE.
+   Every function of FUNCTIONS that some (fn-ref name) node of the module mentions takes
+   one slot, numbered from zero in declaration order, exactly like the WebAssembly table
+   slots of issue #70, so the two backends assign the same reference numbers."
+  (let ((referenced '())
+        (result '())
+        (slot 0))
+    (labels ((walk (item)
+               (cond
+                 ((null item) nil)
+                 ((not (ast-node-p item)) nil)
+                 ((ir-node-list-p item)
+                  (when (equal "fn-ref" (ir-head item))
+                    (let ((name (ir-symbol-name (second (ir-children item)))))
+                      (when name (push name referenced))))
+                  (dolist (child (ir-children item)) (walk child))))))
+      (walk node))
+    (setf referenced (nreverse referenced))
+    (dolist (fn functions)
+      (let ((name (c99-function-name fn)))
+        (when (member name referenced :test #'string=)
+          (push (cons name slot) result)
+          (setf slot (1+ slot)))))
+    (nreverse result)))
+
+(defun c99-build-dispatch-groups (table functions)
+  "The dispatch records of issue #70 for the function reference table TABLE.
+   One group is built per distinct indirect call signature, in first use order, so the
+   emitted typedefs and dispatch functions are a deterministic function of the module."
+  (let ((groups '())
+        (index 0))
+    (dolist (entry table)
+      (let* ((fn (find (car entry) functions :key #'c99-function-name :test #'string=))
+             (key (and fn (list (mapcar #'cdr (c99-function-params fn))
+                                (c99-function-return-type fn))))
+             (existing (and key (find key groups :key #'second :test #'equal))))
+        (when fn
+          (if existing
+              (setf (third existing)
+                    (append (third existing) (list (cons (cdr entry) fn))))
+              (progn
+                (push (list index key (list (cons (cdr entry) fn))) groups)
+                (setf index (1+ index)))))))
+    (nreverse groups)))
+
+(defun c99-dispatch-lines ()
+  "The C99 typedefs and dispatch functions of the function reference tables of issue #70.
+   A call through a slot that holds no function of the matching signature reaches the
+   default arm, which traps through drg_trap exactly like the WebAssembly trap."
+  (let ((lines '()))
+    (when *c99-dispatch-groups*
+      (push "/* Function reference dispatch tables of issue #70. */" lines))
+    (dolist (group *c99-dispatch-groups*)
+      (let* ((index (first group))
+             (key (second group))
+             (params (first key))
+             (ret (second key))
+             (entries (third group))
+             (cparams (mapcar (lambda (type) (or (c99-type-name type) "int32_t")) params))
+             (cret (or (c99-type-name ret) "int32_t"))
+             (args (loop for i from 0 below (length params)
+                         collect (format nil "a~D" i))))
+        (push (format nil "typedef ~A (*drg_fnty_~D)(~A);"
+                      cret index
+                      (if cparams (format nil "~{~A~^, ~}" cparams) "void"))
+              lines)
+        (push (format nil "DRG_MAYBE_UNUSED static ~A drg_fnty_~D_apply(int32_t slot~{~A~}) {"
+                      cret index
+                      (mapcar (lambda (type arg)
+                                (format nil ", ~A ~A"
+                                        (or (c99-type-name type) "int32_t") arg))
+                              params args))
+              lines)
+        (push "  switch (slot) {" lines)
+        (dolist (entry entries)
+          (let ((call (format nil "~A(~{~A~^, ~})"
+                              (c99-function-id (c99-function-name (cdr entry)))
+                              args)))
+            (if (string= ret "unit")
+                (push (format nil "    case ~D: ~A; return;" (car entry) call) lines)
+                (push (format nil "    case ~D: return ~A;" (car entry) call) lines))))
+        (push "    default:" lines)
+        (push "      drg_trap(\"call-indirect: invalid function reference\");" lines)
+        (push (if (string= ret "unit") "      return;" "      return 0;") lines)
+        (push "  }" lines)
+        (push "}" lines)))
+    (nreverse lines)))
+
 (defun c99-let-binding-nodes (node)
   "The binding nodes of one let or const form."
   (let ((rest (rest (ir-children node))))
@@ -1828,6 +2003,10 @@
     (push "/* Forward declarations of every function of the module. */" lines)
     (dolist (fn functions)
       (push (format nil "~A;" (c99-function-signature fn)) lines))
+    (when *c99-dispatch-groups*
+      (push "" lines)
+      (dolist (line (c99-dispatch-lines))
+        (push line lines)))
     (dolist (fn functions)
       (push "" lines)
       (push (format nil "~A {" (c99-function-signature fn)) lines)
@@ -1855,6 +2034,8 @@
         (*c99-data-blob* nil)
         (*c99-local-types* nil)
         (*c99-loop-context* nil)
+        (*c99-fn-table* nil)
+        (*c99-dispatch-groups* nil)
         (*c99-current-return* "unit"))
     (multiple-value-bind (ok check-diagnostics) (check-ir-module node)
       (unless ok
@@ -1862,6 +2043,8 @@
     (let* ((members (if (ir-node-list-p node) (cddr (ir-children node)) '()))
            (functions (c99-collect-functions members)))
       (setf *c99-functions* functions)
+      (setf *c99-fn-table* (c99-collect-fn-refs node functions))
+      (setf *c99-dispatch-groups* (c99-build-dispatch-groups *c99-fn-table* functions))
       (setf *c99-globals* (c99-collect-globals members))
       (setf *c99-types* (c99-collect-types members))
       (setf *c99-arrays* (c99-collect-arrays members))

@@ -287,6 +287,15 @@ jobs:
             --eval '(drogen:main (list "build" "examples/globals_demo.drg" "--target" "c" "-o" "/tmp/globals_demo.c"))'
           gcc -std=c99 -Wall -Wextra -Werror -Iinclude -c /tmp/globals_demo.c -o /tmp/globals_demo.o
           rm -f /tmp/globals_demo.o
+      - name: Compile the higher_order_demo example
+        run: |
+          set -euo pipefail
+          sbcl --non-interactive             --eval '(require :asdf)'             --eval '(push (truename ".") asdf:*central-registry*)'             --eval '(asdf:load-system "drogen")'             --eval '(drogen:main (list "check" "examples/higher_order_demo.drg"))'
+          sbcl --non-interactive             --eval '(require :asdf)'             --eval '(push (truename ".") asdf:*central-registry*)'             --eval '(asdf:load-system "drogen")'             --eval '(drogen:main (list "build" "examples/higher_order_demo.drg" "--target" "wasm" "-o" "/tmp/higher_order_demo.wasm"))'
+          node -e 'const fs=require("fs"); const b=fs.readFileSync(process.argv[1]); try { new WebAssembly.Module(b); console.log("Valid WASM:", process.argv[1], b.length, "bytes"); } catch (e) { console.error("Invalid WASM:", process.argv[1], e.message); process.exit(1); }' /tmp/higher_order_demo.wasm
+          sbcl --non-interactive             --eval '(require :asdf)'             --eval '(push (truename ".") asdf:*central-registry*)'             --eval '(asdf:load-system "drogen")'             --eval '(drogen:main (list "build" "examples/higher_order_demo.drg" "--target" "c" "-o" "/tmp/higher_order_demo.c"))'
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -c /tmp/higher_order_demo.c -o /tmp/higher_order_demo.o
+          rm -f /tmp/higher_order_demo.o
       - name: Compile the structs_demo example
         run: |
           set -euo pipefail
@@ -542,6 +551,15 @@ jobs:
           set -euo pipefail
           gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_UNIT='"/tmp/globals_demo.c"' tests/conformance/run_globals_demo_c99.c -o /tmp/run_globals_demo_c99
           /tmp/run_globals_demo_c99
+      - name: Execute the emitted higher_order_demo Wasm module
+        run: |
+          set -euo pipefail
+          timeout 15 node tests/conformance/run_higher_order_demo_wasm.mjs /tmp
+      - name: Execute the emitted higher_order_demo C99 unit
+        run: |
+          set -euo pipefail
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_UNIT='"/tmp/higher_order_demo.c"' tests/conformance/run_higher_order_demo_c99.c -o /tmp/run_higher_order_demo_c99
+          /tmp/run_higher_order_demo_c99
       - name: Execute the emitted structs_demo Wasm module
         run: |
           set -euo pipefail
@@ -699,6 +717,8 @@ jobs:
           rm -f /tmp/run_arena_demo_c99
           rm -f /tmp/globals_demo.wasm /tmp/globals_demo.c /tmp/globals_demo.o
           rm -f /tmp/run_globals_demo_c99
+          rm -f /tmp/higher_order_demo.wasm /tmp/higher_order_demo.c /tmp/higher_order_demo.o
+          rm -f /tmp/run_higher_order_demo_c99
           rm -f /tmp/structs_demo.wasm /tmp/structs_demo.c /tmp/structs_demo.o
           rm -f /tmp/run_structs_demo_c99
           rm -f /tmp/arrays_demo.wasm /tmp/arrays_demo.c /tmp/arrays_demo.o

@@ -44,6 +44,7 @@ checker diagnostics, so a rejected module never produces a partial `.wasm` file.
 | `f64` | `f64` | `#x7C` |
 | `str`, `bytes` | `i32` address of the fat pointer descriptor | `#x7F` |
 | `(slice T)` | `i32` address of the fat pointer descriptor | `#x7F` |
+| `(fn (T...) R (effects ...))` | `i32` funcref table slot | `#x7F` |
 
 The remaining compound types (`ptr`, `array`, `struct`, `enum`, `opt`, `res`, `tuple`) are
 refused with `DRG-E4001`.
@@ -57,6 +58,8 @@ refused with `DRG-E4001`.
 | Parameter, local, and temporary reads | `local.get` |
 | `let` and `const` bindings | value code followed by `local.set` |
 | `call` | arguments, then `call` |
+| `fn-ref` | `i32.const <slot>` of the referenced function (issue #70) |
+| `call-indirect` | arguments, the callee slot, then `call_indirect <type-index> #x00` (issue #70) |
 | `return` | value code, then `return` |
 | `unreachable`, `trap` | `unreachable` |
 | `if` with `then` and `else` | `if`, `else`, `end` |
@@ -200,9 +203,11 @@ followed by the version `#x01 #x00 #x00 #x00`. Sections follow in ascending id o
 | Type | 1 | the module declares at least one function, or uses any io primitive of section 2.4 |
 | Import | 2 | the module uses any capability gated io primitive of section 2.4 |
 | Function | 3 | the module declares at least one function |
+| Table | 4 | the module mentions `fn-ref` or `call-indirect` (issue #70) |
 | Memory | 5 | the caller passes `:memory t` to `emit-wasm-module`, the module uses any load or store of `*ir-memory-ops*`, uses a view primitive or literal of section 2.7, calls any arena primitive of section 2.6, or calls `mem-pages` or `mem-grow` |
 | Global | 6 | the module declares at least one global in `(globals ...)`, or calls any arena primitive of section 2.6 |
 | Export | 7 | the module exports at least one function, or the module uses `print-str` and therefore exports its memory under the name `memory` |
+| Element | 9 | the module mentions `fn-ref` or `call-indirect` (issue #70) |
 | Code | 10 | the module declares at least one function |
 | Data | 11 | the module carries at least one string or bytes literal of section 2.7, which writes one active segment at byte offset 8 |
 
@@ -230,6 +235,26 @@ functions with the same parameter and return types share one type entry. The Exp
 section lists exported functions in the declaration order of the `(exports ...)` member.
 Every function body ends with `#x0B`.
 
+### 3.1 Function references and `call_indirect` (issue #70)
+
+A module that never mentions `fn-ref` or `call-indirect` writes no Table section and no
+Element section and keeps its bytes unchanged. When a module does use them, the emitter
+assigns one funcref table slot to every function that some `(fn-ref name)` node names,
+numbered from zero in `(fns ...)` declaration order, so the table of a module is a
+deterministic function of its source. A `fn-ref` lowers to the `i32.const` of that slot.
+
+The Table section payload (id 4) is one entry: the count `1`, the element type `#x70`
+(`funcref`), the limits flag `#x00`, and the minimum slot count. The Element section
+payload (id 9) is one active segment: the count `1`, the flags byte `#x00`, the offset
+expression `i32.const 0` and `end`, the slot count, and the function index of each slot in
+slot order, so slot `n` always reaches the function the module gave index `n`.
+
+A `call_indirect` carries the Type section index of the callee signature, which is the
+same index `wasm-assemble-module` gives that signature, followed by the reserved zero
+byte of the single table. The WebAssembly validator therefore checks the callee signature
+at runtime and traps on a slot that holds a function of another signature, which is the
+same trap the C99 dispatch of `docs/BACKEND_NATIVE.md` performs.
+
 ## 4. Determinism Guarantee
 
 The emitter is a pure function of the input AST node.
@@ -253,7 +278,8 @@ The emitter is a pure function of the input AST node.
   `load`, `store`, `alloc`, and aggregate instructions of `docs/CORE_IR.md` section 3.5
   are still refused.
 - No GC, no reference types, no SIMD, no threads, no atomics, no exceptions.
-- No `call_indirect`, no tables, no multiple return values.
+- No multiple return values. The only table is the single funcref table of section 3.1,
+  written only for a module that uses `fn-ref` or `call-indirect`.
 - Aggregates are refused until the layout and region model of `docs/CORE_IR.md` section 3.5
   is lowered to memory instructions.
 - Floating point literals that cannot be decoded on the host are encoded as the matching

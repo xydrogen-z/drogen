@@ -203,12 +203,134 @@
              (push (format nil "(~A ~A)" label text) parts))))))
     (format nil "(~A~{ ~A~})" head (nreverse parts))))
 
+;;; -------------------------------------------------------------------------------------
+;;; Function types (issue #70)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; A function type is written (fn [T...] -> R ! (eff...)) in the surface and
+;;; (fn (T...) R (effects ...)) in the Core IR. Both spellings normalize to one canonical
+;;; text, (fn (T...) R (effects ...)), so two function types are equal exactly when their
+;;; canonical texts are equal and the diagnostics always print the same form.
+
+(defparameter *ir-fn-effect-order* '("pure" "alloc" "io" "ffi" "panic")
+  "The canonical effect tag order inside one function type.")
+
+(defun ir-split-type-tokens (text)
+  "Split TEXT at spaces whose parenthesis depth is zero."
+  (let ((tokens '())
+        (current '())
+        (depth 0))
+    (loop for character across text do
+      (cond
+        ((char= character #\() (incf depth) (push character current))
+        ((char= character #\)) (decf depth) (push character current))
+        ((and (char= character #\Space) (zerop depth))
+         (when current
+           (push (coerce (nreverse current) 'string) tokens)
+           (setf current '())))
+        (t (push character current))))
+    (when current
+      (push (coerce (nreverse current) 'string) tokens))
+    (nreverse tokens)))
+
+(defun ir-unparen (text)
+  "The text inside one enclosing pair of parentheses, or nil when TEXT has none."
+  (and (stringp text)
+       (>= (length text) 2)
+       (char= #\( (char text 0))
+       (char= #\) (char text (1- (length text))))
+       (subseq text 1 (1- (length text)))))
+
+(defun ir-fn-type-canonical-effects (tags)
+  "The canonical effect tag list of TAGS, the pure only set when TAGS is empty."
+  (let ((names (remove-duplicates tags :test #'string=)))
+    (if (null names)
+        '("pure")
+        (remove-if-not (lambda (tag) (member tag names :test #'string=))
+                       *ir-fn-effect-order*))))
+
+(defun ir-fn-type-text (params ret effects)
+  "The canonical text of a function type with parameter types PARAMS, result RET, and
+   effect tags EFFECTS. The checker and the surface lowerer both build their function
+   type texts with this helper, so the two spellings always agree."
+  (format nil "(fn (~{~A~^ ~}) ~A (effects ~{~A~^ ~}))"
+          params ret (ir-fn-type-canonical-effects effects)))
+
+(defun ir-fn-type-token-effects (text)
+  "The effect tag names written in the canonical effect list token TEXT, or nil."
+  (let ((body (ir-unparen text)))
+    (when body
+      (let ((tokens (ir-split-type-tokens body)))
+        (if (equal (first tokens) "effects")
+            (rest tokens)
+            tokens)))))
+
+(defun ir-fn-type-parts (text)
+  "Parse the canonical text TEXT of a function type into (values params ret effects ok),
+   or nil when TEXT is not a function type. ok is true exactly when TEXT describes one."
+  (when (and (stringp text)
+             (>= (length text) 8)
+             (string= "(fn " (subseq text 0 4))
+             (char= #\) (char text (1- (length text)))))
+    (let* ((body (subseq text 4 (1- (length text))))
+           (tokens (ir-split-type-tokens body))
+           (params-text (ir-unparen (first tokens)))
+           (ret (second tokens))
+           (effects-token (third tokens)))
+      (when (and params-text ret (string/= ret ""))
+        (let* ((params (if (zerop (length params-text))
+                           '()
+                           (ir-split-type-tokens params-text)))
+               (effect-tags (if effects-token
+                                (ir-fn-type-token-effects effects-token)
+                                '("pure"))))
+          (when (and params effect-tags
+                     (every (lambda (param) (and (stringp param) (plusp (length param)))) params)
+                     (every (lambda (tag) (member tag *ir-effect-tags* :test #'string=))
+                            effect-tags))
+            (values params ret (ir-fn-type-canonical-effects effect-tags) t)))))))
+
+(defun ir-fn-type-node-text (node)
+  "The canonical text of the (fn ...) type node NODE, or nil when it is malformed."
+  (let* ((kids (ir-children node))
+         (rest-kids (rest kids))
+         (params-node (first rest-kids)))
+    (when (ir-node-list-p params-node)
+      (let ((params (mapcar #'ir-canonical-type (ir-children params-node))))
+        (when (every #'identity params)
+          (let ((remaining (rest rest-kids)))
+            (when (equal "->" (ir-symbol-name (first remaining)))
+              (setf remaining (rest remaining)))
+            (let* ((ret-node (first remaining))
+                   (tail (rest remaining)))
+              (when (equal "!" (ir-symbol-name (first tail)))
+                (setf tail (rest tail)))
+              (let* ((ret (and ret-node (ir-canonical-type ret-node)))
+                     (effects-node (first tail))
+                     (effect-tags (cond
+                                    ((null effects-node) '())
+                                    ((ir-node-list-p effects-node)
+                                     (let ((entries (ir-children effects-node)))
+                                       (if (equal "effects" (ir-symbol-name (first entries)))
+                                           (rest entries)
+                                           entries)))
+                                    (t :invalid))))
+                (when (and ret (not (eq effect-tags :invalid)))
+                  (let ((names (mapcar #'ir-symbol-name effect-tags)))
+                    (when (and (every #'identity names)
+                               (every (lambda (tag)
+                                        (member tag *ir-effect-tags* :test #'string=))
+                                      names))
+                      (ir-fn-type-text params ret names))))))))))))
+
 (defun ir-compound-type (node)
   "Render a compound type node as canonical type text, or nil when invalid."
   (let* ((kids (ir-children node))
          (head (ir-head node))
          (n (length kids)))
     (cond
+      ((and head (string= head "fn"))
+       (ir-fn-type-node-text node))
       ((and head (member head '("ptr" "slice" "opt") :test #'string=))
        (let ((inner (and (= n 2) (ir-canonical-type (second kids)))))
          (and inner (format nil "(~A ~A)" head inner))))
@@ -240,6 +362,7 @@
          ((member name *ir-scalar-types* :test #'string=) name)
          ((not (null (nth-value 0 (ir-opt-res-parts name)))) name)
          ((not (null (ir-slice-element-type name))) name)
+         ((nth-value 3 (ir-fn-type-parts name)) name)
          (t nil))))
     ((ir-node-list-p node) (ir-compound-type node))
     (t nil)))
@@ -1621,6 +1744,9 @@
       ((string= head "return") (values (ir-check-return node scope labels sig) scope))
       ((string= head "if") (values (ir-check-if node scope labels sig) scope))
       ((string= head "call") (values (ir-check-call node scope labels sig) scope))
+      ((string= head "fn-ref") (values (ir-check-fn-ref node scope sig) scope))
+      ((string= head "call-indirect")
+       (values (ir-check-call-indirect node scope labels sig) scope))
       ((ir-io-builtin-p head)
        (values (ir-check-builtin-form head node scope labels sig) scope))
       ((ir-memory-op-spec head)
@@ -2001,6 +2127,87 @@
                                         node scope labels sig)
                (ir-check-call-effects name callee (ir-span node) sig)
                (ir-signature-ret callee))))))))
+
+(defun ir-check-fn-ref (node scope sig)
+  "Check (fn-ref name) and return the canonical function type text of the callee."
+  (declare (ignore scope sig))
+  (let* ((kids (ir-children node))
+         (name-node (second kids))
+         (name (ir-symbol-name name-node)))
+    (cond
+      ((null name)
+       (ir-diag "DRG-E3003" (ir-span name-node)
+                :expected "a function name"
+                :found (ir-describe name-node)
+                :message "A fn-ref requires a function name."
+                :repair-hint "write (fn-ref name)")
+       nil)
+      ((/= (length kids) 2)
+       (ir-diag "DRG-E3002" (ir-span node)
+                :expected "1 operand"
+                :found (format nil "~D operands" (1- (length kids)))
+                :message "A fn-ref takes exactly one function name."
+                :repair-hint "write (fn-ref name)")
+       nil)
+      (t
+       (let ((callee (ir-fn-lookup name)))
+         (if (null callee)
+             (progn
+               (ir-diag "DRG-E3001" (ir-span name-node)
+                        :expected "a function declared in this module"
+                        :found name
+                        :message (format nil "The function reference ~A names no declared function."
+                                         name)
+                        :repair-hint (format nil "declare a function named ~A in (fns ...)" name))
+               nil)
+             (ir-fn-type-text (ir-signature-param-types callee)
+                              (ir-signature-ret callee)
+                              (ir-signature-effects callee))))))))
+
+(defun ir-check-call-indirect (node scope labels sig)
+  "Check (call-indirect callee arg ...) and return the return type of the callee.
+   The callee operand MUST have a function type, the argument count and types MUST match
+   that function type, and every effect the type declares MUST be declared by the
+   enclosing function, so a pure caller can never reach an effectful callback."
+  (let* ((kids (ir-children node))
+         (callee-node (second kids))
+         (args (cddr kids)))
+    (cond
+      ((null callee-node)
+       (ir-diag "DRG-E3003" (ir-span node)
+                :expected "a callee operand of function type"
+                :found "no callee"
+                :message "A call-indirect requires a callee operand of function type."
+                :repair-hint "write (call-indirect f arg ...)")
+       nil)
+      (t
+       (let ((callee-type (ir-expr-type callee-node scope labels sig)))
+         (if (null callee-type)
+             nil
+             (multiple-value-bind (params ret effects ok)
+                 (ir-fn-type-parts callee-type)
+               (if (not ok)
+                   (progn
+                     (ir-diag "DRG-E3003" (ir-span callee-node)
+                              :expected "a function type such as (fn (i32) i32 (effects pure))"
+                              :found callee-type
+                              :message "The callee of call-indirect must have a function type."
+                              :repair-hint "pass a parameter or binding declared with a (fn ...) type")
+                     nil)
+                   (progn
+                     (ir-check-call-arguments "call-indirect" args params node scope labels sig)
+                     (let ((declared (ir-signature-effects sig)))
+                       (dolist (tag effects)
+                         (unless (or (string= tag "pure")
+                                     (member tag declared :test #'string=))
+                           (ir-diag "DRG-E3004" (ir-span node)
+                                    :expected (list tag)
+                                    :found declared
+                                    :message (format nil "Indirect call requires effect ~A, which ~A does not declare."
+                                                     tag (ir-signature-name sig))
+                                    :repair-hint (format nil "declare the ~A effect on ~A or pass a pure callback"
+                                                         tag (ir-signature-name sig))))))
+                     ret)))))))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Typed operators

@@ -279,6 +279,22 @@ The length is a byte count for `str` and `bytes`, and an element count for `(sli
 Views are non-owning: they borrow memory and carry no lifetime in v0.1. A view MUST NOT
 outlive the region it points into (section 3.5).
 
+### 3.2.1 Function types (issue #70)
+
+A function type names a signature and its effect set:
+
+```
+(fn (i32 i32) i32 (effects pure))
+```
+
+That is the canonical text of the type. The surface writes the same type as
+`(fn [i32 i32] -> i32 ! (pure))`, the short `(fn (T...) R)` spelling is accepted for a
+pure function, and all spellings normalize to the one canonical text above, so two
+function types are equal exactly when their canonical texts are equal. The effect tags are
+canonicalized to the fixed order `pure`, `alloc`, `io`, `ffi`, `panic`, and an empty set is
+written `(effects pure)`. A function type is a value type: its runtime carrier is one
+i32 slot of the module function reference table, so it is never a numeric value.
+
 ### 3.3 Deterministic layout
 
 Layout is a deterministic function of the type alone. There is no target-dependent padding
@@ -396,8 +412,16 @@ instruction.
 
 - `call` names a declared function of this module or an imported function, and supplies
   exactly as many atoms as the callee declares parameters.
+- `fn-ref name` is the instruction of issue #70 that turns a declared function into a
+  first-class value. Its type is the function type of `name` built from the declared
+  parameter types, return type, and effect set, and it reports no effect of its own.
+  Naming an undeclared function is `DRG-E3001`.
 - `call-indirect` supplies a function pointer atom first, then the arguments. The
-  signature MUST be known statically from the context that produced the pointer.
+  signature MUST be known statically from the context that produced the pointer: the atom
+  carries a function type, so the argument count is `DRG-E3002` and the argument types are
+  `DRG-E3003` against that type. The effects of the call are the effect set of the
+  function type, so a pure caller that calls a function type declaring `io` is `DRG-E3004`.
+  A callee atom that is not of function type is `DRG-E3003`.
 - Calling convention: arguments are evaluated strictly left to right and are already
   atoms in ANF, so evaluation order is fixed by the instruction sequence. The return type
   is the declared return type of the callee. There are no varargs, no default arguments,
@@ -678,6 +702,7 @@ the nesting without building a control flow graph first.
 | `global-set` | none | `alloc` |
 | `binop`, `unop` | one temporary | none, except trapping `div`, `rem`, and trapping conversions which report `panic` |
 | `call`, `call-indirect` | one temporary | the declared effect set of the callee |
+| `fn-ref` | one temporary | none |
 | `load`, `store` | `load` binds one, `store` none | none |
 | `alloc`, `region-push`, `region-pop` | `alloc` binds one | `alloc` |
 | `field-get`, `field-set`, `tag-get` | `field-get` and `tag-get` bind one, `field-set` none | `field-get` and `field-set` report `alloc` (section 4.5.1); `tag-get` reports none |

@@ -1,0 +1,50 @@
+;; higher_order_demo.drg: first-class function references and indirect calls (issue #70).
+;;
+;; This module passes functions as values and calls them through a parameter of function
+;; type. It uses only the surface subset of docs/SPEC.md that the canonical reader accepts:
+;; the function type (fn [T...] -> R ! (eff...)), a bare function name used as a value,
+;; and (f x) where f is a binding of function type. The lowerer turns a function name into
+;; the Core IR (fn-ref name) instruction and the indirect call into (call-indirect f x).
+;;
+;; Two higher order helpers are exported. apply-twice applies one callback twice, and
+;; fold-range folds a two argument callback over the half open range start..end.
+;;
+;; Compile it straight from the command line:
+;;   drogen check examples/higher_order_demo.drg
+;;   drogen build examples/higher_order_demo.drg --target wasm -o higher_order_demo.wasm
+;;   drogen build examples/higher_order_demo.drg --target c -o higher_order_demo.c
+;;
+;; tests/conformance/run_higher_order_demo_wasm.mjs and
+;; tests/conformance/run_higher_order_demo_c99.c execute both emitted artifacts and assert
+;; the exact same results.
+
+(module higher-order-demo
+  (version "0.1")
+  (exports apply-twice fold-range twice-add-one twice-double fold-add fold-mul)
+  (imports)
+  (def-fn add-one ((x i32)) -> i32 ! (pure)
+    (i32.add x 1i32))
+  (def-fn double ((x i32)) -> i32 ! (pure)
+    (i32.mul x 2i32))
+  (def-fn i32-add ((a i32) (b i32)) -> i32 ! (pure)
+    (i32.add a b))
+  (def-fn i32-mul ((a i32) (b i32)) -> i32 ! (pure)
+    (i32.mul a b))
+  (def-fn apply-twice ((f (fn [i32] -> i32 ! (pure))) (x i32)) -> i32 ! (pure)
+    (f (f x)))
+  (def-fn fold-range ((f (fn [i32 i32] -> i32 ! (pure)))
+                      (acc i32)
+                      (start i32)
+                      (end i32)) -> i32 ! (pure)
+    (loop [(i i32 start) (a i32 acc)]
+      (if (i32.lt i end)
+          (recur (i32.add i 1i32) (f a i))
+          a)))
+  (def-fn twice-add-one ((x i32)) -> i32 ! (pure)
+    (apply-twice add-one x))
+  (def-fn twice-double ((x i32)) -> i32 ! (pure)
+    (apply-twice double x))
+  (def-fn fold-add ((start i32) (end i32) (acc i32)) -> i32 ! (pure)
+    (fold-range i32-add acc start end))
+  (def-fn fold-mul ((start i32) (end i32) (acc i32)) -> i32 ! (pure)
+    (fold-range i32-mul acc start end)))

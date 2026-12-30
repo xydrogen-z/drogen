@@ -224,6 +224,8 @@
     ("br_if" . #x0D)
     ("return" . #x0F)
     ("call" . #x10)
+    ;; indirect call through the function reference table of issue #70
+    ("call_indirect" . #x11)
     ("drop" . #x1A)
     ("local.get" . #x20)
     ("local.set" . #x21)
@@ -365,6 +367,9 @@
     ;; to linear memory, exactly like an enum value of issue #63, so their WebAssembly
     ;; value type is i32 and the payload bytes live behind that address.
     ((not (null (nth-value 0 (ir-opt-res-parts type-text)))) #x7F)
+    ;; A function reference of issue #70 is the i32 index of a funcref table entry, so
+    ;; its WebAssembly value type is i32 whatever the signature of the function is.
+    ((nth-value 3 (ir-fn-type-parts type-text)) #x7F)
     (t nil)))
 
 (defun wasm-supportable-type-p (type-text)
@@ -488,6 +493,20 @@
 (defvar *wasm-data-blob* nil
   "The static data blob of issue #67 placed at byte offset 8, or nil when the module has
   no literals.")
+
+(defvar *wasm-fn-table* nil
+  "An alist of function name to its funcref table slot for the module being emitted, in
+  declaration order. It is nil when the module never mentions fn-ref or call-indirect, so
+  a module that does not use function references emits no Table section and no Element
+  section and stays byte identical to the module it was before issue #70.")
+
+(defun wasm-fn-table-p ()
+  "True when the module being emitted needs the funcref table of issue #70."
+  (and *wasm-fn-table* t))
+
+(defun wasm-fn-table-slot (name)
+  "The funcref table slot of the function called NAME, or nil when it has none."
+  (cdr (assoc name *wasm-fn-table* :test #'string=)))
 
 (defparameter *wasm-opt-res-constructors* '("opt/none" "opt/some" "res/ok" "res/err")
   "The four opt and res constructor instructions of issue #64. Every one of them allocates
@@ -1063,6 +1082,8 @@
       ((string= head "binop") (wasm-lower-operator (ir-symbol-name (second kids)) (cddr kids) node))
       ((string= head "unop") (wasm-lower-operator (ir-symbol-name (second kids)) (cddr kids) node))
       ((string= head "call") (wasm-lower-call node))
+      ((string= head "fn-ref") (wasm-lower-fn-ref node))
+      ((string= head "call-indirect") (wasm-lower-call-indirect node))
       ((ir-io-builtin-p head) (wasm-lower-io-call head (rest kids)))
       ((wasm-memory-builtin-p head) (wasm-lower-memory-primitive head (rest kids)))
       ((string= head "field-get") (wasm-lower-field-access node :load))
@@ -1742,6 +1763,112 @@
        (wasm-fail (ir-span node) (format nil "the view primitive ~A" head))
        '()))))
 
+(defun wasm-collect-fn-refs (node functions)
+  "An alist of function name to its funcref table slot for the module NODE.
+   Every function of FUNCTIONS that some (fn-ref name) node of the module mentions takes
+   one slot, numbered from zero in declaration order, so the table of a module is a
+   deterministic function of its source."
+  (let ((referenced '())
+        (result '()))
+    (labels ((walk (item)
+               (cond
+                 ((null item) nil)
+                 ((not (ast-node-p item)) nil)
+                 ((ir-node-list-p item)
+                  (when (equal "fn-ref" (ir-head item))
+                    (let ((name (ir-symbol-name (second (ir-children item)))))
+                      (when name (push name referenced))))
+                  (dolist (child (ir-children item)) (walk child))))))
+      (walk node)
+      (setf referenced (nreverse referenced))
+      (let ((slot 0))
+        (dolist (fn functions)
+          (let ((name (wasm-function-name fn)))
+            (when (member name referenced :test #'string=)
+              (push (cons name slot) result)
+              (setf slot (1+ slot)))))))
+    (nreverse result)))
+
+(defun wasm-module-type-list ()
+  "The ordered Type section signature list of the module being emitted.
+   It is recomputed with the same rule wasm-assemble-module applies, so the type index a
+   call_indirect carries is always the one the Type section gives the same signature."
+  (let ((types (mapcar #'wasm-io-signature *wasm-io-imports*)))
+    (dolist (fn *wasm-functions*)
+      (let ((key (wasm-function-type fn)))
+        (unless (position key types :test #'equal)
+          (setf types (append types (list key))))))
+    types))
+
+(defun wasm-lower-fn-ref (node)
+  "Lower (fn-ref name) to the i32.const of the table slot of the named function."
+  (let* ((name (ir-symbol-name (second (ir-children node))))
+         (slot (and name (wasm-fn-table-slot name))))
+    (cond
+      ((null name)
+       (wasm-fail (ir-span node) "a function reference without a name")
+       '())
+      ((null slot)
+       (wasm-diag "DRG-E4001" (ir-span node)
+                  :expected "a function referenced by the module"
+                  :found name
+                  :message (format nil "The function ~A has no funcref table slot." name)
+                  :repair-hint "reference a function declared in (fns ...)")
+       '())
+      (t (list (list "i32.const" slot))))))
+
+(defun wasm-callee-type-text (node)
+  "The function type text of the callee atom NODE, or nil when it has none."
+  (cond
+    ((null node) nil)
+    ((ir-symbol-name node) (wasm-atom-type-text node))
+    ((and (ir-node-list-p node) (equal "fn-ref" (ir-head node)))
+     (let* ((name (ir-symbol-name (second (ir-children node))))
+            (callee (and name (wasm-find-function name))))
+       (and callee
+            (ir-fn-type-text (mapcar #'cdr (wasm-function-params callee))
+                             (wasm-function-return-type callee)
+                             '("pure")))))
+    (t nil)))
+
+(defun wasm-lower-call-indirect (node)
+  "Lower (call-indirect callee arg ...) to the arguments, the table index, and the
+   call_indirect of the exact Type section index of the callee signature."
+  (let* ((kids (ir-children node))
+         (callee (second kids))
+         (args (cddr kids))
+         (callee-type (wasm-callee-type-text callee)))
+    (multiple-value-bind (params ret effects ok) (ir-fn-type-parts callee-type)
+      (declare (ignore effects))
+      (cond
+        ((null callee)
+         (wasm-fail (ir-span node) "a call-indirect without a callee operand")
+         '())
+        ((not ok)
+         (wasm-diag "DRG-E4001" (ir-span node)
+                    :expected "a callee operand of function type"
+                    :found (or callee-type "an untyped operand")
+                    :message "The callee of call-indirect has no function type."
+                    :repair-hint "pass a parameter or binding declared with a (fn ...) type")
+         '())
+        (t
+         (let* ((key (list params ret))
+                (type-index (position key (wasm-module-type-list) :test #'equal))
+                (instructions '()))
+           (cond
+             ((null type-index)
+              (wasm-diag "DRG-E4001" (ir-span node)
+                         :expected "a call_indirect signature in the Type section"
+                         :found callee-type
+                         :message "The signature of the indirect callee has no Type section index."
+                         :repair-hint "declare a function with the callback signature in (fns ...)")
+              '())
+             (t
+              (dolist (arg args)
+                (setf instructions (append instructions (wasm-lower-atom arg))))
+              (setf instructions (append instructions (wasm-lower-atom callee)))
+              (append instructions (list (list "call_indirect" type-index)))))))))))
+
 (defun wasm-lower-call (node)
   "Lower (call name arg ...) to instructions that leave the result on the stack."
   (let* ((kids (ir-children node))
@@ -1915,6 +2042,15 @@
           (let ((instructions (wasm-lower-call node))
                 (ret (wasm-call-return-type node)))
             (if (equal ret "unit")
+                instructions
+                (append instructions (list (list "drop"))))))
+         ((string= head "fn-ref")
+          (append (wasm-lower-fn-ref node) (list (list "drop"))))
+         ((string= head "call-indirect")
+          (let* ((instructions (wasm-lower-call-indirect node))
+                 (callee-type (wasm-callee-type-text (second kids)))
+                 (ret (nth-value 1 (ir-fn-type-parts callee-type))))
+            (if (or (null ret) (equal ret "unit"))
                 instructions
                 (append instructions (list (list "drop"))))))
          ((ir-io-builtin-p head) (wasm-lower-io-call head (rest kids)))
@@ -2511,6 +2647,7 @@
         (*wasm-arena-used* nil)
         (*wasm-arena-alloc-index* nil)
         (*wasm-arena-reset-index* nil))
+    (setf *wasm-fn-table* nil)
     (multiple-value-bind (check-ok check-diagnostics) (check-ir-module node)
       (unless check-ok
         (return-from wasm-compile-module
@@ -2546,6 +2683,7 @@
             (let* ((functions (wasm-collect-functions members))
                    (helpers nil))
               (setf *wasm-functions* functions)
+              (setf *wasm-fn-table* (wasm-collect-fn-refs node functions))
               (let ((index (wasm-io-import-count)))
                 (dolist (fn functions)
                   (setf (wasm-function-index fn) index)
@@ -2594,6 +2732,11 @@
                          "global.get" "global.set")
              :test #'string=)
      (wasm-append-bytes buffer (encode-u32-leb128 operand)))
+    ((string= mnemonic "call_indirect")
+     ;; call_indirect carries the type index of the callee signature followed by the
+     ;; reserved zero byte of the single function table of issue #70.
+     (wasm-append-bytes buffer (encode-u32-leb128 operand))
+     (wasm-push-byte buffer #x00))
     (t buffer))
   buffer)
 
@@ -2683,6 +2826,32 @@
                          (encode-u32-leb128
                           (or (position (wasm-io-signature entry) types :test #'equal)
                               0))))
+    (wasm-finish payload)))
+
+(defun wasm-table-section ()
+  "The Table section payload (section id 4) of issue #70: one funcref table of exactly as
+   many slots as the module has referenced functions, with no declared maximum."
+  (let ((payload (wasm-buffer 8)))
+    (wasm-append-bytes payload (encode-u32-leb128 1))
+    (wasm-push-byte payload #x70)
+    (wasm-push-byte payload #x00)
+    (wasm-append-bytes payload (encode-u32-leb128 (length *wasm-fn-table*)))
+    (wasm-finish payload)))
+
+(defun wasm-element-section (functions)
+  "The Element section payload (section id 9) of issue #70: one active segment that places
+   the function index of every table slot at the matching table index."
+  (let ((payload (wasm-buffer 32)))
+    (wasm-append-bytes payload (encode-u32-leb128 1))
+    (wasm-push-byte payload #x00)
+    (wasm-push-byte payload (cdr (assoc "i32.const" *wasm-opcodes* :test #'string=)))
+    (wasm-append-bytes payload (encode-s32-leb128 0))
+    (wasm-push-byte payload (cdr (assoc "end" *wasm-opcodes* :test #'string=)))
+    (wasm-append-bytes payload (encode-u32-leb128 (length *wasm-fn-table*)))
+    (dolist (entry *wasm-fn-table*)
+      (let ((fn (find (car entry) functions :key #'wasm-function-name :test #'string=)))
+        (wasm-append-bytes payload
+                           (encode-u32-leb128 (if fn (wasm-function-index fn) 0)))))
     (wasm-finish payload)))
 
 (defun wasm-function-section (type-indices)
@@ -2778,6 +2947,8 @@
       (wasm-append-bytes out (encode-section 2 (wasm-import-section io-imports types))))
     (when functions
       (wasm-append-bytes out (encode-section 3 (wasm-function-section type-indices))))
+    (when (wasm-fn-table-p)
+      (wasm-append-bytes out (encode-section 4 (wasm-table-section))))
     (when memory
       (wasm-append-bytes out (encode-section 5 (wasm-memory-section))))
     (when (or arena globals)
@@ -2786,6 +2957,8 @@
     (when (or exports memory-export)
       (wasm-append-bytes out
                          (encode-section 7 (wasm-export-section exports memory-export))))
+    (when (wasm-fn-table-p)
+      (wasm-append-bytes out (encode-section 9 (wasm-element-section functions))))
     (when functions
       (wasm-append-bytes out (encode-section 10 (wasm-code-section functions))))
     (when data
@@ -2881,6 +3054,8 @@
          (if name
              (format nil "~A $~A" mnemonic (wasm-wat-id name))
              (format nil "~A ~D" mnemonic operand))))
+      ((string= mnemonic "call_indirect")
+       (format nil "call_indirect (type $t~D)" operand))
       ((string= mnemonic "call")
        (let* ((import-count (length *wasm-io-imports*))
               (import (and (< operand import-count) (nth operand *wasm-io-imports*))))
@@ -2977,6 +3152,15 @@
                       (wasm-wat-result (second type)))
               lines)
         (setf index (1+ index))))
+    (when (wasm-fn-table-p)
+      (push (format nil "  (table ~D funcref)" (length *wasm-fn-table*)) lines)
+      (let ((names '()))
+        (dolist (entry *wasm-fn-table*)
+          (let ((fn (find (car entry) functions :key #'wasm-function-name
+                                                    :test #'string=)))
+            (when fn (push (format nil "$~A" (wasm-wat-id (wasm-function-name fn))) names))))
+        (when names
+          (push (format nil "  (elem (i32.const 0) ~{~A~^ ~})" (nreverse names)) lines))))
     (when memory
       (push (format nil "  (memory 1 ~D)" *wasm-max-mem-pages*) lines))
     (when data

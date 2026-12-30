@@ -41,7 +41,30 @@ the checker, which issue #54 opened for `i32` and issue #65 generalized to every
 width. Every other node becomes a structured `DRG-E4001` diagnostic at stage
 `backend-native`. Mapping of Core IR types to C99 types: `i32` to `int32_t`, `i64` to
 `int64_t`, `u32` to `uint32_t`, `u64` to `uint64_t`, `f32` to `float`, `f64` to `double`,
-`bool` to `int32_t`, and `unit` to `void`.
+`bool` to `int32_t`, `unit` to `void`, and a function type `(fn (T...) R (effects ...))`
+to `int32_t`, the slot of the function reference table of issue #70.
+
+### 0.1 Function references and indirect calls (issue #70)
+
+A `(fn-ref name)` node lowers to the `int32_t` slot that the module function reference
+table assigns to `name`, and a `(call-indirect callee arg ...)` node lowers to a call of a
+typed dispatch function. The emitter numbers the functions some `(fn-ref name)` node names
+from zero in `(fns ...)` declaration order, exactly like the WebAssembly table of
+`docs/BACKEND_WASM.md` section 3.1, so the same module uses the same slot numbers in both
+backends.
+
+The emitter builds one dispatch group per distinct indirect call signature, in first use
+order. Each group emits a typed pointer typedef
+`typedef <ret> (*drg_fnty_N)(<params>);` and one dispatch function
+`drg_fnty_N_apply(int32_t slot, ...)`, a `switch` over the slots that hold a function of
+that signature. Every arm calls the matching `drg_fn_*` function with the forwarded
+arguments, and the `default` arm calls `drg_trap` and returns, so a slot that holds no
+function of the signature traps cleanly instead of calling through an invalid pointer.
+
+The emitted unit therefore stays strict C99: no function pointer is cast between
+signatures, nothing depends on a GCC extension, and `clang -std=c99 -Wall -Wextra -Werror`
+stays clean. A module that never mentions `fn-ref` or `call-indirect` emits no typedef and
+no dispatch function and stays byte identical.
 
 Wrapping arithmetic never uses a bare C operator. `i32.add`, `i32.sub`, `i32.mul`,
 `i32.div`, and `i32.div-u` (and the `i64` equivalents) lower to the `drg_i32_*` and
