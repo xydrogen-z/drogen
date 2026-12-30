@@ -47,12 +47,28 @@ Milestones are staged and each item maps to exactly one GitHub issue.
 
 | Issue | Item | Status |
 | --- | --- | --- |
+| #33 | End-to-end execution of emitted Wasm and C99 units in CI | Done |
+| #34 | SBCL style-warning cleanup in the command line driver | Done |
 | #35 | Surface to Core IR lowering pass (v0.1 subset) | Done |
+| #36 | Capability-gated `print-i32` shim in the Wasm and C99 backends | Done |
+| #37 | Surface module compilation in the CLI and the `math_utils` dogfood example | Done |
 
 The lowering pass of #35 lives in `src/lower/lower.lisp` and is covered by
 `tests/lower-tests.lisp`. It lowers the v0.1 surface subset of `docs/SPEC.md` section 4 into
 flat Core IR that passes `check-ir-module`, `emit-wasm-module`, and `emit-c99-module`, and it
 rejects every other surface construct with DRG-E4001 at stage `lower`.
+
+The command line driver of #37 now compiles a surface program end to end: `drogen check` and
+`drogen build` detect a `(module ...)` program, expand and lower it with `lower-module`, and
+validate or emit the resulting Core IR, while `(ir-module ...)` sources keep the unchanged Core
+IR path. `examples/math_utils.drg` is the multi-function surface example used by
+`tests/cli-tests.lisp`, and the `verify-backends` job validates its Wasm output with Node and
+compiles its C99 output with `gcc -std=c99 -Wall -Wextra -Werror`.
+
+Wave 3 is complete: the end-to-end execution of emitted Wasm and C99 units in CI (#33), the SBCL
+style-warning cleanup in the command line driver (#34), the surface to Core IR lowering pass
+(#35), the capability-gated `print-i32` shim (#36), and surface module compilation in the
+command line driver with the `math_utils` dogfood example (#37).
 
 Wave 2 is complete: the diagnostic serializers of #23, the hygienic macro expander of #24, the
 portable C99 backend and its runtime header `include/drogen_rt.h` of #25, the command line driver of

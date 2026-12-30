@@ -11,6 +11,7 @@ Machine-oriented guide for AI agents working on or with Drogen.
 backends, and the CLI driver in `src/cli.lisp`. |
 | `tests/` | Test root: `tests/package.lisp`, per-stage test files, conformance fixtures, and
 `tests/suite.lisp`. |
+| `examples/` | Compilable Drogen programs; `examples/math_utils.drg` is the surface dogfood example. |
 | `docs/` | Cleanroom, architecture, and roadmap documents. |
 | `.github/workflows/ci.yml` | CI jobs `hygiene` and `sbcl-test`. |
 | `.github/pull_request_template.md` | Required pull request sections and cleanroom checkboxes. |
@@ -54,6 +55,13 @@ sbcl --non-interactive --eval '(require :asdf)' --eval '(push (truename ".") asd
 Subcommands: `version`, `format <file>`, `check <file> [--diag-format json|sexp]`,
 `expand <file> [--trace]`, and `build <file> --target wasm|c|wat -o <out> [--diag-format
 json|sexp]`.
+
+`check` and `build` accept two source surfaces and detect them from the parsed top level forms.
+A source whose top level form is `(module ...)`, optionally preceded by `def-macro` definitions,
+is a surface program: it is passed through `lower-module` and the resulting `(ir-module ...)`
+node is validated and emitted. A source whose top level form is `(ir-module ...)` stays on the
+unchanged Core IR path. `examples/math_utils.drg` is the end to end surface example used by
+`tests/cli-tests.lisp` and by the `verify-backends` CI job.
 
 Invoke it directly with SBCL:
 

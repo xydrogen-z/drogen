@@ -18,6 +18,13 @@
                                   :type "drg")
                    (asdf:system-source-directory "drogen/tests")))
 
+(defun cli-test-example (name)
+  "The pathname of the surface example NAME, resolved through ASDF."
+  (merge-pathnames (make-pathname :directory '(:relative "examples")
+                                  :name name
+                                  :type "drg")
+                   (asdf:system-source-directory "drogen/tests")))
+
 (defun cli-test-invoke (args)
   "Run drogen:cli-run on ARGS and return (values code out-text err-text)."
   (let ((out (make-string-output-stream))
@@ -134,6 +141,54 @@
      (cli-test-build-target "c")
      (cli-test-build-target "wat")))
 
+(defun cli-test-check-surface-example ()
+  "Check the surface math_utils example through the CLI and return the checks done."
+  (multiple-value-bind (code out err)
+      (cli-test-invoke (list "check" (namestring (cli-test-example "math_utils"))))
+    (+ (cli-test-expect "check surface example code" 0 code)
+       (cli-test-expect "check surface example stderr" "" err)
+       (cli-test-expect-true "check surface example status"
+                             (search "\"status\": \"ok\"" out)))))
+
+(defun cli-test-build-surface-example (target)
+  "Build the surface math_utils example for TARGET into a temporary file."
+  (let* ((path (merge-pathnames (format nil "drogen-cli-example-~A.out" target)
+                                (uiop:temporary-directory)))
+         (source (namestring (cli-test-example "math_utils")))
+         (checks 0))
+    (when (probe-file path)
+      (ignore-errors (delete-file path)))
+    (unwind-protect
+         (multiple-value-bind (code out err)
+             (cli-test-invoke (list "build"
+                                    source
+                                    "--target"
+                                    target
+                                    "-o"
+                                    (namestring path)))
+           (declare (ignore out))
+           (incf checks (cli-test-expect (format nil "build surface ~A code" target) 0 code))
+           (incf checks (cli-test-expect (format nil "build surface ~A stderr" target) "" err))
+           (let ((written (probe-file path)))
+             (incf checks
+                   (cli-test-expect-true (format nil "build surface ~A file" target) written))
+             (when written
+               (incf checks
+                     (cli-test-expect-true
+                      (format nil "build surface ~A non-empty" target)
+                      (> (with-open-file (stream written :element-type '(unsigned-byte 8))
+                           (file-length stream))
+                         0))))))
+      (when (probe-file path)
+        (ignore-errors (delete-file path))))
+    checks))
+
+(defun cli-test-surface-example ()
+  "Exercise check and build on the surface math_utils dogfood example."
+  (+ (cli-test-check-surface-example)
+     (cli-test-build-surface-example "wasm")
+     (cli-test-build-surface-example "c")))
+
 (defun cli-test-usage ()
   (+ (multiple-value-bind (code out err)
          (cli-test-invoke (list "bogus-subcommand"))
@@ -165,4 +220,5 @@
      (cli-test-format)
      (cli-test-expand)
      (cli-test-build)
+     (cli-test-surface-example)
      (cli-test-usage)))
