@@ -11,10 +11,10 @@
 ;;; leaks into the text, so identical modules always produce byte identical C source.
 ;;;
 ;;; The supported Core IR subset is the one of the WebAssembly MVP backend: const, let,
-;;; binop, unop, call, global-get, if/else, return, unreachable, print-i32, and the two
-;;; linear memory primitives mem-load-i32 and mem-store-i32 of issue #54. Anything else
-;;; becomes a structured DRG-E4001 diagnostic at stage "backend-native" and no partial
-;;; translation unit is returned.
+;;; binop, unop, call, global-get, if/else, return, unreachable, print-i32, and every
+;;; linear memory primitive of the shared *ir-memory-ops* table of the checker. Anything
+;;; else becomes a structured DRG-E4001 diagnostic at stage "backend-native" and no
+;;; partial translation unit is returned.
 ;;;
 ;;; Signed arithmetic is never emitted as a bare C operator. Every wrapping operation goes
 ;;; through the drg_i32_* and drg_i64_* helpers of include/drogen_rt.h, which perform the
@@ -507,28 +507,27 @@
   "True when name is the Core IR name of the capability gated print shim."
   (and (stringp name) (string= name *c99-io-builtin-name*)))
 
-(defparameter *c99-memory-store-builtin-name* "mem-store-i32"
-  "The Core IR name of the linear memory store primitive of issue #54.")
-
-(defparameter *c99-memory-load-builtin-name* "mem-load-i32"
-  "The Core IR name of the linear memory load primitive of issue #54.")
-
 (defun c99-memory-builtin-p (name)
-  "True when name is one of the two linear memory primitives of issue #54."
-  (and (stringp name)
-       (or (string= name *c99-memory-store-builtin-name*)
-           (string= name *c99-memory-load-builtin-name*))))
+  "True when name is one of the linear memory primitives of *ir-memory-ops*."
+  (and (stringp name) (not (null (ir-memory-op-spec name)))))
 
 (defun c99-memory-store-p (name)
-  "True when name is the linear memory store primitive."
-  (and (stringp name) (string= name *c99-memory-store-builtin-name*)))
+  "True when name is a linear memory store primitive of *ir-memory-ops*."
+  (ir-memory-op-store-p (ir-memory-op-spec name)))
+
+(defun c99-memory-helper-name (name)
+  "The include/drogen_rt.h helper of one linear memory primitive. mem-load-u8 becomes
+   drg_mem_load_u8 and mem-store-f64 becomes drg_mem_store_f64, so the helper of every
+   primitive of *ir-memory-ops* is named by the suffix of its Core IR name."
+  (format nil "drg_mem_~A" (substitute #\_ #\- (subseq name 4))))
 
 (defun c99-memory-expression (name args node)
   "The C99 expression text of one linear memory primitive call.
-   A store reaches the drg_mem_store_i32 helper of include/drogen_rt.h and a load reaches
-   drg_mem_load_i32. Both helpers bounds check the address against the 64 KiB page and
-   transfer through memcpy, so the generated unit never performs an unaligned access."
-  (let ((head (if (c99-memory-store-p name) "drg_mem_store_i32" "drg_mem_load_i32"))
+   A store reaches the drg_mem_store_<suffix> helper of include/drogen_rt.h and a load
+   reaches drg_mem_load_<suffix>. Every helper bounds checks the address against the 64 KiB
+   page and transfers through memcpy, so the generated unit never performs an unaligned
+   access."
+  (let ((head (c99-memory-helper-name name))
         (expected (if (c99-memory-store-p name) 2 1)))
     (cond
       ((/= (length args) expected)

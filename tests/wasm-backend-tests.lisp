@@ -648,6 +648,110 @@
                    (equalp cast-bytes plain-bytes)))))
 
 ;;; -------------------------------------------------------------------------------------
+;;; Linear memory widths (issue #65)
+;;; -------------------------------------------------------------------------------------
+
+(defun wasm-memory-widths-module ()
+  "A module that round trips one value at each width of the shared memory table."
+  '(ir-module example/memory-widths
+     (version "0.1")
+     (imports)
+     (globals)
+     (types)
+     (fns
+       (ir-fn rt-i64
+         (params (addr i32) (n i64))
+         (ret i64)
+         (effects alloc)
+         (locals (%t0 i64))
+         (body
+           (mem-store-i64 addr n)
+           (let %t0 i64 (mem-load-i64 addr))
+           (return %t0)))
+       (ir-fn rt-f32
+         (params (addr i32) (n f32))
+         (ret f32)
+         (effects alloc)
+         (locals (%t0 f32))
+         (body
+           (mem-store-f32 addr n)
+           (let %t0 f32 (mem-load-f32 addr))
+           (return %t0)))
+       (ir-fn rt-f64
+         (params (addr i32) (n f64))
+         (ret f64)
+         (effects alloc)
+         (locals (%t0 f64))
+         (body
+           (mem-store-f64 addr n)
+           (let %t0 f64 (mem-load-f64 addr))
+           (return %t0)))
+       (ir-fn rt-u8
+         (params (addr i32) (n u32))
+         (ret u32)
+         (effects alloc)
+         (locals (%t0 u32))
+         (body
+           (mem-store-u8 addr n)
+           (let %t0 u32 (mem-load-u8 addr))
+           (return %t0))))
+     (exports (rt-i64) (rt-f32) (rt-f64) (rt-u8))))
+
+(defun test-wasm-memory-widths ()
+  (let ((form (wasm-memory-widths-module)))
+    (multiple-value-bind (bytes diagnostics) (wasm-emit form)
+      (expect-equal "wasm memory widths: no diagnostics" 0 (length diagnostics))
+      (expect-true "wasm memory widths: starts with the wasm magic and version 1"
+                   (wasm-magic-p bytes))
+      (multiple-value-bind (sections ok) (wasm-sections bytes)
+        (expect-true "wasm memory widths: section lengths sum to the module length" ok)
+        (expect-equal "wasm memory widths: one memory section sits between function and export"
+                      (list 1 3 5 7 10)
+                      (wasm-section-ids sections))
+        (let ((code-section (find 10 sections :key #'first))
+              (body nil))
+          (setf body (wasm-section-payload bytes code-section))
+          ;; Every access emits its exact opcode byte followed by its alignment exponent
+          ;; and the static offset zero, both unsigned LEB128.
+          (expect-true "wasm memory widths: i64.store carries align 3 and offset 0"
+                       (and (wasm-find-bytes body (vector #x37 #x03 #x00) 0 (length body)) t))
+          (expect-true "wasm memory widths: i64.load carries align 3 and offset 0"
+                       (and (wasm-find-bytes body (vector #x29 #x03 #x00) 0 (length body)) t))
+          (expect-true "wasm memory widths: f32.store carries align 2 and offset 0"
+                       (and (wasm-find-bytes body (vector #x38 #x02 #x00) 0 (length body)) t))
+          (expect-true "wasm memory widths: f64.load carries align 3 and offset 0"
+                       (and (wasm-find-bytes body (vector #x2B #x03 #x00) 0 (length body)) t))
+          (expect-true "wasm memory widths: i32.store8 carries align 0 and offset 0"
+                       (and (wasm-find-bytes body (vector #x3A #x00 #x00) 0 (length body)) t))
+          (expect-true "wasm memory widths: i32.load8_u carries align 0 and offset 0"
+                       (and (wasm-find-bytes body (vector #x2D #x00 #x00) 0 (length body)) t))))
+      (multiple-value-bind (again again-diagnostics) (wasm-emit form)
+        (expect-equal "wasm memory widths: second run diagnostics" 0 (length again-diagnostics))
+        (expect-true "wasm memory widths: byte identical across runs" (equalp bytes again))))
+    (multiple-value-bind (text text-diagnostics) (drogen:emit-wat-module (ast form))
+      (expect-equal "wasm memory widths wat: no diagnostics" 0 (length text-diagnostics))
+      (expect-true "wasm memory widths wat: declares one page of linear memory"
+                   (and (search "  (memory 1)" text) t))
+      (expect-true "wasm memory widths wat: renders the wide store"
+                   (and (search "i64.store" text) t))
+      (expect-true "wasm memory widths wat: renders the single byte store"
+                   (and (search "i32.store8" text) t))))
+  ;; A module that never touches linear memory still writes no Memory section.
+  (multiple-value-bind (bytes diagnostics) (wasm-emit (wasm-add-module))
+    (expect-equal "wasm memory widths: pure module diagnostics" 0 (length diagnostics))
+    (multiple-value-bind (sections ok) (wasm-sections bytes)
+      (expect-true "wasm memory widths: pure module framing holds" ok)
+      (expect-true "wasm memory widths: a pure module writes no Memory section"
+                   (not (member 5 (wasm-section-ids sections))))))
+  ;; The shared table is what both backends read.
+  (expect-true "wasm memory widths: every table entry names a memory opcode"
+               (every (lambda (spec)
+                        (and (drogen::wasm-memory-opcode-p
+                              (drogen::ir-memory-op-wasm-mnemonic spec))
+                             (member (drogen::ir-memory-op-wasm-align spec) '(0 2 3))))
+                      drogen::*ir-memory-ops*)))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Entry point
 ;;; -------------------------------------------------------------------------------------
 
@@ -667,4 +771,5 @@
     (test-wasm-pure-module-has-no-memory)
     (test-wasm-leb128-encoders)
     (test-wasm-numeric-conversions)
+    (test-wasm-memory-widths)
     *check-count*))

@@ -841,6 +841,222 @@
     (expect-diagnostic-fields "a truncating conversion in a pure function" diagnostics)))
 
 ;;; -------------------------------------------------------------------------------------
+;;; Linear memory widths (issue #65)
+;;; -------------------------------------------------------------------------------------
+
+(defun test-checker-memory-widths ()
+  ;; Every width of the shared *ir-memory-ops* table checks under the alloc effect: one
+  ;; store followed by one load of the same width, at the same address.
+  (expect-clean
+   "alloc caller of every memory width"
+   '(ir-module example/alloc-memory-widths
+      (version "0.1")
+      (imports)
+      (globals)
+      (types)
+      (fns
+        (ir-fn width-i32
+          (params (addr i32) (n i32))
+          (ret i32)
+          (effects alloc)
+          (locals)
+          (body
+            (mem-store-i32 addr n)
+            (return (mem-load-i32 addr))))
+        (ir-fn width-u32
+          (params (addr i32) (n u32))
+          (ret u32)
+          (effects alloc)
+          (locals)
+          (body
+            (mem-store-u32 addr n)
+            (return (mem-load-u32 addr))))
+        (ir-fn width-i64
+          (params (addr i32) (n i64))
+          (ret i64)
+          (effects alloc)
+          (locals)
+          (body
+            (mem-store-i64 addr n)
+            (return (mem-load-i64 addr))))
+        (ir-fn width-u64
+          (params (addr i32) (n u64))
+          (ret u64)
+          (effects alloc)
+          (locals)
+          (body
+            (mem-store-u64 addr n)
+            (return (mem-load-u64 addr))))
+        (ir-fn width-f32
+          (params (addr i32) (n f32))
+          (ret f32)
+          (effects alloc)
+          (locals)
+          (body
+            (mem-store-f32 addr n)
+            (return (mem-load-f32 addr))))
+        (ir-fn width-f64
+          (params (addr i32) (n f64))
+          (ret f64)
+          (effects alloc)
+          (locals)
+          (body
+            (mem-store-f64 addr n)
+            (return (mem-load-f64 addr))))
+        (ir-fn width-u8
+          (params (addr i32) (n u32))
+          (ret u32)
+          (effects alloc)
+          (locals)
+          (body
+            (mem-store-u8 addr n)
+            (return (mem-load-u8 addr)))))
+      (exports)))
+  ;; The call form of a wider primitive checks identically to the bare form.
+  (expect-clean
+   "alloc caller of a wider memory width through the call form"
+   '(ir-module example/call-memory-width
+      (version "0.1")
+      (imports)
+      (globals)
+      (types)
+      (fns
+        (ir-fn round-trip
+          (params (addr i32) (n f64))
+          (ret f64)
+          (effects alloc)
+          (locals)
+          (body
+            (call mem-store-f64 addr n)
+            (return (call mem-load-f64 addr)))))
+      (exports)))
+  ;; Every width requires the alloc effect on the caller.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/pure-memory-width
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn peek
+              (params (addr i32))
+              (ret f64)
+              (effects pure)
+              (locals)
+              (body (return (mem-load-f64 addr)))))
+          (exports)))
+    (expect-rejected "pure caller of mem-load-f64" diagnostics ok "DRG-E3004")
+    (expect-diagnostic-fields "pure caller of mem-load-f64" diagnostics))
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/pure-store-width
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn poke
+              (params (addr i32) (n u64))
+              (ret unit)
+              (effects pure)
+              (locals)
+              (body
+                (mem-store-u64 addr n)
+                (return (:unit)))))
+          (exports)))
+    (expect-rejected "pure caller of mem-store-u64" diagnostics ok "DRG-E3004")
+    (expect-diagnostic-fields "pure caller of mem-store-u64" diagnostics))
+  ;; A store of a wider width still requires a value of the declared width.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/store-width-type
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn bad
+              (params (addr i32))
+              (ret unit)
+              (effects alloc)
+              (locals)
+              (body
+                (mem-store-f64 addr (:int "i32" 1))
+                (return (:unit)))))
+          (exports)))
+    (expect-rejected "mem-store-f64 with an i32 value" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "mem-store-f64 with an i32 value" diagnostics))
+  ;; The single byte pair carries u32 at the v0.1 surface, so a u8 load is not an i32.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/u8-carrier
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn bad
+              (params (addr i32))
+              (ret i32)
+              (effects alloc)
+              (locals)
+              (body (return (mem-load-u8 addr)))))
+          (exports)))
+    (expect-rejected "mem-load-u8 returned as an i32" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "mem-load-u8 returned as an i32" diagnostics))
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/u8-store-carrier
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn bad
+              (params (addr i32))
+              (ret unit)
+              (effects alloc)
+              (locals)
+              (body
+                (mem-store-u8 addr (:int "i64" 1))
+                (return (:unit)))))
+          (exports)))
+    (expect-rejected "mem-store-u8 with an i64 value" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "mem-store-u8 with an i64 value" diagnostics))
+  ;; A wider load takes exactly one address argument.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/wide-load-arity
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn bad
+              (params (addr i32) (n i64))
+              (ret i64)
+              (effects alloc)
+              (locals)
+              (body (return (mem-load-i64 addr n)))))
+          (exports)))
+    (expect-rejected "mem-load-i64 with two arguments" diagnostics ok "DRG-E3002")
+    (expect-diagnostic-fields "mem-load-i64 with two arguments" diagnostics))
+  ;; The shared table is the single source of truth for the fourteen primitives.
+  (expect-equal "the memory table holds fourteen primitives" 14
+                (length drogen::*ir-memory-ops*))
+  (expect-true "the memory table pairs every load with one store"
+               (every (lambda (spec)
+                        (let ((kind (drogen::ir-memory-op-kind spec))
+                              (name (first spec)))
+                          (and (member kind '(:load :store))
+                               (drogen::ir-memory-op-spec
+                                (if (eq kind :load)
+                                    (format nil "mem-store-~A" (subseq name 9))
+                                    (format nil "mem-load-~A" (subseq name 10)))))))
+                      drogen::*ir-memory-ops*)))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Entry point
 ;;; -------------------------------------------------------------------------------------
 
@@ -867,4 +1083,5 @@
     (test-checker-loop-recur)
     (test-checker-diagnostic-order)
     (test-checker-numeric-conversions)
+    (test-checker-memory-widths)
     *check-count*))

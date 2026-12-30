@@ -614,6 +614,113 @@
       (expect-true "c99 casts: byte identical across runs" (string= source again)))))
 
 ;;; -------------------------------------------------------------------------------------
+;;; Linear memory widths (issue #65)
+;;; -------------------------------------------------------------------------------------
+
+(defun c99-memory-widths-module ()
+  "A module that round trips one value at each width of the shared memory table."
+  '(ir-module example/memory-widths-c99
+     (version "0.1")
+     (imports)
+     (globals)
+     (types)
+     (fns
+       (ir-fn rt-i32
+         (params (addr i32) (n i32))
+         (ret i32)
+         (effects alloc)
+         (locals (%t0 i32))
+         (body
+           (mem-store-i32 addr n)
+           (let %t0 i32 (mem-load-i32 addr))
+           (return %t0)))
+       (ir-fn rt-u32
+         (params (addr i32) (n u32))
+         (ret u32)
+         (effects alloc)
+         (locals (%t0 u32))
+         (body
+           (mem-store-u32 addr n)
+           (let %t0 u32 (mem-load-u32 addr))
+           (return %t0)))
+       (ir-fn rt-i64
+         (params (addr i32) (n i64))
+         (ret i64)
+         (effects alloc)
+         (locals (%t0 i64))
+         (body
+           (mem-store-i64 addr n)
+           (let %t0 i64 (mem-load-i64 addr))
+           (return %t0)))
+       (ir-fn rt-u64
+         (params (addr i32) (n u64))
+         (ret u64)
+         (effects alloc)
+         (locals (%t0 u64))
+         (body
+           (mem-store-u64 addr n)
+           (let %t0 u64 (mem-load-u64 addr))
+           (return %t0)))
+       (ir-fn rt-f32
+         (params (addr i32) (n f32))
+         (ret f32)
+         (effects alloc)
+         (locals (%t0 f32))
+         (body
+           (mem-store-f32 addr n)
+           (let %t0 f32 (mem-load-f32 addr))
+           (return %t0)))
+       (ir-fn rt-f64
+         (params (addr i32) (n f64))
+         (ret f64)
+         (effects alloc)
+         (locals (%t0 f64))
+         (body
+           (mem-store-f64 addr n)
+           (let %t0 f64 (mem-load-f64 addr))
+           (return %t0)))
+       (ir-fn rt-u8
+         (params (addr i32) (n u32))
+         (ret u32)
+         (effects alloc)
+         (locals (%t0 u32))
+         (body
+           (mem-store-u8 addr n)
+           (let %t0 u32 (mem-load-u8 addr))
+           (return %t0))))
+     (exports)))
+
+(defun test-c99-memory-widths ()
+  (multiple-value-bind (source diagnostics) (c99-emit (c99-memory-widths-module))
+    (expect-equal "c99 memory widths: no diagnostics" 0 (length diagnostics))
+    (expect-true "c99 memory widths: emits a translation unit"
+                 (and (stringp source) (> (length source) 0)))
+    (expect-true "c99 memory widths: includes the runtime header that defines the helpers"
+                 (c99-contains-p "#include \"drogen_rt.h\"" source))
+    ;; Every primitive of the shared table reaches its own bounds checked helper.
+    (dolist (spec drogen::*ir-memory-ops*)
+      (let ((helper (drogen::c99-memory-helper-name (first spec))))
+        (expect-true (format nil "c99 memory widths: reaches ~A" helper)
+                     (c99-contains-p (concatenate 'string helper "(") source))))
+    (expect-true "c99 memory widths: lowers the wide store helper"
+                 (c99-contains-p "drg_mem_store_i64(drg_v_addr, drg_v_n);" source))
+    (expect-true "c99 memory widths: lowers the wide load helper into the binding"
+                 (c99-contains-p "drg_v__x0025t0 = drg_mem_load_i64(drg_v_addr);" source))
+    (expect-true "c99 memory widths: lowers the single byte store helper"
+                 (c99-contains-p "drg_mem_store_u8(drg_v_addr, drg_v_n);" source))
+    (expect-true "c99 memory widths: lowers the single byte load helper"
+                 (c99-contains-p "drg_mem_load_u8(drg_v_addr)" source))
+    (multiple-value-bind (again again-diagnostics)
+        (c99-emit (c99-memory-widths-module))
+      (expect-equal "c99 memory widths: second run diagnostics" 0 (length again-diagnostics))
+      (expect-true "c99 memory widths: byte identical across runs" (string= source again))))
+  ;; A pure module never reaches any of the memory helpers.
+  (multiple-value-bind (source diagnostics) (c99-emit (c99-add-module))
+    (expect-equal "c99 memory widths pure: no diagnostics" 0 (length diagnostics))
+    (expect-true "c99 memory widths pure: a pure module never reaches a memory helper"
+                 (not (c99-contains-p "drg_mem_" source)))))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Entry point
 ;;; -------------------------------------------------------------------------------------
 
@@ -631,4 +738,5 @@
     (test-c99-bitwise-remainder-shift)
     (test-c99-source-api)
     (test-c99-numeric-conversions)
+    (test-c99-memory-widths)
     *check-count*))

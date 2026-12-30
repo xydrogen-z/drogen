@@ -43,13 +43,13 @@ DRG_MAYBE_UNUSED static inline void drg_trap(const char *msg) {
 /* ---------------------------------------------------------------------------------------
  * Default linear memory
  *
- * A generated unit reaches linear memory only through drg_mem_store_i32 and
- * drg_mem_load_i32, so a unit that never uses the memory primitives of Core IR never
+ * A generated unit reaches linear memory only through the drg_mem_store_* and
+ * drg_mem_load_* helpers, so a unit that never uses the memory primitives of Core IR never
  * touches the buffer. The buffer is one 64 KiB page, which matches the single page of
  * minimum one that the WebAssembly emitter declares in the Memory section. Every access
- * is bounds checked against that page and traps through drg_trap when the four bytes it
- * needs are not inside it, so an out of bounds access is always a deterministic trap and
- * never undefined behaviour. The transfer itself goes through memcpy in both directions,
+ * is bounds checked against that page and traps through drg_trap when the bytes it needs
+ * are not inside it, so an out of bounds access is always a deterministic trap and never
+ * undefined behaviour. The transfer itself goes through memcpy in both directions,
  * so the emitter never performs an unaligned access and never violates strict aliasing.
  * ------------------------------------------------------------------------------------- */
 
@@ -71,6 +71,107 @@ DRG_MAYBE_UNUSED static inline int32_t drg_mem_load_i32(int32_t addr) {
   }
   memcpy(&val, &drg_mem[(size_t)addr], 4u);
   return val;
+}
+
+/* The remaining widths of issue #65 follow the same shape as the i32 pair above: one
+ * bounds check against the 64 KiB page, one memcpy in each direction, and the raw bit
+ * pattern preserved for the float widths. The single byte pair carries a uint32_t value
+ * at the Core IR surface, so the store writes the low eight bits and the load zero
+ * extends the byte it reads into the range 0..255. */
+
+DRG_MAYBE_UNUSED static inline void drg_mem_store_u32(int32_t addr, uint32_t val) {
+  if (addr < 0 || (size_t)addr + 4u > (size_t)DRG_MEM_SIZE) {
+    drg_trap("mem-store-u32 OOB");
+  }
+  memcpy(&drg_mem[(size_t)addr], &val, 4u);
+}
+
+DRG_MAYBE_UNUSED static inline uint32_t drg_mem_load_u32(int32_t addr) {
+  uint32_t val = 0u;
+  if (addr < 0 || (size_t)addr + 4u > (size_t)DRG_MEM_SIZE) {
+    drg_trap("mem-load-u32 OOB");
+  }
+  memcpy(&val, &drg_mem[(size_t)addr], 4u);
+  return val;
+}
+
+DRG_MAYBE_UNUSED static inline void drg_mem_store_i64(int32_t addr, int64_t val) {
+  if (addr < 0 || (size_t)addr + 8u > (size_t)DRG_MEM_SIZE) {
+    drg_trap("mem-store-i64 OOB");
+  }
+  memcpy(&drg_mem[(size_t)addr], &val, 8u);
+}
+
+DRG_MAYBE_UNUSED static inline int64_t drg_mem_load_i64(int32_t addr) {
+  int64_t val = 0;
+  if (addr < 0 || (size_t)addr + 8u > (size_t)DRG_MEM_SIZE) {
+    drg_trap("mem-load-i64 OOB");
+  }
+  memcpy(&val, &drg_mem[(size_t)addr], 8u);
+  return val;
+}
+
+DRG_MAYBE_UNUSED static inline void drg_mem_store_u64(int32_t addr, uint64_t val) {
+  if (addr < 0 || (size_t)addr + 8u > (size_t)DRG_MEM_SIZE) {
+    drg_trap("mem-store-u64 OOB");
+  }
+  memcpy(&drg_mem[(size_t)addr], &val, 8u);
+}
+
+DRG_MAYBE_UNUSED static inline uint64_t drg_mem_load_u64(int32_t addr) {
+  uint64_t val = 0u;
+  if (addr < 0 || (size_t)addr + 8u > (size_t)DRG_MEM_SIZE) {
+    drg_trap("mem-load-u64 OOB");
+  }
+  memcpy(&val, &drg_mem[(size_t)addr], 8u);
+  return val;
+}
+
+DRG_MAYBE_UNUSED static inline void drg_mem_store_f32(int32_t addr, float val) {
+  if (addr < 0 || (size_t)addr + 4u > (size_t)DRG_MEM_SIZE) {
+    drg_trap("mem-store-f32 OOB");
+  }
+  memcpy(&drg_mem[(size_t)addr], &val, 4u);
+}
+
+DRG_MAYBE_UNUSED static inline float drg_mem_load_f32(int32_t addr) {
+  float val = 0.0f;
+  if (addr < 0 || (size_t)addr + 4u > (size_t)DRG_MEM_SIZE) {
+    drg_trap("mem-load-f32 OOB");
+  }
+  memcpy(&val, &drg_mem[(size_t)addr], 4u);
+  return val;
+}
+
+DRG_MAYBE_UNUSED static inline void drg_mem_store_f64(int32_t addr, double val) {
+  if (addr < 0 || (size_t)addr + 8u > (size_t)DRG_MEM_SIZE) {
+    drg_trap("mem-store-f64 OOB");
+  }
+  memcpy(&drg_mem[(size_t)addr], &val, 8u);
+}
+
+DRG_MAYBE_UNUSED static inline double drg_mem_load_f64(int32_t addr) {
+  double val = 0.0;
+  if (addr < 0 || (size_t)addr + 8u > (size_t)DRG_MEM_SIZE) {
+    drg_trap("mem-load-f64 OOB");
+  }
+  memcpy(&val, &drg_mem[(size_t)addr], 8u);
+  return val;
+}
+
+DRG_MAYBE_UNUSED static inline void drg_mem_store_u8(int32_t addr, uint32_t val) {
+  uint8_t byte = (uint8_t)(val & 0xFFu);
+  if (addr < 0 || (size_t)addr + 1u > (size_t)DRG_MEM_SIZE) {
+    drg_trap("mem-store-u8 OOB");
+  }
+  memcpy(&drg_mem[(size_t)addr], &byte, 1u);
+}
+
+DRG_MAYBE_UNUSED static inline uint32_t drg_mem_load_u8(int32_t addr) {
+  if (addr < 0 || (size_t)addr + 1u > (size_t)DRG_MEM_SIZE) {
+    drg_trap("mem-load-u8 OOB");
+  }
+  return (uint32_t)drg_mem[(size_t)addr];
 }
 
 /* ---------------------------------------------------------------------------------------

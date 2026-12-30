@@ -15,7 +15,7 @@
 ;;;   constants i32.const, i64.const, f32.const, f64.const
 ;;;   locals    local.get, local.set
 ;;;   calls     call, return, unreachable
-;;;   memory    mem-load-i32, mem-store-i32, and the Memory section they need
+;;;   memory    every load and store of *ir-memory-ops*, and the Memory section they need
 ;;;   control   block, loop, if, else, end, br, br_if
 ;;;   integer   add, sub, mul, div_s, div_u, eq, ne, lt_s, lt_u, gt_s, gt_u, and, or, xor
 ;;;   float     f32 and f64 add, sub, mul, div and their comparisons
@@ -227,8 +227,17 @@
     ("drop" . #x1A)
     ("local.get" . #x20)
     ("local.set" . #x21)
+    ;; linear memory accesses, one pair per scalar width (issue #54 and issue #65)
     ("i32.load" . #x28)
+    ("i64.load" . #x29)
+    ("f32.load" . #x2A)
+    ("f64.load" . #x2B)
+    ("i32.load8_u" . #x2D)
     ("i32.store" . #x36)
+    ("i64.store" . #x37)
+    ("f32.store" . #x38)
+    ("f64.store" . #x39)
+    ("i32.store8" . #x3A)
     ("i32.const" . #x41)
     ("i64.const" . #x42)
     ("f32.const" . #x43)
@@ -422,27 +431,22 @@
   "True when name is the Core IR name of the capability gated print shim."
   (and (stringp name) (string= name *wasm-io-builtin-name*)))
 
-(defparameter *wasm-memory-store-builtin-name* "mem-store-i32"
-  "The Core IR name of the linear memory store primitive of issue #54.")
-
-(defparameter *wasm-memory-load-builtin-name* "mem-load-i32"
-  "The Core IR name of the linear memory load primitive of issue #54.")
-
-(defparameter *wasm-memory-align* 2
-  "The alignment exponent of an i32 memory access: two, that is, four bytes.")
-
 (defparameter *wasm-memory-offset* 0
   "The static offset immediate of every memory access this backend emits.")
 
 (defun wasm-memory-builtin-p (name)
-  "True when name is one of the two linear memory primitives of issue #54."
-  (and (stringp name)
-       (or (string= name *wasm-memory-store-builtin-name*)
-           (string= name *wasm-memory-load-builtin-name*))))
+  "True when name is one of the linear memory primitives of *ir-memory-ops*."
+  (and (stringp name) (not (null (ir-memory-op-spec name)))))
 
 (defun wasm-memory-builtin-store-p (name)
-  "True when name is the linear memory store primitive."
-  (and (stringp name) (string= name *wasm-memory-store-builtin-name*)))
+  "True when name is a linear memory store primitive of *ir-memory-ops*."
+  (ir-memory-op-store-p (ir-memory-op-spec name)))
+
+(defun wasm-memory-opcode-p (mnemonic)
+  "True when mnemonic is a linear memory access opcode of *ir-memory-ops*."
+  (and (stringp mnemonic)
+       (not (null (find mnemonic *ir-memory-ops*
+                        :key #'ir-memory-op-wasm-mnemonic :test #'string=)))))
 
 (defun wasm-node-references-io-p (node)
   "True when node is or contains a reference to the capability gated print shim."
@@ -797,17 +801,27 @@
 (defun wasm-lower-memory-primitive (name args)
   "Lower one linear memory primitive from its argument nodes.
    A store pops the address and the value and pushes nothing; a load pops the address and
-   pushes the loaded i32. Both set the memory flag, so the module writes its Memory
-   section, and both carry the alignment exponent two and the static offset zero as their
-   two immediates, which is the i32 alignment of four bytes at offset zero."
-  (setf *wasm-memory-used* t)
-  (let ((instructions '()))
-    (dolist (arg args)
-      (setf instructions (append instructions (wasm-lower-atom arg "i32"))))
-    (append instructions
-            (list (list (if (wasm-memory-builtin-store-p name) "i32.store" "i32.load")
-                        *wasm-memory-align*
-                        *wasm-memory-offset*)))))
+   pushes the loaded value. Both set the memory flag, so the module writes its Memory
+   section whenever any of the fourteen primitives is used. The mnemonic, the alignment
+   exponent, and the value type come from the single shared *ir-memory-ops* table of the
+   checker, and the static offset is always zero."
+  (let ((spec (ir-memory-op-spec name))
+        (instructions '()))
+    (setf *wasm-memory-used* t)
+    (when spec
+      (let ((store-p (ir-memory-op-store-p spec))
+            (value-type (ir-memory-op-value-type spec))
+            (index 0))
+        (dolist (arg args)
+          (let ((wanted (if (and store-p (= index 1)) value-type "i32")))
+            (setf instructions (append instructions (wasm-lower-atom arg wanted))))
+          (setf index (1+ index)))
+        (setf instructions
+              (append instructions
+                      (list (list (ir-memory-op-wasm-mnemonic spec)
+                                  (ir-memory-op-wasm-align spec)
+                                  *wasm-memory-offset*))))))
+    instructions))
 
 (defun wasm-lower-call (node)
   "Lower (call name arg ...) to instructions that leave the result on the stack."
@@ -840,7 +854,9 @@
          (callee (and name (wasm-find-function name))))
     (cond
       ((wasm-io-builtin-p name) "unit")
-      ((wasm-memory-builtin-p name) (if (wasm-memory-builtin-store-p name) "unit" "i32"))
+      ((wasm-memory-builtin-p name)
+       (let ((spec (ir-memory-op-spec name)))
+         (if (ir-memory-op-store-p spec) "unit" (ir-memory-op-value-type spec))))
       (t (and callee (wasm-function-return-type callee))))))
 
 (defun wasm-lower-const (node)
@@ -1360,7 +1376,7 @@
     ((string= mnemonic "f64.const") (wasm-append-bytes buffer (encode-f64-le (float operand 1.0d0))))
     ((member mnemonic '("block" "loop" "if") :test #'string=)
      (wasm-push-byte buffer (wasm-block-type-byte operand)))
-    ((member mnemonic '("i32.load" "i32.store") :test #'string=)
+    ((wasm-memory-opcode-p mnemonic)
      ;; A memory access carries two immediates: the alignment exponent and the static
      ;; offset, both unsigned LEB128.
      (wasm-append-bytes buffer (encode-u32-leb128 operand))
