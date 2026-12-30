@@ -30,6 +30,24 @@ released from `docs/SPEC.md`.
     `DRG-E3003` of the checker once the specialization is concrete.
   - A module without a generic declaration and without an instantiation passes through the
     pass node for node, so a non generic module keeps its byte identical output.
+- Self-hosted canonical reader and printer (`#108`, `docs/SELF_HOSTING.md` milestone M1):
+  - `selfhost/reader.drg` is a pure v0.1 surface module that reads UTF-8 bytes in linear
+    memory into one flat arena table of 40 byte nodes `(kind, span-start, span-end, line,
+    col, payload-ptr, payload-len, first-child, next-sibling)`, covering lists, bracket
+    lists, symbols, keywords, typed integers and floats, strings with `\" \\ \n \t \r`
+    and `\u{HEX}` escapes, `#t`, `#f`, `#unit`, `#b[...]` byte vectors, and `;;` comments,
+    and exporting `sh-read-init`, `sh-read-source`, `sh-node-count`, `sh-node-kind`,
+    `sh-diag-code`, `sh-diag-line`, and `sh-diag-col` beside its table accessors.
+  - `selfhost/printer.drg` formats that node table back into canonical UTF-8 bytes through
+    `sh-print-bind` and `sh-print-program(out-ptr, out-cap)`, byte-identical to the stage-0
+    `format` output.
+  - Both modules report the reader diagnostics `DRG-E1001` .. `DRG-E1006` with the byte
+    offset, line, and column of the span the stage-0 diagnostics sort first.
+  - `tests/conformance/run_selfhost_reader_printer.mjs` and
+    `tests/conformance/run_selfhost_reader_printer_c99.c` compare the Wasm and C99 builds
+    against the stage-0 `format` and `check` output on every fixture,
+    `examples/math_utils.drg`, `examples/loops.drg`, `stdlib/core.drg`, and a table of
+    token parity vectors, and check round-trip tree equality and printed idempotence.
 - Built-in `(def-test name expr)` blocks and the `drogen test` command (`#80`):
   - A surface module may carry `(def-test name expr)` members whose body is a `bool`
     expression over the functions of the same module; a repeated test name is `DRG-E3003`

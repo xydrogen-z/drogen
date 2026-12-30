@@ -1,0 +1,1274 @@
+;; selfhost/reader.drg: cleanroom self-hosted canonical S-expression reader (issue #108).
+;;
+;; This is the stage-1 reader of docs/SELF_HOSTING.md milestone M1. It is pure Drogen: a
+;; single v0.1 surface module with an empty import list whose only state lives in linear
+;; memory, and whose behaviour is pinned byte for byte against the stage-0 Common Lisp
+;; reader of src/reader/reader.lisp.
+;;
+;; Every rule below mirrors src/reader/reader.lisp so the differential harness of
+;; tests/conformance/run_selfhost_reader_printer.mjs and
+;; tests/conformance/run_selfhost_reader_printer_c99.c can compare the two readers:
+;;
+;;   DRG-E1001  source bytes are not well-formed UTF-8
+;;   DRG-E1002  input ends inside a form, literal, escape, or byte vector
+;;   DRG-E1003  delimiter does not match its open delimiter
+;;   DRG-E1004  disallowed reader macro, character, or symbol spelling
+;;   DRG-E1005  invalid numeric literal, bare numeral, or malformed keyword
+;;   DRG-E1006  unknown or malformed string escape sequence
+;;
+;; The reader never traps on malformed input and always reports the first diagnostic it
+;; meets in source order. The numeric part of the code (1001 .. 1006) is what
+;; sh-read-source returns and what sh-diag-code exposes, together with the byte offset,
+;; line, and column of the span start of that diagnostic.
+;;
+;; Token rules (src/reader/reader.lisp):
+;;   whitespace        space, tab, LF, CR, form feed
+;;   comments          ";;" to the end of the line; a single ";" is DRG-E1004
+;;   delimiters        "(" ")" for lists, "[" "]" for bracket lists and byte vectors
+;;   atoms             symbols (lowercase, digits, "_", "-", ".", at most one "/"),
+;;                     "->" and "!", keywords ":name", typed integers ("42i32", "-7i64",
+;;                     "5u32", "9u64"), typed floats ("1.5f64", "2.0f32", "-3.0e-2f64")
+;;   dispatch          "#t", "#f", "#unit", and "#b[0 1 255]"
+;;   strings           double quoted with the escapes \" \\ \n \t \r and \u{HEX}
+;;   reader macros     ", `, , and @ are DRG-E1004
+;;
+;; Memory layout. The page is the single 64 KiB page of docs/ABI.md section 3.3, which is
+;; the memory the arena bump pointer of alloc-bytes allocates from:
+;;
+;;   0xFF00 - 0xFF6B   the reader context block (92 bytes, fixed address)
+;;   0xFF00 + 0..3     diag-code,  +4 diag-byte, +8 diag-line, +12 diag-col
+;;   +16 pos, +20 line, +24 col, +28 src-ptr, +32 src-len
+;;   +36 table-ptr, +40 node-count, +44 root-head, +48 root-tail, +52 root-count
+;;   +56 base-mark, +60 last-child slot, +64 node-cap, +68 init flag
+;;   +72..75 scratch bytes of one decoded character or escape, +76 unicode hex count,
+;;   +80 unicode code point, +84 unicode bad flag, +88 diagnostic span end
+;;   heap base - 0xFDFF  the arena: node table and decoded string/byte payloads
+;;
+;; The context block sits at a fixed address so the exported entry points of the issue
+;; spec keep their exact shapes (sh-read-source(ptr, len), sh-node-count(), ...) without a
+;; hidden mutable global and without touching the reserved null guard of addresses 0..7.
+;; Address 0xFF00 is inside the bump arena range, so sh-read-source guards the node table
+;; against the context block and returns -1 when an input would not fit under it.
+;;
+;; Every internal helper takes the context address as its first parameter (named ctx) and
+;; passes it on, so the state a function touches is always an explicit argument. The
+;; exported entry points have the exact shapes of the issue spec: the ones the spec writes
+;; without arguments read and write the fixed context block 0xFF00 directly.
+;;
+;; Node records. The reader builds one flat arena table of 40 byte nodes, one record per
+;; node, indexed from 0 in source order (a parent is indexed before its children):
+;;
+;;   +0 kind          +4 span-start   +8 span-end     +12 line     +16 col
+;;   +20 payload-ptr  +24 payload-len +28 first-child +32 next-sibling  (+36 padding)
+;;
+;; Node kinds:
+;;   1 list   2 bracket-list   3 symbol   4 keyword   5 bool
+;;   6 unit   7 int           8 float    9 string   10 bytes
+;;
+;; The payload of a symbol, keyword, int, or float is a slice of the source buffer
+;; (payload-ptr, payload-len). A bool node stores 1 in payload-len for "#t" and 0 for "#f".
+;; A unit node has no payload. A string stores its decoded UTF-8 bytes in the arena, and a
+;; byte vector stores one decoded byte value per payload byte. first-child and next-sibling
+;; thread the child lists of a list, and next-sibling also threads the top level roots
+;; starting at sh-root-head.
+;;
+;; Two passes. sh-read-source first validates UTF-8 (DRG-E1001 is reported before any
+;; reader diagnostic, exactly like decode-utf8 of the stage-0 reader), then runs the
+;; reader in count mode to size the node table and to report any diagnostic, then runs the
+;; same reader in emit mode to fill the exact-size table. Both passes execute the same
+;; control flow, so the node indices of the emit pass are the ones the count pass planned.
+;;
+;; Exported entry points:
+;;   sh-read-init                  () -> i32      reset the context and arena suffix
+;;   sh-read-source                (ptr i32) (len i32) -> i32   0 ok, else 1001..1006
+;;   sh-node-count                 () -> i32      nodes in the node table
+;;   sh-node-kind                  (idx i32) -> i32
+;;   sh-node-table                 () -> i32      base address of the node table
+;;   sh-root-head                  () -> i32      index of the first root, or -1
+;;   sh-root-count                 () -> i32      number of top level forms
+;;   sh-node-line / sh-node-col    (idx i32) -> i32     span start line and column
+;;   sh-node-span-start / -end     (idx i32) -> i32     byte offsets of the span
+;;   sh-node-payload-ptr / -len    (idx i32) -> i32
+;;   sh-node-first-child           (idx i32) -> i32
+;;   sh-node-next-sibling          (idx i32) -> i32
+;;   sh-diag-code                  () -> i32      0 or 1001..1006
+;;   sh-diag-line / sh-diag-col    () -> i32
+;;   sh-diag-byte                  () -> i32      byte offset of the diagnostic span
+;;   sh-peek                       (addr i32) -> u32     byte read for a host harness
+;;   sh-poke                       (addr i32) (b u32) -> unit    byte write for a harness
+;;
+;; Compile it straight from the command line:
+;;   drogen check selfhost/reader.drg
+;;   drogen build selfhost/reader.drg --target wasm -o reader.wasm
+;;   drogen build selfhost/reader.drg --target c -o reader.c
+
+(module selfhost-reader
+  (version "0.1")
+  (exports sh-read-init sh-read-source sh-node-count sh-node-kind sh-node-table
+           sh-root-head sh-root-count sh-node-line sh-node-col
+           sh-node-span-start sh-node-span-end sh-node-payload-ptr sh-node-payload-len
+           sh-node-first-child sh-node-next-sibling
+           sh-diag-code sh-diag-line sh-diag-col sh-diag-byte sh-peek sh-poke)
+  (imports)
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Context cells at 0xFF00 (65280)
+  ;; ------------------------------------------------------------------------------------
+
+  (def-fn rd-get ((ctx i32) (off i32)) -> i32 ! (alloc)
+    (mem-load-i32 (i32.add ctx off)))
+
+  (def-fn rd-put ((ctx i32) (off i32) (v i32)) -> unit ! (alloc)
+    (mem-store-i32 (i32.add ctx off) v))
+
+  ;; Store one context cell and return 0, so the call can sit directly in a recur
+  ;; argument where a side effect is the only thing the statement has to do.
+  (def-fn rd-step ((ctx i32) (off i32) (v i32)) -> i32 ! (alloc)
+    (let [(u unit (rd-put ctx off v))] 0i32))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Source bytes and character widths
+  ;; ------------------------------------------------------------------------------------
+
+  (def-fn rd-byte ((ctx i32) (addr i32)) -> i32 ! (alloc)
+    (u32.to-i32 (mem-load-u8 addr)))
+
+  ;; The byte at source index I. Callers only ask for indices below src-len.
+  (def-fn rd-src-byte ((ctx i32) (i i32)) -> i32 ! (alloc)
+    (rd-byte ctx (i32.add (rd-get ctx 28i32) i)))
+
+  (def-fn rd-peek-at ((ctx i32) (k i32)) -> i32 ! (alloc)
+    (let [(i i32 (i32.add (rd-get ctx 16i32) k))]
+      (if (i32.lt i (rd-get ctx 32i32)) (rd-src-byte ctx i) -1i32)))
+
+  (def-fn rd-peek ((ctx i32)) -> i32 ! (alloc)
+    (rd-peek-at ctx 0i32))
+
+  ;; The byte width of a character whose lead byte is B. The source is validated as
+  ;; UTF-8 before parsing, so the lead byte alone decides the width.
+  (def-fn rd-char-width ((ctx i32) (b i32)) -> i32 ! (pure)
+    (if (i32.lt b 128i32)
+        1i32
+        (if (i32.lt b 224i32) 2i32 (if (i32.lt b 240i32) 3i32 4i32))))
+
+  ;; Consume one character: advance pos by its byte width and track the 1-based line and
+  ;; column exactly like rs-advance of src/reader/reader.lisp (a newline resets col to 1).
+  ;; Returns 0 so the call can sit directly in a recur argument.
+  (def-fn rd-advance ((ctx i32)) -> i32 ! (alloc)
+    (let [(p i32 (rd-get ctx 16i32))]
+      (if (i32.ge-s p (rd-get ctx 32i32))
+          0i32
+          (let [(b i32 (rd-src-byte ctx p))
+                (w i32 (rd-char-width ctx b))
+                (u0 unit (rd-put ctx 16i32 (i32.add p w)))]
+            (if (i32.eq b 10i32)
+                (let [(u1 unit (rd-put ctx 20i32 (i32.add (rd-get ctx 20i32) 1i32)))]
+                  (rd-step ctx 24i32 1i32))
+                (rd-step ctx 24i32 (i32.add (rd-get ctx 24i32) 1i32)))))))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Byte classes
+  ;; ------------------------------------------------------------------------------------
+
+  (def-fn rd-ws-p ((ctx i32) (b i32)) -> bool ! (pure)
+    (bool.or (i32.eq b 32i32)
+             (bool.or (i32.eq b 9i32)
+                      (bool.or (i32.eq b 10i32)
+                               (bool.or (i32.eq b 13i32) (i32.eq b 12i32))))))
+
+  (def-fn rd-delim-p ((ctx i32) (b i32)) -> bool ! (pure)
+    (bool.or (i32.eq b 40i32)
+             (bool.or (i32.eq b 41i32) (bool.or (i32.eq b 91i32) (i32.eq b 93i32)))))
+
+  (def-fn rd-close-p ((ctx i32) (b i32)) -> bool ! (pure)
+    (bool.or (i32.eq b 41i32) (i32.eq b 93i32)))
+
+  (def-fn rd-atom-terminator-p ((ctx i32) (b i32)) -> bool ! (pure)
+    (bool.or (rd-ws-p ctx b)
+             (bool.or (rd-delim-p ctx b)
+                      (bool.or (i32.eq b 34i32)
+                               (bool.or (i32.eq b 59i32) (i32.eq b 35i32))))))
+
+  (def-fn rd-lower-p ((ctx i32) (b i32)) -> bool ! (pure)
+    (bool.and (i32.ge-s b 97i32) (i32.le-s b 122i32)))
+
+  (def-fn rd-digit-p ((ctx i32) (b i32)) -> bool ! (pure)
+    (bool.and (i32.ge-s b 48i32) (i32.le-s b 57i32)))
+
+  (def-fn rd-name-start-p ((ctx i32) (b i32)) -> bool ! (pure)
+    (bool.or (rd-lower-p ctx b) (i32.eq b 95i32)))
+
+  (def-fn rd-name-char-p ((ctx i32) (b i32)) -> bool ! (pure)
+    (bool.or (rd-name-start-p ctx b)
+             (bool.or (rd-digit-p ctx b) (bool.or (i32.eq b 45i32) (i32.eq b 46i32)))))
+
+  (def-fn rd-reader-macro-p ((ctx i32) (b i32)) -> bool ! (pure)
+    (bool.or (i32.eq b 39i32)
+             (bool.or (i32.eq b 96i32) (bool.or (i32.eq b 44i32) (i32.eq b 64i32)))))
+
+  (def-fn rd-hex-val ((ctx i32) (b i32)) -> i32 ! (pure)
+    (if (rd-digit-p ctx b)
+        (i32.sub b 48i32)
+        (if (bool.and (i32.ge-s b 97i32) (i32.le-s b 102i32))
+            (i32.sub b 87i32)
+            (if (bool.and (i32.ge-s b 65i32) (i32.le-s b 70i32))
+                (i32.sub b 55i32)
+                -1i32))))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Diagnostics, trivia, and atom scanning
+  ;; ------------------------------------------------------------------------------------
+
+  ;; Record the first diagnostic of the parse: its numeric code and the byte offset, line,
+  ;; and column of the span start. Later diagnostics are dropped, which is the first
+  ;; diagnostic the stage-0 reader reports as well. Returns 0 for use in a recur argument.
+  ;; The stage-0 serializers of docs/DIAGNOSTICS.md sort diagnostics by (file, byte-start,
+  ;; byte-end, code) and keep the input order for equal keys, so the diagnostic a reader
+  ;; reports first is the smallest one by that key and not the one it met first. The reader
+  ;; therefore replaces its stored diagnostic whenever a smaller one appears, comparing
+  ;; byte-start at +4, byte-end at +88, and code at +0. Returns 0 so a diagnostic call can
+  ;; sit in a recur argument.
+  (def-fn rd-diag-better ((ctx i32) (code i32) (pos i32) (end i32)) -> bool ! (alloc)
+    (let [(old i32 (rd-get ctx 0i32))]
+      (if (i32.eq old 0i32)
+          #t
+          (if (i32.lt-s pos (rd-get ctx 4i32))
+              #t
+              (if (i32.gt-s pos (rd-get ctx 4i32))
+                  #f
+                  (if (i32.lt-s end (rd-get ctx 88i32))
+                      #t
+                      (if (i32.gt-s end (rd-get ctx 88i32))
+                          #f
+                          (i32.lt-s code old))))))))
+
+  (def-fn rd-diag-at ((ctx i32) (code i32) (pos i32) (end i32) (line i32) (col i32))
+      -> i32 ! (alloc)
+    (if (rd-diag-better ctx code pos end)
+        (let [(u0 unit (rd-put ctx 0i32 code))
+              (u1 unit (rd-put ctx 4i32 pos))
+              (u2 unit (rd-put ctx 8i32 line))
+              (u3 unit (rd-put ctx 12i32 col))
+              (u4 unit (rd-put ctx 88i32 end))]
+          0i32)
+        0i32))
+
+  ;; Record one diagnostic whose span ends at the cursor, which is the span end of every
+  ;; diagnostic the stage-0 reader creates from an advanced reader state.
+  (def-fn rd-diag ((ctx i32) (code i32) (pos i32) (line i32) (col i32)) -> i32 ! (alloc)
+    (rd-diag-at ctx code pos (rd-get ctx 16i32) line col))
+
+  (def-fn rd-scan-atom-end ((ctx i32)) -> i32 ! (alloc)
+    (loop [(step i32 0i32)]
+      (if (i32.lt (rd-peek ctx) 0i32)
+          (rd-get ctx 16i32)
+          (if (rd-atom-terminator-p ctx (rd-peek ctx))
+              (rd-get ctx 16i32)
+              (recur (rd-advance ctx))))))
+
+  ;; Consume a ";;" comment up to, but not including, the newline.
+  (def-fn rd-skip-comment ((ctx i32)) -> i32 ! (alloc)
+    (loop [(step i32 0i32)]
+      (if (i32.lt (rd-peek ctx) 0i32)
+          0i32
+          (if (i32.eq (rd-peek ctx) 10i32)
+              0i32
+              (recur (rd-advance ctx))))))
+
+  ;; Called with the cursor on a semicolon: ";;" starts a comment, a single ";" is a
+  ;; DRG-E1004 diagnostic and the trivia scan continues after it. Returns 0.
+  (def-fn rd-semicolon ((ctx i32)) -> i32 ! (alloc)
+    (if (i32.eq (rd-peek-at ctx 1i32) 59i32)
+        (let [(u0 i32 (rd-advance ctx)) (u1 i32 (rd-advance ctx))]
+          (rd-skip-comment ctx))
+        (let [(mp i32 (rd-get ctx 16i32))
+              (ml i32 (rd-get ctx 20i32))
+              (mc i32 (rd-get ctx 24i32))
+              (u i32 (rd-advance ctx))]
+          (rd-diag ctx 1004i32 mp ml mc))))
+
+  (def-fn rd-skip-trivia ((ctx i32)) -> unit ! (alloc)
+    (loop [(step i32 0i32)]
+      (if (i32.lt (rd-peek ctx) 0i32)
+          #unit
+          (if (rd-ws-p ctx (rd-peek ctx))
+              (recur (rd-advance ctx))
+              (if (i32.eq (rd-peek ctx) 59i32)
+                  (recur (rd-semicolon ctx))
+                  #unit)))))
+
+  (def-fn rd-trivia-peek ((ctx i32)) -> i32 ! (alloc)
+    (let [(u unit (rd-skip-trivia ctx))] (rd-peek ctx)))
+
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Slices of the source buffer
+  ;; ------------------------------------------------------------------------------------
+
+  (def-fn rd-slice-eq1 ((ctx i32) (start i32) (end i32) (c0 i32)) -> bool ! (alloc)
+    (if (i32.ne (i32.sub end start) 1i32)
+        #f
+        (i32.eq (rd-src-byte ctx start) c0)))
+
+  (def-fn rd-slice-eq2 ((ctx i32) (start i32) (end i32) (c0 i32) (c1 i32)) -> bool ! (alloc)
+    (if (i32.ne (i32.sub end start) 2i32)
+        #f
+        (bool.and (i32.eq (rd-src-byte ctx start) c0)
+                  (i32.eq (rd-src-byte ctx (i32.add start 1i32)) c1))))
+
+  ;; The four byte tag "unit" of the #unit dispatch.
+  (def-fn rd-slice-eq-unit ((ctx i32) (start i32) (end i32)) -> bool ! (alloc)
+    (if (i32.ne (i32.sub end start) 4i32)
+        #f
+        (bool.and (i32.eq (rd-src-byte ctx start) 117i32)
+                  (bool.and (i32.eq (rd-src-byte ctx (i32.add start 1i32)) 110i32)
+                            (bool.and (i32.eq (rd-src-byte ctx (i32.add start 2i32)) 105i32)
+                                      (i32.eq (rd-src-byte ctx (i32.add start 3i32)) 116i32))))))
+
+  (def-fn rd-find-byte ((ctx i32) (start i32) (end i32) (want i32)) -> i32 ! (alloc)
+    (loop [(i i32 start)]
+      (if (i32.ge-s i end)
+          -1i32
+          (if (i32.eq (rd-src-byte ctx i) want)
+              i
+              (recur (i32.add i 1i32))))))
+
+  (def-fn rd-find-byte-or ((ctx i32) (start i32) (end i32) (w1 i32) (w2 i32)) -> i32 ! (alloc)
+    (loop [(i i32 start)]
+      (if (i32.ge-s i end)
+          -1i32
+          (if (bool.or (i32.eq (rd-src-byte ctx i) w1) (i32.eq (rd-src-byte ctx i) w2))
+              i
+              (recur (i32.add i 1i32))))))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Symbol and keyword name validation (SPEC section 2.3)
+  ;; ------------------------------------------------------------------------------------
+
+  ;; True when the character CUR can follow the character PREV inside a name: it must be
+  ;; a name character and must not repeat a "-" or a "." separator.
+  (def-fn rd-name-step-ok ((ctx i32) (prev i32) (cur i32)) -> bool ! (pure)
+    (if (bool.not (rd-name-char-p ctx cur))
+        #f
+        (bool.not (bool.or (bool.and (i32.eq prev 45i32) (i32.eq cur 45i32))
+                           (bool.and (i32.eq prev 46i32) (i32.eq cur 46i32))))))
+
+  ;; True when the character at index I of START..END can sit at that position of a name:
+  ;; the first character is a name start, the last character is a name character that is
+  ;; neither "-" nor ".", and an interior character extends the run without repeating a
+  ;; "-" or a "." separator.
+  (def-fn rd-name-pos-ok ((ctx i32) (start i32) (end i32) (i i32)) -> bool ! (alloc)
+    (let [(b i32 (rd-src-byte ctx i))]
+      (if (i32.eq i start)
+          (rd-name-start-p ctx b)
+          (if (bool.not (rd-name-char-p ctx b))
+              #f
+              (if (i32.eq i (i32.sub end 1i32))
+                  (bool.not (bool.or (i32.eq b 45i32) (i32.eq b 46i32)))
+                  (rd-name-step-ok ctx (rd-src-byte ctx (i32.sub i 1i32)) b))))))
+
+  ;; valid-name-p of src/reader/reader.lisp: non-empty, starts with a lowercase letter or
+  ;; "_", does not end with "-" or ".", and has no "--" and no "..".
+  (def-fn rd-valid-name ((ctx i32) (start i32) (end i32)) -> bool ! (alloc)
+    (loop [(i i32 start) (ok bool #t)]
+      (if (i32.le-s end start)
+          #f
+          (if (bool.not ok)
+              #f
+              (if (i32.ge-s i end)
+                  ok
+                  (recur (i32.add i 1i32) (rd-name-pos-ok ctx start end i)))))))
+
+  ;; valid-symbol-name-p of src/reader/reader.lisp: one optional "/" that splits the text
+  ;; into two valid names.
+  (def-fn rd-valid-symbol-name ((ctx i32) (start i32) (end i32)) -> bool ! (alloc)
+    (let [(slash i32 (rd-find-byte ctx start end 47i32))]
+      (if (i32.lt-s slash 0i32)
+          (rd-valid-name ctx start end)
+          (if (i32.ge-s (rd-find-byte ctx (i32.add slash 1i32) end 47i32) 0i32)
+              #f
+              (bool.and (rd-valid-name ctx start slash)
+                        (rd-valid-name ctx (i32.add slash 1i32) end))))))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Numeric literal validation (SPEC sections 2.5 and 2.6)
+  ;; ------------------------------------------------------------------------------------
+
+  (def-fn rd-all-digits ((ctx i32) (start i32) (end i32)) -> bool ! (alloc)
+    (loop [(i i32 start)]
+      (if (i32.ge-s i end)
+          #t
+          (if (rd-digit-p ctx (rd-src-byte ctx i))
+              (recur (i32.add i 1i32))
+              #f))))
+
+  ;; numeric-atom-p: a digit, or "-" directly followed by a digit.
+  (def-fn rd-numeric-atom-p ((ctx i32) (start i32) (end i32)) -> bool ! (alloc)
+    (if (i32.ge-s start end)
+        #f
+        (if (rd-digit-p ctx (rd-src-byte ctx start))
+            #t
+            (if (i32.eq (rd-src-byte ctx start) 45i32)
+                (if (i32.gt-s (i32.sub end start) 1i32)
+                    (rd-digit-p ctx (rd-src-byte ctx (i32.add start 1i32)))
+                    #f)
+                #f))))
+
+  ;; The width suffix of a numeric atom: 0 none, 1 i32, 2 i64, 3 u32, 4 u64, 5 f32, 6 f64.
+  (def-fn rd-suffix-code ((ctx i32) (start i32) (end i32)) -> i32 ! (alloc)
+    (if (i32.lt-s (i32.sub end start) 3i32)
+        0i32
+        (let [(a i32 (rd-src-byte ctx (i32.sub end 3i32)))
+              (b i32 (rd-src-byte ctx (i32.sub end 2i32)))
+              (c i32 (rd-src-byte ctx (i32.sub end 1i32)))]
+          (if (bool.and (i32.eq a 105i32) (bool.and (i32.eq b 51i32) (i32.eq c 50i32)))
+              1i32
+              (if (bool.and (i32.eq a 105i32) (bool.and (i32.eq b 54i32) (i32.eq c 52i32)))
+                  2i32
+                  (if (bool.and (i32.eq a 117i32) (bool.and (i32.eq b 51i32) (i32.eq c 50i32)))
+                      3i32
+                      (if (bool.and (i32.eq a 117i32) (bool.and (i32.eq b 54i32) (i32.eq c 52i32)))
+                          4i32
+                          (if (bool.and (i32.eq a 102i32) (bool.and (i32.eq b 51i32) (i32.eq c 50i32)))
+                              5i32
+                              (if (bool.and (i32.eq a 102i32) (bool.and (i32.eq b 54i32) (i32.eq c 52i32)))
+                                  6i32
+                                  0i32)))))))))
+
+  ;; valid-exponent-p: an optional "+" or "-" followed by at least one digit.
+  (def-fn rd-expo-ok ((ctx i32) (start i32) (end i32)) -> bool ! (alloc)
+    (if (i32.ge-s start end)
+        #f
+        (if (bool.or (i32.eq (rd-src-byte ctx start) 43i32) (i32.eq (rd-src-byte ctx start) 45i32))
+            (if (i32.lt-s (i32.add start 1i32) end)
+                (rd-all-digits ctx (i32.add start 1i32) end)
+                #f)
+            (rd-all-digits ctx start end))))
+
+  ;; valid-float-tail-p: the digits after the decimal point, then an optional exponent.
+  (def-fn rd-float-tail-ok ((ctx i32) (start i32) (end i32)) -> bool ! (alloc)
+    (let [(epos i32 (rd-find-byte-or ctx start end 101i32 69i32))]
+      (if (i32.lt-s epos 0i32)
+          (if (i32.lt-s start end) (rd-all-digits ctx start end) #f)
+          (if (i32.lt-s start epos)
+              (if (rd-all-digits ctx start epos) (rd-expo-ok ctx (i32.add epos 1i32) end) #f)
+              #f))))
+
+  ;; valid-float-body-p: an optional "-", one or more digits, ".", then the tail.
+  (def-fn rd-float-body-ok ((ctx i32) (start i32) (end i32)) -> bool ! (alloc)
+    (let [(bstart i32 (if (bool.and (i32.lt-s start end)
+                                    (i32.eq (rd-src-byte ctx start) 45i32))
+                          (i32.add start 1i32)
+                          start))]
+      (if (i32.ge-s bstart end)
+          #f
+          (let [(dot i32 (rd-find-byte ctx bstart end 46i32))]
+            (if (i32.lt-s dot 0i32)
+                #f
+                (if (i32.le-s dot bstart)
+                    #f
+                    (if (i32.ge-s dot (i32.sub end 1i32))
+                        #f
+                        (if (rd-all-digits ctx bstart dot)
+                            (rd-float-tail-ok ctx (i32.add dot 1i32) end)
+                            #f))))))))
+
+  (def-fn rd-digit-val ((ctx i32) (i i32)) -> u32 ! (alloc)
+    (u32.sub (i32.to-u32 (rd-src-byte ctx i)) 48u32))
+
+  ;; True when the decimal digit run START..END is at most LIMIT. The accumulator rejects
+  ;; the first digit that would overflow u64, so a huge run is reported as out of range
+  ;; instead of wrapping back into range.
+  (def-fn rd-digits-le ((ctx i32) (start i32) (end i32) (limit u64)) -> bool ! (alloc)
+    (loop [(i i32 start) (acc u64 0u64)]
+      (if (i32.ge-s i end)
+          (u64.le acc limit)
+          (if (u64.gt acc 1844674407370955161u64)
+              #f
+              (if (bool.and (u64.eq acc 1844674407370955161u64)
+                            (u64.gt (u32.to-u64 (rd-digit-val ctx i)) 5u64))
+                  #f
+                  (recur (i32.add i 1i32)
+                         (u64.add (u64.mul acc 10u64) (u32.to-u64 (rd-digit-val ctx i)))))))))
+
+  ;; int-in-range-p of src/reader/reader.lisp for the magnitude run DSTART..END.
+  (def-fn rd-int-range-ok ((ctx i32) (dstart i32) (end i32) (suf i32) (neg bool)) -> bool ! (alloc)
+    (if (i32.eq suf 1i32)
+        (if neg
+            (rd-digits-le ctx dstart end 2147483648u64)
+            (rd-digits-le ctx dstart end 2147483647u64))
+        (if (i32.eq suf 2i32)
+            (if neg
+                (rd-digits-le ctx dstart end 9223372036854775808u64)
+                (rd-digits-le ctx dstart end 9223372036854775807u64))
+            (if (i32.eq suf 3i32)
+                (rd-digits-le ctx dstart end 4294967295u64)
+                (rd-digits-le ctx dstart end 18446744073709551615u64)))))
+
+  ;; read-int-literal of src/reader/reader.lisp: the body START..END carries no suffix.
+  (def-fn rd-int-ok ((ctx i32) (start i32) (end i32) (suf i32)) -> bool ! (alloc)
+    (if (i32.ge-s start end)
+        #f
+        (let [(neg bool (i32.eq (rd-src-byte ctx start) 45i32))
+              (dstart i32 (if neg (i32.add start 1i32) start))]
+          (if (i32.ge-s dstart end)
+              #f
+              (if (bool.not (rd-all-digits ctx dstart end))
+                  #f
+                  (if (bool.and (i32.gt-s (i32.sub end dstart) 1i32)
+                                (i32.eq (rd-src-byte ctx dstart) 48i32))
+                      #f
+                      (if (bool.and neg (bool.or (i32.eq suf 3i32) (i32.eq suf 4i32)))
+                          #f
+                          (rd-int-range-ok ctx dstart end suf neg))))))))
+
+  ;; The decimal value of one byte vector element text, or -1 when the text is not one to
+  ;; three digits in 0..255.
+  (def-fn rd-digits-value ((ctx i32) (start i32) (end i32)) -> i32 ! (alloc)
+    (loop [(i i32 start) (acc i32 0i32)]
+      (if (i32.ge-s i end)
+          acc
+          (recur (i32.add i 1i32)
+                 (i32.add (i32.mul acc 10i32) (i32.sub (rd-src-byte ctx i) 48i32))))))
+
+  (def-fn rd-byte-token-value ((ctx i32) (start i32) (end i32)) -> i32 ! (alloc)
+    (let [(n i32 (i32.sub end start))]
+      (if (i32.le-s n 0i32)
+          -1i32
+          (if (i32.gt-s n 3i32)
+              -1i32
+              (if (bool.not (rd-all-digits ctx start end))
+                  -1i32
+                  (let [(v i32 (rd-digits-value ctx start end))]
+                    (if (i32.le-s v 255i32) v -1i32)))))))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; UTF-8 validation (DRG-E1001)
+  ;; ------------------------------------------------------------------------------------
+
+  (def-fn rd-cont-p ((ctx i32) (b i32)) -> bool ! (pure)
+    (bool.and (i32.ge-s b 128i32) (i32.le-s b 191i32)))
+
+  (def-fn rd-three-ok-p ((ctx i32) (lead i32) (second i32)) -> bool ! (pure)
+    (if (i32.eq lead 224i32)
+        (bool.and (i32.ge-s second 160i32) (i32.le-s second 191i32))
+        (if (i32.eq lead 237i32)
+            (bool.and (i32.ge-s second 128i32) (i32.le-s second 159i32))
+            (rd-cont-p ctx second))))
+
+  (def-fn rd-four-ok-p ((ctx i32) (lead i32) (second i32)) -> bool ! (pure)
+    (if (i32.eq lead 240i32)
+        (bool.and (i32.ge-s second 144i32) (i32.le-s second 191i32))
+        (if (i32.eq lead 244i32)
+            (bool.and (i32.ge-s second 128i32) (i32.le-s second 143i32))
+            (rd-cont-p ctx second))))
+
+  ;; The byte width of the well-formed UTF-8 sequence at source byte I, or 0 when the
+  ;; sequence is ill-formed. The accept rules are the ones of decode-utf8.
+  (def-fn rd-seq-width ((ctx i32) (i i32)) -> i32 ! (alloc)
+    (let [(len i32 (rd-get ctx 32i32))
+          (b i32 (rd-src-byte ctx i))]
+      (if (i32.lt-s b 128i32)
+          1i32
+          (if (bool.and (i32.ge-s b 194i32) (i32.le-s b 223i32))
+              (if (i32.lt-s (i32.add i 1i32) len)
+                  (if (rd-cont-p ctx (rd-src-byte ctx (i32.add i 1i32))) 2i32 0i32)
+                  0i32)
+              (if (bool.and (i32.ge-s b 224i32) (i32.le-s b 239i32))
+                  (if (i32.lt-s (i32.add i 2i32) len)
+                      (if (bool.and (rd-cont-p ctx (rd-src-byte ctx (i32.add i 1i32)))
+                                    (rd-cont-p ctx (rd-src-byte ctx (i32.add i 2i32))))
+                          (if (rd-three-ok-p ctx b (rd-src-byte ctx (i32.add i 1i32))) 3i32 0i32)
+                          0i32)
+                      0i32)
+                  (if (bool.and (i32.ge-s b 240i32) (i32.le-s b 244i32))
+                      (if (i32.lt-s (i32.add i 3i32) len)
+                          (if (bool.and (rd-cont-p ctx (rd-src-byte ctx (i32.add i 1i32)))
+                                        (bool.and (rd-cont-p ctx (rd-src-byte ctx (i32.add i 2i32)))
+                                                  (rd-cont-p ctx (rd-src-byte ctx (i32.add i 3i32)))))
+                              (if (rd-four-ok-p ctx b (rd-src-byte ctx (i32.add i 1i32))) 4i32 0i32)
+                              0i32)
+                          0i32)
+                      0i32))))))
+
+  ;; Walk the whole source once and report the first ill-formed byte as DRG-E1001 with the
+  ;; byte offset, line, and column the stage-0 decoder would record. Returns 1 when the
+  ;; source is not well-formed UTF-8 and 0 otherwise.
+  (def-fn rd-utf8-scan ((ctx i32)) -> i32 ! (alloc)
+    (loop [(i i32 0i32) (line i32 1i32) (col i32 1i32)]
+      (if (i32.ge-s i (rd-get ctx 32i32))
+          0i32
+          (if (i32.lt-s (rd-src-byte ctx i) 128i32)
+              (if (i32.eq (rd-src-byte ctx i) 10i32)
+                  (recur (i32.add i 1i32) (i32.add line 1i32) 1i32)
+                  (recur (i32.add i 1i32) line (i32.add col 1i32)))
+              (if (i32.eq (rd-seq-width ctx i) 0i32)
+                  (let [(d i32 (rd-diag-at ctx 1001i32 i (i32.add i 1i32) line col))] 1i32)
+                  (recur (i32.add i (rd-seq-width ctx i)) line (i32.add col 1i32)))))))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Node records (40 bytes each, node-table stride 40)
+  ;; ------------------------------------------------------------------------------------
+
+  (def-fn rd-node-addr ((ctx i32) (idx i32)) -> i32 ! (alloc)
+    (i32.add (rd-get ctx 36i32) (i32.mul idx 40i32)))
+
+  (def-fn rd-node-store ((ctx i32) (idx i32) (kind i32) (ss i32) (se i32) (line i32) (col i32)
+                         (pp i32) (pl i32)) -> i32 ! (alloc)
+    (if (i32.ge-s idx (rd-get ctx 64i32))
+        idx
+        (let [(a i32 (rd-node-addr ctx idx))
+              (u0 unit (mem-store-i32 a kind))
+              (u1 unit (mem-store-i32 (i32.add a 4i32) ss))
+              (u2 unit (mem-store-i32 (i32.add a 8i32) se))
+              (u3 unit (mem-store-i32 (i32.add a 12i32) line))
+              (u4 unit (mem-store-i32 (i32.add a 16i32) col))
+              (u5 unit (mem-store-i32 (i32.add a 20i32) pp))
+              (u6 unit (mem-store-i32 (i32.add a 24i32) pl))
+              (u7 unit (mem-store-i32 (i32.add a 28i32) -1i32))
+              (u8 unit (mem-store-i32 (i32.add a 32i32) -1i32))]
+          idx)))
+
+  ;; Allocate the next node index and, in emit mode, write its record with no children and
+  ;; no next sibling yet.
+  (def-fn rd-alloc-node ((ctx i32) (emit i32) (kind i32) (ss i32) (se i32) (line i32) (col i32)
+                         (pp i32) (pl i32)) -> i32 ! (alloc)
+    (let [(idx i32 (rd-get ctx 40i32))
+          (u i32 (rd-step ctx 40i32 (i32.add idx 1i32)))]
+      (if (i32.eq emit 1i32)
+          (rd-node-store ctx idx kind ss se line col pp pl)
+          idx)))
+
+  ;; Append CHILD to the child list of PARENT, whose tail is LAST (-1 for the first child),
+  ;; and return the new tail. Nothing is written in count mode.
+  (def-fn rd-link ((ctx i32) (emit i32) (parent i32) (last i32) (child i32)) -> i32 ! (alloc)
+    (if (i32.eq emit 1i32)
+        (if (i32.lt-s last 0i32)
+            (let [(u0 unit (mem-store-i32 (i32.add (rd-node-addr ctx parent) 28i32) child))]
+              child)
+            (let [(u1 unit (mem-store-i32 (i32.add (rd-node-addr ctx last) 32i32) child))]
+              child))
+        child))
+
+  ;; Close a list node: store its span end and its first child. Returns the node index.
+  (def-fn rd-finish-list ((ctx i32) (emit i32) (idx i32) (first i32) (se i32)) -> i32 ! (alloc)
+    (if (i32.eq emit 1i32)
+        (let [(a i32 (rd-node-addr ctx idx))
+              (u0 unit (mem-store-i32 (i32.add a 8i32) se))
+              (u1 unit (mem-store-i32 (i32.add a 28i32) first))]
+          idx)
+        idx))
+
+  ;; Link a new top level node into the root chain: the head cell when the chain is empty,
+  ;; otherwise the next-sibling cell of the current tail.
+  (def-fn rd-root-link ((ctx i32) (head i32) (n i32)) -> i32 ! (alloc)
+    (if (i32.lt-s head 0i32)
+        (let [(u0 unit (rd-put ctx 44i32 n))] 0i32)
+        (let [(u1 unit (mem-store-i32 (i32.add (rd-node-addr ctx (rd-get ctx 48i32)) 32i32) n))]
+          0i32)))
+
+  ;; Append one completed top level node to the root chain.
+  (def-fn rd-root-append ((ctx i32) (emit i32) (n i32)) -> i32 ! (alloc)
+    (if (i32.eq emit 1i32)
+        (let [(w i32 (rd-root-link ctx (rd-get ctx 44i32) n))]
+          (let [(u1 unit (rd-put ctx 48i32 n))
+                (u2 unit (rd-put ctx 52i32 (i32.add (rd-get ctx 52i32) 1i32)))]
+            0i32))
+        0i32))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; String literals
+  ;; ------------------------------------------------------------------------------------
+
+  ;; Copy one byte from SRC to DST when COND is positive. The cond > 0 test keeps every
+  ;; copy conditional in one helper, so no unit binding has to hold a conditional value.
+  (def-fn rd-move-byte-if ((cond i32) (dst i32) (src i32)) -> unit ! (alloc)
+    (if (i32.gt-s cond 0i32)
+        (mem-store-u8 dst (mem-load-u8 src))
+        #unit))
+
+  ;; Copy the W bytes at source byte P into the four byte scratch cell at 65352 and return W.
+  (def-fn rd-scratch-copy ((ctx i32) (p i32) (w i32)) -> i32 ! (alloc)
+    (let [(s i32 (rd-get ctx 28i32))
+          (u0 unit (rd-move-byte-if w 65352i32 (i32.add s p)))
+          (u1 unit (rd-move-byte-if (i32.sub w 1i32) 65353i32 (i32.add s (i32.add p 1i32))))
+          (u2 unit (rd-move-byte-if (i32.sub w 2i32) 65354i32 (i32.add s (i32.add p 2i32))))
+          (u3 unit (rd-move-byte-if (i32.sub w 3i32) 65355i32 (i32.add s (i32.add p 3i32))))]
+      w))
+
+  ;; Encode one code point as UTF-8 into the scratch cell and return its byte count.
+  (def-fn rd-unicode-encode ((ctx i32) (cp u32)) -> i32 ! (alloc)
+    (if (u32.lt-u cp 128u32)
+        (let [(u unit (mem-store-u8 65352i32 cp))] 1i32)
+        (if (u32.lt-u cp 2048u32)
+            (let [(b0 unit (mem-store-u8 65352i32 (u32.or (u32.shr-u cp 6u32) 192u32)))
+                  (b1 unit (mem-store-u8 65353i32 (u32.or (u32.and cp 63u32) 128u32)))]
+              2i32)
+            (if (u32.lt-u cp 65536u32)
+                (let [(c0 unit (mem-store-u8 65352i32 (u32.or (u32.shr-u cp 12u32) 224u32)))
+                      (c1 unit (mem-store-u8 65353i32
+                                             (u32.or (u32.and (u32.shr-u cp 6u32) 63u32) 128u32)))
+                      (c2 unit (mem-store-u8 65354i32 (u32.or (u32.and cp 63u32) 128u32)))]
+                  3i32)
+                (let [(d0 unit (mem-store-u8 65352i32 (u32.or (u32.shr-u cp 18u32) 240u32)))
+                      (d1 unit (mem-store-u8 65353i32
+                                             (u32.or (u32.and (u32.shr-u cp 12u32) 63u32) 128u32)))
+                      (d2 unit (mem-store-u8 65354i32
+                                             (u32.or (u32.and (u32.shr-u cp 6u32) 63u32) 128u32)))
+                      (d3 unit (mem-store-u8 65355i32 (u32.or (u32.and cp 63u32) 128u32)))]
+                  4i32)))))
+
+  ;; Consume one more character of a \u{...} escape: a hex digit extends the code point
+  ;; accumulator, anything else marks the escape as malformed. The loop state lives in the
+  ;; context cells 65356 (digit count), 65360 (code point), and 65364 (bad flag).
+  (def-fn rd-unicode-take ((ctx i32)) -> i32 ! (alloc)
+    (let [(hv i32 (rd-hex-val ctx (rd-peek ctx)))]
+      (let [(u i32 (rd-advance ctx))]
+        (if (i32.lt-s hv 0i32)
+            (rd-step ctx 84i32 1i32)
+            (let [(c0 unit (rd-put ctx 76i32 (i32.add (rd-get ctx 76i32) 1i32)))
+                  (c1 unit (rd-put ctx 80i32
+                                    (i32.add (i32.mul (rd-get ctx 80i32) 16i32) hv)))]
+              0i32)))))
+
+  (def-fn rd-unicode-digits ((ctx i32) (mp i32) (ml i32) (mc i32)) -> i32 ! (alloc)
+    (loop [(step i32 0i32)]
+      (if (i32.lt-s (rd-peek ctx) 0i32)
+          (let [(d i32 (rd-diag ctx 1002i32 mp ml mc))] 0i32)
+          (if (i32.eq (rd-peek ctx) 125i32)
+              (rd-unicode-close ctx mp ml mc)
+              (recur (rd-unicode-take ctx))))))
+
+  ;; Called with the cursor on the closing brace of a \u{...} escape. Validates the run and
+  ;; returns the number of encoded bytes placed in the scratch cell, or 0 after recording
+  ;; DRG-E1006.
+  (def-fn rd-unicode-close ((ctx i32) (mp i32) (ml i32) (mc i32)) -> i32 ! (alloc)
+    (let [(u i32 (rd-advance ctx))
+          (count i32 (rd-get ctx 76i32))
+          (cp i32 (rd-get ctx 80i32))
+          (bad i32 (rd-get ctx 84i32))]
+      (if (bool.or (i32.le-s count 0i32) (i32.gt-s count 6i32))
+          (let [(d0 i32 (rd-diag ctx 1006i32 mp ml mc))] 0i32)
+          (if (i32.ne bad 0i32)
+              (let [(d1 i32 (rd-diag ctx 1006i32 mp ml mc))] 0i32)
+              (if (i32.gt-s cp 1114111i32)
+                  (let [(d2 i32 (rd-diag ctx 1006i32 mp ml mc))] 0i32)
+                  (if (bool.and (i32.ge-s cp 55296i32) (i32.le-s cp 57343i32))
+                      (let [(d3 i32 (rd-diag ctx 1006i32 mp ml mc))] 0i32)
+                      (rd-unicode-encode ctx (i32.to-u32 cp))))))))
+
+  ;; Called with the cursor on the "u" of a \u escape, after the backslash. Returns the
+  ;; encoded byte count in the scratch cell or 0 after recording a diagnostic.
+  (def-fn rd-str-unicode ((ctx i32) (mp i32) (ml i32) (mc i32)) -> i32 ! (alloc)
+    (let [(u i32 (rd-advance ctx))]
+      (if (bool.not (i32.eq (rd-peek ctx) 123i32))
+          (let [(d i32 (rd-diag ctx 1006i32 mp ml mc))] 0i32)
+          (let [(v i32 (rd-advance ctx))
+                (c0 unit (rd-put ctx 76i32 0i32))
+                (c1 unit (rd-put ctx 80i32 0i32))
+                (c2 unit (rd-put ctx 84i32 0i32))]
+            (rd-unicode-digits ctx mp ml mc)))))
+
+  ;; Called with the cursor on a backslash inside a string literal. Consumes the escape
+  ;; sequence and returns the number of decoded bytes in the scratch cell: -2 when the
+  ;; input ends inside the escape, 0 for a malformed escape (which records the diagnostic
+  ;; and lets the string scan continue, exactly like read-string-literal does).
+  (def-fn rd-str-escape ((ctx i32) (mp i32) (ml i32) (mc i32)) -> i32 ! (alloc)
+    (let [(ep i32 (rd-get ctx 16i32))
+          (el i32 (rd-get ctx 20i32))
+          (ec i32 (rd-get ctx 24i32))
+          (u i32 (rd-advance ctx))
+          (esc i32 (rd-peek ctx))]
+      (if (i32.lt-s esc 0i32)
+          (let [(d0 i32 (rd-diag ctx 1002i32 mp ml mc))] -2i32)
+          (if (i32.eq esc 92i32)
+              (let [(s0 i32 (rd-advance ctx)) (w0 unit (mem-store-u8 65352i32 92u32))] 1i32)
+              (if (i32.eq esc 34i32)
+                  (let [(s1 i32 (rd-advance ctx)) (w1 unit (mem-store-u8 65352i32 34u32))] 1i32)
+                  (if (i32.eq esc 110i32)
+                      (let [(s2 i32 (rd-advance ctx)) (w2 unit (mem-store-u8 65352i32 10u32))] 1i32)
+                      (if (i32.eq esc 116i32)
+                          (let [(s3 i32 (rd-advance ctx)) (w3 unit (mem-store-u8 65352i32 9u32))] 1i32)
+                          (if (i32.eq esc 114i32)
+                              (let [(s4 i32 (rd-advance ctx)) (w4 unit (mem-store-u8 65352i32 13u32))] 1i32)
+                              (if (i32.eq esc 117i32)
+                                  (rd-str-unicode ctx mp ml mc)
+                                  (let [(s5 i32 (rd-advance ctx))
+                                        (d1 i32 (rd-diag ctx 1006i32 ep el ec))]
+                                    0i32))))))))))
+
+  ;; One unit of a string body: -2 end of input inside the literal, -1 closing quote, 0 a
+  ;; malformed escape that leaves the string poisoned but still scanned, and otherwise the
+  ;; number of decoded bytes placed in the scratch cell.
+  (def-fn rd-str-unit ((ctx i32) (mp i32) (ml i32) (mc i32)) -> i32 ! (alloc)
+    (let [(b i32 (rd-peek ctx))]
+      (if (i32.lt-s b 0i32)
+          (let [(d0 i32 (rd-diag ctx 1002i32 mp ml mc))] -2i32)
+          (if (i32.eq b 34i32)
+              (let [(s0 i32 (rd-advance ctx))] -1i32)
+              (if (i32.eq b 92i32)
+                  (rd-str-escape ctx mp ml mc)
+                  (let [(p i32 (rd-get ctx 16i32))
+                        (w i32 (rd-char-width ctx b))
+                        (s1 i32 (rd-advance ctx))]
+                    (rd-scratch-copy ctx p w)))))))
+
+  ;; Append NB bytes of the scratch cell at WPOS (0 means measure only) and return the
+  ;; new write position.
+  (def-fn rd-str-append ((ctx i32) (wpos i32) (nb i32)) -> i32 ! (alloc)
+    (if (i32.eq wpos 0i32)
+        0i32
+        (let [(u0 unit (rd-move-byte-if nb wpos 65352i32))
+              (u1 unit (rd-move-byte-if (i32.sub nb 1i32) (i32.add wpos 1i32) 65353i32))
+              (u2 unit (rd-move-byte-if (i32.sub nb 2i32) (i32.add wpos 2i32) 65354i32))
+              (u3 unit (rd-move-byte-if (i32.sub nb 3i32) (i32.add wpos 3i32) 65355i32))]
+          (i32.add wpos nb))))
+
+  ;; Run one unit of the string body and leave its result in the context slot at +60, so
+  ;; the loop below can branch on it and still keep every recur in tail position.
+  (def-fn rd-str-unit-slot ((ctx i32) (mp i32) (ml i32) (mc i32)) -> i32 ! (alloc)
+    (let [(r i32 (rd-str-unit ctx mp ml mc))
+          (u unit (rd-put ctx 60i32 r))]
+      r))
+
+  ;; Scan a string body from the cursor position until its closing quote. With TARGET 0 the
+  ;; run measures the decoded length and records diagnostics; otherwise it writes the
+  ;; decoded bytes at TARGET. Returns the decoded length or -1 after any diagnostic.
+  (def-fn rd-str-body ((ctx i32) (target i32) (mp i32) (ml i32) (mc i32)) -> i32 ! (alloc)
+    (loop [(wpos i32 target) (count i32 0i32) (ok i32 1i32)]
+      (if (i32.lt-s (rd-str-unit-slot ctx mp ml mc) 0i32)
+          (if (i32.eq (rd-slot ctx) -1i32)
+              (if (i32.eq ok 1i32) count -1i32)
+              -1i32)
+          (if (i32.eq (rd-slot ctx) 0i32)
+              (recur wpos count 0i32)
+              (recur (rd-str-append ctx wpos (rd-slot ctx)) (i32.add count (rd-slot ctx)) ok)))))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Byte vector literals
+  ;; ------------------------------------------------------------------------------------
+
+  ;; One element of a #b[...] body: -2 end of input, -1 closing bracket, 0 a malformed
+  ;; element that poisoned the vector but is still scanned, or the element value plus one.
+  (def-fn rd-bv-unit ((ctx i32) (mp i32) (ml i32) (mc i32)) -> i32 ! (alloc)
+    (let [(u unit (rd-skip-trivia ctx))]
+      (let [(b i32 (rd-peek ctx))]
+        (if (i32.lt-s b 0i32)
+            (let [(d0 i32 (rd-diag ctx 1002i32 mp ml mc))] -2i32)
+            (if (i32.eq b 93i32)
+                (let [(s0 i32 (rd-advance ctx))] -1i32)
+                (let [(tp i32 (rd-get ctx 16i32))
+                      (tl i32 (rd-get ctx 20i32))
+                      (tc i32 (rd-get ctx 24i32))
+                      (end i32 (rd-scan-atom-end ctx))]
+                  (if (i32.eq end tp)
+                      (let [(s1 i32 (rd-advance ctx))
+                            (d1 i32 (rd-diag ctx 1005i32 tp tl tc))]
+                        0i32)
+                      (let [(v i32 (rd-byte-token-value ctx tp end))]
+                        (if (i32.lt-s v 0i32)
+                            (let [(d2 i32 (rd-diag ctx 1005i32 tp tl tc))] 0i32)
+                            (i32.add v 1i32))))))))))
+
+  (def-fn rd-slot ((ctx i32)) -> i32 ! (alloc)
+    (rd-get ctx 60i32))
+
+  ;; Run one byte vector unit and leave its result in the context slot at +60.
+  (def-fn rd-bv-unit-slot ((ctx i32) (mp i32) (ml i32) (mc i32)) -> i32 ! (alloc)
+    (let [(r i32 (rd-bv-unit ctx mp ml mc))
+          (u unit (rd-put ctx 60i32 r))]
+      r))
+
+  ;; Write one byte value at WPOS (0 means measure only) and return the new write position.
+  (def-fn rd-write-byte ((ctx i32) (wpos i32) (v i32)) -> i32 ! (alloc)
+    (if (i32.eq wpos 0i32)
+        0i32
+        (let [(u unit (mem-store-u8 wpos (i32.to-u32 v)))]
+          (i32.add wpos 1i32))))
+
+  ;; Scan a byte vector body from just after its "[" until the closing "]". With TARGET 0
+  ;; the run counts the elements and records diagnostics, otherwise it writes the decoded
+  ;; bytes at TARGET. Returns the element count or -1 after any diagnostic.
+  (def-fn rd-bv-body ((ctx i32) (target i32) (mp i32) (ml i32) (mc i32)) -> i32 ! (alloc)
+    (loop [(wpos i32 target) (count i32 0i32) (ok i32 1i32)]
+      (if (i32.lt-s (rd-bv-unit-slot ctx mp ml mc) 0i32)
+          (if (i32.eq (rd-slot ctx) -1i32)
+              (if (i32.eq ok 1i32) count -1i32)
+              -1i32)
+          (if (i32.eq (rd-slot ctx) 0i32)
+              (recur wpos count 0i32)
+              (recur (rd-write-byte ctx wpos (i32.sub (rd-slot ctx) 1i32))
+                     (i32.add count 1i32)
+                     ok)))))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Form readers
+  ;; ------------------------------------------------------------------------------------
+
+  ;; A closing delimiter with no open delimiter in scope: DRG-E1003 at the delimiter.
+  (def-fn rd-closing-alone ((ctx i32)) -> i32 ! (alloc)
+    (let [(mp i32 (rd-get ctx 16i32))
+          (ml i32 (rd-get ctx 20i32))
+          (mc i32 (rd-get ctx 24i32))
+          (u i32 (rd-advance ctx))]
+      (let [(d i32 (rd-diag ctx 1003i32 mp ml mc))] -1i32)))
+
+  ;; A closing delimiter that does not match the innermost open delimiter: DRG-E1003 at the
+  ;; delimiter, and the enclosing list ends without a node.
+  (def-fn rd-mismatch ((ctx i32)) -> i32 ! (alloc)
+    (let [(mp i32 (rd-get ctx 16i32))
+          (ml i32 (rd-get ctx 20i32))
+          (mc i32 (rd-get ctx 24i32))
+          (u i32 (rd-advance ctx))]
+      (let [(d i32 (rd-diag ctx 1003i32 mp ml mc))] -1i32)))
+
+  ;; One of the disallowed reader macros ' ` , @: DRG-E1004, and the rest of the atom is
+  ;; consumed so the scan resumes after it.
+  (def-fn rd-reader-macro ((ctx i32)) -> i32 ! (alloc)
+    (let [(mp i32 (rd-get ctx 16i32))
+          (ml i32 (rd-get ctx 20i32))
+          (mc i32 (rd-get ctx 24i32))
+          (u i32 (rd-advance ctx))
+          (end i32 (rd-scan-atom-end ctx))]
+      (let [(d i32 (rd-diag ctx 1004i32 mp ml mc))] -1i32)))
+
+  ;; Read a list or bracket list node. The node index is allocated before its children so
+  ;; the parent always has the lower index, and its record is completed at the closing
+  ;; delimiter.
+  (def-fn rd-read-list ((ctx i32) (emit i32) (kind i32)) -> i32 ! (alloc)
+    (let [(mp i32 (rd-get ctx 16i32))
+          (ml i32 (rd-get ctx 20i32))
+          (mc i32 (rd-get ctx 24i32))
+          (u i32 (rd-advance ctx))
+          (idx i32 (rd-alloc-node ctx emit kind mp mp ml mc 0i32 0i32))
+          (close i32 (if (i32.eq kind 1i32) 41i32 93i32))]
+      (rd-list-loop ctx emit idx mp ml mc close)))
+
+  (def-fn rd-list-loop ((ctx i32) (emit i32) (idx i32) (mp i32) (ml i32) (mc i32) (close i32))
+      -> i32 ! (alloc)
+    (loop [(first i32 -1i32) (last i32 -1i32) (ok i32 1i32)]
+      (if (i32.lt-s (rd-trivia-peek ctx) 0i32)
+          (let [(d i32 (rd-diag ctx 1002i32 mp ml mc))] -1i32)
+          (if (i32.eq (rd-peek ctx) close)
+              (let [(u i32 (rd-advance ctx))]
+                (if (i32.eq ok 1i32)
+                    (rd-finish-list ctx emit idx first (rd-get ctx 16i32))
+                    -1i32))
+              (if (rd-close-p ctx (rd-peek ctx))
+                  (rd-mismatch ctx)
+                  (if (i32.lt-s (rd-read-child ctx emit) 0i32)
+                      (recur first last 0i32)
+                      (recur (if (i32.lt-s first 0i32) (rd-slot ctx) first)
+                             (rd-link ctx emit idx last (rd-slot ctx))
+                             ok)))))))
+
+  ;; Read one child form and leave its index in the context slot at +60 for the list loop.
+  (def-fn rd-read-child ((ctx i32) (emit i32)) -> i32 ! (alloc)
+    (let [(n i32 (rd-read-node ctx emit))
+          (u unit (rd-put ctx 60i32 n))]
+      n))
+
+  (def-fn rd-classify-atom ((ctx i32) (emit i32) (start i32) (line i32) (col i32) (end i32))
+      -> i32 ! (alloc)
+    (if (rd-numeric-atom-p ctx start end)
+        (rd-read-number ctx emit start line col end)
+        (if (bool.or (rd-slice-eq2 ctx start end 45i32 62i32)
+                     (rd-slice-eq1 ctx start end 33i32))
+            (rd-alloc-node ctx emit 3i32 start end line col
+                           (i32.add (rd-get ctx 28i32) start) (i32.sub end start))
+            (if (rd-valid-symbol-name ctx start end)
+                (rd-alloc-node ctx emit 3i32 start end line col
+                               (i32.add (rd-get ctx 28i32) start) (i32.sub end start))
+                (let [(d i32 (rd-diag ctx 1004i32 start line col))] -1i32)))))
+
+  ;; The payload of an integer node starts at the sign, except for "-0", whose canonical
+  ;; decimal value is "0": print-int-node of src/printer/printer.lisp formats the value, so
+  ;; the minus sign of a negative zero must not survive the print.
+  (def-fn rd-int-ptr ((ctx i32) (start i32)) -> i32 ! (alloc)
+    (if (bool.and (i32.eq (rd-src-byte ctx start) 45i32)
+                  (i32.eq (rd-src-byte ctx (i32.add start 1i32)) 48i32))
+        (i32.add start 1i32)
+        start))
+
+  (def-fn rd-read-number ((ctx i32) (emit i32) (start i32) (line i32) (col i32) (end i32))
+      -> i32 ! (alloc)
+    (let [(suf i32 (rd-suffix-code ctx start end))]
+      (if (i32.eq suf 0i32)
+          (let [(d0 i32 (rd-diag ctx 1005i32 start line col))] -1i32)
+          (if (bool.or (i32.eq suf 5i32) (i32.eq suf 6i32))
+              (if (rd-float-body-ok ctx start (i32.sub end 3i32))
+                  (rd-alloc-node ctx emit 8i32 start end line col
+                                 (i32.add (rd-get ctx 28i32) start) (i32.sub end start))
+                  (let [(d1 i32 (rd-diag ctx 1005i32 start line col))] -1i32))
+              (if (rd-int-ok ctx start (i32.sub end 3i32) suf)
+                  (rd-alloc-node ctx emit 7i32 start end line col
+                                 (i32.add (rd-get ctx 28i32) (rd-int-ptr ctx start))
+                                 (i32.sub end (rd-int-ptr ctx start)))
+                  (let [(d2 i32 (rd-diag ctx 1005i32 start line col))] -1i32))))))
+
+  (def-fn rd-read-atom ((ctx i32) (emit i32)) -> i32 ! (alloc)
+    (let [(mp i32 (rd-get ctx 16i32))
+          (ml i32 (rd-get ctx 20i32))
+          (mc i32 (rd-get ctx 24i32))
+          (end i32 (rd-scan-atom-end ctx))]
+      (if (i32.eq end mp)
+          (let [(u i32 (rd-advance ctx))
+                (d i32 (rd-diag ctx 1004i32 mp ml mc))]
+            -1i32)
+          (rd-classify-atom ctx emit mp ml mc end))))
+
+  (def-fn rd-read-keyword ((ctx i32) (emit i32)) -> i32 ! (alloc)
+    (let [(mp i32 (rd-get ctx 16i32))
+          (ml i32 (rd-get ctx 20i32))
+          (mc i32 (rd-get ctx 24i32))
+          (u i32 (rd-advance ctx))
+          (start i32 (rd-get ctx 16i32))
+          (end i32 (rd-scan-atom-end ctx))]
+      (if (i32.eq end start)
+          (let [(d0 i32 (rd-diag ctx 1005i32 mp ml mc))] -1i32)
+          (if (rd-valid-symbol-name ctx start end)
+              (rd-alloc-node ctx emit 4i32 mp end ml mc
+                             (i32.add (rd-get ctx 28i32) start) (i32.sub end start))
+              (let [(d1 i32 (rd-diag ctx 1004i32 mp ml mc))] -1i32)))))
+
+  ;; #b[...] byte vector: the cursor is on the "[" that follows the dispatch tag.
+  (def-fn rd-read-bytes ((ctx i32) (emit i32) (mp i32) (ml i32) (mc i32)) -> i32 ! (alloc)
+    (let [(u i32 (rd-advance ctx))
+          (p0 i32 (rd-get ctx 16i32))
+          (l0 i32 (rd-get ctx 20i32))
+          (c0 i32 (rd-get ctx 24i32))
+          (count i32 (rd-bv-body ctx 0i32 mp ml mc))]
+      (if (i32.lt-s count 0i32)
+          -1i32
+          (let [(target i32 (if (i32.gt-s count 0i32) (alloc-bytes count) 0i32))]
+            (let [(v0 unit (rd-put ctx 16i32 p0))
+                  (v1 unit (rd-put ctx 20i32 l0))
+                  (v2 unit (rd-put ctx 24i32 c0))
+                  (count2 i32 (rd-bv-body ctx target mp ml mc))]
+              (rd-alloc-node ctx emit 10i32 mp (rd-get ctx 16i32) ml mc target count))))))
+
+  ;; # string literal: the cursor is on the opening double quote.
+  (def-fn rd-read-string ((ctx i32) (emit i32)) -> i32 ! (alloc)
+    (let [(mp i32 (rd-get ctx 16i32))
+          (ml i32 (rd-get ctx 20i32))
+          (mc i32 (rd-get ctx 24i32))
+          (u i32 (rd-advance ctx))
+          (p0 i32 (rd-get ctx 16i32))
+          (l0 i32 (rd-get ctx 20i32))
+          (c0 i32 (rd-get ctx 24i32))
+          (len i32 (rd-str-body ctx 0i32 mp ml mc))]
+      (if (i32.lt-s len 0i32)
+          -1i32
+          (let [(target i32 (if (i32.gt-s len 0i32) (alloc-bytes len) 0i32))]
+            (let [(v0 unit (rd-put ctx 16i32 p0))
+                  (v1 unit (rd-put ctx 20i32 l0))
+                  (v2 unit (rd-put ctx 24i32 c0))
+                  (len2 i32 (rd-str-body ctx target mp ml mc))]
+              (rd-alloc-node ctx emit 9i32 mp (rd-get ctx 16i32) ml mc target len))))))
+
+  ;; # hash dispatch: #t, #f, #unit, or #b[...].
+  (def-fn rd-read-dispatch ((ctx i32) (emit i32)) -> i32 ! (alloc)
+    (let [(mp i32 (rd-get ctx 16i32))
+          (ml i32 (rd-get ctx 20i32))
+          (mc i32 (rd-get ctx 24i32))
+          (u i32 (rd-advance ctx))
+          (start i32 (rd-get ctx 16i32))]
+      (if (i32.lt-s (rd-peek ctx) 0i32)
+          (let [(d0 i32 (rd-diag ctx 1002i32 mp ml mc))] -1i32)
+          (let [(end i32 (rd-scan-atom-end ctx))]
+            (if (rd-slice-eq1 ctx start end 116i32)
+                (rd-alloc-node ctx emit 5i32 mp end ml mc 0i32 1i32)
+                (if (rd-slice-eq1 ctx start end 102i32)
+                    (rd-alloc-node ctx emit 5i32 mp end ml mc 0i32 0i32)
+                    (if (rd-slice-eq-unit ctx start end)
+                        (rd-alloc-node ctx emit 6i32 mp end ml mc 0i32 0i32)
+                        (if (rd-slice-eq1 ctx start end 98i32)
+                            (if (i32.eq (rd-peek ctx) 91i32)
+                                (rd-read-bytes ctx emit mp ml mc)
+                                (let [(d1 i32 (rd-diag ctx 1004i32 mp ml mc))] -1i32))
+                            (let [(d2 i32 (rd-diag ctx 1004i32 mp ml mc))] -1i32)))))))))
+
+  ;; One form: skip trivia, then dispatch on the next character.
+  (def-fn rd-read-node ((ctx i32) (emit i32)) -> i32 ! (alloc)
+    (rd-dispatch ctx (rd-trivia-peek ctx) emit))
+
+  (def-fn rd-dispatch ((ctx i32) (b i32) (emit i32)) -> i32 ! (alloc)
+    (if (i32.lt-s b 0i32)
+        -1i32
+        (if (i32.eq b 40i32)
+            (rd-read-list ctx emit 1i32)
+            (if (i32.eq b 91i32)
+                (rd-read-list ctx emit 2i32)
+                (if (rd-close-p ctx b)
+                    (rd-closing-alone ctx)
+                    (if (i32.eq b 34i32)
+                        (rd-read-string ctx emit)
+                        (if (i32.eq b 58i32)
+                            (rd-read-keyword ctx emit)
+                            (if (i32.eq b 35i32)
+                                (rd-read-dispatch ctx emit)
+                                (if (rd-reader-macro-p ctx b)
+                                    (rd-reader-macro ctx)
+                                    (rd-read-atom ctx emit))))))))))
+
+  ;; One top level form: read it and append it to the root chain when it is complete.
+  (def-fn rd-read-top ((ctx i32) (emit i32)) -> i32 ! (alloc)
+    (let [(n i32 (rd-read-node ctx emit))]
+      (if (i32.lt-s n 0i32)
+          0i32
+          (rd-root-append ctx emit n))))
+
+  (def-fn rd-top-loop ((ctx i32) (emit i32)) -> i32 ! (alloc)
+    (loop [(step i32 0i32)]
+      (if (i32.lt-s (rd-trivia-peek ctx) 0i32)
+          (rd-get ctx 40i32)
+          (recur (rd-read-top ctx emit)))))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Passes and entry points
+  ;; ------------------------------------------------------------------------------------
+
+  ;; Reset the cursor, the node count, and the root chain, then run the top level loop
+  ;; over the whole source. Returns the number of nodes the pass allocated.
+  (def-fn rd-run-pass ((ctx i32) (emit i32)) -> i32 ! (alloc)
+    (let [(u0 unit (rd-put ctx 16i32 0i32))
+          (u1 unit (rd-put ctx 20i32 1i32))
+          (u2 unit (rd-put ctx 24i32 1i32))
+          (u3 unit (rd-put ctx 40i32 0i32))
+          (u4 unit (rd-put ctx 44i32 -1i32))
+          (u5 unit (rd-put ctx 48i32 -1i32))
+          (u6 unit (rd-put ctx 52i32 0i32))
+          (u7 unit (rd-put ctx 60i32 -1i32))]
+      (rd-top-loop ctx emit)))
+
+  ;; Reserve the exact size node table for N nodes and run the emit pass. Returns -1 when
+  ;; the table would not fit below the context block or when the two passes disagree.
+  (def-fn rd-table-and-emit ((ctx i32) (n i32) (len i32)) -> i32 ! (alloc)
+    (if (i32.gt-s (i32.add (i32.add (arena-mark) (i32.mul n 40i32))
+                           (i32.add len 32i32))
+                  65280i32)
+        -1i32
+        (let [(table i32 (alloc-bytes (i32.mul n 40i32)))
+              (u0 unit (rd-put ctx 36i32 table))
+              (u1 unit (rd-put ctx 64i32 n))]
+          (let [(n2 i32 (rd-run-pass ctx 1i32))]
+            (if (i32.eq n2 n) 0i32 -1i32)))))
+
+  (def-fn rd-count-and-emit ((ctx i32) (len i32)) -> i32 ! (alloc)
+    (let [(n i32 (rd-run-pass ctx 0i32))]
+      (if (i32.ne (rd-get ctx 0i32) 0i32)
+          (rd-get ctx 0i32)
+          (rd-table-and-emit ctx n len))))
+
+  ;; Reset the context and hand a previous arena suffix back to the bump pointer, so a
+  ;; host that reads many sources in one instance starts every parse at the same base.
+  (def-fn sh-read-init () -> i32 ! (alloc)
+    (let [(prev i32 (rd-get 65280i32 56i32))]
+      (let [(base i32 (if (i32.eq prev 0i32)
+                          (arena-mark)
+                          (let [(u unit (arena-reset prev))] prev)))]
+        (let [(u0 unit (rd-put 65280i32 0i32 0i32))
+              (u1 unit (rd-put 65280i32 4i32 0i32))
+              (u2 unit (rd-put 65280i32 8i32 0i32))
+              (u3 unit (rd-put 65280i32 12i32 0i32))
+              (u4 unit (rd-put 65280i32 16i32 0i32))
+              (u5 unit (rd-put 65280i32 20i32 1i32))
+              (u6 unit (rd-put 65280i32 24i32 1i32))
+              (u7 unit (rd-put 65280i32 28i32 0i32))
+              (u8 unit (rd-put 65280i32 32i32 0i32))
+              (u9 unit (rd-put 65280i32 36i32 0i32))
+              (ua unit (rd-put 65280i32 40i32 0i32))
+              (ub unit (rd-put 65280i32 44i32 -1i32))
+              (uc unit (rd-put 65280i32 48i32 -1i32))
+              (ud unit (rd-put 65280i32 52i32 0i32))
+              (ue unit (rd-put 65280i32 56i32 base))
+              (uf unit (rd-put 65280i32 60i32 -1i32))
+              (ug unit (rd-put 65280i32 64i32 0i32))
+              (uh unit (rd-put 65280i32 68i32 1i32))
+              (ui unit (rd-put 65280i32 88i32 0i32))]
+          1i32))))
+
+  ;; Read the LEN bytes at PTR. Returns 0 on success, the numeric part of the first
+  ;; diagnostic (1001 .. 1006) when the source is malformed, 99 when sh-read-init has not
+  ;; run, and -1 when the parse does not fit below the context block of the 64 KiB page.
+  (def-fn sh-read-source ((ptr i32) (len i32)) -> i32 ! (alloc)
+    (if (i32.ne (rd-get 65280i32 68i32) 1i32)
+        99i32
+        (let [(u0 unit (rd-put 65280i32 28i32 ptr))
+              (u1 unit (rd-put 65280i32 32i32 len))
+              (u2 unit (rd-put 65280i32 0i32 0i32))
+              (u3 unit (rd-put 65280i32 4i32 0i32))
+              (u4 unit (rd-put 65280i32 8i32 0i32))
+              (u5 unit (rd-put 65280i32 12i32 0i32))
+              (u6 unit (rd-put 65280i32 36i32 0i32))
+              (u7 unit (rd-put 65280i32 64i32 0i32))
+              (u8 unit (rd-put 65280i32 88i32 0i32))]
+          (if (i32.ne (rd-utf8-scan 65280i32) 0i32)
+              (rd-get 65280i32 0i32)
+              (rd-count-and-emit 65280i32 len)))))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Exported accessors
+  ;; ------------------------------------------------------------------------------------
+
+  (def-fn sh-node-count () -> i32 ! (alloc)
+    (rd-get 65280i32 40i32))
+
+  (def-fn sh-node-table () -> i32 ! (alloc)
+    (rd-get 65280i32 36i32))
+
+  (def-fn sh-root-head () -> i32 ! (alloc)
+    (rd-get 65280i32 44i32))
+
+  (def-fn sh-root-count () -> i32 ! (alloc)
+    (rd-get 65280i32 52i32))
+
+  (def-fn sh-diag-code () -> i32 ! (alloc)
+    (rd-get 65280i32 0i32))
+
+  (def-fn sh-diag-byte () -> i32 ! (alloc)
+    (rd-get 65280i32 4i32))
+
+  (def-fn sh-diag-line () -> i32 ! (alloc)
+    (rd-get 65280i32 8i32))
+
+  (def-fn sh-diag-col () -> i32 ! (alloc)
+    (rd-get 65280i32 12i32))
+
+  (def-fn rd-node-field ((ctx i32) (idx i32) (off i32)) -> i32 ! (alloc)
+    (mem-load-i32 (i32.add (rd-node-addr ctx idx) off)))
+
+  (def-fn sh-node-kind ((idx i32)) -> i32 ! (alloc)
+    (rd-node-field 65280i32 idx 0i32))
+
+  (def-fn sh-node-span-start ((idx i32)) -> i32 ! (alloc)
+    (rd-node-field 65280i32 idx 4i32))
+
+  (def-fn sh-node-span-end ((idx i32)) -> i32 ! (alloc)
+    (rd-node-field 65280i32 idx 8i32))
+
+  (def-fn sh-node-line ((idx i32)) -> i32 ! (alloc)
+    (rd-node-field 65280i32 idx 12i32))
+
+  (def-fn sh-node-col ((idx i32)) -> i32 ! (alloc)
+    (rd-node-field 65280i32 idx 16i32))
+
+  (def-fn sh-node-payload-ptr ((idx i32)) -> i32 ! (alloc)
+    (rd-node-field 65280i32 idx 20i32))
+
+  (def-fn sh-node-payload-len ((idx i32)) -> i32 ! (alloc)
+    (rd-node-field 65280i32 idx 24i32))
+
+  (def-fn sh-node-first-child ((idx i32)) -> i32 ! (alloc)
+    (rd-node-field 65280i32 idx 28i32))
+
+  (def-fn sh-node-next-sibling ((idx i32)) -> i32 ! (alloc)
+    (rd-node-field 65280i32 idx 32i32))
+
+  ;; Host helpers: one byte read and one byte write into linear memory, so a harness can
+  ;; stage a source buffer and copy the node table between module instances.
+  (def-fn sh-peek ((addr i32)) -> u32 ! (alloc)
+    (mem-load-u8 addr))
+
+  (def-fn sh-poke ((addr i32) (b u32)) -> unit ! (alloc)
+    (mem-store-u8 addr b)))
