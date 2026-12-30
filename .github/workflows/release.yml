@@ -1,0 +1,45 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release-linux-x64:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        env:
+          REF: ${{ github.ref_name }}
+        run: git clone --depth=1 --branch "$REF" "https://github.com/${GITHUB_REPOSITORY}.git" .
+      - name: Install SBCL
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y sbcl
+      - name: Build the standalone drogen binary
+        run: |
+          set -euo pipefail
+          DROGEN_OUT=dist/drogen-linux-x64 sbcl --non-interactive --load scripts/build-cli.lisp
+      - name: Smoke-test the standalone binary
+        run: |
+          set -euo pipefail
+          ./dist/drogen-linux-x64 version
+          ./dist/drogen-linux-x64 check examples/math_utils.drg
+      - name: Package runtime header, license and checksums
+        run: |
+          set -euo pipefail
+          cp include/drogen_rt.h dist/drogen_rt.h
+          cp LICENSE dist/LICENSE
+          cd dist
+          sha256sum drogen-linux-x64 drogen_rt.h LICENSE > SHA256SUMS.txt
+      - name: Create GitHub Release and upload assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" dist/drogen-linux-x64 dist/drogen_rt.h dist/LICENSE dist/SHA256SUMS.txt --title "Drogen $TAG" --generate-notes
