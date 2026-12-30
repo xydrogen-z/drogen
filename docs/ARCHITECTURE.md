@@ -70,9 +70,13 @@ end-to-end conformance harness of #11 lives in
 through the public pipeline. The expander implements the subset of
 [MACROS.md](MACROS.md) listed in its status section. The lowering pass of #35 implements the
 v0.1 subset listed in its source header: the surface module form, `def-fn`, literals, symbol
-references, nested typed operators, calls, `let`, and a two armed `if`, lowering every nested
-expression into monotonic `%t0`, `%t1`, ... temporaries that are declared in the `locals`
-member of their function. Every other surface construct is rejected with DRG-E4001 at stage
+references, nested typed operators, calls, `let`, a two armed `if`, and the `loop` and
+`recur` contract of #46, lowering every nested expression into monotonic `%t0`, `%t1`, ...
+temporaries that are declared in the `locals` member of their function. A
+`(loop [(var T init) ...] body)` header declares its loop variables as locals of the
+function and lowers to the Core IR `(loop [(var T init) ...] body ...)`, whose
+`(recur expr ...)` forms the checker validates against the innermost loop header and both
+backends render as a real loop back edge. Every other surface construct is rejected with DRG-E4001 at stage
 `lower`. The IR builder of #7 is still planned. The
 WebAssembly backend implements the MVP subset of [BACKEND_WASM.md](BACKEND_WASM.md) only, and
 the C99 backend implements the MVP subset of [BACKEND_NATIVE.md](BACKEND_NATIVE.md) only. Both
@@ -86,7 +90,10 @@ portable C99 backend and runtime header `include/drogen_rt.h` of #25, the comman
 #26, and the end-to-end Wasm validation and strict C99 compile verification in CI of #27. The
 `verify-backends` CI job builds every `tests/conformance/fixtures/pos-*.drg` fixture to a `.wasm`
 binary, validates it with Node's `WebAssembly.validate`, then builds the same fixture to a `.c`
-translation unit and compiles it with `gcc -std=c99 -Wall -Wextra -Werror`.
+translation unit and compiles it with `gcc -std=c99 -Wall -Wextra -Werror`. The same job
+builds and executes the surface examples `examples/math_utils.drg` (#44) and
+`examples/loops.drg` (#46) on both backends, asserting `sum-to(0) == 0`, `sum-to(5) == 15`,
+`sum-to(10) == 55`, `fact(0) == 1`, and `fact(5) == 120`.
 
 ## Design constraints
 

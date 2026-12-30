@@ -35,6 +35,10 @@
 (defvar *c99-current-return* "unit"
   "The declared Core IR return type of the function that is currently being emitted.")
 
+(defvar *c99-loop-context* nil
+  "The stack of enclosing (loop [(var T init) ...] body ...) headers of the function being
+  emitted, innermost first. Each entry is the ((name . type) ...) alist of one header.")
+
 (defstruct c99-function
   (name "" :type string)
   (node nil)
@@ -485,6 +489,13 @@
             (c99-let-lines node level))
            ((string= head "return") (c99-return-lines node level))
            ((string= head "if") (c99-if-lines node level))
+           ((string= head "loop")
+            (if (c99-loop-header-p node)
+                (c99-loop-lines node level)
+                (progn
+                  (c99-fail (ir-span node) "a loop form without recur bindings")
+                  '())))
+           ((string= head "recur") (c99-recur-lines node level))
            ((member head '("unreachable" "trap") :test #'string=)
             (list (format nil "~Adrg_trap(\"unreachable\");" indent)))
            ((member head '("then" "else") :test #'string=)
@@ -587,6 +598,92 @@
         (list (format nil "~A} else {" indent))
         (c99-arm-lines else-node (1+ level))
         (list (format nil "~A}" indent)))))))
+
+(defun c99-loop-header-p (node)
+  "True when node is the binding list of a (loop [(var T init) ...] body ...) form."
+  (ir-node-list-p (second (ir-children node))))
+
+(defun c99-loop-bindings (node)
+  "The (name type init-node) entries of a loop header, in declaration order."
+  (let ((result '()))
+    (dolist (entry (ir-children node))
+      (let* ((kids (ir-children entry))
+             (name (ir-symbol-name (first kids)))
+             (type-node (second kids))
+             (type (and type-node (c99-type-text type-node)))
+             (init (third kids)))
+        (when (and name type init)
+          (push (list name type init) result))))
+    (nreverse result)))
+
+(defun c99-loop-lines (node level)
+  "The C99 statements of one (loop [(var T init) ...] body ...) form.
+   Every loop variable is assigned its initializer before the infinite loop is entered,
+   and the body is followed by a break that ends the loop when no recur ran."
+  (let* ((indent (c99-indent level))
+         (kids (ir-children node))
+         (bindings-node (second kids))
+         (body (cddr kids))
+         (bindings (c99-loop-bindings bindings-node))
+         (init-lines '()))
+    (cond
+      ((null bindings)
+       (c99-fail (ir-span node) "a loop without bindings")
+       '())
+      (t
+       (dolist (binding bindings)
+         (push (format nil "~A~A = ~A;" indent
+                       (c99-variable (first binding))
+                       (c99-expression (third binding)))
+               init-lines))
+       (append (nreverse init-lines)
+               (list (format nil "~Afor (;;) {" indent))
+               (let ((*c99-loop-context* (cons (mapcar (lambda (binding)
+                                                        (cons (first binding) (second binding)))
+                                                      bindings)
+                                               *c99-loop-context*)))
+                 (c99-body-lines body (1+ level)))
+               (list (format nil "~A  break;" indent))
+               (list (format nil "~A}" indent)))))))
+
+(defun c99-recur-lines (node level)
+  "The C99 statements of one (recur atom ...) form.
+   The new values are evaluated into block scoped temporaries first and only then assigned
+   to the loop variables, so a simultaneous update can never clobber a value that the
+   following argument still reads."
+  (let ((indent (c99-indent level))
+        (args (rest (ir-children node)))
+        (bindings (first *c99-loop-context*)))
+    (cond
+      ((null *c99-loop-context*)
+       (c99-fail (ir-span node) "a recur outside any loop")
+       '())
+      ((/= (length args) (length bindings))
+       (c99-fail (ir-span node)
+                 (format nil "a recur with ~D arguments for a loop of ~D variables"
+                         (length args) (length bindings)))
+       '())
+      (t
+       (let ((declarations '())
+             (assignments '())
+             (index 0))
+         (loop for arg in args
+               for binding in bindings
+               do (push (format nil "~A  ~A _drg_next_~D = ~A;" indent
+                                (or (c99-type-name (cdr binding)) "int32_t")
+                                index
+                                (c99-expression arg))
+                        declarations)
+                  (push (format nil "~A  ~A = _drg_next_~D;" indent
+                                (c99-variable (car binding))
+                                index)
+                        assignments)
+                  (setf index (1+ index)))
+         (append (list (format nil "~A{" indent))
+                 (nreverse declarations)
+                 (nreverse assignments)
+                 (list (format nil "~A  continue;" indent))
+                 (list (format nil "~A}" indent))))))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Function and module records
@@ -806,6 +903,7 @@
   (let ((*c99-diagnostics* nil)
         (*c99-functions* nil)
         (*c99-globals* nil)
+        (*c99-loop-context* nil)
         (*c99-current-return* "unit"))
     (multiple-value-bind (ok check-diagnostics) (check-ir-module node)
       (unless ok

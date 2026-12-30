@@ -142,6 +142,70 @@
       (lt-expect-backends "lower: an io function" ir))))
 
 ;;; -------------------------------------------------------------------------------------
+;;; loop and recur (issue #46)
+;;; -------------------------------------------------------------------------------------
+
+(defun lt-loop-source ()
+  "A surface module whose only function counts down with loop and recur."
+  (lt-source
+   "(module example/sum"
+   "  (version \"0.1\")"
+   "  (exports sum-to)"
+   "  (imports)"
+   "  (def-fn sum-to ((n i32)) -> i32 ! (pure)"
+   "    (loop [(acc i32 0i32) (i i32 n)]"
+   "      (if (i32.lt 0i32 i)"
+   "          (recur (i32.add acc i) (i32.sub i 1i32))"
+   "          acc))))"))
+
+(defun lt-check-loop-recur ()
+  (let ((source (lt-loop-source)))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower: loop and recur report no diagnostics" 0 (length diags))
+      (expect-true "lower: loop and recur produce Core IR" (not (null ir)))
+      (when ir
+        (let ((text (drogen:print-node ir)))
+          (expect-true "lower: the loop header keeps its variables and initializers"
+                       (not (null (search "(loop ((acc i32 0i32) (i i32 n))" text))))
+          (expect-true "lower: the recur arguments are flattened into temporaries"
+                       (not (null (search "(recur %t1 %t2)" text))))
+          (expect-true "lower: every loop variable is declared as a local"
+                       (and (not (null (search "(acc i32)" text)))
+                            (not (null (search "(i i32)" text)))))
+          (lt-expect-backends "lower: loop and recur" ir)))
+      (multiple-value-bind (again again-diags) (drogen:lower-source source :file "lower-test.drg")
+        (expect-equal "lower: a second loop lowering reports no diagnostics"
+                      0 (length again-diags))
+        (expect-equal "lower: lowering a loop twice yields identical Core IR"
+                      (and ir (drogen:print-node ir))
+                      (and again (drogen:print-node again)))))))
+
+(defun lt-check-recur-outside-loop ()
+  (let ((source (lt-source
+                 "(module example/stray"
+                 "  (version \"0.1\")"
+                 "  (exports stray)"
+                 "  (imports)"
+                 "  (def-fn stray ((n i32)) -> i32 ! (pure)"
+                 "    (recur n)))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-true "lower: a recur outside any loop returns no Core IR" (null ir))
+      (expect-true "lower: a recur outside any loop reports DRG-E4001"
+                   (has-code-p diags "DRG-E4001"))))
+  (let ((source (lt-source
+                 "(module example/short"
+                 "  (version \"0.1\")"
+                 "  (exports short)"
+                 "  (imports)"
+                 "  (def-fn short ((n i32)) -> i32 ! (pure)"
+                 "    (loop [(acc i32 0i32) (i i32 n)]"
+                 "      (recur acc))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-true "lower: a recur with too few arguments returns no Core IR" (null ir))
+      (expect-true "lower: a recur with too few arguments reports DRG-E4001"
+                   (has-code-p diags "DRG-E4001")))))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Unsupported surface constructs
 ;;; -------------------------------------------------------------------------------------
 
@@ -199,6 +263,8 @@
     (lt-check-let-and-if)
     (lt-check-macro-expansion)
     (lt-check-export-capability)
+    (lt-check-loop-recur)
+    (lt-check-recur-outside-loop)
     (lt-check-unsupported)
     (when (zerop *check-count*)
       (error "lowering checks produced no checks"))

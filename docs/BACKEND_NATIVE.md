@@ -34,8 +34,9 @@ declares every function of the module in declaration order, and renders one defi
 function.
 
 The supported Core IR subset is the same one the WebAssembly MVP backend renders: `const`,
-`let`, `binop`, `unop`, `call`, `global-get`, `if` with an else arm, `return`,
-`unreachable`, and the capability gated `print-i32` shim. Every other node becomes a structured `DRG-E4001` diagnostic at stage
+`let`, `binop`, `unop`, `call`, `global-get`, `if` with an else arm, `loop` with a
+`(var T init)` header, `recur`, `return`, `unreachable`, and the capability gated
+`print-i32` shim. Every other node becomes a structured `DRG-E4001` diagnostic at stage
 `backend-native`. Mapping of Core IR types to C99 types: `i32` to `int32_t`, `i64` to
 `int64_t`, `u32` to `uint32_t`, `u64` to `uint64_t`, `f32` to `float`, `f64` to `double`,
 `bool` to `int32_t`, and `unit` to `void`.
@@ -58,9 +59,31 @@ statement `drg_io_print_i32(<expr>);`, which calls the `drg_io_print_i32` helper
 it appears in the generated text only when the module declares the `io` effect, so the io
 surface of a translation unit can be enumerated by scanning for the hook name.
 
+The `loop` and `recur` contract of issue #46 lowers to a plain C99 loop with no undefined
+behaviour. A `(loop [(var T init) ...] body ...)` form assigns every loop variable its
+initializer and then opens `for (;;) {`, renders the body, and closes the loop with `break;`
+for the path that never recurs. A `(recur atom ...)` becomes one nested block that
+simultaneously updates the loop variables:
+
+```c
+{
+  int32_t _drg_next_0 = arg1;
+  int32_t _drg_next_1 = arg2;
+  drg_v_var1 = _drg_next_0;
+  drg_v_var2 = _drg_next_1;
+  continue;
+}
+```
+
+The temporaries are block scoped, so two `recur` forms of one function never collide and
+the block `continue;` selects the enclosing loop. Because every new value is evaluated into
+its temporary before the first assignment, a simultaneous update such as
+`(recur b (i32.add a b))` can never alias. The generated unit compiles clean under
+`gcc -std=c99 -Wall -Wextra -Werror`.
+
 Still planned: the arena and region emission passes of `alloc`, `load`, `store`, `field-get`,
-`field-set`, and `tag-get`, the labelled control flow of `block`, `loop`, `br`, and `br-if`,
-the full effect and capability hook table of section 5.3, the host compiler driver, and the
+`field-set`, and `tag-get`, the labelled control flow of `block`, `loop` with a label, `br`,
+and `br-if`, the full effect and capability hook table of section 5.3, the host compiler driver, and the
 reproducibility and differential conformance harnesses. The emitter does not spawn a C compiler, does not link,
 and does not produce an executable today.
 

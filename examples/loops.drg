@@ -1,0 +1,32 @@
+;; loops.drg: iterative loop and recur surface Drogen module (issue #46).
+;;
+;; This example uses the loop and recur contract of issue #46 on top of the v0.1 surface
+;; subset: a (loop [(var T init) ...] body) header declares and initializes the loop
+;; variables, and a (recur expr ...) inside the body jumps back to the loop header after
+;; assigning the new values simultaneously.
+;;
+;; Both functions count down from n to 1 so the loop tests i32.lt, i32.add, i32.sub, and
+;; i32.mul on real i32 values.
+;;
+;; Compile it straight from the command line:
+;;   drogen check examples/loops.drg
+;;   drogen build examples/loops.drg --target wasm -o loops.wasm
+;;   drogen build examples/loops.drg --target c -o loops.c
+;;
+;; tests/conformance/run_loops_wasm.mjs and tests/conformance/run_loops_c99.c execute both
+;; emitted artifacts and assert the exact same seven results.
+
+(module loops
+  (version "0.1")
+  (exports sum-to fact)
+  (imports)
+  (def-fn sum-to ((n i32)) -> i32 ! (pure)
+    (loop [(acc i32 0i32) (i i32 n)]
+      (if (i32.lt 0i32 i)
+          (recur (i32.add acc i) (i32.sub i 1i32))
+          acc)))
+  (def-fn fact ((n i32)) -> i32 ! (pure)
+    (loop [(acc i32 1i32) (i i32 n)]
+      (if (i32.lt 1i32 i)
+          (recur (i32.mul acc i) (i32.sub i 1i32))
+          acc))))

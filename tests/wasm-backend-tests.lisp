@@ -372,6 +372,50 @@
                           diagnostics)))))
 
 ;;; -------------------------------------------------------------------------------------
+;;; loop and recur (issue #46)
+;;; -------------------------------------------------------------------------------------
+
+(defun wasm-loop-module ()
+  "A module whose only function counts down with the Core IR loop and recur of #46."
+  '(ir-module example/sum
+     (version "0.1")
+     (imports)
+     (globals)
+     (types)
+     (fns
+       (ir-fn sum-to
+         (params (n i32))
+         (ret i32)
+         (effects pure)
+         (locals (acc i32) (i i32) (%t0 bool) (%t1 i32) (%t2 i32))
+         (body
+           (loop ((acc i32 (:int "i32" 0)) (i i32 n))
+             (let %t0 bool (binop i32.lt (:int "i32" 0) i))
+             (if %t0
+               (then
+                 (let %t1 i32 (binop i32.add acc i))
+                 (let %t2 i32 (binop i32.sub i (:int "i32" 1)))
+                 (recur %t1 %t2))
+               (else (return acc)))))))
+     (exports (sum-to))))
+
+(defun test-wasm-loop-recur ()
+  (multiple-value-bind (bytes diagnostics) (wasm-emit (wasm-loop-module))
+    (expect-equal "wasm loop: no diagnostics" 0 (length diagnostics))
+    (expect-true "wasm loop: emits a wasm binary"
+                 (and (vectorp bytes) (> (length bytes) 8) (wasm-magic-p bytes))))
+  (multiple-value-bind (text diagnostics)
+      (drogen:emit-wat-module (ast (wasm-loop-module)))
+    (expect-equal "wasm loop wat: no diagnostics" 0 (length diagnostics))
+    (expect-true "wasm loop wat: renders a structured loop"
+                 (not (null (search "loop" text))))
+    (expect-true "wasm loop wat: branches back to the loop header at depth 1"
+                 (not (null (search "br 1" text))))
+    (expect-true "wasm loop wat: stores every loop variable before branching"
+                 (and (not (null (search "local.set $acc" text)))
+                      (not (null (search "local.set $i" text)))))))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Encoder tests
 ;;; -------------------------------------------------------------------------------------
 
@@ -410,5 +454,6 @@
     (test-wasm-io-print-i32)
     (test-wasm-pure-module-has-no-import)
     (test-wasm-rejects-invalid-ir)
+    (test-wasm-loop-recur)
     (test-wasm-leb128-encoders)
     *check-count*))

@@ -58,7 +58,9 @@ checker diagnostics, so a rejected module never produces a partial `.wasm` file.
 | `return` | value code, then `return` |
 | `unreachable`, `trap` | `unreachable` |
 | `if` with `then` and `else` | `if`, `else`, `end` |
-| `block`, `loop` | `block`, `loop`, `end` |
+| `block`, `loop` with a label | `block`, `loop`, `end` |
+| `loop` with a `(var T init)` header | the initializers, then a void `loop`, the body, and `end` |
+| `recur` | the new values, then `local.set` for every loop variable, then `br` |
 | `br`, `br-if` | `br`, `br_if` |
 | `global-get` | the literal initializer of the global |
 | `print-i32`, `call print-i32` | the argument, then `call 0` of the `env.print_i32` import |
@@ -77,6 +79,29 @@ Core IR spelling carries no signedness of its own.
 
 A comparison never changes the carrier width: `i32.lt` becomes `i32.lt_s` and its result is
 the `i32` value `0` or `1`, which is how `bool` is carried.
+
+### 2.2.1 `loop` and `recur`
+
+The header form `(loop [(var T init) ...] body ...)` of issue #46 becomes a real
+WebAssembly structured loop. Every loop variable is initialized with its `init` code
+followed by `local.set` before the loop is entered, the loop itself is emitted with the
+void block type `#x40`, and the body sits between `loop` and `end`.
+
+A `(recur atom ...)` inside the body first pushes the code of every new value on the
+operand stack, then stores the loop variables in reverse order with `local.set`, and
+finally branches back to the loop header with `br`. Because every new value is on the
+stack before the first store, a simultaneous update such as `(recur b (i32.add a b))`
+can never clobber a value that a later store still needs.
+
+The branch depth is computed from a real label stack rather than hard coded. Every
+control frame the emitter opens (`block`, `loop`, `if`) pushes one entry, so a `recur`
+nested inside an `if` inside a `loop` emits `br 1` while a `recur` directly in the loop
+body emits `br 0`, and a `recur` inside a `block` inside a `loop` emits the exact depth
+of its loop.
+
+A non `unit` function whose body ends in a `loop` is closed with the usual unreachable
+guard of `wasm-guard-fallthrough`, because the loop only leaves through the returns of
+its own arms.
 
 ### 2.3 Constructs refused with `DRG-E4001`
 
@@ -199,6 +224,7 @@ that the section lengths sum exactly to the length of the module.
 | WAT emitter | non-empty `(module ...)` text, identical across runs |
 | source entry point | `emit-wasm-source` reads, validates, and emits |
 | invalid IR | no bytes for a type mismatch and for a `pure` function calling an `io` import |
+| loop and recur | a void `loop` frame, the stores of the loop variables, and a branch to the header |
 | unsupported type | `DRG-E4001` at stage `backend-wasm`, no bytes emitted |
 | encoders | unsigned and signed LEB128 boundary values, names, IEEE-754 bytes |
 
