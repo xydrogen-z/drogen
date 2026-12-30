@@ -186,6 +186,23 @@
     (expect-true "c99 sanitize: never leaks the raw percent sign"
                  (not (c99-contains-p "%t-0" source)))))
 
+(defun test-c99-params-not-redeclared ()
+  "Every parameter is declared once in the signature and never again as a local."
+  (multiple-value-bind (source diagnostics) (c99-emit (c99-add-module))
+    (expect-equal "c99 param redeclare: add has no diagnostics" 0 (length diagnostics))
+    (expect-true "c99 param redeclare: never declares parameter a as a local"
+                 (not (c99-contains-p "int32_t drg_v_a = 0;" source)))
+    (expect-true "c99 param redeclare: never declares parameter b as a local"
+                 (not (c99-contains-p "int32_t drg_v_b = 0;" source)))
+    (expect-true "c99 param redeclare: still declares the temporary local"
+                 (c99-contains-p "int32_t drg_v__x0025t0 = 0;" source)))
+  (multiple-value-bind (source diagnostics) (c99-emit (c99-max-module))
+    (expect-equal "c99 param redeclare: max has no diagnostics" 0 (length diagnostics))
+    (expect-true "c99 param redeclare: never redeclares the second parameter of max"
+                 (not (c99-contains-p "int32_t drg_v_b = 0;" source)))
+    (expect-true "c99 param redeclare: never redeclares the parameter of bigger"
+                 (not (c99-contains-p "int32_t drg_v_y = 0;" source)))))
+
 ;;; -------------------------------------------------------------------------------------
 ;;; Negative tests
 ;;; -------------------------------------------------------------------------------------
@@ -223,6 +240,7 @@
     (test-c99-branch-and-call)
     (test-c99-determinism)
     (test-c99-identifier-sanitization)
+    (test-c99-params-not-redeclared)
     (test-c99-rejects-invalid-ir)
     (test-c99-source-api)
     *check-count*))
