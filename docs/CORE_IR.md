@@ -439,6 +439,43 @@ Dividing or taking a remainder by zero is a checked failure. A function that con
   matched by exactly one pop in the same function, and the pop MUST dominate no use of a
   pointer allocated in that region.
 
+#### 4.5.1 Struct declarations and field access (issue #61)
+
+A struct type is declared once in the `(types ...)` member, with its layout stated next to
+it (section 3.3):
+
+```
+(ir-type point
+  (struct (x i32) (y i32))
+  (layout (size 8) (align 4) (fields (x 0) (y 4))))
+```
+
+On the surface the same declaration is one module member, and the layout member it
+lowers to is the deterministic one, never a number read back out of the source:
+
+```
+(def-struct point (x i32) (y i32))
+```
+
+Three instructions address a struct in linear memory. A field access reads or writes
+linear memory, so it requires the `alloc` effect on the caller exactly like a `mem-load`
+or a `mem-store` primitive; `struct-size` reads no memory and is pure.
+
+| Instruction | Result | Effect | Notes |
+| --- | --- | --- | --- |
+| `(field-get ptr Type field)` | the declared type of `field` | `alloc` | `ptr` MUST be `i32`, `Type` MUST name a declared struct, and `field` MUST be one of its declared fields. |
+| `(field-set ptr Type field value)` | `unit` | `alloc` | `value` MUST have the declared type of `field`. |
+| `(struct-size Type)` | `i32` | none | The byte size of `Type`, trailing padding included, as a constant. |
+
+The byte offset of a field is the one the layout algorithm of section 3.3 computes from
+declaration order, and it is never repeated in the text. A field type MUST be one of the
+scalar carriers of section 3.1 in the v0.1 subset. An unknown field label is `DRG-E3001`,
+a pointer, type, or value of the wrong type is `DRG-E3003`, and a caller that does not
+declare `alloc` is `DRG-E3004`.
+
+The byte level consequences, including the padding bytes of the padding case
+`(struct (a i32) (b i64) (c i32))`, are specified in [ABI.md](ABI.md) section 4.1.
+
 ### 4.6 Structured control flow and terminators
 
 Control flow is structured and matches WebAssembly block semantics, so a backend can copy
@@ -486,7 +523,8 @@ the nesting without building a control flow graph first.
 | `call`, `call-indirect` | one temporary | the declared effect set of the callee |
 | `load`, `store` | `load` binds one, `store` none | none |
 | `alloc`, `region-push`, `region-pop` | `alloc` binds one | `alloc` |
-| `field-get`, `field-set`, `tag-get` | `field-get` and `tag-get` bind one, `field-set` none | none |
+| `field-get`, `field-set`, `tag-get` | `field-get` and `tag-get` bind one, `field-set` none | `field-get` and `field-set` report `alloc` (section 4.5.1); `tag-get` reports none |
+| `struct-size` | one temporary | none |
 | `if`, `block`, `loop` | none | union of the effects of their arms |
 | `return` | none | union of the effects of the returned expression that produced the atom |
 | `br`, `br-if`, `unreachable` | none | `unreachable` reports `panic`; the others report none |

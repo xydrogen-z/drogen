@@ -284,6 +284,70 @@
       (lt-expect-backends "lower: the arena primitives" ir))))
 
 ;;; -------------------------------------------------------------------------------------
+;;; Surface struct declarations (issue #61)
+;;; -------------------------------------------------------------------------------------
+
+(defun lt-struct-source ()
+  "A surface module that declares one struct with the padding shape of issue #61."
+  (lt-source
+   "(module example/structs"
+   "  (version \"0.1\")"
+   "  (exports bump)"
+   "  (imports)"
+   "  (def-struct mixed (a i32) (b i64) (c i32))"
+   "  (def-fn bump ((p i32)) -> i32 ! (alloc)"
+   "    (let [(n i32 (struct-size mixed)) (q i32 (alloc-bytes n))]"
+   "      (field-get q mixed c))))"))
+
+(defun lt-check-def-struct ()
+  (let ((source (lt-struct-source)))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower: def-struct reports no diagnostics" 0 (length diags))
+      (expect-true "lower: def-struct produces Core IR" (not (null ir)))
+      (when ir
+        (let ((text (drogen:print-node ir)))
+          (expect-true "lower: the struct type keeps its declaration order"
+                       (not (null (search "(struct (a i32) (b i64) (c i32))" text))))
+          (expect-true "lower: the struct type carries the computed byte size"
+                       (not (null (search "(size 24i32)" text))))
+          (expect-true "lower: the struct type carries the computed alignment"
+                       (not (null (search "(align 8i32)" text))))
+          (expect-true "lower: the struct type carries every field offset"
+                       (not (null (search "(fields (a 0i32) (b 8i32) (c 16i32))" text))))
+          (lt-expect-backends "lower: def-struct" ir)))
+      (multiple-value-bind (again again-diags) (drogen:lower-source source :file "lower-test.drg")
+        (expect-equal "lower: a second def-struct lowering reports no diagnostics"
+                      0 (length again-diags))
+        (expect-equal "lower: lowering a def-struct twice yields identical Core IR"
+                      (and ir (drogen:print-node ir))
+                      (and again (drogen:print-node again))))))
+  ;; A field whose type is not one of the scalar types of the v0.1 subset is rejected at
+  ;; stage lower rather than silently replaced by a guessed width.
+  (let ((source (lt-source
+                 "(module example/bad-field"
+                 "  (version \"0.1\")"
+                 "  (exports f)"
+                 "  (imports)"
+                 "  (def-struct bad (x byte))"
+                 "  (def-fn f ((n i32)) -> i32 ! (pure) n))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-true "lower: a non scalar field type returns no Core IR" (null ir))
+      (expect-true "lower: a non scalar field type reports DRG-E4001"
+                   (has-code-p diags "DRG-E4001"))))
+  ;; A duplicate field name is rejected rather than silently rewritten.
+  (let ((source (lt-source
+                 "(module example/twice"
+                 "  (version \"0.1\")"
+                 "  (exports f)"
+                 "  (imports)"
+                 "  (def-struct twice (x i32) (x i32))"
+                 "  (def-fn f ((n i32)) -> i32 ! (pure) n))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-true "lower: a duplicate field name returns no Core IR" (null ir))
+      (expect-true "lower: a duplicate field name reports DRG-E4001"
+                   (has-code-p diags "DRG-E4001")))))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Entry point
 ;;; -------------------------------------------------------------------------------------
 
@@ -298,6 +362,7 @@
     (lt-check-recur-outside-loop)
     (lt-check-unsupported)
     (lt-check-arena-primitives)
+    (lt-check-def-struct)
     (when (zerop *check-count*)
       (error "lowering checks produced no checks"))
     *check-count*))
