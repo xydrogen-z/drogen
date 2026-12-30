@@ -1,0 +1,44 @@
+;; casts.drg: explicit numeric conversion surface Drogen module.
+;;
+;; This is the dogfood example of issue #86. Every conversion of the v0.1 conversion table
+;; is explicit: the opcode names both the source and the destination type, so the checker
+;; never inserts an implicit coercion. The opcode is spelled (source).to-(destination).
+;;
+;; The eight float to integer truncations can trap, because the truncated value may not
+;; fit the destination type, so those functions declare the panic effect and the other
+;; functions declare only the pure effect.
+;;
+;; Three semantics are pinned by the conformance harnesses:
+;;   - a widening or narrowing integer conversion never traps and never saturates;
+;;   - an integer to float conversion rounds to nearest even, as every backend does;
+;;   - a float to integer truncation truncates toward zero, so -3.9 becomes -3.
+;;
+;; Compile it straight from the command line:
+;;   drogen check examples/casts.drg
+;;   drogen build examples/casts.drg --target wasm -o casts.wasm
+;;   drogen build examples/casts.drg --target c -o casts.c
+;;
+;; tests/conformance/run_casts_wasm.mjs and tests/conformance/run_casts_c99.c execute both
+;; emitted artifacts and assert the exact same results.
+
+(module casts
+  (version "0.1")
+  (exports widen-s widen-u wrap-i64 int-to-f64 f64-to-f32 f32-to-f64 trunc-f64-i32
+           trunc-f64-u32)
+  (imports)
+  (def-fn widen-s ((x i32)) -> i64 ! (pure)
+    (i32.to-i64-s x))
+  (def-fn widen-u ((x i32)) -> i64 ! (pure)
+    (i32.to-i64-u x))
+  (def-fn wrap-i64 ((x i64)) -> i32 ! (pure)
+    (i64.to-i32-wrap x))
+  (def-fn int-to-f64 ((x i32)) -> f64 ! (pure)
+    (i32.to-f64-s x))
+  (def-fn f64-to-f32 ((x f64)) -> f32 ! (pure)
+    (f64.to-f32 x))
+  (def-fn f32-to-f64 ((x f32)) -> f64 ! (pure)
+    (f32.to-f64 x))
+  (def-fn trunc-f64-i32 ((x f64)) -> i32 ! (panic)
+    (f64.to-i32-trunc-s x))
+  (def-fn trunc-f64-u32 ((x f64)) -> u32 ! (panic)
+    (f64.to-u32-trunc-u x)))

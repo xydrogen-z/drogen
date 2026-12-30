@@ -533,6 +533,87 @@
       (expect-true "c99 bitwise: byte identical across runs" (string= source again)))))
 
 ;;; -------------------------------------------------------------------------------------
+;;; Explicit numeric conversions (issue #86)
+;;; -------------------------------------------------------------------------------------
+
+(defun c99-casts-module ()
+  "A module with one function per conversion shape of the conversion table."
+  '(ir-module example/casts-c99
+     (version "0.1")
+     (imports)
+     (globals)
+     (types)
+     (fns
+       (ir-fn widen-s
+         (params (x i32))
+         (ret i64)
+         (effects pure)
+         (locals)
+         (body (return (i32.to-i64-s x))))
+       (ir-fn widen-u
+         (params (x u32))
+         (ret u64)
+         (effects pure)
+         (locals)
+         (body (return (u32.to-u64 x))))
+       (ir-fn wrap
+         (params (x i64))
+         (ret i32)
+         (effects pure)
+         (locals)
+         (body (return (i64.to-i32-wrap x))))
+       (ir-fn to-f64
+         (params (x f32))
+         (ret f64)
+         (effects pure)
+         (locals)
+         (body (return (f32.to-f64 x))))
+       (ir-fn demote
+         (params (x f64))
+         (ret f32)
+         (effects pure)
+         (locals)
+         (body (return (f64.to-f32 x))))
+       (ir-fn trunc-i32
+         (params (x f64))
+         (ret i32)
+         (effects panic)
+         (locals)
+         (body (return (f64.to-i32-trunc-s x))))
+       (ir-fn trunc-u64
+         (params (x f64))
+         (ret u64)
+         (effects panic)
+         (locals)
+         (body (return (f64.to-u64-trunc-u x)))))
+     (exports)))
+
+(defun test-c99-numeric-conversions ()
+  (multiple-value-bind (source diagnostics) (c99-emit (c99-casts-module))
+    (expect-equal "c99 casts: no diagnostics" 0 (length diagnostics))
+    (expect-true "c99 casts: emits a translation unit"
+                 (and (stringp source) (> (length source) 0)))
+    (expect-true "c99 casts: includes the runtime header that defines the helpers"
+                 (c99-contains-p "#include \"drogen_rt.h\"" source))
+    (expect-true "c99 casts: lowers i32.to-i64-s to an explicit cast"
+                 (c99-contains-p "((int64_t)(drg_v_x" source))
+    (expect-true "c99 casts: lowers u32.to-u64 through unsigned casts"
+                 (c99-contains-p "((uint64_t)(uint32_t)(drg_v_x" source))
+    (expect-true "c99 casts: lowers i64.to-i32-wrap through unsigned casts"
+                 (c99-contains-p "((int32_t)((uint32_t)(uint64_t)(drg_v_x" source))
+    (expect-true "c99 casts: lowers f32.to-f64 to a double cast"
+                 (c99-contains-p "((double)(drg_v_x" source))
+    (expect-true "c99 casts: lowers f64.to-f32 to a float cast"
+                 (c99-contains-p "((float)(drg_v_x" source))
+    (expect-true "c99 casts: lowers f64.to-i32-trunc-s to the bounds checked helper"
+                 (c99-contains-p "drg_f64_to_i32_trunc_s((drg_v_x" source))
+    (expect-true "c99 casts: lowers f64.to-u64-trunc-u to the bounds checked helper"
+                 (c99-contains-p "drg_f64_to_u64_trunc_u((drg_v_x" source))
+    (multiple-value-bind (again again-diagnostics) (c99-emit (c99-casts-module))
+      (expect-equal "c99 casts: second run diagnostics" 0 (length again-diagnostics))
+      (expect-true "c99 casts: byte identical across runs" (string= source again)))))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Entry point
 ;;; -------------------------------------------------------------------------------------
 
@@ -549,4 +630,5 @@
     (test-c99-memory-primitives)
     (test-c99-bitwise-remainder-shift)
     (test-c99-source-api)
+    (test-c99-numeric-conversions)
     *check-count*))

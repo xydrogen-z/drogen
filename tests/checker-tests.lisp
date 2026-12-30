@@ -736,6 +736,111 @@
                                 diagnostics))))
 
 ;;; -------------------------------------------------------------------------------------
+;;; Explicit numeric conversions (issue #86)
+;;; -------------------------------------------------------------------------------------
+
+(defun test-checker-numeric-conversions ()
+  ;; The conversion table is the single source of truth for source type, result type,
+  ;; and whether the conversion traps.
+  (expect-equal "conversion table: source type of f64.to-i32-trunc-s"
+                "f64" (nth-value 0 (drogen::ir-conversion-spec "f64.to-i32-trunc-s")))
+  (expect-equal "conversion table: result type of f64.to-i32-trunc-s"
+                "i32" (nth-value 1 (drogen::ir-conversion-spec "f64.to-i32-trunc-s")))
+  (expect-true "conversion table: f64.to-i32-trunc-s traps"
+               (nth-value 2 (drogen::ir-conversion-spec "f64.to-i32-trunc-s")))
+  (expect-true "conversion table: i32.to-i64-s does not trap"
+               (not (nth-value 2 (drogen::ir-conversion-spec "i32.to-i64-s"))))
+  (expect-equal "conversion table: an unknown opcode has no spec"
+                nil (drogen::ir-conversion-spec "i32.to-f16"))
+  ;; A total conversion needs only the pure effect, a truncation needs panic.
+  (expect-clean
+   "explicit numeric conversions"
+   '(ir-module example/casts
+      (version "0.1")
+      (imports)
+      (globals)
+      (types)
+      (fns
+        (ir-fn widen
+          (params (x i32))
+          (ret i64)
+          (effects pure)
+          (locals (t i64))
+          (body
+            (let t i64 (i32.to-i64-s x))
+            (return t)))
+        (ir-fn trunc
+          (params (x f64))
+          (ret i32)
+          (effects panic)
+          (locals (t i32))
+          (body
+            (let t i32 (f64.to-i32-trunc-s x))
+            (return t))))
+      (exports)))
+  ;; A conversion takes one operand of its source type.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/cast-operand
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn bad
+              (params (x i64))
+              (ret i64)
+              (effects pure)
+              (locals (t i64))
+              (body
+                (let t i64 (i32.to-i64-s x))
+                (return t))))
+          (exports)))
+    (expect-rejected "a conversion with an operand of the wrong type"
+                     diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "a conversion with an operand of the wrong type" diagnostics))
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/cast-arity
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn bad
+              (params (x i32) (y i32))
+              (ret i64)
+              (effects pure)
+              (locals (t i64))
+              (body
+                (let t i64 (i32.to-i64-s x y))
+                (return t))))
+          (exports)))
+    (expect-rejected "a conversion with two operands" diagnostics ok "DRG-E3002")
+    (expect-diagnostic-fields "a conversion with two operands" diagnostics))
+  ;; A truncation carries the panic effect, so a pure function cannot use it.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/cast-panic
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn bad
+              (params (x f64))
+              (ret i32)
+              (effects pure)
+              (locals (t i32))
+              (body
+                (let t i32 (f64.to-i32-trunc-s x))
+                (return t))))
+          (exports)))
+    (expect-rejected "a truncating conversion in a pure function"
+                     diagnostics ok "DRG-E3004")
+    (expect-diagnostic-fields "a truncating conversion in a pure function" diagnostics)))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Entry point
 ;;; -------------------------------------------------------------------------------------
 
@@ -761,4 +866,5 @@
     (test-checker-invalid-branch-label)
     (test-checker-loop-recur)
     (test-checker-diagnostic-order)
+    (test-checker-numeric-conversions)
     *check-count*))

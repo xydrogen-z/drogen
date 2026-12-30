@@ -174,12 +174,23 @@
   (multiple-value-bind (prefix operation) (lower-operator-parts name)
     (and prefix (plusp (length prefix)) (plusp (length operation)))))
 
+(defun lower-conversion-result-type (operation)
+  "The result type text of a conversion operation such as to-i64-s, or nil.
+   A conversion opcode is spelled (source).to-(destination)(-suffix), so the destination
+   type is the three characters after the to- marker. The checker owns the normative
+   conversion table and rejects any opcode that is not in it."
+  (when (and (stringp operation)
+             (>= (length operation) 6)
+             (string= "to-" (subseq operation 0 3)))
+    (subseq operation 3 6)))
+
 (defun lower-operator-result-type (opcode)
   "The Core IR result type text of the typed opcode OPCODE."
   (multiple-value-bind (prefix operation) (lower-operator-parts opcode)
-    (if (member operation *lower-bool-result-ops* :test #'string=)
-        "bool"
-        prefix)))
+    (cond
+      ((member operation *lower-bool-result-ops* :test #'string=) "bool")
+      ((lower-conversion-result-type operation))
+      (t prefix))))
 
 (defun lower-atom-type (node env)
   "The Core IR type text of the atom NODE in ENV, or nil when it cannot be determined."
