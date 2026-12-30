@@ -124,8 +124,20 @@
   instead of being declared by def-fn, so a surface module may call (alloc-bytes n),
   (arena-mark), and (arena-reset m) inside an expression or in a statement position.")
 
+(defparameter *lower-io-primitives*
+  '(;; name result-type ordered argument types (issue #74)
+    ("print-str" "unit" "str")
+    ("print-i64" "unit" "i64")
+    ("print-f64" "unit" "f64")
+    ("proc-exit" "unit" "i32"))
+  "The io primitives of issue #74 that the surface lowerer recognises by name. Each one
+  returns unit and requires the io effect on the calling function, so a surface module can
+  write (print-str s), (print-i64 n), (print-f64 x), and (proc-exit code) inside an
+  expression or in a statement position. print-i32 stays Core IR only.")
+
 (defparameter *lower-primitives*
-  (append *lower-memory-primitives* *lower-arena-primitives* *lower-view-primitives*)
+  (append *lower-memory-primitives* *lower-arena-primitives* *lower-view-primitives*
+          *lower-io-primitives*)
   "Every language provided primitive the surface lowerer recognises by name.")
 
 ;;; -------------------------------------------------------------------------------------

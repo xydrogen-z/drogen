@@ -7,7 +7,7 @@
 | License | `AGPL-3.0-or-later` |
 | Provenance | Cleanroom, original work. No third-party source, compiler tables, or emitter tables. |
 | Issue | #68 (Specify deterministic memory layout and ABI) |
-| Implementation state | Partially implemented. The scalar carriers, the `print-i32` hook, the 64 KiB linear memory primitives, the deterministic arena, the C99 identifier escaping, the `drg_trap` path, the struct layout of section 4.1 with its `field-get`, `field-set`, and `struct-size` instructions, the fixed-size array layout of section 4.2 with its `array-get`, `array-set`, `array-size`, and `array-len` instructions, and the tagged union layout of section 4.3 with its `enum-set`, `enum-is`, `enum-payload`, `enum-size`, `enum-tag`, and exhaustive `match` instructions, and the fat pointer view layout of section 5 with its static data region and the `str-len`, `bytes-len`, `bytes-get`, `slice-len`, and `slice-get` primitives of issue #67 exist today. Aggregate values and multi-module imports named below are planned. |
+| Implementation state | Partially implemented. The scalar carriers, the io hooks `print-i32`, `print-str`, `print-i64`, `print-f64`, and `proc-exit`, the 64 KiB linear memory primitives, the deterministic arena, the C99 identifier escaping, the `drg_trap` path, the struct layout of section 4.1 with its `field-get`, `field-set`, and `struct-size` instructions, the fixed-size array layout of section 4.2 with its `array-get`, `array-set`, `array-size`, and `array-len` instructions, and the tagged union layout of section 4.3 with its `enum-set`, `enum-is`, `enum-payload`, `enum-size`, `enum-tag`, and exhaustive `match` instructions, and the fat pointer view layout of section 5 with its static data region and the `str-len`, `bytes-len`, `bytes-get`, `slice-len`, and `slice-get` primitives of issue #67 exist today. Aggregate values and multi-module imports named below are planned. |
 | Depends on | `docs/CORE_IR.md` (v0.1 draft), `docs/BACKEND_WASM.md` (v0.1), `docs/BACKEND_NATIVE.md` (v0.1 draft) |
 
 This document is the normative application binary interface of Drogen. It fixes how every
@@ -30,7 +30,7 @@ of both backends and covered by the test suite, or it is planned and refused.
 | Feature | WebAssembly backend | C99 backend | Reference |
 | --- | --- | --- | --- |
 | Scalar carriers of section 2 | Implemented (v0.1) | Implemented (v0.1) | `docs/BACKEND_WASM.md` section 2.1, `docs/BACKEND_NATIVE.md` section 0 |
-| `print-i32` hook of section 7.1 | Implemented (v0.1) | Implemented (v0.1) | `docs/BACKEND_WASM.md` section 2.4, `docs/BACKEND_NATIVE.md` section 0 |
+| io hooks of section 7.1 | Implemented (v0.1) | Implemented (v0.1) | `docs/BACKEND_WASM.md` section 2.4, `docs/BACKEND_NATIVE.md` section 0 |
 | 64 KiB page, `mem-load-i32`, `mem-store-i32` | Implemented (v0.1) | Implemented (v0.1) | `docs/BACKEND_WASM.md` section 2.5, `include/drogen_rt.h` |
 | C99 identifier escaping of section 6.1 | Not applicable, Wasm names are exported verbatim | Implemented (v0.1) | `docs/BACKEND_NATIVE.md` section 0 |
 | Trap reporting of section 6.6 | Implemented (v0.1) | Implemented (v0.1) | `docs/BACKEND_WASM.md` section 2.2, `include/drogen_rt.h` |
@@ -458,28 +458,39 @@ proposed in `docs/BACKEND_NATIVE.md` section 5.4 and are not part of this ABI.
 
 ## 7. Host Capability Import/Export ABI
 
-### 7.1 The v0.1 hook: `print-i32`
+### 7.1 The v0.1 io hooks
 
-| Property | Value |
-| --- | --- |
-| Capability | `io` |
-| Core IR spellings | `(print-i32 v)` and `(call print-i32 v)` |
-| Signature | one `i32` argument, returns `unit` |
-| WebAssembly | import module `env`, field `print_i32`, type `(i32) -> ()`, function index 0 |
-| C99 | `drg_io_print_i32(int32_t v)` of `include/drogen_rt.h` |
-| Checker codes | `DRG-E3004` for a `pure` caller, `DRG-E3002` for a wrong argument count, `DRG-E3003` for an argument that is not an `i32` |
+| Core IR | Signature | WebAssembly import | C99 helper |
+| --- | --- | --- | --- |
+| `(print-i32 v)` | one `i32`, returns `unit` | `env.print_i32`, `(i32) -> ()` | `drg_io_print_i32(int32_t)` |
+| `(print-str s)` | one `str`, returns `unit` | `env.print_str`, `(i32 i32) -> ()` | `drg_print_str(int32_t ptr, int32_t len)` |
+| `(print-i64 v)` | one `i64`, returns `unit` | `env.print_i64`, `(i64) -> ()` | `drg_print_i64(int64_t)` |
+| `(print-f64 v)` | one `f64`, returns `unit` | `env.print_f64`, `(f64) -> ()` | `drg_print_f64(double)` |
+| `(proc-exit c)` | one `i32`, returns `unit` | `env.proc_exit`, `(i32) -> ()` | `drg_proc_exit(int32_t)` |
 
-The hook is emitted only when the module declares the `io` effect and the export carries
-`(capability io)`. A module that does not use the hook writes no Import section and no io
-call, so its bytes are unchanged. The set of hooks a unit touches can therefore be
-enumerated by scanning the generated output: the Import section of the `.wasm`, or the
-`drg_io_*` names in the generated C.
+Every hook has the capability `io`, accepts its bare and `call` spelling
+(`(print-i64 v)` and `(call print-i64 v)` check identically), and fails the same way: the
+checker reports `DRG-E3004` for a `pure` caller, `DRG-E3002` for a wrong argument count,
+and `DRG-E3003` for an argument of the wrong type. `print-str` takes the i32 address of the
+eight byte fat pointer descriptor of section 5, so the WebAssembly import receives the
+payload byte offset and the byte length as the two `i32` words `(ptr, len)`.
+
+The output convention is identical on both backends: `print-i32`, `print-i64`, and
+`print-str` write their value, or the exact UTF-8 bytes, followed by one newline;
+`print-f64` writes exactly six digits after the decimal point followed by one newline; and
+`proc-exit` terminates the host process with the exact code it was passed.
+
+A hook is emitted only when the module actually references it, so the Import section of a
+`.wasm` carries exactly the used subset (in the canonical order `print-i32`, `print-str`,
+`print-i64`, `print-f64`, `proc-exit`) and the generated C names only the helpers of the
+used hooks. A module that uses no hook writes no Import section and no io call, so its
+bytes are unchanged.
 
 ### 7.2 Planned capability namespaces
 
 | Namespace | Planned names | Notes |
 | --- | --- | --- |
-| `io` | `print_i32` (implemented), `io_read`, `io_write` | the general form is the `drg_host` callback table of `docs/BACKEND_NATIVE.md` section 5.3 |
+| `io` | `print_i32`, `print_str`, `print_i64`, `print_f64`, `proc_exit` (implemented), `io_read`, `io_write` | the general form is the `drg_host` callback table of `docs/BACKEND_NATIVE.md` section 5.3 |
 | `fs` | `fs_open`, `fs_read`, `fs_write`, `fs_close` | file access, each hook named and separately grantable |
 | `env` | `env_args_count`, `env_args_get` | process arguments and environment reads |
 | `alloc` | none | `alloc` is not a boundary crossing effect: it is satisfied by the arena of section 3.3 and reaches no host callback |

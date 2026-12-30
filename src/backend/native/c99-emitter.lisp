@@ -258,6 +258,7 @@
       ((string= head "binop") (c99-operator-expression (ir-symbol-name (second kids)) (cddr kids) node))
       ((string= head "unop") (c99-operator-expression (ir-symbol-name (second kids)) (cddr kids) node))
       ((string= head "call") (c99-call-expression node))
+      ((c99-io-builtin-p head) (c99-io-expression head (rest kids) node))
       ((c99-memory-builtin-p head) (c99-memory-expression head (rest kids) node))
       ((string= head "field-get") (c99-field-access-expression node :load))
       ((string= head "struct-size") (c99-struct-size-text node))
@@ -291,6 +292,7 @@
       ((null name)
        (c99-fail (ir-span node) "a call without a callee name")
        "0")
+      ((c99-io-builtin-p name) (c99-io-expression name args node))
       ((c99-memory-builtin-p name) (c99-memory-expression name args node))
       ((c99-arena-builtin-p name) (c99-arena-expression name args node))
       ((null callee)
@@ -560,12 +562,23 @@
   "The indentation text of one statement level."
   (make-string (* 2 level) :initial-element #\Space))
 
-(defparameter *c99-io-builtin-name* "print-i32"
-  "The Core IR name of the capability gated print shim.")
+(defparameter *c99-io-builtins*
+  '(;; Core IR name, include/drogen_rt.h hook, argument shape (issue #74)
+    ("print-i32" "drg_io_print_i32" :i32)
+    ("print-str" "drg_print_str" :str)
+    ("print-i64" "drg_print_i64" :i64)
+    ("print-f64" "drg_print_f64" :f64)
+    ("proc-exit" "drg_proc_exit" :i32))
+  "The capability gated io primitives of issue #74: the Core IR name, the
+  include/drogen_rt.h hook each one reaches, and the shape of its single argument.")
+
+(defun c99-io-entry (name)
+  "The *c99-io-builtins* entry of name, or nil."
+  (and (stringp name) (assoc name *c99-io-builtins* :test #'string=)))
 
 (defun c99-io-builtin-p (name)
-  "True when name is the Core IR name of the capability gated print shim."
-  (and (stringp name) (string= name *c99-io-builtin-name*)))
+  "True when name is one of the capability gated io primitives of issue #74."
+  (not (null (c99-io-entry name))))
 
 (defun c99-memory-builtin-p (name)
   "True when name is one of the linear memory primitives of *ir-memory-ops*."
@@ -1125,11 +1138,32 @@
         (list (format nil "~A~A;" (c99-indent level) text))
         (list (format nil "~A(void)(~A);" (c99-indent level) text)))))
 
-(defun c99-io-print-line (value-node level)
-  "The C99 statement line of one call to the capability gated print-i32 shim.
-   The line is the only place a generated unit reaches the io hook drg_io_print_i32, so
-   the io surface of a translation unit can be enumerated by scanning for that name."
-  (format nil "~Adrg_io_print_i32(~A);" (c99-indent level) (c99-expression value-node)))
+(defun c99-io-expression (name args node)
+  "The C99 expression text of one capability gated io primitive of issue #74.
+   print-i32 reaches drg_io_print_i32, print-i64 reaches drg_print_i64, print-f64 reaches
+   drg_print_f64, and proc-exit reaches drg_proc_exit with its single argument. print-str
+   takes a str fat pointer, so it loads the payload offset at byte 0 and the byte length at
+   byte 4 of the descriptor and hands both words to drg_print_str, the exact pair the
+   WebAssembly backend passes to env.print_str."
+  (let ((entry (c99-io-entry name)))
+    (cond
+      ((null entry) "0")
+      ((/= (length args) 1)
+       (c99-fail (ir-span node) (format nil "~A with ~D arguments" name (length args)))
+       "0")
+      ((eq (third entry) :str)
+       (format nil "drg_print_str(drg_mem_load_i32(~A), (int32_t)drg_fat_len(~A))"
+               (c99-expression (first args))
+               (c99-expression (first args))))
+      (t
+       (format nil "~A(~A)" (second entry) (c99-expression (first args)))))))
+
+(defun c99-io-statement-line (name args node level)
+  "The C99 statement line of one capability gated io primitive call.
+   The line is the only place a generated unit reaches the io hooks of
+   include/drogen_rt.h, so the io surface of a translation unit can be enumerated by
+   scanning for those helper names."
+  (format nil "~A~A;" (c99-indent level) (c99-io-expression name args node)))
 
 (defun c99-body-lines (nodes level)
   "The C99 statement lines of the instruction sequence nodes."
@@ -1171,14 +1205,14 @@
             (let ((callee (ir-symbol-name (second kids))))
               (cond
                 ((c99-io-builtin-p callee)
-                 (list (c99-io-print-line (third kids) level)))
+                 (list (c99-io-statement-line callee (cddr kids) node level)))
                 ((c99-memory-builtin-p callee)
                  (c99-memory-statement-lines callee (cddr kids) node level))
                 ((c99-arena-builtin-p callee)
                  (c99-arena-statement-lines callee (cddr kids) node level))
                 (t (list (format nil "~A(void)(~A);" indent (c99-call-expression node)))))))
            ((c99-io-builtin-p head)
-            (list (c99-io-print-line (second kids) level)))
+            (list (c99-io-statement-line head (rest kids) node level)))
            ((c99-memory-builtin-p head)
             (c99-memory-statement-lines head (rest kids) node level))
            ((string= head "field-set")

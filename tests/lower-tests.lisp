@@ -640,6 +640,7 @@
     (lt-check-def-enum)
     (lt-check-opt-res-try)
     (lt-check-view-primitives)
+    (lt-check-io-primitives)
     (when (zerop *check-count*)
       (error "lowering checks produced no checks"))
     *check-count*))
@@ -664,3 +665,46 @@
       (expect-equal "lower views: no diagnostics" 0 (length diags))
       (expect-true "lower views: produces Core IR" (not (null ir)))
       (lt-expect-backends "lower views" ir))))
+
+;;; -------------------------------------------------------------------------------------
+;;; io primitives (issue #74)
+;;; -------------------------------------------------------------------------------------
+
+(defun lt-check-io-primitives ()
+  (let ((source (lt-source
+                 "(module example/io"
+                 "  (version \"0.1\")"
+                 "  (exports demo)"
+                 "  (imports)"
+                 "  (def-fn demo ((s str) (n i64) (x f64) (c i32)) -> unit ! (io)"
+                 "    (let [(a unit (print-str s))"
+                 "          (b unit (print-i64 n))"
+                 "          (d unit (print-f64 x))]"
+                 "      (proc-exit c))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower io: no diagnostics" 0 (length diags))
+      (expect-true "lower io: produces Core IR" (not (null ir)))
+      (lt-expect-backends "lower io" ir)
+      (let ((text (drogen:print-node ir)))
+        (expect-true "lower io: keeps the print-str instruction"
+                     (and (search "print-str" text) t))
+        (expect-true "lower io: keeps the print-i64 instruction"
+                     (and (search "print-i64" text) t))
+        (expect-true "lower io: keeps the print-f64 instruction"
+                     (and (search "print-f64" text) t))
+        (expect-true "lower io: keeps the proc-exit instruction"
+                     (and (search "proc-exit" text) t))
+        (expect-true "lower io: carries the io capability on the export"
+                     (and (search "capability io" text) t)))))
+  ;; A wrong argument count is a lower diagnostic, never a silent repair.
+  (let ((source (lt-source
+                 "(module example/io-bad"
+                 "  (version \"0.1\")"
+                 "  (exports bad)"
+                 "  (imports)"
+                 "  (def-fn bad ((n i64)) -> unit ! (io)"
+                 "    (print-i64 n n))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (declare (ignore ir))
+      (expect-true "lower io: wrong arity is reported"
+                   (not (null diags))))))

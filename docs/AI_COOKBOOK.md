@@ -42,7 +42,9 @@ never rely on inference.
 - Core IR effect sets are bare: `(effects pure)` / `(effects panic)`, never `! (...)`.
 - Core IR declares `(params ...)`, `(ret T)`, `(locals ...)`, `(globals)`, `(types)`, `(fns ...)`
   explicitly, and every body ends with `(return <atom>)`.
-- `print-i32` exists only in Core IR; the surface lowerer rejects it with `DRG-E4001`.
+- The io primitives `print-str`, `print-i64`, `print-f64`, and `proc-exit` are spellable in
+  surface and Core IR; `print-i32` exists only in Core IR, and the surface lowerer rejects
+  it with `DRG-E4001`.
 
 ## 3. CLI Cheat-Sheet
 
@@ -131,7 +133,8 @@ initializer are emitted:
   (exports))
 ```
 
-`print-i32` needs `! (io)` and is spellable in Core IR only:
+Every io primitive needs `! (io)`. The surface spells `print-str`, `print-i64`,
+`print-f64`, and `proc-exit` directly; `print-i32` is spellable in Core IR only:
 
 ```lisp
 (ir-module example/io-print (version "0.1") (imports) (globals) (types)
@@ -146,5 +149,6 @@ initializer are emitted:
 - `div*`, `rem*`, and float to integer truncation fail with `DRG-E3004` unless the function
   declares `! (panic)`.
 - `mem-load-i32` and `mem-store-i32` fail with `DRG-E3004` unless it declares `! (alloc)`.
-- `print-i32` fails with `DRG-E3004` without `! (io)`, and with `DRG-E4001` outside Core IR.
+- The io primitives fail with `DRG-E3004` without `! (io)`; `print-i32` also fails with
+  `DRG-E4001` outside Core IR.
 - The failing JSON status is `"error"`, never `"failed"`; parse `code` and `repair_hint`.
