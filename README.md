@@ -139,7 +139,7 @@ The driver lives in `src/cli.lisp`. `drogen:cli-run` is a pure function of its a
 | `version` | Print compiler version. |
 | `format <file>` | Emit canonical formatted surface source from `print-program`. |
 | `check <file> [--diag-format json\|sexp]` | Parse, expand, lower, and validate a module; print diagnostic envelope. |
-| `expand <file> [--trace]` | Expand macros and print canonical output (with optional expansion trace). |
+| `expand <file> [--trace] [--trace-format json\|sexp]` | Expand macros and print canonical output, preceded by the expansion trace when `--trace` is given. |
 | `build <file> --target wasm\|c\|wat -o <out> [--diag-format json\|sexp]` | Compile a surface `(module ...)` or Core IR `(ir-module ...)` unit. |
 | `run <file> [--target wasm\|c] [--fn <name>] [--args <v1,v2,...>] [--diag-format json\|sexp]` | Compile the unit and print the value one exported function returns for the given arguments. |
 

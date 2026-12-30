@@ -28,7 +28,7 @@
                "  version" (string #\Newline)
                "  format <file>" (string #\Newline)
                "  check <file> [--diag-format json|sexp]" (string #\Newline)
-               "  expand <file> [--trace]" (string #\Newline)
+               "  expand <file> [--trace] [--trace-format json|sexp]" (string #\Newline)
                "  build <file> --target wasm|c|wat -o <out> [--diag-format json|sexp]"
                (string #\Newline)
                "  query <file> [--format json|sexp]" (string #\Newline)
@@ -52,7 +52,8 @@
 
 (defun cli-value-option-p (token)
   "True when TOKEN is an option that consumes the next token as its value."
-  (member token '("--diag-format" "--target" "-o" "--format" "--fn" "--args")
+  (member token '("--diag-format" "--trace-format" "--target" "-o" "--format" "--fn"
+                  "--args")
           :test #'string=))
 
 (defun cli-positionals (args)
@@ -228,35 +229,44 @@
 ;;; expand
 ;;; -------------------------------------------------------------------------------------
 
-(defun cli-write-trace (trace out)
-  "Write the deterministic expansion trace TRACE to OUT as comment lines."
-  (dolist (step trace)
-    (format out ";; step ~D macro ~A invocation ~D~%"
-            (expansion-step-step-id step)
-            (expansion-step-macro step)
-            (expansion-step-invocation-id step))
-    (format out ";;   before ~A~%" (expansion-step-before step))
-    (format out ";;   after ~A~%" (expansion-step-after step)))
+(defun cli-write-trace (trace nodes diagnostics format out)
+  "Write the deterministic expansion trace TRACE to OUT in FORMAT.
+   FORMAT is json for the envelope of docs/MACROS.md section 5.1 and sexp for its
+   S-expression mirror. NODES supplies the module name and DIAGNOSTICS the status."
+  (let ((module (trace-module-name nodes)))
+    (write-string (if (string= format "sexp")
+                      (format-expansion-trace-sexp trace :module module
+                                                          :diagnostics diagnostics)
+                      (format-expansion-trace-json trace :module module
+                                                         :diagnostics diagnostics))
+                  out))
   trace)
 
 (defun cli-expand (args out err)
-  "Expand the macros of the source in ARGS and write the result to OUT."
+  "Expand the macros of the source in ARGS and write the result to OUT.
+   With --trace the deterministic expansion trace is written first, in the format
+   named by --trace-format (json, or sexp when the option is absent)."
   (let ((file (first (cli-positionals args)))
-        (trace-p (cli-flag-p args "--trace")))
-    (if (null file)
-        (cli-usage-error err "expand: missing input file")
-        (let ((source (cli-read-file file)))
-          (if (null source)
-              (cli-no-file err "expand" file)
-              (multiple-value-bind (nodes trace diagnostics)
-                  (expand-source source :file file)
-                (if diagnostics
-                    (progn (cli-emit-diagnostics diagnostics err "json") 1)
-                    (progn
-                      (when trace-p
-                        (cli-write-trace trace out))
-                      (write-string (print-program nodes) out)
-                      0))))))))
+        (trace-p (cli-flag-p args "--trace"))
+        (trace-format (or (cli-option-value args "--trace-format") "sexp")))
+    (cond
+      ((null file)
+       (cli-usage-error err "expand: missing input file"))
+      ((not (cli-diag-format-ok-p trace-format))
+       (cli-usage-error err "expand: --trace-format must be json or sexp"))
+      (t
+       (let ((source (cli-read-file file)))
+         (if (null source)
+             (cli-no-file err "expand" file)
+             (multiple-value-bind (nodes trace diagnostics)
+                 (expand-source source :file file)
+               (if diagnostics
+                   (progn (cli-emit-diagnostics diagnostics err "json") 1)
+                   (progn
+                     (when trace-p
+                       (cli-write-trace trace nodes '() trace-format out))
+                     (write-string (print-program nodes) out)
+                     0)))))))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; build
