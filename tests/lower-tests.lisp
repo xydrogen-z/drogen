@@ -187,7 +187,7 @@
                  "  (exports stray)"
                  "  (imports)"
                  "  (def-fn stray ((n i32)) -> i32 ! (pure)"
-                 "    (recur n))")))
+                 "    (recur n)))")))
     (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
       (expect-true "lower: a recur outside any loop returns no Core IR" (null ir))
       (expect-true "lower: a recur outside any loop reports DRG-E4001"
