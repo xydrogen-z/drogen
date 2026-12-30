@@ -147,7 +147,7 @@
     (expect-true "c99 max: lowers the comparison"
                  (c99-contains-p "((int32_t)(drg_v_a) < (int32_t)(drg_v_b))" source))
     (expect-true "c99 max: lowers the forward call"
-                 (c99-contains-p "drg_fn_bigger((drg_v_a), (drg_v_b))" source))
+                 (c99-contains-p "drg_fn_bigger(drg_v_a, drg_v_b);" source))
     (expect-true "c99 max: prototypes the later function before the earlier definition"
                  (let ((prototype (search "drg_fn_bigger(int32_t drg_v_x, int32_t drg_v_y);"
                                          source))
