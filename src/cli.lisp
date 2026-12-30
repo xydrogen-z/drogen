@@ -32,6 +32,7 @@
                "  build <file> --target wasm|c|wat -o <out> [--diag-format json|sexp]"
                (string #\Newline)
                "  query <file> [--format json|sexp]" (string #\Newline)
+               "  pkg verify [<dir>] [--format json|sexp]" (string #\Newline)
                "  run <file> [--target wasm|c] [--fn <name>] [--args <v1,v2,...>]"
                " [--diag-format json|sexp]" (string #\Newline))
   "The one line per command usage summary written to ERR on a usage error.")
@@ -397,6 +398,39 @@ and 2 on invalid usage."
                    (progn (write-string text out) 0)))))))))
 
 ;;; -------------------------------------------------------------------------------------
+;;; pkg (#102)
+;;; -------------------------------------------------------------------------------------
+;;; The pkg verify subcommand checks a package directory against its manifest and its
+;;; lockfile, as specified by docs/PACKAGES.md. It never writes anything: it digests every
+;;; declared entrypoint and path dependency again and reports a structured DRG-E5xxx
+;;; diagnostic for every deviation. Exit code 0 when the package verified, 1 when a
+;;; manifest, lockfile, path, or digest was rejected, and 2 on invalid usage or when the
+;;; named directory does not exist.
+
+(defun cli-pkg-verify (args out err)
+  "Verify the package directory named in ARGS and write the diagnostic envelope to OUT."
+  (let* ((positionals (cli-positionals args))
+         (directory (or (second positionals) "."))
+         (diag-format (or (cli-option-value args "--format") "json")))
+    (cond
+      ((not (cli-diag-format-ok-p diag-format))
+       (cli-usage-error err "pkg verify: --format must be json or sexp"))
+      ((not (pkg-directory-p directory))
+       (cli-no-file err "pkg verify" directory))
+      (t
+       (multiple-value-bind (ok diagnostics) (verify-package directory)
+         (cli-emit-diagnostics diagnostics out diag-format)
+         (if ok 0 1))))))
+
+(defun cli-pkg (args out err)
+  "Dispatch the pkg subcommands. Only verify is defined by docs/PACKAGES.md."
+  (let ((subcommand (first (cli-positionals args))))
+    (cond
+      ((null subcommand) (cli-usage-error err "pkg: missing subcommand"))
+      ((string= subcommand "verify") (cli-pkg-verify args out err))
+      (t (cli-usage-error err (concatenate 'string "pkg: unknown subcommand " subcommand))))))
+
+;;; -------------------------------------------------------------------------------------
 ;;; run (#81)
 ;;; -------------------------------------------------------------------------------------
 ;;; The run subcommand compiles a source unit and executes one exported function of it in
@@ -740,6 +774,7 @@ succeeded, 1 when a stage reported a diagnostic, and 2 on invalid usage."
       ((string= command "expand") (cli-expand rest out err))
       ((string= command "build") (cli-build rest out err))
       ((string= command "query") (cli-query rest out err))
+      ((string= command "pkg") (cli-pkg rest out err))
       ((string= command "run") (cli-run-command rest out err))
       (t (cli-usage-error err (concatenate 'string "unknown command " command))))))
 
