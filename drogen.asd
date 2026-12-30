@@ -12,7 +12,8 @@
                (:file "src/expander/expander")
                (:file "src/checker/ir-checker")
                (:file "src/backend/wasm/wasm-emitter")
-               (:file "src/backend/native/c99-emitter"))
+               (:file "src/backend/native/c99-emitter")
+               (:file "src/cli"))
   :in-order-to ((test-op (test-op "drogen/tests"))))
 
 (asdf:defsystem "drogen/tests"
@@ -26,6 +27,7 @@
                (:file "tests/diagnostics-format-tests")
                (:file "tests/expander-tests")
                (:file "tests/c99-backend-tests")
+               (:file "tests/cli-tests")
                (:file "tests/suite"))
   :perform (test-op (o s)
              (uiop:symbol-call :drogen/tests :run)))

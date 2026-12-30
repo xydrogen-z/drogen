@@ -61,7 +61,10 @@
            ;; C99 native backend
            #:emit-c99-module
            #:emit-c99-source
-           #:write-c99-file))
+           #:write-c99-file
+           ;; Command line driver
+           #:cli-run
+           #:main))
 
 (in-package #:drogen)
 
