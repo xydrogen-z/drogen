@@ -7,7 +7,7 @@
 | License | `AGPL-3.0-or-later` |
 | Provenance | Cleanroom, original work. No third-party source, compiler tables, or emitter tables. |
 | Issue | #7 (Specify Typed Core IR and explicit effect/capability tags) |
-| Implementation state | Not implemented. The IR builder, the IR validator, and every lowering pass are planned. Nothing in this document describes shipped behaviour. |
+| Implementation state | Partially implemented. The Core IR validator and static type and effect checker (`src/checker/ir-checker.lisp`) exists and is covered by `tests/checker-tests.lisp`. The IR builder and every lowering pass are planned, and no backend reads the IR yet. |
 
 This document is the normative specification of the Drogen Typed Core IR. The Core IR is
 the single intermediate representation that every Drogen frontend stage produces and that
