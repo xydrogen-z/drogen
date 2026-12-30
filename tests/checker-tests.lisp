@@ -288,11 +288,28 @@
                                 (search "io" hint))))
                        diagnostics))))
 
+;; The alloc fixture is built as nodes rather than read as text: a layout member carries
+;; bare sizes such as (size 4), and read-source requires a width suffix on every integer
+;; literal, so the reader would reject the fixture with DRG-E1005 before the checker ran.
 (defun test-checker-undeclared-alloc-effect ()
   (multiple-value-bind (ok diagnostics)
-      (check-source
-       (format nil
-               "(ir-module demo/alloc~%  (version \"0.1\")~%  (types~%    (ir-type cell (struct (v i32)) (layout (size 4) (align 4))))~%  (fns~%    (ir-fn bump~%      (params)~%      (ret i32)~%      (effects pure)~%      (locals (p i32))~%      (body~%        (let p i32 (alloc cell (align 4)))~%        (return p)))))~%"))
+      (check-module-form
+       '(ir-module example/alloc-bad
+          (version "0.1")
+          (types
+            (ir-type cell
+              (struct (v i32))
+              (layout (size 4) (align 4))))
+          (fns
+            (ir-fn bump
+              (params)
+              (ret i32)
+              (effects pure)
+              (locals (p i32))
+              (body
+                (let p i32 (alloc cell (align 4)))
+                (return p))))
+          (exports)))
     (expect-rejected "pure function with an alloc" diagnostics ok "DRG-E3004")
     (expect-diagnostic-fields "pure function with an alloc" diagnostics)
     (expect-true "alloc repair hint names the missing effect"
