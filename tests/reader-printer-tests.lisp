@@ -133,6 +133,49 @@
                 (print-of (format nil ";; nothing but a comment~%"))))
 
 ;;; -------------------------------------------------------------------------------------
+;;; Dotted symbols (SPEC section 2.3)
+;;; -------------------------------------------------------------------------------------
+
+(defun test-dotted-symbols ()
+  (let ((names (list "i32.add" "i32.mul" "u32.lt" "f64.sub" "a.b.c")))
+    (dolist (name names)
+      (multiple-value-bind (nodes diags) (drogen:read-source name)
+        (expect-equal (format nil "dotted symbol ~A has no diagnostics" name)
+                      0 (length diags))
+        (expect-equal (format nil "dotted symbol ~A node count" name)
+                      1 (length nodes))
+        (expect-equal (format nil "dotted symbol ~A kind" name)
+                      :symbol (drogen:ast-node-kind (first nodes)))
+        (expect-equal (format nil "dotted symbol ~A value" name)
+                      name (drogen:ast-node-value (first nodes)))
+        (expect-equal (format nil "dotted symbol ~A print-node" name)
+                      name (drogen:print-node (first nodes)))
+        (expect-equal (format nil "dotted symbol ~A print-program" name)
+                      (format nil "~A~%" name)
+                      (drogen:print-program nodes))
+        (let* ((first (drogen:print-program (drogen:read-source name)))
+               (second (drogen:print-program (drogen:read-source first))))
+          (expect-equal (format nil "dotted symbol ~A round trip" name) first second)))))
+  (expect-equal "dotted symbols inside a form print canonically"
+                (format nil "(i32.add a.b.c f64.sub)~%")
+                (print-of "(i32.add a.b.c f64.sub)"))
+  (expect-equal "qualified dotted symbol"
+                "mod/i32.add"
+                (drogen:ast-node-value (read-one "mod/i32.add"))))
+
+(defun test-invalid-dotted-symbols ()
+  (dolist (source (list ".foo" "foo." "a..b"))
+    (multiple-value-bind (nodes diags) (drogen:read-source source)
+      (expect-equal (format nil "invalid dotted symbol ~A reads no node" source)
+                    0 (length nodes))
+      (expect-true (format nil "invalid dotted symbol ~A reports DRG-E1004" source)
+                   (has-code-p diags "DRG-E1004"))
+      (expect-true (format nil "invalid dotted symbol ~A reports an error" source)
+                   (every (lambda (diag)
+                            (eq :error (drogen:diagnostic-severity diag)))
+                          diags)))))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Spans
 ;;; -------------------------------------------------------------------------------------
 
@@ -217,6 +260,8 @@
     (test-string-forms)
     (test-byte-forms)
     (test-nesting-and-comments)
+    (test-dotted-symbols)
+    (test-invalid-dotted-symbols)
     (test-spans)
     (test-round-trip)
     (test-error-diagnostics)

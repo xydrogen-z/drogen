@@ -48,8 +48,14 @@
 (defun name-start-char-p (ch)
   (or (ascii-lower-p ch) (char= ch #\_)))
 
+(defun name-dot-p (ch)
+  (char= ch #\.))
+
 (defun name-char-p (ch)
-  (or (name-start-char-p ch) (ascii-digit-p ch) (char= ch #\-)))
+  (or (name-start-char-p ch)
+      (ascii-digit-p ch)
+      (char= ch #\-)
+      (name-dot-p ch)))
 
 (defun utf8-byte-count (ch)
   (let ((code (char-code ch)))
@@ -162,11 +168,15 @@
     (and (> n 0)
          (name-start-char-p (char text 0))
          (not (char= (char text (1- n)) #\-))
+         (not (name-dot-p (char text (1- n))))
          (loop for i from 0 below n
                always (name-char-p (char text i)))
          (loop for i from 0 below (1- n)
                never (and (char= (char text i) #\-)
-                          (char= (char text (1+ i)) #\-))))))
+                          (char= (char text (1+ i)) #\-)))
+         (loop for i from 0 below (1- n)
+               never (and (name-dot-p (char text i))
+                          (name-dot-p (char text (1+ i))))))))
 
 (defun valid-symbol-name-p (text)
   (let* ((n (length text))
@@ -317,7 +327,7 @@
                     "Symbol contains characters that are not permitted."
                     :expected "a lowercase symbol name as defined by SPEC section 2.3"
                     :found text
-                    :repair-hint "use lowercase ASCII letters, digits, hyphens, underscores, and at most one module slash")))))
+                    :repair-hint "use lowercase ASCII letters, digits, hyphens, underscores, non-leading single interior dots, and at most one module slash")))))
 
 (defun read-keyword (state)
   (let ((mark (rs-mark state)))
