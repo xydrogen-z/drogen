@@ -1,0 +1,835 @@
+;;;; SPDX-License-Identifier: AGPL-3.0-or-later
+
+(in-package #:drogen)
+
+;;; Deterministic C99 native backend emitter (issue #25).
+;;;
+;;; The emitter consumes the canonical AST of one Core IR module that check-ir-module has
+;;; already accepted and renders a portable C99 translation unit that includes
+;;; "drogen_rt.h". The rendering is a pure function of the module: instructions appear in
+;;; source order, names are mapped by a fixed escape table, and nothing about the host
+;;; leaks into the text, so identical modules always produce byte identical C source.
+;;;
+;;; The supported Core IR subset is the one of the WebAssembly MVP backend: const, let,
+;;; binop, unop, call, global-get, if/else, return, and unreachable. Anything else becomes
+;;; a structured DRG-E4001 diagnostic at stage "backend-native" and no partial translation
+;;; unit is returned.
+;;;
+;;; Signed arithmetic is never emitted as a bare C operator. Every wrapping operation goes
+;;; through the drg_i32_* and drg_i64_* helpers of include/drogen_rt.h, which perform the
+;;; operation on the matching unsigned type and convert the bit pattern back.
+
+;;; -------------------------------------------------------------------------------------
+;;; Emitter state
+;;; -------------------------------------------------------------------------------------
+
+(defvar *c99-diagnostics* nil
+  "Diagnostics collected by the current emit-c99-module run.")
+
+(defvar *c99-functions* nil
+  "The c99-function records of the module that is currently being emitted.")
+
+(defvar *c99-globals* nil
+  "An alist of global name to its initializer node for the module being emitted.")
+
+(defvar *c99-current-return* "unit"
+  "The declared Core IR return type of the function that is currently being emitted.")
+
+(defstruct c99-function
+  (name "" :type string)
+  (node nil)
+  (params '())
+  (locals '())
+  (return-type "unit" :type string)
+  (body-nodes '())
+  (bindings '())
+  (lines '()))
+
+(defun c99-diag (code span &key expected found message repair-hint)
+  "Record one structured backend-native diagnostic and return nil."
+  (push (make-diagnostic :severity :error
+                         :code code
+                         :stage "backend-native"
+                         :span span
+                         :expected expected
+                         :found found
+                         :message (or message "")
+                         :repair-hint repair-hint)
+        *c99-diagnostics*)
+  nil)
+
+(defun c99-fail (span what)
+  "Report DRG-E4001 for an IR construct the C99 backend cannot render."
+  (c99-diag "DRG-E4001" span
+            :expected "a Core IR construct supported by the C99 backend"
+            :found what
+            :message (format nil "~A is not supported by the C99 backend yet." what)
+            :repair-hint "use only the supported Core IR subset documented in docs/BACKEND_NATIVE.md")
+  nil)
+
+;;; -------------------------------------------------------------------------------------
+;;; Types
+;;; -------------------------------------------------------------------------------------
+
+(defun c99-type-text (node)
+  "The Core IR type text of a type node, or nil when node is not a type."
+  (or (ir-canonical-type node) (ir-symbol-name node)))
+
+(defun c99-type-name (type-text)
+  "The C99 type text of a Core IR type, or nil when the backend has no C99 type for it."
+  (cond
+    ((null type-text) nil)
+    ((string= type-text "i32") "int32_t")
+    ((string= type-text "i64") "int64_t")
+    ((string= type-text "u32") "uint32_t")
+    ((string= type-text "u64") "uint64_t")
+    ((string= type-text "f32") "float")
+    ((string= type-text "f64") "double")
+    ((string= type-text "bool") "int32_t")
+    ((string= type-text "unit") "void")
+    (t nil)))
+
+;;; -------------------------------------------------------------------------------------
+;;; Deterministic identifiers
+;;; -------------------------------------------------------------------------------------
+
+(defparameter *c99-hex-digits* "0123456789abcdef"
+  "The lower case hexadecimal digits used by c99-escape-character.")
+
+(defun c99-escape-character (character)
+  "A deterministic C identifier escape for one non alphanumeric character."
+  (let ((code (char-code character)))
+    (format nil "_x~C~C~C~C"
+            (char *c99-hex-digits* (ldb (byte 4 12) code))
+            (char *c99-hex-digits* (ldb (byte 4 8) code))
+            (char *c99-hex-digits* (ldb (byte 4 4) code))
+            (char *c99-hex-digits* (ldb (byte 4 0) code)))))
+
+(defun c99-safe-name (name)
+  "Map a Core IR name onto a deterministic C identifier fragment.
+   Letters and digits are kept in lower case. Hyphens, dots, slashes, question marks,
+   exclamation marks, and every other character become a fixed _xNNNN escape, so the
+   result is always a valid C identifier fragment and no name can spell a C keyword or a
+   C operator. The drg_fn_ and drg_v_ prefixes keep the result unambiguous."
+  (with-output-to-string (out)
+    (loop for character across (string name)
+          do (if (or (alpha-char-p character) (digit-char-p character))
+                 (write-char (char-downcase character) out)
+                 (write-string (c99-escape-character character) out)))))
+
+(defun c99-function-id (name)
+  "The C99 identifier of the function called name."
+  (format nil "drg_fn_~A" (c99-safe-name name)))
+
+(defun c99-variable (name)
+  "The C99 identifier of the parameter, local, or temporary called name."
+  (format nil "drg_v_~A" (c99-safe-name name)))
+
+;;; -------------------------------------------------------------------------------------
+;;; Literals
+;;; -------------------------------------------------------------------------------------
+
+(defun c99-wrap-signed (value bits)
+  "The two's complement signed value of value in bits bits."
+  (let* ((modulus (expt 2 bits))
+         (wrapped (mod value modulus)))
+    (if (>= wrapped (expt 2 (1- bits))) (- wrapped modulus) wrapped)))
+
+(defun c99-integer-text (value type)
+  "C99 constant text for an integer literal of Core IR type type."
+  (let* ((bits (if (member type '("i32" "u32") :test #'string=) 32 64))
+         (unsigned-p (and (member type '("u32" "u64") :test #'string=) t))
+         (wrapped (if unsigned-p (mod value (expt 2 bits)) (c99-wrap-signed value bits))))
+    (cond
+      ((and (not unsigned-p) (= bits 32) (= wrapped (- (expt 2 31)))) "INT32_MIN")
+      ((and (not unsigned-p) (= bits 64) (= wrapped (- (expt 2 63)))) "INT64_MIN")
+      (unsigned-p (format nil "((uint~D_t)~DU)" bits wrapped))
+      (t (format nil "((int~D_t)~D)" bits wrapped)))))
+
+(defun c99-float-text (node type)
+  "C99 constant text for a float literal node of Core IR type type, or nil."
+  (let ((raw (getf (ast-node-value node) :raw)))
+    (when (stringp raw)
+      (let ((value (let ((*read-default-float-format* 'double-float))
+                     (ignore-errors (read-from-string raw)))))
+        (when (realp value)
+          (cond
+            ((equal type "f32") (format nil "((float)(~A))" raw))
+            ((equal type "f64") (format nil "((double)(~A))" raw))
+            (t nil)))))))
+
+(defun c99-literal-expression (node)
+  "C99 expression text for a scalar literal node, or nil when node is not one."
+  (case (ast-node-kind node)
+    (:int
+     (let ((value (getf (ast-node-value node) :value))
+           (type (getf (ast-node-value node) :type)))
+       (and (integerp value)
+            (stringp type)
+            (member type '("i32" "i64" "u32" "u64") :test #'string=)
+            (c99-integer-text value type))))
+    (:bool (if (ast-node-value node) "1" "0"))
+    (:float (c99-float-text node (getf (ast-node-value node) :type)))
+    (otherwise nil)))
+
+;;; -------------------------------------------------------------------------------------
+;;; Expressions
+;;; -------------------------------------------------------------------------------------
+
+(defun c99-expression (node)
+  "C99 expression text for an atom or a value producing instruction node."
+  (cond
+    ((null node)
+     (c99-fail nil "a missing operand")
+     "0")
+    ((ir-symbol-name node)
+     (c99-variable (ir-symbol-name node)))
+    ((ir-node-list-p node)
+     (c99-instruction-expression node))
+    ((member (ast-node-kind node) '(:int :bool :float) :test #'eq)
+     (or (c99-literal-expression node)
+         (progn
+           (c99-fail (ir-span node)
+                     (format nil "a ~(~A~) literal" (ast-node-kind node)))
+           "0")))
+    ((eq :unit (ast-node-kind node)) "0")
+    (t
+     (c99-fail (ir-span node) (format nil "a ~(~A~) atom" (ast-node-kind node)))
+     "0")))
+
+(defun c99-instruction-expression (node)
+  "C99 expression text for a value producing instruction node."
+  (let ((head (ir-head node))
+        (kids (ir-children node)))
+    (cond
+      ((null head)
+       (c99-fail (ir-span node) "an instruction without a head symbol")
+       "0")
+      ((string= head "binop") (c99-operator-expression (ir-symbol-name (second kids)) (cddr kids) node))
+      ((string= head "unop") (c99-operator-expression (ir-symbol-name (second kids)) (cddr kids) node))
+      ((string= head "call") (c99-call-expression node))
+      ((string= head "const") (c99-const-expression node))
+      ((string= head "global-get") (c99-global-expression node))
+      ((string= head "if") (c99-if-expression node))
+      ((find #\. head) (c99-operator-expression head (rest kids) node))
+      (t
+       (c99-fail (ir-span node) (format nil "the instruction ~A in value position" head))
+       "0"))))
+
+(defun c99-call-expression (node)
+  "C99 expression text for (call name arg ...)."
+  (let* ((kids (ir-children node))
+         (name (ir-symbol-name (second kids)))
+         (args (cddr kids))
+         (callee (and name (c99-find-function name))))
+    (cond
+      ((null name)
+       (c99-fail (ir-span node) "a call without a callee name")
+       "0")
+      ((null callee)
+       (c99-diag "DRG-E4001" (ir-span node)
+                 :expected "a function declared in this module"
+                 :found name
+                 :message (format nil "Call target ~A is not available to the C99 emitter." name)
+                 :repair-hint "declare the callee in (fns ...); imported functions are not supported")
+       "0")
+      (t
+       (format nil "~A(~{~A~^, ~})"
+               (c99-function-id name)
+               (mapcar #'c99-expression args))))))
+
+(defun c99-const-expression (node)
+  "C99 expression text for (const type value) in value position."
+  (let ((rest (rest (ir-children node))))
+    (if (= (length rest) 2)
+        (c99-expression (second rest))
+        (progn
+          (c99-fail (ir-span node) "a malformed const form")
+          "0"))))
+
+(defun c99-global-expression (node)
+  "C99 expression text for (global-get Name): its declared initializer."
+  (let* ((name (ir-symbol-name (second (ir-children node))))
+         (entry (and name (assoc name *c99-globals* :test #'string=))))
+    (cond
+      ((null entry)
+       (c99-diag "DRG-E4001" (ir-span node)
+                 :expected "a declared global"
+                 :found (or name "nothing")
+                 :message (format nil "Global ~A is not available to the C99 emitter."
+                                  (or name "nothing"))
+                 :repair-hint "declare the global in (globals ...)")
+       "0")
+      (t (c99-expression (cdr entry))))))
+
+(defparameter *c99-comparison-ops*
+  '(("eq" . "==") ("ne" . "!=")
+    ("lt" . "<") ("lt-s" . "<") ("lt-u" . "<")
+    ("gt" . ">") ("gt-s" . ">") ("gt-u" . ">")
+    ("le" . "<=") ("le-s" . "<=") ("le-u" . "<=")
+    ("ge" . ">=") ("ge-s" . ">=") ("ge-u" . ">="))
+  "The C99 comparison operator of each Core IR comparison opcode.")
+
+(defparameter *c99-integer-helpers*
+  '(("add" . "add") ("sub" . "sub") ("mul" . "mul")
+    ("div" . "div_s") ("div-s" . "div_s") ("div-u" . "div_u"))
+  "The drg_i32_* and drg_i64_* helper of each wrapping integer opcode.")
+
+(defun c99-comparison-text (op left right)
+  "C99 comparison text for a comparison opcode applied to two rendered operands, or nil."
+  (let ((comparison (cdr (assoc op *c99-comparison-ops* :test #'string=))))
+    (and comparison
+         (format nil "((~A) ~A (~A))" left comparison right))))
+
+(defun c99-comparison-unsigned-p (prefix op)
+  "True when a comparison of opcode op on the type prefix prefix is unsigned."
+  (let ((suffix (and (>= (length op) 2) (subseq op (- (length op) 2)))))
+    (cond
+      ((equal suffix "-u") t)
+      ((equal suffix "-s") nil)
+      (t (and (member prefix '("u32" "u64") :test #'string=) t)))))
+
+(defun c99-operator-expression (opcode args node)
+  "C99 expression text for a typed opcode applied to one or two atoms."
+  (cond
+    ((null opcode)
+     (c99-fail (ir-span node) "an operator without a name")
+     "0")
+    ((= (length args) 2)
+     (c99-binary-expression opcode (first args) (second args) node))
+    ((= (length args) 1)
+     (c99-unary-expression opcode (first args) node))
+    (t
+     (c99-fail (ir-span node)
+               (format nil "the operator ~A applied to ~D operands" opcode (length args)))
+     "0")))
+
+(defun c99-binary-expression (opcode left-node right-node node)
+  "C99 expression text for one typed binary operation."
+  (multiple-value-bind (prefix op) (ir-opcode-parts opcode)
+    (cond
+      ((or (null prefix) (null op))
+       (c99-fail (ir-span node) (format nil "the operator ~A" opcode))
+       "0")
+      (t
+       (let* ((left (c99-expression left-node))
+              (right (c99-expression right-node))
+              (carrier (cond
+                         ((member prefix '("i32" "u32") :test #'string=) "i32")
+                         ((member prefix '("i64" "u64") :test #'string=) "i64")
+                         ((member prefix '("f32" "f64") :test #'string=) prefix)
+                         ((string= prefix "bool") "bool")
+                         (t nil))))
+         (or (cond
+               ((null carrier) nil)
+               ((string= carrier "bool") (c99-bool-binary-text op left right))
+               ((member carrier '("f32" "f64") :test #'string=)
+                (c99-float-binary-text op left right))
+               (t (c99-integer-binary-text prefix carrier op left right)))
+             (progn
+               (c99-fail (ir-span node) (format nil "the operator ~A" opcode))
+               "0")))))))
+
+(defun c99-integer-binary-text (prefix carrier op left right)
+  "C99 expression text for one wrapping integer binary operation, or nil."
+  (let* ((bits (if (string= carrier "i32") 32 64))
+         (signed-cast (format nil "int~D_t" bits))
+         (unsigned-cast (format nil "uint~D_t" bits))
+         (helper (cdr (assoc op *c99-integer-helpers* :test #'string=)))
+         (comparison (cdr (assoc op *c99-comparison-ops* :test #'string=))))
+    (cond
+      (comparison
+       (let ((cast (if (c99-comparison-unsigned-p prefix op) unsigned-cast signed-cast)))
+         (format nil "((~A)(~A) ~A (~A)(~A))" cast left comparison cast right)))
+      (helper
+       (format nil "drg_~A_~A((~A), (~A))" carrier helper left right))
+      ((string= op "and") (format nil "((~A) & (~A))" left right))
+      ((string= op "or") (format nil "((~A) | (~A))" left right))
+      ((string= op "xor") (format nil "((~A) ^ (~A))" left right))
+      ((string= op "shl")
+       (format nil "((~A)((~A)(~A) << ((~A)(~A) & ~Du)))"
+               signed-cast unsigned-cast left unsigned-cast right (1- bits)))
+      ((member op '("shr" "shr-s") :test #'string=)
+       (format nil "((~A)((~A) >> ((~A)(~A) & ~Du)))"
+               signed-cast left unsigned-cast right (1- bits)))
+      ((string= op "shr-u")
+       (format nil "((~A)((~A)(~A) >> ((~A)(~A) & ~Du)))"
+               signed-cast unsigned-cast left unsigned-cast right (1- bits)))
+      (t nil))))
+
+(defun c99-float-binary-text (op left right)
+  "C99 expression text for one float binary operation, or nil."
+  (let ((comparison (cdr (assoc op *c99-comparison-ops* :test #'string=)))
+        (arithmetic (cdr (assoc op '(("add" . "+") ("sub" . "-")
+                                     ("mul" . "*") ("div" . "/"))
+                                  :test #'string=))))
+    (cond
+      (comparison (format nil "((~A) ~A (~A))" left comparison right))
+      (arithmetic (format nil "((~A) ~A (~A))" left arithmetic right))
+      (t nil))))
+
+(defun c99-bool-binary-text (op left right)
+  "C99 expression text for one bool binary operation, or nil."
+  (cond
+    ((string= op "and") (format nil "((~A) && (~A))" left right))
+    ((string= op "or") (format nil "((~A) || (~A))" left right))
+    ((string= op "xor") (format nil "((((~A) != 0) != ((~A) != 0)))" left right))
+    (t (c99-comparison-text op left right))))
+
+(defun c99-unary-expression (opcode argument-node node)
+  "C99 expression text for one typed unary operation."
+  (multiple-value-bind (prefix op) (ir-opcode-parts opcode)
+    (cond
+      ((or (null prefix) (null op))
+       (c99-fail (ir-span node) (format nil "the operator ~A" opcode))
+       "0")
+      (t
+       (let ((value (c99-expression argument-node)))
+         (or (cond
+               ((and (member prefix '("i32" "i64" "u32" "u64") :test #'string=)
+                     (string= op "eqz"))
+                (format nil "((~A) == 0)" value))
+               ((and (string= prefix "bool") (string= op "not"))
+                (format nil "((~A) == 0)" value))
+               ((and (member prefix '("f32" "f64") :test #'string=) (string= op "neg"))
+                (format nil "(-(~A))" value))
+               ((and (member prefix '("f32" "f64") :test #'string=) (string= op "abs"))
+                (format nil "(((~A) < 0) ? (-(~A)) : (~A))" value value value))
+               (t nil))
+             (progn
+               (c99-fail (ir-span node) (format nil "the unary operator ~A" opcode))
+               "0")))))))
+
+(defun c99-arm-expression (node)
+  "The single expression of one arm of a value producing if form, or nil."
+  (cond
+    ((null node) nil)
+    ((and (ir-node-list-p node)
+          (member (ir-head node) '("then" "else") :test #'string=))
+     (let ((body (rest (ir-children node))))
+       (and (= (length body) 1) (c99-expression (first body)))))
+    ((ir-node-list-p node)
+     (let ((head (ir-head node)))
+       (if (and head (member head '("let" "return" "if" "unreachable" "trap")
+                            :test #'string=))
+           nil
+           (c99-expression node))))
+    (t (c99-expression node))))
+
+(defun c99-if-expression (node)
+  "C99 ternary text for a value producing if form, or a diagnostic."
+  (let* ((kids (ir-children node))
+         (condition-node (second kids))
+         (then-node (third kids))
+         (else-node (fourth kids)))
+    (cond
+      ((null condition-node)
+       (c99-fail (ir-span node) "an if form without a condition")
+       "0")
+      ((null else-node)
+       (c99-fail (ir-span node) "an if form without an else arm")
+       "0")
+      (t
+       (let ((then-text (c99-arm-expression then-node))
+             (else-text (c99-arm-expression else-node)))
+         (if (and then-text else-text)
+             (format nil "((~A) ? (~A) : (~A))"
+                     (c99-expression condition-node) then-text else-text)
+             (progn
+               (c99-fail (ir-span node) "a value producing if form with a multi statement arm")
+               "0")))))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Statements
+;;; -------------------------------------------------------------------------------------
+
+(defun c99-indent (level)
+  "The indentation text of one statement level."
+  (make-string (* 2 level) :initial-element #\Space))
+
+(defun c99-body-lines (nodes level)
+  "The C99 statement lines of the instruction sequence nodes."
+  (let ((lines '()))
+    (dolist (node nodes)
+      (setf lines (append lines (c99-statement-lines node level))))
+    lines))
+
+(defun c99-statement-lines (node level)
+  "The C99 statement lines for one body node."
+  (let ((indent (c99-indent level)))
+    (cond
+      ((null node) '())
+      ((not (ir-node-list-p node))
+       (list (format nil "~A(void)(~A);" indent (c99-expression node))))
+      (t
+       (let ((head (ir-head node))
+             (kids (ir-children node)))
+         (cond
+           ((null head)
+            (c99-fail (ir-span node) "an instruction without a head symbol")
+            '())
+           ((member head '("let" "const") :test #'string=)
+            (c99-let-lines node level))
+           ((string= head "return") (c99-return-lines node level))
+           ((string= head "if") (c99-if-lines node level))
+           ((member head '("unreachable" "trap") :test #'string=)
+            (list (format nil "~Adrg_trap(\"unreachable\");" indent)))
+           ((member head '("then" "else") :test #'string=)
+            (c99-body-lines (rest kids) level))
+           ((string= head "call")
+            (list (format nil "~A(void)(~A);" indent (c99-call-expression node))))
+           ((or (string= head "binop") (string= head "unop")
+                (string= head "global-get") (find #\. head))
+            (list (format nil "~A(void)(~A);" indent (c99-instruction-expression node))))
+           (t
+            (c99-fail (ir-span node) (format nil "the instruction ~A" head))
+            '())))))))
+
+(defun c99-binding-lines (node level)
+  "The C99 assignment line of one (let name type expr) or (name type expr) binding."
+  (let* ((indent (c99-indent level))
+         (kids (ir-children node))
+         (rest (cond ((member (ir-head node) '("let" "const") :test #'string=) (rest kids))
+                     (t kids)))
+         (name (ir-symbol-name (first rest)))
+         (tail (rest rest))
+         (value-node (cond ((= (length tail) 2) (second tail))
+                           ((= (length tail) 1) (first tail))
+                           (t nil))))
+    (cond
+      ((null name)
+       (c99-fail (ir-span node) "a binding without a name")
+       '())
+      ((null value-node)
+       (c99-fail (ir-span node) "a binding without a value")
+       '())
+      (t
+       (list (format nil "~A~A = ~A;" indent (c99-variable name)
+                     (c99-expression value-node)))))))
+
+(defun c99-let-lines (node level)
+  "The C99 assignment lines of one let or const binding form."
+  (let ((rest (rest (ir-children node))))
+    (cond
+      ((null rest)
+       (c99-fail (ir-span node) "an empty let form")
+       '())
+      ((ir-node-list-p (first rest))
+       (append (let ((lines '()))
+                 (dolist (binding (ir-children (first rest)))
+                   (setf lines (append lines (c99-binding-lines binding level))))
+                 lines)
+               (c99-body-lines (rest rest) level)))
+      (t (c99-binding-lines node level)))))
+
+(defun c99-return-lines (node level)
+  "The C99 return statement of one return instruction."
+  (let ((indent (c99-indent level))
+        (value-node (second (ir-children node)))
+        (unit-p (string= *c99-current-return* "unit")))
+    (cond
+      ((null value-node)
+       (if unit-p
+           (list (format nil "~Areturn;" indent))
+           (progn
+             (c99-fail (ir-span node) "a return without a value")
+             '())))
+      (unit-p
+       (list (format nil "~A(void)(~A);" indent (c99-expression value-node))
+             (format nil "~Areturn;" indent)))
+      (t
+       (list (format nil "~Areturn ~A;" indent (c99-expression value-node)))))))
+
+(defun c99-arm-lines (node level)
+  "The C99 statement lines of one arm of an if form."
+  (cond
+    ((null node) '())
+    ((and (ir-node-list-p node)
+          (member (ir-head node) '("then" "else") :test #'string=))
+     (c99-body-lines (rest (ir-children node)) level))
+    (t (c99-body-lines (list node) level))))
+
+(defun c99-if-lines (node level)
+  "The C99 if statement of one if form."
+  (let* ((indent (c99-indent level))
+         (kids (ir-children node))
+         (condition-node (second kids))
+         (then-node (third kids))
+         (else-node (fourth kids)))
+    (cond
+      ((null condition-node)
+       (c99-fail (ir-span node) "an if form without a condition")
+       '())
+      ((null else-node)
+       (c99-fail (ir-span node) "an if form without an else arm")
+       '())
+      (t
+       (append
+        (list (format nil "~Aif (~A) {" indent (c99-expression condition-node)))
+        (c99-arm-lines then-node (1+ level))
+        (list (format nil "~A} else {" indent))
+        (c99-arm-lines else-node (1+ level))
+        (list (format nil "~A}" indent)))))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Function and module records
+;;; -------------------------------------------------------------------------------------
+
+(defun c99-find-function (name)
+  "The c99-function record called name, or nil."
+  (find name *c99-functions* :key #'c99-function-name :test #'string=))
+
+(defun c99-parse-bindings (node)
+  "The ((name . type) ...) alist of a params or locals member."
+  (let ((result '()))
+    (dolist (entry (rest (ir-children node)))
+      (let* ((kids (ir-children entry))
+             (name (ir-symbol-name (first kids)))
+             (type-node (second kids))
+             (type (and type-node (c99-type-text type-node))))
+        (when name
+          (push (cons name type) result))))
+    (nreverse result)))
+
+(defun c99-collect-globals (members)
+  "An alist of global name to its initializer node."
+  (let ((result '())
+        (globals-node (ir-member members "globals")))
+    (when globals-node
+      (dolist (entry (rest (ir-children globals-node)))
+        (let* ((kids (ir-children entry))
+               (name (ir-symbol-name (second kids)))
+               (init-node (fourth kids))
+               (init-kids (ir-children init-node))
+               (value (third init-kids)))
+          (when (and name value)
+            (push (cons name value) result)))))
+    (nreverse result)))
+
+(defun c99-collect-functions (members)
+  "The c99-function records of a module, in declaration order."
+  (let ((result '())
+        (fns-node (ir-member members "fns")))
+    (when fns-node
+      (dolist (fn-node (rest (ir-children fns-node)))
+        (let* ((kids (ir-children fn-node))
+               (name (ir-symbol-name (second kids)))
+               (fn-members (cddr kids))
+               (params-node (ir-member fn-members "params"))
+               (ret-node (ir-member fn-members "ret"))
+               (locals-node (ir-member fn-members "locals"))
+               (body-node (ir-member fn-members "body"))
+               (params (if params-node (c99-parse-bindings params-node) '()))
+               (locals (if locals-node (c99-parse-bindings locals-node) '()))
+               (ret (if ret-node
+                        (or (c99-type-text (second (ir-children ret-node))) "unit")
+                        "unit"))
+               (body (if body-node (rest (ir-children body-node)) '())))
+          (when name
+            (push (make-c99-function :name name
+                                     :node fn-node
+                                     :params params
+                                     :locals locals
+                                     :return-type ret
+                                     :body-nodes body)
+                  result)))))
+    (nreverse result)))
+
+(defun c99-let-binding-nodes (node)
+  "The binding nodes of one let or const form."
+  (let ((rest (rest (ir-children node))))
+    (cond
+      ((null rest) '())
+      ((ir-node-list-p (first rest)) (ir-children (first rest)))
+      (t (list node)))))
+
+(defun c99-binding-parts (node)
+  "The (values name type-text) of one let or const binding form."
+  (let* ((kids (ir-children node))
+         (rest (cond ((member (ir-head node) '("let" "const") :test #'string=) (rest kids))
+                     (t kids)))
+         (name (ir-symbol-name (first rest)))
+         (tail (rest rest))
+         (type (and (= (length tail) 2) (c99-type-text (first tail)))))
+    (values name type)))
+
+(defun c99-collect-bindings (node acc)
+  "Collect every let or const binding of node into the ordered alist acc."
+  (cond
+    ((null node) acc)
+    ((not (ir-node-list-p node)) acc)
+    (t
+     (let ((new acc))
+       (when (and (ir-head node)
+                  (member (ir-head node) '("let" "const") :test #'string=))
+         (dolist (binding (c99-let-binding-nodes node))
+           (multiple-value-bind (name type) (c99-binding-parts binding)
+             (when (and name (not (assoc name new :test #'string=)))
+               (setf new (append new (list (cons name type))))))))
+       (dolist (kid (ir-children node))
+         (setf new (c99-collect-bindings kid new)))
+       new))))
+
+(defun c99-collect-body-bindings (nodes)
+  "Collect every let or const binding of the instruction sequence nodes."
+  (let ((acc '()))
+    (dolist (node nodes)
+      (setf acc (c99-collect-bindings node acc)))
+    acc))
+
+(defun c99-declared-type (fn name)
+  "The declared type text of name when it is a parameter or a local of fn, or nil."
+  (let ((entry (or (assoc name (c99-function-params fn) :test #'string=)
+                   (assoc name (c99-function-locals fn) :test #'string=))))
+    (and entry (cdr entry))))
+
+(defun c99-declaration-list (fn)
+  "The ordered (name . type-text) list of every variable fn declares."
+  (let ((result (copy-list (c99-function-params fn))))
+    (dolist (local (c99-function-locals fn))
+      (unless (assoc (car local) result :test #'string=)
+        (setf result (append result (list local)))))
+    (dolist (binding (c99-function-bindings fn))
+      (unless (assoc (car binding) result :test #'string=)
+        (setf result (append result (list binding)))))
+    result))
+
+(defun c99-type-fail (fn label type-text)
+  "Report the unsupported type of one parameter, local, or return value."
+  (c99-diag "DRG-E4001" (ir-span (c99-function-node fn))
+            :expected "a Core IR type the C99 backend can represent"
+            :found type-text
+            :message (format nil "The ~A type ~A of function ~A is not supported by the C99 backend."
+                             label (or type-text "nothing") (c99-function-name fn))
+            :repair-hint "use unit, bool, i32, u32, i64, u64, f32, or f64")
+  nil)
+
+(defun c99-check-function-types (fn)
+  "Report DRG-E4001 for every type of fn outside the C99 subset."
+  (dolist (binding (c99-function-params fn))
+    (unless (c99-type-name (cdr binding))
+      (c99-type-fail fn "parameter" (cdr binding))))
+  (dolist (local (c99-function-locals fn))
+    (unless (c99-type-name (cdr local))
+      (c99-type-fail fn "local" (cdr local))))
+  (unless (c99-type-name (c99-function-return-type fn))
+    (c99-type-fail fn "return" (c99-function-return-type fn)))
+  nil)
+
+(defun c99-parameter-list (fn)
+  "The C99 parameter list text of fn."
+  (let ((parts '()))
+    (dolist (param (c99-function-params fn))
+      (push (format nil "~A ~A"
+                    (or (c99-type-name (cdr param)) "int32_t")
+                    (c99-variable (car param)))
+            parts))
+    (if parts
+        (format nil "~{~A~^, ~}" (nreverse parts))
+        "void")))
+
+(defun c99-function-signature (fn)
+  "The C99 signature text of fn without a trailing semicolon."
+  (format nil "DRG_MAYBE_UNUSED static ~A ~A(~A)"
+          (or (c99-type-name (c99-function-return-type fn)) "int32_t")
+          (c99-function-id (c99-function-name fn))
+          (c99-parameter-list fn)))
+
+(defun c99-function-body-lines (fn)
+  "The C99 body lines of one function record, without the enclosing braces."
+  (let ((lines '())
+        (declarations (c99-declaration-list fn))
+        (*c99-current-return* (c99-function-return-type fn)))
+    (dolist (binding (cdr declarations))
+      (push (format nil "  ~A ~A = 0;"
+                    (or (c99-type-name (cdr binding)) "int32_t")
+                    (c99-variable (car binding)))
+            lines))
+    (dolist (binding declarations)
+      (push (format nil "  (void)~A;" (c99-variable (car binding))) lines))
+    (dolist (line (c99-body-lines (c99-function-body-nodes fn) 1))
+      (push line lines))
+    (push (if (string= (c99-function-return-type fn) "unit")
+              "  return;"
+              "  return 0;")
+          lines)
+    (nreverse lines)))
+
+(defun c99-module-text (functions)
+  "The deterministic C99 translation unit of one lowered module."
+  (let ((lines '()))
+    (push "/* Generated by Drogen v0.1 (cleanroom C99 backend) */" lines)
+    (push "" lines)
+    (push "#include \"drogen_rt.h\"" lines)
+    (push "" lines)
+    (push "/* Forward declarations of every function of the module. */" lines)
+    (dolist (fn functions)
+      (push (format nil "~A;" (c99-function-signature fn)) lines))
+    (dolist (fn functions)
+      (push "" lines)
+      (push (format nil "~A {" (c99-function-signature fn)) lines)
+      (dolist (line (c99-function-lines fn))
+        (push line lines))
+      (push "}" lines))
+    (format nil "~{~A~%~}" (nreverse lines))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Public API
+;;; -------------------------------------------------------------------------------------
+
+(defun emit-c99-module (node)
+  "Emit the deterministic C99 source of one validated Core IR module node.
+   Returns (values source diagnostics). source is nil when any diagnostic was recorded,
+   so a failed emission never yields a partial translation unit."
+  (let ((*c99-diagnostics* nil)
+        (*c99-functions* nil)
+        (*c99-globals* nil)
+        (*c99-current-return* "unit"))
+    (multiple-value-bind (ok check-diagnostics) (check-ir-module node)
+      (unless ok
+        (return-from emit-c99-module (values nil check-diagnostics))))
+    (let* ((members (if (ir-node-list-p node) (cddr (ir-children node)) '()))
+           (functions (c99-collect-functions members)))
+      (setf *c99-functions* functions)
+      (setf *c99-globals* (c99-collect-globals members))
+      (dolist (fn functions)
+        (c99-check-function-types fn)
+        (setf (c99-function-bindings fn)
+              (c99-collect-body-bindings (c99-function-body-nodes fn)))
+        (dolist (binding (c99-function-bindings fn))
+          (unless (or (c99-type-name (cdr binding))
+                      (c99-type-name (c99-declared-type fn (car binding))))
+            (c99-fail (ir-span (c99-function-node fn))
+                      (format nil "the untyped let binding ~A" (car binding)))))
+        (setf (c99-function-lines fn) (c99-function-body-lines fn)))
+      (if *c99-diagnostics*
+          (values nil (ir-sort-diagnostics *c99-diagnostics*))
+          (values (c99-module-text functions) nil)))))
+
+(defun emit-c99-source (source &key (file "<input>"))
+  "Read, validate, and emit C99 source for Core IR source text.
+   Returns (values text diagnostics)."
+  (multiple-value-bind (nodes reader-diagnostics) (read-source source :file file)
+    (cond
+      (reader-diagnostics (values nil reader-diagnostics))
+      ((/= (length nodes) 1)
+       (values nil
+               (list (make-diagnostic
+                      :severity :error
+                      :code "DRG-E4001"
+                      :stage "backend-native"
+                      :expected "exactly one ir-module form"
+                      :found (format nil "~D top level forms" (length nodes))
+                      :message "The C99 backend emits exactly one ir-module per source unit."
+                      :repair-hint "write exactly one ir-module in the source text"))))
+      (t (emit-c99-module (first nodes))))))
+
+(defun write-c99-file (c-source path)
+  "Write the C99 text c-source to path as a UTF-8 file and return path."
+  (with-open-file (stream path
+                          :direction :output
+                          :external-format :utf-8
+                          :if-exists :supersede
+                          :if-does-not-exist :create)
+    (write-string c-source stream))
+  path)
