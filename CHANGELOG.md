@@ -10,6 +10,18 @@ released from `docs/SPEC.md`.
 
 ### Added
 
+- Deterministic source maps and structured runtime trap backtraces (`#104`):
+  - `drogen build <file> --target wasm|c|wat -o <out> --emit-sourcemap <path>` writes a
+    v0.1 JSON source map beside the artifact, with the source file, its SHA-256 digest,
+    the target, the output file, and one sorted mapping per function carrying the
+    originating `def-fn` span and the Wasm Code section body byte offset or the C99 or
+    WAT definition line (`src/sourcemap.lisp`, docs/DIAGNOSTICS.md section 8).
+  - `drogen:build-sourcemap`, `drogen:emit-sourcemap-json`, and
+    `drogen:resolve-trap-location` are the pure entry points, and the last one maps a Wasm
+    trap offset or a C99 line back to `{ file, fn, line, col }`.
+  - A build with `--emit-sourcemap` bypasses the build cache so the map always matches the
+    artifact, and a build without the flag keeps its artifact byte identical to the build
+    emitted before source maps existed.
 - Parametric generics and their deterministic monomorphization (`#87`):
   - A `def-fn` or a `def-struct` may declare type parameters in a square bracket list
     right after its name, and an instantiation names its type arguments the same way, with

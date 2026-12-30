@@ -28,6 +28,11 @@
                (:file "src/lower/lower")
                (:file "src/backend/wasm/wasm-emitter")
                (:file "src/backend/native/c99-emitter")
+               ;; the source map generator reuses the source and query digests, the IR
+               ;; spans, and the C99 and WAT function name spellings, and the driver
+               ;; writes a map behind --emit-sourcemap, so it loads after both backends
+               ;; and before cli
+               (:file "src/sourcemap")
                ;; the pkg module reuses the SHA-256 of the query module and the reader,
                ;; and the driver dispatches its verify command, so it loads before the driver
                (:file "src/pkg")
@@ -76,6 +81,7 @@
                (:file "tests/fuel-tests")
                (:file "tests/contracts-tests")
                (:file "tests/generics-tests")
+               (:file "tests/sourcemap-tests")
                (:file "tests/suite"))
   :perform (test-op (o s)
              (uiop:symbol-call :drogen/tests :run)))

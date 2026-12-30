@@ -141,7 +141,7 @@ The driver lives in `src/cli.lisp`. `drogen:cli-run` is a pure function of its a
 | `check <file> [--diag-format json\|sexp]` | Parse, expand, lower, and validate a module; print diagnostic envelope. |
 | `fix <file> [--apply] [--format json\|sexp\|text]` | Propose the safe repairs of a module, and write them with `--apply`. |
 | `expand <file> [--trace] [--trace-format json\|sexp]` | Expand macros and print canonical output, preceded by the expansion trace when `--trace` is given. |
-| `build <file> --target wasm\|c\|wat -o <out> [--max-mem <pages>] [--max-fuel <ticks>] [--diag-format json\|sexp] [--contracts check\|strip] [--no-cache] [--cache-dir <dir>]` | Compile a surface `(module ...)` or Core IR `(ir-module ...)` unit. |
+| `build <file> --target wasm\|c\|wat -o <out> [--max-mem <pages>] [--max-fuel <ticks>] [--diag-format json\|sexp] [--contracts check\|strip] [--emit-sourcemap <path>] [--no-cache] [--cache-dir <dir>]` | Compile a surface `(module ...)` or Core IR `(ir-module ...)` unit. |
 | `run <file> [--target wasm\|c] [--fn <name>] [--args <v1,v2,...>] [--max-mem <pages>] [--max-fuel <ticks>] [--diag-format json\|sexp] [--contracts check\|strip]` | Compile the unit and print the value one exported function returns for the given arguments. |
 | `test <file> [--target wasm\|c] [--format json\|sexp\|text] [--max-mem <pages>] [--contracts check\|strip]` | Run every `(def-test name expr)` block of the module and report one pass or fail per block. |
 | `pkg verify [<dir>] [--format json\|sexp]` | Check a package root against its `drogen.pkg.drg` manifest and its `drogen.lock` lockfile. |
@@ -248,6 +248,25 @@ The cache root defaults to the `DROGEN_CACHE_DIR` environment variable when it i
 
 ```
 python scripts/bench_cache.py --drogen build/drogen
+```
+
+### Source maps
+
+`drogen build <file> --target wasm|c|wat -o <out> --emit-sourcemap <path>` writes a
+deterministic source map (`src/sourcemap.lisp`) beside the artifact. The map records the
+schema version, the source file and its SHA-256 digest, the target, the output file, and
+one sorted mapping per function with its originating `def-fn` span and its Wasm Code
+section byte offset or its `.c` or `.wat` definition line. The JSON schema is section 8 of
+[docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md). `drogen:resolve-trap-location` maps a Wasm
+trap offset or a C99 line back to `{ file, fn, line, col }`.
+
+A build with `--emit-sourcemap` bypasses the build cache so the map always matches the
+artifact of that invocation, and a build without the flag keeps its artifact byte
+identical to the build emitted before source maps existed.
+
+```
+drogen build examples/math_utils.drg --target wasm -o math_utils.wasm \
+  --emit-sourcemap math_utils.map.json
 ```
 
 ### Fuel metering

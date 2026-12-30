@@ -973,3 +973,57 @@ producing stage stores as a plain string is normalized to the object form with `
 a suggested change with no mechanical edit. Every other field is emitted exactly as
 recorded on the diagnostic.
 
+
+## 8. Deterministic source map schema v0.1 (`#104`)
+
+`drogen build <file> --target wasm|c|wat -o <out> --emit-sourcemap <path>` writes a
+deterministic source map to `<path>` alongside the emitted artifact. A build without the
+flag emits exactly the bytes it emitted before, and a build with the flag bypasses the
+build cache so the map always matches the artifact of that invocation.
+
+The document is canonical JSON (section 2.6) with two space indentation, newline line
+endings, one trailing newline, and fixed member order. `mappings` is sorted by target
+position and then by function name.
+
+```json
+{
+  "schema_version": "0.1",
+  "source_file": "examples/math_utils.drg",
+  "source_sha256": "<64 lower case hex digits>",
+  "target": "wasm",
+  "output_file": "math.wasm",
+  "mappings": [
+    {
+      "fn": "square",
+      "source_line": 24,
+      "source_col": 3,
+      "source_end_line": 25,
+      "source_end_col": 19,
+      "target_offset": 78,
+      "target_line": null
+    }
+  ]
+}
+```
+
+| Member | Meaning |
+| --- | --- |
+| `schema_version` | Always `"0.1"`. |
+| `source_file` | The source file path as given to `drogen build`. |
+| `source_sha256` | `query-sha256-hex` over the UTF-8 source text. |
+| `target` | `wasm`, `c`, or `wat`. |
+| `output_file` | The `-o` output path as given to `drogen build`. |
+| `mappings[].fn` | The declared function name. |
+| `mappings[].source_line` | 1-based start line of the `def-fn` span. |
+| `mappings[].source_col` | 1-based start column of the `def-fn` span. |
+| `mappings[].source_end_line` | 1-based end line of the `def-fn` span. |
+| `mappings[].source_end_col` | 1-based end column of the `def-fn` span. |
+| `mappings[].target_offset` | File byte offset of the function body in the Wasm Code section, or `null` for `c` and `wat`. |
+| `mappings[].target_line` | 1-based line of the function definition in the emitted `.c` or `.wat` file, or `null` for `wasm`. |
+
+`drogen:resolve-trap-location (sourcemap target-pos)` maps a runtime trap position back to
+its originating source location. For a `wasm` map, `target-pos` is a byte offset inside a
+Code section function body; for `c` and `wat`, it is a line number. It returns
+`(:file <source_file> :fn <name> :line <source_line> :col <source_col>)`, or `nil` when no
+mapping covers the position. The pure entry points `build-sourcemap`,
+`emit-sourcemap-json`, and `resolve-trap-location` live in `src/sourcemap.lisp`.
