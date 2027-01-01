@@ -2001,6 +2001,7 @@
     (lt-check-defer-parity)
     (lt-check-typed-pointers)
     (lt-check-pointer-arith)
+    (lt-check-pointer-arith-unchecked)
     (lt-check-unsafe)
     (lt-check-unsafe-operations)
     (lt-check-match-wildcard)
@@ -2419,6 +2420,116 @@
     (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
       (declare (ignore ir))
       (expect-true "lower: ptr-add with a count that is not i32 reports DRG-E3003"
+                   (some (lambda (diag)
+                           (string= "DRG-E3003" (drogen:diagnostic-code diag)))
+                         diags)))))
+
+(defun lt-unchecked-arith-source (head tag block)
+  "A surface module that steps a typed pointer with the unchecked form HEAD.
+   TAG is the effect list of the def-fn, and BLOCK is the body of the call, so a caller
+   can spell the form inside an (unsafe ...) block or outside one."
+  (lt-source
+   "(module example/ptr-unchecked"
+   "  (version \"0.1\")"
+   "  (exports step)"
+   "  (imports)"
+   (format nil "  (def-fn step ((n i32)) -> i32 ! (~A)" tag)
+   "    (let [(slot i32 n)"
+   "          (base (mut-ptr i32) (addr-of slot))"
+   (format nil "          (next (mut-ptr i32) ~A)]" block)
+   "      (ptr-read next))))"))
+
+(defun lt-check-pointer-arith-unchecked ()
+  ;; The unchecked forms of docs/POINTER_ARITH.md section 2.7 lower to the 64 bit signed
+  ;; arithmetic of section 2.3 plus one unsigned wrap, so both backends emit instructions
+  ;; they already know and no backend gains a new opcode.
+  (let ((source (lt-source
+                 "(module example/ptr-unchecked-forms"
+                 "  (version \"0.1\")"
+                 "  (exports up down)"
+                 "  (imports)"
+                 "  (def-fn up ((n i32)) -> i32 ! (alloc panic unsafe)"
+                 "    (let [(slot i32 n)"
+                 "          (base (mut-ptr i32) (addr-of slot))"
+                 "          (next (mut-ptr i32) (unsafe (ptr-add-unchecked base 1i32)))"
+                 "          (d i64 (ptr-diff next base))]"
+                 "      (i64.to-i32-wrap d)))"
+                 "  (def-fn down ((n i32)) -> i32 ! (alloc panic unsafe)"
+                 "    (let [(slot i32 n)"
+                 "          (base (mut-ptr i32) (addr-of slot))"
+                 "          (prev (mut-ptr i32) (unsafe (ptr-sub-unchecked base 1i32)))"
+                 "          (d i64 (ptr-diff prev base))]"
+                 "      (i64.to-i32-wrap d))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower: the unchecked pointer arithmetic forms report no diagnostics"
+                    0 (length diags))
+      (expect-true "lower: the unchecked pointer arithmetic forms produce Core IR"
+                   (not (null ir)))
+      (when ir
+        (let ((text (drogen:print-node ir)))
+          ;; The address is computed once in 64 bit signed arithmetic and narrowed by one
+          ;; unsigned wrap, the rule of docs/POINTER_ARITH.md section 3.3.
+          (expect-true "lower: ptr-add-unchecked extends the count to i64"
+                       (not (null (search "(i64.mul %t" text))))
+          (expect-true "lower: ptr-add-unchecked adds in i64"
+                       (not (null (search "(i64.add %t" text))))
+          (expect-true "lower: ptr-sub-unchecked subtracts in i64"
+                       (not (null (search "(i64.sub %t" text))))
+          (expect-true "lower: the unchecked forms narrow with i64.to-i32-wrap"
+                       (not (null (search "(i64.to-i32-wrap %t" text))))
+          ;; Neither backend traps on the unchecked form, so no trapping instruction of
+          ;; section 2.3 appears in the lowered module.
+          (expect-true "lower: the unchecked forms build no ptr-offset instruction"
+                       (null (search "(ptr-offset " text)))))
+      (lt-expect-backends "lower: the unchecked pointer arithmetic forms" ir)))
+  ;; An unchecked form outside any (unsafe ...) block is DRG-E3004, the rule of section
+  ;; 2.7 and of docs/CAPABILITIES.md section 8.4.
+  (let ((source (lt-unchecked-arith-source "ptr-add-unchecked" "alloc panic unsafe"
+                                           "(ptr-add-unchecked base 1i32)")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-true "lower: unchecked arithmetic outside a block: no Core IR" (null ir))
+      (expect-true "lower: unchecked arithmetic outside a block is DRG-E3004"
+                   (member "DRG-E3004" (mapcar #'drogen:diagnostic-code diags)
+                           :test #'string=))))
+  ;; A block in a function that does not declare the unsafe effect is DRG-E3004 at the
+  ;; declaration, before the unchecked form inside it is lowered.
+  (let ((source (lt-unchecked-arith-source "ptr-add-unchecked" "alloc panic"
+                                           "(unsafe (ptr-add-unchecked base 1i32))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-true "lower: unchecked arithmetic without the tag: no Core IR" (null ir))
+      (expect-true "lower: unchecked arithmetic without the tag is DRG-E3004"
+                   (member "DRG-E3004" (mapcar #'drogen:diagnostic-code diags)
+                           :test #'string=))))
+  ;; The element count of an unchecked form is an i32 element count like the checked one,
+  ;; so a count of another type is DRG-E3003.
+  (let ((source (lt-source
+                 "(module example/ptr-unchecked-count"
+                 "  (version \"0.1\")"
+                 "  (exports step)"
+                 "  (imports)"
+                 "  (def-fn step ((n i64)) -> i32 ! (alloc panic unsafe)"
+                 "    (let [(slot i32 0i32)"
+                 "          (base (mut-ptr i32) (addr-of slot))"
+                 "          (next (mut-ptr i32) (unsafe (ptr-add-unchecked base n)))]"
+                 "      (ptr-read next))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (declare (ignore ir))
+      (expect-true "lower: ptr-add-unchecked with a count that is not i32 reports DRG-E3003"
+                   (some (lambda (diag)
+                           (string= "DRG-E3003" (drogen:diagnostic-code diag)))
+                         diags))))
+  ;; The operand of an unchecked form is a typed pointer, so an i32 word is DRG-E3003.
+  (let ((source (lt-source
+                 "(module example/ptr-unchecked-operand"
+                 "  (version \"0.1\")"
+                 "  (exports step)"
+                 "  (imports)"
+                 "  (def-fn step ((n i32)) -> i32 ! (alloc panic unsafe)"
+                 "    (let [(next i32 (unsafe (ptr-add-unchecked n 1i32)))]"
+                 "      next)))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (declare (ignore ir))
+      (expect-true "lower: ptr-add-unchecked of a non pointer reports DRG-E3003"
                    (some (lambda (diag)
                            (string= "DRG-E3003" (drogen:diagnostic-code diag)))
                          diags)))))

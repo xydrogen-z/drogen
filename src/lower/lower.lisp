@@ -204,6 +204,15 @@
   docs/POINTER_ARITH.md section 2.1 fixes, so the two spellings away from the form name
   are indistinguishable after lowering.")
 
+(defparameter *lower-pointer-arith-unchecked-primitives*
+  '("ptr-add-unchecked" "ptr-sub-unchecked")
+  "The surface spellings of the unchecked pointer arithmetic of issue #172.
+  docs/POINTER_ARITH.md section 2.7 gives the two forms and gates both behind the unsafe
+  capability of issue #181, so each one is DRG-E3004 outside an (unsafe ...) block. They
+  are listed apart from *lower-pointer-arith-primitives* because they build no trapping
+  instruction: they lower to the 64 bit arithmetic plus one unsigned wrap that both
+  backends already emit.")
+
 (defparameter *lower-arena-primitives*
   '(;; name result-type ordered argument types (issue #66)
     ("alloc-bytes" "i32" "i32")
@@ -1163,7 +1172,10 @@
             ((string= head "addr-of") (lower-addr-of-expr node env))
             ((string= head "ptr-read") (lower-ptr-read-expr node env))
             (t (lower-ptr-write-expr node env))))
-         ((lower-pointer-arith-p head env) (lower-pointer-arith-expr node env))
+         ((lower-pointer-arith-p head env)
+          (if (lower-pointer-arith-unchecked-p head)
+              (lower-pointer-arith-unchecked-expr node env)
+              (lower-pointer-arith-expr node env)))
          ((string= head "struct-size") (lower-struct-size-expr node env))
          ((string= head "field-get") (lower-field-access-expr node env :load))
          ((string= head "field-set") (lower-field-access-expr node env :store))
@@ -1445,9 +1457,15 @@
    def-fn of the same name, and a name the module declared or a scope binding shadows
    stays an ordinary call."
   (and (stringp head)
-       (member head *lower-pointer-arith-primitives* :test #'string=)
+       (or (member head *lower-pointer-arith-primitives* :test #'string=)
+           (member head *lower-pointer-arith-unchecked-primitives* :test #'string=))
        (null (assoc head *lower-fn-table* :test #'string=))
        (null (assoc head env :test #'string=))))
+
+(defun lower-pointer-arith-unchecked-p (head)
+  "True when HEAD names one of the unchecked pointer arithmetic forms of issue #172."
+  (and (stringp head)
+       (member head *lower-pointer-arith-unchecked-primitives* :test #'string=)))
 
 (defun lower-pointer-arith-expr (node env)
   "Lower one pointer arithmetic primitive of issue #172 to its Core IR instruction.
@@ -1514,6 +1532,104 @@
                                                   instruction node)))
                         temp
                         result-type))))))))))
+
+(defun lower-pointer-arith-unchecked-expr (node env)
+  "Lower one unchecked pointer arithmetic form of docs/POINTER_ARITH.md section 2.7.
+   (ptr-add-unchecked p n) and (ptr-sub-unchecked p n) carry the unsafe effect and not
+   panic, because they cannot trap: the address of section 2.3 is computed once in 64 bit
+   signed arithmetic and the range check is the one step that is left out, then the 64 bit
+   result is narrowed to the i32 carrier by the unsigned wrap rule of section 3.3. Both
+   backends therefore produce the low 32 bits of the same arithmetic, and the emitted unit
+   holds no signed overflow on the C99 side and no wrapping path before a check on the
+   WebAssembly side, because there is no check left to run before.
+   The form is DRG-E3004 outside an (unsafe ...) block, the fifth operation kind of
+   docs/CAPABILITIES.md section 8.2. The result type is the pointer type of the operand,
+   so unchecked arithmetic never acquires a mutability the operand did not have either."
+  (let* ((kids (node-children node))
+         (head (node-symbol-name (first kids)))
+         (args (rest kids)))
+    (cond
+      ((/= (length args) 2)
+       (lower-diag node
+                   :expected (format nil "(~A p n)" head)
+                   :found (format nil "~D arguments" (length args))
+                   :message (format nil "The primitive ~A requires 2 arguments." head)
+                   :repair-hint (format nil "write (~A p n)" head))
+       (values '() nil nil))
+      ((not (lower-unsafe-operation-allowed-p node "unchecked pointer arithmetic"))
+       (values '() nil nil))
+      (t
+       (multiple-value-bind (instructions atoms) (lower-argument-atoms args env)
+         (let* ((pointer (first atoms))
+                (count (second atoms))
+                (pointer-type (and pointer (lower-atom-type pointer env)))
+                (count-type (and count (lower-atom-type count env)))
+                (step (and pointer-type (ir-ptr-element-step pointer-type)))
+                (sub-p (string= head "ptr-sub-unchecked")))
+           (cond
+             ((some #'null atoms) (values instructions nil nil))
+             ((null step)
+              (lower-diag (or (first args) node)
+                          :expected "a (ptr T) or (mut-ptr T) operand"
+                          :found (or pointer-type "an unknown type")
+                          :message (format nil "The first argument of ~A must be a typed pointer."
+                                           head)
+                          :repair-hint "pass a value declared with a (ptr T) or (mut-ptr T) type"
+                          :code "DRG-E3003")
+              (values instructions nil nil))
+             ((and count-type (not (string= count-type "i32")))
+              (lower-diag (or (second args) node)
+                          :expected "i32"
+                          :found count-type
+                          :message (format nil "The element count of ~A must have type i32." head)
+                          :repair-hint "pass an i32 element count"
+                          :code "DRG-E3003")
+              (values instructions nil nil))
+             (t
+              (let* ((base-word (lower-fresh-temp "i32" node))
+                     (base-wide (lower-fresh-temp "i64" node))
+                     (count-wide (lower-fresh-temp "i64" node))
+                     (scaled (lower-fresh-temp "i64" node))
+                     (address (lower-fresh-temp "i64" node))
+                     (word (lower-fresh-temp "i32" node))
+                     (result (lower-fresh-temp pointer-type node))
+                     (step-node (lower-make :int (list :value step :type "i64") node)))
+                (values
+                 (append
+                  instructions
+                  (list
+                   (lower-bind (ast-node-value base-word) "i32"
+                               (lower-form (list (lower-sym "raw-cast" node)
+                                                 (lower-sym "i32" node)
+                                                 pointer)
+                                           node)
+                               node)
+                   (lower-bind (ast-node-value base-wide) "i64"
+                               (lower-form (list (lower-sym "i32.to-i64-s" node) base-word) node)
+                               node)
+                   (lower-bind (ast-node-value count-wide) "i64"
+                               (lower-form (list (lower-sym "i32.to-i64-s" node) count) node)
+                               node)
+                   (lower-bind (ast-node-value scaled) "i64"
+                               (lower-form (list (lower-sym "i64.mul" node) count-wide step-node)
+                                           node)
+                               node)
+                   (lower-bind (ast-node-value address) "i64"
+                               (lower-form (list (lower-sym (if sub-p "i64.sub" "i64.add") node)
+                                                 base-wide scaled)
+                                           node)
+                               node)
+                   (lower-bind (ast-node-value word) "i32"
+                               (lower-form (list (lower-sym "i64.to-i32-wrap" node) address) node)
+                               node)
+                   (lower-bind (ast-node-value result) pointer-type
+                               (lower-form (list (lower-sym "raw-cast" node)
+                                                 (lower-sym pointer-type node)
+                                                 word)
+                                           node)
+                               node)))
+                 result
+                 pointer-type))))))))))
 
 (defun lower-memory-primitive (node env)
   "Lower a nested (mem-load-i32 addr) or (mem-store-i32 addr value) into ANF, and every

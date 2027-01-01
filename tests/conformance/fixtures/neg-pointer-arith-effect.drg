@@ -1,0 +1,20 @@
+;; Negative conformance fixture: a checked ptr-offset in a function that declares only the
+;; alloc effect. The arithmetic of docs/POINTER_ARITH.md section 2.3 traps out of range, so
+;; section 2.8 gives ptr-offset the panic effect, and a function whose declared effect set
+;; does not hold it is DRG-E3004. The checker must reject the module instead of emitting
+;; any bytes.
+(ir-module example/pointer-arith-effect
+  (version "0.1")
+  (imports)
+  (globals)
+  (types)
+  (fns
+    (ir-fn step
+      (params (p (mut-ptr i32)) (n i32))
+      (ret (mut-ptr i32))
+      (effects alloc)
+      (locals (q (mut-ptr i32)))
+      (body
+        (let q (mut-ptr i32) (ptr-offset p n))
+        (return q))))
+  (exports (step)))
