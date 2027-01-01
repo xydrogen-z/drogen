@@ -105,11 +105,12 @@ The facts an implementer of #189 starts from, each verifiable in the named file:
 
 | Item | State on `main` | File |
 | --- | --- | --- |
-| `optimize-ir-module` | Implemented, exported, tested, and called by no compiler stage | `src/opt/optimize.lisp`, `src/package.lisp`, `tests/opt-tests.lisp` |
+| `optimize-ir-module` | Implemented, exported, tested, and called by no compiler stage. It keeps the #72 signature and its two levels unchanged | `src/opt/optimize.lisp`, `src/package.lisp`, `tests/opt-tests.lisp` |
 | Fuel metering `instrument-ir-fuel` | Implemented and called inside both emitters when `--max-fuel` is given | `src/opt/fuel.lisp`, `src/backend/wasm/wasm-emitter.lisp`, `src/backend/native/c99-emitter.lisp` |
-| Optimization level flag | Absent | `src/cli.lisp` |
-| Level in the cache key | Absent: `cache-key` covers version, target, `--max-mem`, `--max-fuel`, and `--contracts` | `src/cache.lisp` |
-| CFG, dominator, loop, or call graph analysis | Absent | no file |
+| Optimization level flag | `-O0`, `-O1`, `-O2`, `-Os`, and `--opt-level <value>` for `build`, `run`, and `test`, parsed by `cli-opt-level-option` | `src/cli.lisp`, `tests/cli-tests.lisp` |
+| Level in the cache key | `cache-key` takes `:opt`, holding the canonical level text, and joins it only when it is not `O0` | `src/cache.lisp`, `tests/cache-tests.lisp` |
+| CFG, dominator, loop, or call graph analysis | The CFG, the dominance analysis, and the domain frontiers of section 3.3 are implemented as `ssa-` scaffolding | `src/opt/optimize.lisp` |
+| Pipeline entry point | `optimize-ir-pipeline` runs the section 4 passes at one level keyword; the driver calls it at every level but `:O0` | `src/opt/optimize.lisp`, `src/cli.lisp` |
 
 ## 2. Optimization Levels and CLI Integration
 
@@ -920,9 +921,20 @@ Status of M2 on `main`: the deterministic CFG builder, the dominance analysis (r
 reverse post-order, immediate dominators, the dominator tree stamps, and the dominance
 frontiers), the block parameter arity check, the effect metadata of section 3.5, and the
 span preservation of section 3.6 are implemented as internal `ssa-` scaffolding in
-`src/opt/optimize.lisp` and pinned by `tests/opt-tests.lisp`. There is no CLI flag, no
-transformation, and no pipeline hook yet: `optimize-ir-module` keeps its level 0 identity
-and its #72 level 1 rewrites, and the re-emission of section 3.7 is still planned.
+`src/opt/optimize.lisp` and pinned by `tests/opt-tests.lisp`.
+
+Status of M3 on `main`: the CLI option group of section 2.1 and the cache key of section
+2.4 are wired, and `optimize-ir-pipeline` runs the copy and constant propagation of
+section 4.3, the constant folding and identity rules of section 4.4, and the dead pure
+instruction elimination of section 4.8 over the SSA form of section 3. The pipeline is a
+pure function of the module and the level, it re-validates its own output with the output
+verification of section 4.10 and returns its input unchanged whenever that check fails,
+and `-O0` never enters it, so a build with no level flag is byte for byte the build of the
+tree before #189. `optimize-ir-module` keeps its #72 signature, level 0 identity, and
+level 1 rewrites unchanged; the pipeline runs that rewrite set first and then the SSA
+passes on its result. The re-emission of section 3.7, value numbering, inlining, loop
+motion, the whole-module function elimination of section 4.8, and the size guards of
+`-Os` are still planned.
 
 Rules for the roadmap:
 

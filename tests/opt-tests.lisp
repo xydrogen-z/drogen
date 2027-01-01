@@ -849,6 +849,195 @@
   (ot-check-ssa-deterministic))
 
 ;;; -------------------------------------------------------------------------------------
+;;; SSA constant propagation, copy propagation, and dead pure elimination (#189, M3)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; The pipeline of docs/SSA_OPTIMIZER.md section 4 is the entry point of the optimizing
+;;; levels. These checks pin the three passes of phase M3: the constant propagation of
+;;; section 4.3, the identity and copy propagation of section 4.4, and the dead pure
+;;; instruction elimination of section 4.8, together with the invariants they must keep.
+
+(defun ot-pipeline (form &optional (level :O1))
+  "Optimize one Core IR module written as a test form with the SSA pipeline at level.
+   Returns (values ir stats)."
+  (let ((*test-offset* 0))
+    (drogen:optimize-ir-pipeline (ot-ast form) :level level)))
+
+(defparameter *ot-ssa-const-fixture*
+  '(ir-module example/ssa-const
+    (version "0.1")
+    (imports)
+    (globals)
+    (types)
+    (fns
+     (ir-fn propagate (params (x i32)) (ret i32) (effects pure)
+       (locals (%t0 i32) (%t1 i32) (%t2 i32))
+       (body
+        (let %t0 i32 (:i32 5))
+        (let %t1 i32 %t0)
+        (let %t2 i32 (i32.add %t1 x))
+        (return %t2)))
+     (ir-fn fold-chain (params) (ret i32) (effects pure) (locals (%t0 i32) (%t1 i32))
+       (body
+        (let %t0 i32 (:i32 6))
+        (let %t1 i32 (i32.mul %t0 (:i32 7)))
+        (return %t1)))
+     (ir-fn identity-copy (params (x i32)) (ret i32) (effects pure)
+       (locals (%t0 i32) (%t1 i32) (%t2 i32))
+       (body
+        (let %t0 i32 (:i32 4))
+        (let %t1 i32 (i32.add %t0 (:i32 0)))
+        (let %t2 i32 (i32.add %t1 x))
+        (return %t2))))
+    (exports)))
+
+(defun ot-check-ssa-const-prop ()
+  (multiple-value-bind (optimized stats) (ot-pipeline *ot-ssa-const-fixture* :O1)
+    (ot-check-clean "ssa const propagation" optimized)
+    (ot-expect-stats-keys "ssa const propagation" stats)
+    (ot-expect-body "ssa const propagation" "propagate" optimized
+                    '("(let %t2 i32 (i32.add 5i32 x))" "(return %t2)"))
+    (ot-expect-body "ssa const propagation" "fold-chain" optimized
+                    '("(let %t1 i32 42i32)" "(return %t1)"))
+    (ot-expect-body "ssa const propagation" "identity-copy" optimized
+                    '("(let %t2 i32 (i32.add 4i32 x))" "(return %t2)"))
+    (expect-true "ssa const propagation: the pipeline reports the dead bindings it removed"
+                 (and (integerp (getf stats :ssa-dce)) (> (getf stats :ssa-dce) 0)))
+    (expect-true "ssa const propagation: the pipeline reports its rounds"
+                 (and (integerp (getf stats :ssa-rounds))
+                      (>= (getf stats :ssa-rounds) 1)
+                      (<= (getf stats :ssa-rounds) 4)))))
+
+(defparameter *ot-ssa-dead-fixture*
+  '(ir-module example/ssa-dead
+    (version "0.1")
+    (imports)
+    (globals)
+    (types)
+    (fns
+     ;; the two dead bindings carry names that are not temporaries, which the #72 local
+     ;; rule of the earlier pass never removes, so the SSA pass is the one that proves
+     ;; them dead
+     (ir-fn dead-pure (params (x i32)) (ret i32) (effects pure)
+       (locals (scratch i32) (other i32) (%t2 i32))
+       (body
+        (let scratch i32 (i32.mul x x))
+        (let other i32 (i32.add scratch x))
+        (let %t2 i32 (i32.add x x))
+        (return %t2))))
+    (exports)))
+
+(defparameter *ot-ssa-effect-fixture*
+  '(ir-module example/ssa-effects
+    (version "0.1")
+    (imports)
+    (globals)
+    (types)
+    (fns
+     ;; the three effectful bindings have no use at all and must still survive; the dead
+     ;; pure binding is named scratch so that the SSA pass is the one that removes it
+     (ir-fn keep-effects (params (p i32) (v i32)) (ret i32) (effects alloc io panic)
+       (locals (%t0 unit) (%t1 unit) (%t2 i32) (scratch i32))
+       (body
+        (let %t0 unit (mem-store-i32 p v))
+        (let %t1 unit (print-i32 v))
+        (let %t2 i32 (i32.div-s v (:i32 1)))
+        (let scratch i32 (:i32 7))
+        (return %t2))))
+    (exports)))
+
+(defun ot-check-ssa-dead-pure ()
+  (multiple-value-bind (optimized stats) (ot-pipeline *ot-ssa-dead-fixture* :O1)
+    (ot-check-clean "ssa dead pure elimination" optimized)
+    (ot-expect-body "ssa dead pure elimination" "dead-pure" optimized
+                    '("(let %t2 i32 (i32.add x x))" "(return %t2)"))
+    (expect-true "ssa dead pure elimination: the two dead bindings are counted"
+                 (and (>= (getf stats :ssa-dce) 2) (> (getf stats :ssa-dce) 0)))))
+
+(defun ot-check-ssa-effect-preserved ()
+  (multiple-value-bind (optimized stats) (ot-pipeline *ot-ssa-effect-fixture* :O1)
+    (ot-check-clean "ssa effect preservation" optimized)
+    (let ((body (ot-body "keep-effects" optimized)))
+      (expect-true "ssa effect preservation: the store is kept"
+                   (not (null (member "(let %t0 unit (mem-store-i32 p v))" body
+                                      :test #'string=))))
+      (expect-true "ssa effect preservation: the io call is kept"
+                   (not (null (member "(let %t1 unit (print-i32 v))" body
+                                      :test #'string=))))
+      (expect-true "ssa effect preservation: the trapping division is kept"
+                   (not (null (member "(let %t2 i32 (i32.div-s v 1i32))" body
+                                      :test #'string=))))
+      (expect-true "ssa effect preservation: the dead pure binding is removed"
+                   (null (member "(let scratch i32 7i32)" body :test #'string=))))
+    (expect-equal "ssa effect preservation: only the dead pure binding is counted"
+                  1 (getf stats :ssa-dce))))
+
+(defun ot-ssa-const-source ()
+  "A surface module whose constant binding folds through one SSA value."
+  (lt-source
+   "(module example/ssa-const-levels"
+   "  (version \"0.1\")"
+   "  (exports calc)"
+   "  (imports)"
+   "  (def-fn calc ((x i32)) -> i32 ! (pure)"
+   "    (let [(base i32 5i32)] (i32.add base x))))"))
+
+(defun ot-wasm-bytes (ir)
+  "The WebAssembly bytes of one Core IR module, or nil when the emitter rejects it."
+  (multiple-value-bind (bytes diagnostics) (drogen:emit-wasm-module ir)
+    (when (null diagnostics) bytes)))
+
+(defun ot-check-ssa-pipeline-determinism ()
+  (let ((first (ot-pipeline *ot-ssa-const-fixture* :O1))
+        (second (ot-pipeline *ot-ssa-const-fixture* :O1)))
+    (expect-equal "ssa pipeline: two runs emit identical Core IR"
+                  (drogen:print-node first)
+                  (drogen:print-node second)))
+  (multiple-value-bind (first first-stats) (ot-pipeline *ot-ssa-const-fixture* :O1)
+    (declare (ignore first))
+    (multiple-value-bind (second second-stats) (ot-pipeline *ot-ssa-const-fixture* :O1)
+      (declare (ignore second))
+      (expect-equal "ssa pipeline: two runs report identical stats"
+                    first-stats second-stats)))
+  (multiple-value-bind (ir diagnostics)
+      (drogen:lower-source (ot-ssa-const-source) :file "ssa-const-levels.drg")
+    (expect-equal "ssa pipeline: the determinism fixture lowers cleanly"
+                  0 (length diagnostics))
+    (let* ((first-ir (multiple-value-bind (out) (drogen:optimize-ir-pipeline
+                                                ir :level :O1)
+                       out))
+           (second-ir (multiple-value-bind (out) (drogen:optimize-ir-pipeline
+                                                 ir :level :O1)
+                        out))
+           (plain (ot-wasm-bytes ir))
+           (optimized (ot-wasm-bytes first-ir)))
+      (expect-true "ssa pipeline: the optimized module emits WebAssembly"
+                   (not (null optimized)))
+      (expect-equal "ssa pipeline: two optimized runs emit identical bytes"
+                    (coerce optimized 'list)
+                    (coerce (ot-wasm-bytes second-ir) 'list))
+      (expect-true "ssa pipeline: the optimized bytes differ from the unoptimized bytes"
+                   (not (equal (coerce plain 'list) (coerce optimized 'list)))))))
+
+(defun ot-check-ssa-opt-levels ()
+  (let ((original (let ((*test-offset* 0)) (ot-ast *ot-ssa-const-fixture*))))
+    (multiple-value-bind (returned stats) (ot-pipeline *ot-ssa-const-fixture* :O0)
+      (expect-equal "ssa levels: level O0 returns the exact unoptimized structure"
+                    (drogen:print-node original)
+                    (drogen:print-node returned))
+      (expect-equal "ssa levels: level O0 reports zero folded count" 0 (getf stats :folded))
+      (expect-equal "ssa levels: level O0 reports zero dce count" 0 (getf stats :ssa-dce))
+      (expect-equal "ssa levels: level O0 reports zero rounds" 0 (getf stats :ssa-rounds)))
+    (let ((o1 (drogen:print-node (ot-pipeline *ot-ssa-const-fixture* :O1)))
+          (o2 (drogen:print-node (ot-pipeline *ot-ssa-const-fixture* :O2)))
+          (os (drogen:print-node (ot-pipeline *ot-ssa-const-fixture* :Os)))
+          (o0 (drogen:print-node (ot-pipeline *ot-ssa-const-fixture* :O0))))
+      (expect-equal "ssa levels: O1 and O2 emit the same module" o1 o2)
+      (expect-equal "ssa levels: Os emits the same module as O1" o1 os)
+      (expect-true "ssa levels: an optimizing level differs from O0"
+                   (not (equal o0 o1))))))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Suite entry point
 ;;; -------------------------------------------------------------------------------------
 
@@ -864,6 +1053,11 @@
     (ot-check-level-zero)
     (ot-check-deterministic)
     (ot-check-ssa-cfg-dominance)
+    (ot-check-ssa-const-prop)
+    (ot-check-ssa-dead-pure)
+    (ot-check-ssa-effect-preserved)
+    (ot-check-ssa-pipeline-determinism)
+    (ot-check-ssa-opt-levels)
     (ot-check-end-to-end)
     (ot-check-example "math_utils")
     (ot-check-example "loops")
