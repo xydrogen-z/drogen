@@ -110,7 +110,7 @@ still walked."
                 "a function that is exported or referenced"
                 name
                 (format nil "The private function ~A is never referenced." name)
-                (format nil "export ~A, call it, or rename it _~A" name)))
+                (format nil "export ~A, call it, or rename it _~A" name name)))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Unused let bindings, DRG-W5001
