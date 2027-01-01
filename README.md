@@ -152,7 +152,7 @@ The driver lives in `src/cli.lisp`. `drogen:cli-run` is a pure function of its a
 | `check <file> [--diag-format json\|sexp]` | Parse, expand, lower, and validate a module; print diagnostic envelope. |
 | `fix <file> [--apply] [--format json\|sexp\|text]` | Propose the safe repairs of a module, and write them with `--apply`. |
 | `expand <file> [--trace] [--trace-format json\|sexp]` | Expand macros and print canonical output, preceded by the expansion trace when `--trace` is given. |
-| `build <file> --target wasm\|c\|wat -o <out> [--max-mem <pages>] [--max-fuel <ticks>] [--diag-format json\|sexp] [--contracts check\|strip] [--emit-sourcemap <path>] [--no-cache] [--cache-dir <dir>]` | Compile a surface `(module ...)` or Core IR `(ir-module ...)` unit. |
+| `build <file> --target wasm\|c\|c-lib\|wat -o <out> [--max-mem <pages>] [--max-fuel <ticks>] [--diag-format json\|sexp] [--contracts check\|strip] [--emit-sourcemap <path>] [--public-name <name>] [--no-cache] [--cache-dir <dir>]` | Compile a surface `(module ...)` or Core IR `(ir-module ...)` unit. `--target c-lib` writes the public header `<out>.h` and the companion C99 library unit `<out>.c`. |
 | `run <file> [--target wasm\|c] [--fn <name>] [--args <v1,v2,...>] [--max-mem <pages>] [--max-fuel <ticks>] [--diag-format json\|sexp] [--contracts check\|strip]` | Compile the unit and print the value one exported function returns for the given arguments. |
 | `test <file> [--target wasm\|c] [--format json\|sexp\|text] [--max-mem <pages>] [--contracts check\|strip]` | Run every `(def-test name expr)` block of the module and report one pass or fail per block. |
 | `pkg verify [<dir>] [--format json\|sexp]` | Check a package root against its `drogen.pkg.drg` manifest and its `drogen.lock` lockfile. |

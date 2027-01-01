@@ -94,6 +94,12 @@
     (setf *c99-temp-index* (1+ *c99-temp-index*))
     name))
 
+(defvar *c99-exported-functions* nil
+  "The names of the functions that the c-lib target of docs/BINDGEN.md section 4 gives
+  external linkage, through the DRG_EXPORT macro of the header the companion unit
+  includes. Every other function keeps the static linkage of a plain C99 build, so a
+  --target c unit stays byte identical.")
+
 (defvar *c99-current-return* "unit"
   "The declared Core IR return type of the function that is currently being emitted.")
 
@@ -2291,9 +2297,18 @@
         (format nil "~{~A~^, ~}" (nreverse parts))
         "void")))
 
+(defun c99-function-linkage (fn)
+  "The linkage text of the declaration and the definition of fn. A function the c-lib
+  target exports carries DRG_EXPORT, so the C symbol of docs/BINDGEN.md section 4.3 is
+  one a C or C++ caller links against, and every other function stays module private."
+  (if (member (c99-function-name fn) *c99-exported-functions* :test #'string=)
+      "DRG_EXPORT"
+      "DRG_MAYBE_UNUSED static"))
+
 (defun c99-function-signature (fn)
   "The C99 signature text of fn without a trailing semicolon."
-  (format nil "DRG_MAYBE_UNUSED static ~A ~A(~A)"
+  (format nil "~A ~A ~A(~A)"
+          (c99-function-linkage fn)
           (or (c99-type-name (c99-function-return-type fn)) "int32_t")
           (c99-function-id (c99-function-name fn))
           (c99-parameter-list fn)))
@@ -2426,15 +2441,18 @@
 ;;; Public API
 ;;; -------------------------------------------------------------------------------------
 
-(defun emit-c99-module (node &key (max-mem-pages *c99-default-max-mem-pages*) max-fuel)
+(defun emit-c99-module (node &key (max-mem-pages *c99-default-max-mem-pages*) max-fuel
+                               exported)
   "Emit the deterministic C99 source of one validated Core IR module node.
    Returns (values source diagnostics). source is nil when any diagnostic was recorded,
    so a failed emission never yields a partial translation unit. max-mem-pages is the page
    ceiling the emitted unit configures, sixteen pages unless --max-mem changes it. max-fuel
    meters the module with instrument-ir-fuel of issue #96 before emission, so a metered
    unit traps through drg_trap when its budget is spent; a NIL max-fuel emits the module
-   exactly as it was handed in."
-  (let ((node (if max-fuel (instrument-ir-fuel node max-fuel) node))
+   exactly as it was handed in. exported is the list of function names the c-lib target
+   of docs/BINDGEN.md section 4 links against, and nil keeps every function static."
+  (let ((*c99-exported-functions* exported)
+        (node (if max-fuel (instrument-ir-fuel node max-fuel) node))
         (*c99-diagnostics* nil)
         (*c99-functions* nil)
         (*c99-globals* nil)

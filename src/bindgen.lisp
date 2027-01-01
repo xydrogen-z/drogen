@@ -1446,3 +1446,192 @@ invalid usage (docs/BINDGEN.md section 2.1)."
               do (write-string line out)
                  (write-char #\Newline out)))
     (error () nil)))
+
+;;; -------------------------------------------------------------------------------------
+;;; The c-lib exporter (docs/BINDGEN.md section 4, issue #183)
+;;; -------------------------------------------------------------------------------------
+;;; `drogen build <file> --target c-lib -o <out-stem>` writes two files: the public header
+;;; `<out-stem>.h` of docs/BINDGEN.md section 4.2 and the companion C99 library unit
+;;; `<out-stem>.c` of section 4.5. Both texts are a pure function of the checked module and
+;;; of the public name, so two runs emit byte identical files, and neither carries a host
+;;; path, a timestamp, or a preprocessor condition beyond the include guard, the C++
+;;; wrapper, and the visibility macro.
+
+(defun c-lib-module-members (ir)
+  "The module members of the Core IR module node IR."
+  (if (ir-node-list-p ir) (cddr (ir-children ir)) '()))
+
+(defun c-lib-module-name (ir)
+  "The module name of the Core IR module node IR, or drogen when it names none."
+  (or (and (ir-node-list-p ir) (ir-symbol-name (second (ir-children ir)))) "drogen"))
+
+(defun c-lib-export-names (members)
+  "The names of the functions the module MEMBERS export, in declaration order.
+The checker has already rejected an export entry that names no declared function, so
+this list names functions the module declares."
+  (let ((result '())
+        (exports-node (ir-member members "exports")))
+    (when exports-node
+      (dolist (entry (rest (ir-children exports-node)))
+        (let ((name (ir-symbol-name (first (ir-children entry)))))
+          (when name (push name result)))))
+    (nreverse result)))
+
+(defun c-lib-effects (fn)
+  "The effect tags of the c99-function FN, in declaration order."
+  (let* ((node (c99-function-node fn))
+         (effects-node (and node (ir-member (cddr (ir-children node)) "effects"))))
+    (when effects-node
+      (loop for entry in (rest (ir-children effects-node))
+            for name = (ir-symbol-name entry)
+            when name collect name))))
+
+(defun c-lib-effects-comment (fn)
+  "The effect comment of FN, or nil when its effect set is only pure.
+A recorded effect set is never hidden by the header, per docs/BINDGEN.md section 4.1."
+  (let ((effects (c-lib-effects fn)))
+    (cond
+      ((null effects) nil)
+      ((equal effects '("pure")) nil)
+      (t (format nil "/* effects: ~{~A~^ ~} */" effects)))))
+
+(defun c-lib-prototype-text (fn)
+  "The prototype of the exported function FN without its trailing semicolon.
+Returns nil when a parameter or the return type has no C carrier, which cannot happen
+for a function the C99 emitter rendered."
+  (let ((ret (c99-type-name (c99-function-return-type fn))))
+    (when ret
+      (format nil "~A ~A(~A)"
+              ret
+              (c99-function-id (c99-function-name fn))
+              (c99-parameter-list fn)))))
+
+(defun c-lib-prototype-order (a b)
+  "The deterministic prototype order of docs/BINDGEN.md section 4.4: ascending byte
+order of the emitted C identifier, never the order the module declares."
+  (string< (c99-function-id (c99-function-name a))
+           (c99-function-id (c99-function-name b))))
+
+(defun c-lib-guard-character (character)
+  "The include guard character of one character of the public name."
+  (let ((up (char-upcase character)))
+    (cond
+      ((char<= #\A up #\Z) up)
+      ((char<= #\0 up #\9) up)
+      (t #\_))))
+
+(defun c-lib-guard-name (public-name)
+  "The include guard DRG_LIB_<PUBLIC_NAME>_H of docs/BINDGEN.md section 4.2."
+  (with-output-to-string (out)
+    (write-string "DRG_LIB_" out)
+    (loop for character across (string public-name)
+          do (write-char (c-lib-guard-character character) out))
+    (write-string "_H" out)))
+
+(defparameter *c-lib-export-macro-lines*
+  (list "#if defined(_WIN32) || defined(__CYGWIN__)"
+        "#ifdef DRG_BUILDING_LIBRARY"
+        "#define DRG_EXPORT __declspec(dllexport)"
+        "#else"
+        "#define DRG_EXPORT __declspec(dllimport)"
+        "#endif"
+        "#elif defined(__GNUC__) || defined(__clang__)"
+        "#define DRG_EXPORT __attribute__((visibility(\"default\")))"
+        "#else"
+        "#define DRG_EXPORT"
+        "#endif")
+  "The visibility macro of docs/BINDGEN.md section 4.3, as fixed header lines.")
+
+(defun c-lib-exported-records (ir)
+  "The exported c99-function records of the module IR, sorted as section 4.4 fixes."
+  (let* ((members (c-lib-module-members ir))
+         (functions (c99-collect-functions members))
+         (records '()))
+    (dolist (name (c-lib-export-names members))
+      (let ((fn (find name functions :key #'c99-function-name :test #'string=)))
+        (when (and fn (c-lib-prototype-text fn))
+          (push fn records))))
+    (sort records #'c-lib-prototype-order)))
+
+(defun c-lib-prototype-lines (records)
+  "The prototype lines of the exported RECORDS, one effect comment above each."
+  (let ((lines '()))
+    (dolist (fn records)
+      (let ((comment (c-lib-effects-comment fn))
+            (prototype (c-lib-prototype-text fn)))
+        (push "" lines)
+        (when comment (push comment lines))
+        (push (format nil "DRG_EXPORT ~A;" prototype) lines)))
+    (nreverse lines)))
+
+(defun c-lib-header-text (ir public-name)
+  "The public C header of the Core IR module IR under the name PUBLIC-NAME.
+The header is the one docs/BINDGEN.md section 4.2 fixes: one include guard, the two
+standard includes, the visibility macro, the C++ wrapper, and one prototype per export
+in the order of section 4.4."
+  (let* ((guard (c-lib-guard-name public-name))
+         (lines (list "/* generated by drogen --target c-lib. Do not edit. */"
+                      (format nil "#ifndef ~A" guard)
+                      (format nil "#define ~A" guard)
+                      ""
+                      "#include <stdint.h>"
+                      "#include <stddef.h>"
+                      "")))
+    (setf lines (append lines *c-lib-export-macro-lines*))
+    (setf lines (append lines (list ""
+                                    "#ifdef __cplusplus"
+                                    "extern \"C\" {"
+                                    "#endif")))
+    (setf lines (append lines (c-lib-prototype-lines (c-lib-exported-records ir))))
+    (setf lines (append lines (list ""
+                                    "#ifdef __cplusplus"
+                                    "}"
+                                    "#endif"
+                                    ""
+                                    (format nil "#endif /* ~A */" guard))))
+    (format nil "~{~A~%~}" lines)))
+
+(defun c-lib-header-file-name (output)
+  "The file name of the header written beside the output stem OUTPUT.
+Only the last path component is used, so the include line of the companion unit never
+carries a host path (docs/BINDGEN.md section 5 rule 2)."
+  (let* ((stem (string output))
+         (cut (max (or (position #\/ stem :from-end t) -1)
+                   (or (position #\\ stem :from-end t) -1))))
+    (concatenate 'string (subseq stem (1+ cut)) ".h")))
+
+(defun c-lib-unit-text (unit-text header-file)
+  "The companion C99 library unit of docs/BINDGEN.md section 4.5.
+It is the emitted C99 UNIT-TEXT behind the include of the public header HEADER-FILE, so
+the unit sees the DRG_EXPORT macro of section 4.3 and every definition matches the
+prototype above it. The unit defines no entry point of its own."
+  (concatenate 'string
+               "/* Companion library unit generated by drogen --target c-lib. Do not edit. */"
+               (string #\Newline)
+               "#include \""
+               header-file
+               "\""
+               (string #\Newline)
+               (string #\Newline)
+               unit-text))
+
+(defun emit-c-lib-module (ir &key public-name output
+                             (max-mem-pages *c99-default-max-mem-pages*) max-fuel)
+  "Emit the public header and the companion C99 library unit of one checked module.
+Returns (values header-text unit-text diagnostics). HEADER-TEXT is the header of
+docs/BINDGEN.md section 4.2, UNIT-TEXT the strict C99 unit of section 4.5 that defines
+every drg_fn_* symbol the header declares, and DIAGNOSTICS the records of the C99
+emitter, which are nil when both texts were emitted. PUBLIC-NAME is the public library
+name of section 4.1 and defaults to the module name, and OUTPUT is the output stem whose
+last path component names the header the companion unit includes. Both texts are
+byte identical across two runs over the same input."
+  (let* ((name (or public-name (c-lib-module-name ir)))
+         (exported (c-lib-export-names (c-lib-module-members ir))))
+    (multiple-value-bind (unit-text unit-diagnostics)
+        (emit-c99-module ir :max-mem-pages max-mem-pages :max-fuel max-fuel
+                            :exported exported)
+      (if unit-diagnostics
+          (values nil nil unit-diagnostics)
+          (values (c-lib-header-text ir name)
+                  (c-lib-unit-text unit-text (c-lib-header-file-name output))
+                  nil)))))

@@ -1,8 +1,8 @@
-# C Header Bindgen and Drogen Library Header Exporter (Planned, #183)
+# C Header Bindgen and Drogen Library Header Exporter (#183)
 
 | Field | Value |
 | --- | --- |
-| Status | Planned (#183), not yet implemented on `main` |
+| Status | Stage 1 (`drogen bindgen`) and stage 2 (`drogen build --target c-lib`) on `main` (#183) |
 | Version | 0.1 |
 | License | `AGPL-3.0-or-later` |
 | Provenance | Cleanroom, original work. No third-party source, parser tables, or emitter tables. |
@@ -10,11 +10,15 @@
 | Related issues | #183, #182 (structs, views, and callbacks across the boundary), #169 (typed pointers), #170 (stack-allocated aggregates) |
 | Depends on | [FFI.md](FFI.md), [ABI.md](ABI.md), [BACKEND_NATIVE.md](BACKEND_NATIVE.md), [SPEC.md](SPEC.md), [DIAGNOSTICS.md](DIAGNOSTICS.md) |
 
-**Status: Planned (#183).** This document specifies a design, not the tree. Nothing in it
-exists on `main` today: the CLI has no `bindgen` subcommand, `drogen build` has no `c-lib`
-target, and no generator or exporter reads or writes a C header. The two directions of
-header binding are announced as [FFI.md](FFI.md) section 9.5 and are specified here in
-full.
+**Status: partly implemented (#183).** Both directions of header binding, announced as
+[FFI.md](FFI.md) section 9.5 and specified here in full, are on `main`: `drogen bindgen`
+reads a C99 header and writes Drogen declarations (section 2, `src/bindgen.lisp`), and
+`drogen build --target c-lib` writes the public header and its companion C99 library unit
+(section 4, `src/bindgen.lisp` and `src/cli.lisp`). The struct, union, callback, and pointer
+rows of section 3 still wait on #169 and #182, and `--lib-kind` with the static archive of
+section 4.5 is not emitted yet: the exporter writes `<out-stem>.h` and `<out-stem>.c` and
+no archive. A c-lib build is also never stored in the build cache, because its two
+artifacts do not fit the one artifact key of section 4.1.
 
 The normative words MUST, MUST NOT, SHOULD, and MAY carry the meaning given in
 [CORE_IR.md](CORE_IR.md). A MUST states a requirement on the implementation that lands
@@ -25,9 +29,9 @@ with #183, not a claim about the compiler of today.
 | Section | Status | Implementation on `main` |
 | --- | --- | --- |
 | 1. Purpose and scope | Planned (#183) | None |
-| 2. `drogen bindgen` CLI contract | Planned (#183) | No subcommand |
+| 2. `drogen bindgen` CLI contract | Implemented (#183) | `drogen bindgen` subcommand |
 | 3. C-to-Drogen mapping rules | Planned (#183) | None |
-| 4. `build --target c-lib` exporter | Planned (#183) | `--target` accepts `wasm`, `c`, `wat` only |
+| 4. `build --target c-lib` exporter | Implemented (#183) | `--target c-lib -o <out-stem>` writes `<out-stem>.h` and `<out-stem>.c` |
 | 5. Determinism obligations | Planned (#183) | Applies, and is enforced today, for the emitted C99 unit |
 | 6. Verification and test plan | Plan only | No fixtures yet |
 | 7. Non-goals | Informative | Not applicable |

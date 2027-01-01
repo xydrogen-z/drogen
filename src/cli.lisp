@@ -30,9 +30,10 @@
                "  check <file> [--diag-format json|sexp]" (string #\Newline)
                "  fix <file> [--apply] [--format json|sexp|text]" (string #\Newline)
                "  expand <file> [--trace] [--trace-format json|sexp]" (string #\Newline)
-               "  build <file> --target wasm|c|wat -o <out> [--max-mem <pages>]"
+               "  build <file> --target wasm|c|c-lib|wat -o <out> [--max-mem <pages>]"
                " [--max-fuel <ticks>] [--diag-format json|sexp]" (string #\Newline)
                "        [--contracts check|strip] [--emit-sourcemap <path>]"
+               " [--public-name <name>]"
                " [--no-cache] [--cache-dir <dir>]"
                (string #\Newline)
                "  query <file> [--format json|sexp]" (string #\Newline)
@@ -71,7 +72,7 @@
   "True when TOKEN is an option that consumes the next token as its value."
   (member token '("--diag-format" "--trace-format" "--target" "-o" "--format" "--fn"
                   "--args" "--max-mem" "--max-fuel" "--cache-dir" "--contracts"
-                  "--emit-sourcemap" "--coverage-out")
+                  "--emit-sourcemap" "--coverage-out" "--public-name")
           :test #'string=))
 
 (defun cli-positionals (args)
@@ -515,6 +516,53 @@ run, and the envelope of the repaired text after --apply."
                      1)
                    (progn (cli-write-text-file text output) 0)))))))))
 
+(defun cli-build-c-lib-artifact-paths (output)
+  "The (values header-path unit-path) of one c-lib output stem OUTPUT.
+   The exporter writes the public header and its companion library unit beside each
+   other, per docs/BINDGEN.md section 4.1."
+  (let ((stem (string output)))
+    (values (concatenate 'string stem ".h")
+            (concatenate 'string stem ".c"))))
+
+(defun cli-build-c-lib-ir (ir output err diag-format max-mem-pages max-fuel public-name)
+  "Emit the c-lib artifacts of the Core IR module IR into the stem OUTPUT.
+   The build writes the public header and the companion C99 library unit of
+   docs/BINDGEN.md section 4.5 and returns the exit code of the command. PUBLIC-NAME is
+   the --public-name option and defaults to the module name of the source."
+  (multiple-value-bind (ok check-diagnostics) (check-ir-module ir)
+    (if (not ok)
+        (progn (cli-emit-diagnostics check-diagnostics err diag-format) 1)
+        (multiple-value-bind (header unit diagnostics)
+            (emit-c-lib-module ir
+                               :public-name (or public-name (c-lib-module-name ir))
+                               :output output
+                               :max-mem-pages max-mem-pages
+                               :max-fuel max-fuel)
+          (if diagnostics
+              (progn (cli-emit-diagnostics diagnostics err diag-format) 1)
+              (multiple-value-bind (header-path unit-path)
+                  (cli-build-c-lib-artifact-paths output)
+                (cli-write-text-file header header-path)
+                (cli-write-text-file unit unit-path)
+                0))))))
+
+(defun cli-build-c-lib-source (source file output err diag-format max-mem-pages max-fuel
+                               public-name)
+  "Read, validate, and emit the c-lib artifacts of the Core IR SOURCE into OUTPUT."
+  (multiple-value-bind (nodes read-diagnostics) (read-source source :file file)
+    (cond
+      (read-diagnostics
+       (cli-emit-diagnostics read-diagnostics err diag-format)
+       1)
+      ((/= (length nodes) 1)
+       (cli-emit-diagnostics
+        (list (cli-form-count-diagnostic "backend-native" (length nodes)))
+        err
+        diag-format)
+       1)
+      (t (cli-build-c-lib-ir (first nodes) output err diag-format max-mem-pages max-fuel
+                             public-name)))))
+
 (defun cli-build-ir (ir output target err diag-format &optional
                      (max-mem-pages *cli-default-max-mem-pages*) max-fuel)
   "Validate the lowered Core IR node IR and emit TARGET into OUTPUT, metered at MAX-FUEL
@@ -543,11 +591,11 @@ run, and the envelope of the repaired text after --apply."
                  (progn (cli-write-text-file text output) 0))))))))
 
 (defun cli-build-compile (source file target output err diag-format max-mem-pages
-                          &optional max-fuel &key (contracts :check))
+                          &optional max-fuel &key (contracts :check) public-name)
   "Compile SOURCE for TARGET into OUTPUT without consulting the build cache, with
    MAX-MEM-PAGES as the linear memory page ceiling of the emitted artifact, MAX-FUEL as
-   the deterministic fuel budget when it is given, and CONTRACTS as the contract lowering
-   mode."
+   the deterministic fuel budget when it is given, CONTRACTS as the contract lowering
+   mode, and PUBLIC-NAME as the public library name of a c-lib build."
   (multiple-value-bind (surface-p ir lower-diagnostics)
       (cli-lower-surface source file :contracts contracts)
     (cond
@@ -557,10 +605,15 @@ run, and the envelope of the repaired text after --apply."
           (cli-build-wasm source file output err diag-format max-mem-pages max-fuel))
          ((string= target "c")
           (cli-build-c99 source file output err diag-format max-mem-pages max-fuel))
+         ((string= target "c-lib")
+          (cli-build-c-lib-source source file output err diag-format max-mem-pages max-fuel
+                                  public-name))
          (t (cli-build-wat source file output err diag-format max-fuel))))
       (lower-diagnostics
        (cli-emit-diagnostics lower-diagnostics err diag-format)
        1)
+      ((string= target "c-lib")
+       (cli-build-c-lib-ir ir output err diag-format max-mem-pages max-fuel public-name))
       (t (cli-build-ir ir output target err diag-format max-mem-pages max-fuel)))))
 
 (defun cli-build-cache-directory (args)
@@ -611,29 +664,36 @@ run, and the envelope of the repaired text after --apply."
    a different key. A rejected build is never stored,
    and the bytes of a hit are the bytes of the miss, so caching never changes the
    output of drogen build. A multi-module program with a non-empty (imports ...) member
-   is compiled without the cache, because its key would not cover the imported files."
+   is compiled without the cache, because its key would not cover the imported files.
+   A c-lib build writes two files, the public header and its companion library unit of
+   docs/BINDGEN.md section 4, so it is never stored under the one artifact key."
   (declare (ignore out))
   (let* ((file (first (cli-positionals args)))
          (target (cli-option-value args "--target"))
          (output (cli-option-value args "-o"))
+         (public-name (cli-option-value args "--public-name"))
          (diag-format (or (cli-option-value args "--diag-format") "json"))
          (emit-map-p (cli-flag-p args "--emit-sourcemap"))
          (emit-map-path (cli-option-value args "--emit-sourcemap"))
-         (cache-p (and (not emit-map-p) (not (cli-flag-p args "--no-cache"))))
+         (cache-p (and (not emit-map-p) (not (cli-flag-p args "--no-cache"))
+                       (not (equal target "c-lib"))))
          (cache-dir (cli-build-cache-directory args)))
     (multiple-value-bind (contracts-ok contracts) (cli-contracts-option args)
       (cond
         ((null file) (cli-usage-error err "build: missing input file"))
-        ((null target) (cli-usage-error err "build: missing --target wasm|c|wat"))
+        ((null target) (cli-usage-error err "build: missing --target wasm|c|c-lib|wat"))
         ((null output) (cli-usage-error err "build: missing -o <out>"))
-        ((not (member target '("wasm" "c" "wat") :test #'string=))
-         (cli-usage-error err "build: --target must be wasm, c, or wat"))
+        ((not (member target '("wasm" "c" "c-lib" "wat") :test #'string=))
+         (cli-usage-error err "build: --target must be wasm, c, c-lib, or wat"))
         ((not (cli-diag-format-ok-p diag-format))
          (cli-usage-error err "build: --diag-format must be json or sexp"))
         ((not contracts-ok)
          (cli-usage-error err "build: --contracts must be check or strip"))
         ((and emit-map-p (null emit-map-path))
          (cli-usage-error err "build: --emit-sourcemap requires a path"))
+        ((and emit-map-p (string= target "c-lib"))
+         (cli-usage-error err
+                          "build: --emit-sourcemap is not supported with --target c-lib"))
         (t
          (multiple-value-bind (max-mem-ok max-mem-pages)
              (cli-max-mem-pages args "build" err)
@@ -660,7 +720,8 @@ run, and the envelope of the repaired text after --apply."
                            (let ((code (cli-build-compile source file target output err
                                                           diag-format max-mem-pages
                                                           max-fuel
-                                                          :contracts contracts)))
+                                                          :contracts contracts
+                                                          :public-name public-name)))
                              (when (and emit-map-p (= code 0))
                                (cli-write-sourcemap source file target output
                                                     emit-map-path))

@@ -120,6 +120,10 @@
            #:bindgen-source
            #:bindgen-file
            #:bindgen-module-name
+           ;; Drogen library header exporter (#183)
+           #:c-lib-guard-name
+           #:c-lib-module-name
+           #:emit-c-lib-module
            ;; Built-in def-test blocks and the test runner (#80)
            #:extract-module-tests
            #:run-module-tests
