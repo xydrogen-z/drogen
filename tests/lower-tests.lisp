@@ -1680,7 +1680,7 @@
                  (imports)
                  (def-fn classify ((n i32)) -> i32 ! (pure)
                    (match n
-                     (1i32 (when (i32.gt n (:int "i32" 5))) (:int "i32" 100))
+                     ((:int "i32" 1) (when (i32.gt n (:int "i32" 5))) (:int "i32" 100))
                      (_ (:int "i32" 0)))))))
     (multiple-value-bind (ir diags) (lt-lower-ast form)
       (expect-equal "lower guard literal: no diagnostics" 0 (length diags))
@@ -1709,11 +1709,12 @@
                  (imports)
                  (def-fn classify ((n i32)) -> i32 ! (pure)
                    (match n
-                     (1i32 (when n) (:int "i32" 100))
+                     ((:int "i32" 1) (when n) (:int "i32" 100))
                      (_ (:int "i32" 0)))))))
     (multiple-value-bind (ir diags) (lt-lower-ast form)
-      (expect-true "lower guard not bool: the module lowers or is rejected"
-                   (or (null ir) (not (null diags))))
+      (declare (ignore diags))
+      (expect-true "lower guard not bool: the module lowers to Core IR"
+                   (not (null ir)))
       (when ir
         (multiple-value-bind (ok check-diags) (drogen:check-ir-module ir)
           (declare (ignore ok))

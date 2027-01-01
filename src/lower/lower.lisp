@@ -1684,9 +1684,13 @@
        (equal "when" (node-symbol-name (first (node-children node))))))
 
 (defun lower-match-arm-guarded-p (arm)
-  "True when one surface match arm carries a guard in its second position (issue #178)."
+  "True when one surface match arm carries a guard (issue #178).
+   The guard sits in second position of an arm that binds nothing and in third position
+   of an arm written (Pattern bind (when expr) body)."
   (and (node-list-p arm)
-       (lower-match-guard-form-p (second (node-children arm)))))
+       (let ((kids (node-children arm)))
+         (or (lower-match-guard-form-p (second kids))
+             (lower-match-guard-form-p (third kids))))))
 
 (defun lower-wildcard-name-p (name)
   "True when NAME is the wildcard pattern _ of issue #178."
@@ -1860,12 +1864,17 @@
   "The (values pattern bind guard body-node) of one surface match arm (issue #178).
    PATTERN is the first element of the arm node, written as a variant name, a literal, or
    the wildcard _. An arm written (Pattern body) binds nothing and carries no guard, an arm
-   written (Pattern bind body) binds the payload of an enum variant, and an arm written
-   (Pattern (when expr) body) guards the arm. BIND and GUARD are nil when absent."
+   written (Pattern bind body) binds the payload of an enum variant, an arm written
+   (Pattern (when expr) body) guards the arm, and an arm written (Pattern bind (when expr)
+   body) binds the payload and guards the arm. BIND and GUARD are nil when absent."
   (let* ((kids (node-children arm))
          (count (length kids))
          (second-node (second kids)))
     (cond
+      ((= count 4)
+       (if (lower-match-guard-form-p (third kids))
+           (values (first kids) (node-symbol-name second-node) (third kids) (fourth kids))
+           (values (first kids) nil nil nil)))
       ((= count 3)
        (if (lower-match-guard-form-p second-node)
            (values (first kids) nil second-node (third kids))
