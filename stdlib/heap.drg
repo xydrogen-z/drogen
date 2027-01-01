@@ -184,4 +184,4 @@
                         (u1 unit (mem-store-i32 data last))
                         (done i32 (heap-sift-down data 0i32 new-len last))]
                     min)
-                  min))))))
+                  min)))))))
