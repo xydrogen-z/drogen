@@ -75,7 +75,7 @@
                "(module " module-name " (version \"0.1\") (exports " exports
                ") (imports)" (string #\Newline)
                fns
-               (string #\Newline)))
+               ")" (string #\Newline)))
 
 (defun lint-test-clean-source ()
   "A module whose let binding is used and whose function is exported."
