@@ -124,6 +124,8 @@ for (let i = 0; i < 7; i += 1) {
   checkTrue(alloc(pool, 24, 8) !== 0, "pool block " + i + " of the refill is nonzero");
 }
 expectTrap(() => alloc(pool, 24, 8), "a pool exhausted by one allocation too many traps");
+// Release the block handed out at P + 64 so a later case can allocate a block to double free.
+free(pool, P + 64);
 
 // ---------------------------------------------------------------------------------------
 // Slab: classes 16..2048, eight objects a slab, LIFO per class
