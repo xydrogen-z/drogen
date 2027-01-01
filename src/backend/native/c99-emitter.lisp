@@ -315,6 +315,8 @@
       ((string= head "addr-of") (c99-addr-of-expression node))
       ((string= head "ptr-read") (c99-ptr-read-expression node))
       ((string= head "ptr-write") (c99-ptr-write-expression node))
+      ((member head '("ptr-offset" "ptr-sub" "ptr-diff" "slice-sub") :test #'string=)
+       (c99-pointer-arith-expression node))
       ((c99-opt-res-constructor-p head) (c99-opt-res-constructor-text node))
       ((c99-arena-builtin-p head) (c99-arena-expression head (rest kids) node))
       ((string= head "const") (c99-const-expression node))
@@ -1011,6 +1013,87 @@
           (format nil "drg_mem_store_~A(drg_ptr_addr(~A, ~Du), ~A)"
                   carrier (c99-expression pointer) align (c99-expression value))))))
 
+;;; -------------------------------------------------------------------------------------
+;;; Pointer arithmetic and slice sub-ranging (issue #172)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; The four checked primitives of docs/POINTER_ARITH.md sections 2 and 4 lower onto the
+;;; helpers of include/drogen_rt.h, so a unit that uses none of them is the unit it was.
+;;; The element step step(T) is size-of(T) read from the shared ir-scalar-size-align
+;;; helper of the checker, and each helper computes the address in 64 bit signed
+;;; arithmetic and narrows it through the unsigned carrier after the range check, which
+;;; is the no signed overflow rule of docs/POINTER_ARITH.md section 3.3.
+
+(defun c99-ptr-arith-step (pointer node)
+  "The element step step(T) of the typed pointer atom POINTER, or nil.
+   Reports DRG-E4001 and returns nil when the operand is not a typed pointer whose element
+   type has a byte size, which is the rule of docs/POINTER_ARITH.md section 2.2."
+  (let* ((pointer-type (c99-atom-type-text pointer))
+         (pointee (and pointer-type (ir-ptr-pointee-type pointer-type))))
+    (multiple-value-bind (size align) (ir-scalar-size-align pointee)
+      (declare (ignore align))
+      (cond
+        ((or (null size) (< size 1))
+         (c99-fail (ir-span node)
+                   (format nil "pointer arithmetic on ~A"
+                           (or pointer-type "an unknown type")))
+         nil)
+        (t size)))))
+
+(defun c99-slice-sub-step (view node)
+  "The element step step(T) of the slice atom VIEW, or nil.
+   Reports DRG-E4001 and returns nil when VIEW is not a slice whose element type has a
+   byte size."
+  (let* ((view-type (c99-atom-type-text view))
+         (element (and view-type (ir-slice-element-type view-type))))
+    (multiple-value-bind (size align) (ir-scalar-size-align element)
+      (declare (ignore align))
+      (cond
+        ((or (null size) (< size 1))
+         (c99-fail (ir-span node)
+                   (format nil "a slice-sub of ~A" (or view-type "an unknown type")))
+         nil)
+        (t size)))))
+
+(defun c99-pointer-arith-expression (node)
+  "The C99 expression text of one pointer arithmetic or slice sub-ranging primitive.
+   The helper each head reaches names the trap message of docs/POINTER_ARITH.md section
+   3.2, so no check of this backend duplicates a range rule of the runtime."
+  (let* ((head (ir-head node))
+         (kids (ir-children node))
+         (pointer (second kids)))
+    (cond
+      ((member head '("ptr-offset" "ptr-sub") :test #'string=)
+       (let ((step (c99-ptr-arith-step pointer node)))
+         (cond
+           ((null step) "0")
+           (t (format nil "~A(~A, ~A, ~Du)"
+                      (if (string= head "ptr-sub") "drg_ptr_sub" "drg_ptr_offset")
+                      (c99-expression pointer)
+                      (c99-expression (third kids))
+                      step)))))
+      ((string= head "ptr-diff")
+       (let ((step (c99-ptr-arith-step pointer node)))
+         (cond
+           ((null step) "0")
+           (t (format nil "drg_ptr_diff(~A, ~A, ~Du)"
+                      (c99-expression pointer)
+                      (c99-expression (third kids))
+                      step)))))
+      ((string= head "slice-sub")
+       (let ((step (c99-slice-sub-step pointer node)))
+         (cond
+           ((null step) "0")
+           (t (format nil "drg_slice_sub(~A, ~A, ~A, ~Du)"
+                      (c99-expression pointer)
+                      (c99-expression (third kids))
+                      (c99-expression (fourth kids))
+                      step)))))
+      (t
+       (c99-fail (ir-span node)
+                 (format nil "the pointer arithmetic primitive ~A" head))
+       "0"))))
+
 (defun c99-addr-of-expression (node)
   "The C99 expression text of one (addr-of place) form.
    The drg_ptr_make_ helper of the carrier type allocates one arena slot of the size of
@@ -1651,6 +1734,9 @@
             (list (format nil "~A(void)(~A);" indent (c99-ptr-read-expression node))))
            ((string= head "ptr-write")
             (list (format nil "~A~A;" indent (c99-ptr-write-expression node))))
+           ((member head '("ptr-offset" "ptr-sub" "ptr-diff" "slice-sub")
+                    :test #'string=)
+            (list (format nil "~A(void)(~A);" indent (c99-pointer-arith-expression node))))
            ((string= head "enum-set") (c99-enum-set-lines node level))
            ((string= head "match") (c99-match-lines node level))
            ((c99-opt-res-constructor-p head)
