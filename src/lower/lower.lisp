@@ -808,9 +808,11 @@
          ((lower-memory-primitive-p head) (lower-memory-primitive node env))
          ((string= head "global-set") (lower-global-set-expr node env))
          ((string= head "slice-get") (lower-slice-get-expr node env))
-         ((string= head "addr-of") (lower-addr-of-expr node env))
-         ((string= head "ptr-read") (lower-ptr-read-expr node env))
-         ((string= head "ptr-write") (lower-ptr-write-expr node env))
+         ((lower-pointer-primitive-p head env)
+          (cond
+            ((string= head "addr-of") (lower-addr-of-expr node env))
+            ((string= head "ptr-read") (lower-ptr-read-expr node env))
+            (t (lower-ptr-write-expr node env))))
          ((string= head "struct-size") (lower-struct-size-expr node env))
          ((string= head "field-get") (lower-field-access-expr node env :load))
          ((string= head "field-set") (lower-field-access-expr node env :store))
@@ -914,6 +916,19 @@
                                                   instruction node)))
                         temp
                         element))))))))))
+
+(defun lower-pointer-primitive-p (head env)
+  "True when HEAD names one of the typed pointer primitives of issue #169.
+   The three names addr-of, ptr-read, and ptr-write are provided by the language, but a
+   module is free to declare a def-fn of the same name: stdlib/algo.drg, stdlib/bitset.drg,
+   stdlib/btree.drg, and stdlib/collections.drg each declare a two argument addr-of over a
+   flat i32 element offset. A name that the module declares as a function, or that a
+   parameter or let binding of the enclosing scope shadows, stays an ordinary call, so the
+   pointer primitive only applies to a name the module left alone."
+  (and (stringp head)
+       (member head '("addr-of" "ptr-read" "ptr-write") :test #'string=)
+       (null (assoc head *lower-fn-table* :test #'string=))
+       (null (assoc head env :test #'string=))))
 
 (defun lower-addr-of-expr (node env)
   "Lower a surface (addr-of place) into one Core IR addr-of instruction.
