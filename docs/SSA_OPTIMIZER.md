@@ -909,12 +909,20 @@ Each test is one assertion family over one or more levels. The names are normati
 | Phase | Work | Gate |
 | --- | --- | --- |
 | M1 | The flag, the level keyword, the usage text, and the cache key of section 2, with P0 and P9 only, and a no-op pipeline. | OPT-2, OPT-3, OPT-14 |
-| M2 | The CFG, the dominance analysis, block parameters, and re-emission (P1, P8), with no transformation. | OPT-1, OPT-2, OPT-16 |
+| M2 | The CFG, the dominance analysis, block parameters, and re-emission (P1, P8), with no transformation. Internal scaffolding only, see the status note below the table. | OPT-1, OPT-2, OPT-16 |
 | M3 | P2, P3, and P7 at `-O1`, and the `optimize-ir-module` compatibility shim of section 1.4. | OPT-4, OPT-5, OPT-10, and the existing `tests/opt-tests.lisp` suite unchanged |
 | M4 | P5 value numbering and P6 LICM with the guard set. | OPT-7, OPT-8, OPT-12 |
 | M5 | P4 inlining with the cost model and the caps, then the function level elimination of section 4.8. | OPT-6, OPT-9, OPT-11 |
 | M6 | The statistics, the IR dump, the diagnostics of section 7.1, the benchmark report of section 8, and the `-Os` size guards. | OPT-13, OPT-15, and the benchmark gates |
 | M7 | The #190 hooks of section 6.1, opened only after #190 lands. | The conformance tests of #190 |
+
+Status of M2 on `main`: the deterministic CFG builder, the dominance analysis (reachability,
+reverse post-order, immediate dominators, the dominator tree stamps, and the dominance
+frontiers), the block parameter arity check, the effect metadata of section 3.5, and the
+span preservation of section 3.6 are implemented as internal `ssa-` scaffolding in
+`src/opt/optimize.lisp` and pinned by `tests/opt-tests.lisp`. There is no CLI flag, no
+transformation, and no pipeline hook yet: `optimize-ir-module` keeps its level 0 identity
+and its #72 level 1 rewrites, and the re-emission of section 3.7 is still planned.
 
 Rules for the roadmap:
 

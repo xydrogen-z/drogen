@@ -702,3 +702,956 @@
                             (incf dce (third stats))
                             (setf current next))))))
          (values current (opt-stats-plist folded branches dce passes)))))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Deterministic SSA scaffolding (issue #189, phase M2)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; The records, the control flow graph builder, and the dominance analysis of
+;;; docs/SSA_OPTIMIZER.md sections 3.2 to 3.6. Nothing in this section runs during
+;;; optimize-ir-module: it changes neither the module that function returns nor its
+;;; statistics plist, and no compiler stage calls it yet. Every name is prefixed ssa- and
+;;; stays internal to the drogen package, so no export is added.
+;;;
+;;; The block numbering is total and independent of every hash table. The entry block is
+;;; 0, and the block a form branches into (an if arm, the fall-through of a br-if, the exit
+;;; of a block region, the header of a loop) is created when that form is entered, so its
+;;; index precedes the indices of the blocks inside the form. Blocks are created by a
+;;; pre-order walk that visits a then arm before its else arm and a loop body before its
+;;; back edge, and a block that nothing branches to stays in the graph with no
+;;; predecessor.
+;;;
+;;; A function body that falls off its end has no terminator in the Core IR, so the tail
+;;; block is closed with an :unreachable terminator: every block then ends with exactly
+;;; one ssa-term, and check-ir-module rejects such a body anyway.
+;;;
+;;; The structured dispatch forms match and try are recorded as linear instructions whose
+;;; nested bodies keep their own shape; elaborating them into the graph belongs to a later
+;;; phase. Every other structured form (if, block, loop, br, br-if, recur, return,
+;;; unreachable, trap) is lowered into blocks and edges.
+
+;;; -------------------------------------------------------------------------------------
+;;; Records of section 3.2
+;;; -------------------------------------------------------------------------------------
+
+(defstruct ssa-value
+  "One value of the SSA form: a dense index, its type, its definition, and its uses."
+  (index 0)
+  (type nil)
+  (def-kind :literal)
+  (def nil)
+  (uses '()))
+
+(defstruct ssa-instr
+  "One Core IR instruction: its node, its operands, its result, its effect metadata of
+   section 3.5, and its source span of section 3.6."
+  (node nil)
+  (op nil)
+  (operands '())
+  (result nil)
+  (pure-p nil)
+  (trapping-p nil)
+  (reads-memory-p nil)
+  (writes-memory-p nil)
+  (barrier-p nil)
+  (span nil))
+
+(defstruct ssa-term
+  "One block terminator. kind is one of :jump, :branch, :return, :unreachable, or :trap.
+   targets is an ordered list of (block-index arg-list) entries, one per successor, and
+   arg-list supplies one value per parameter of the target block."
+  (kind :unreachable)
+  (cond nil)
+  (targets '())
+  (value nil)
+  (span nil))
+
+(defstruct ssa-block
+  "One block of the control flow graph: a dense index, its optional region tag, its
+   ordered parameter list, its instructions, its terminator, and its sorted predecessor
+   and successor block index lists."
+  (index 0)
+  (region-tag nil)
+  (params '())
+  (instrs '())
+  (term nil)
+  (preds '())
+  (succs '()))
+
+(defstruct ssa-fn
+  "One function in SSA form with the cached analyses of section 3.3."
+  (fn-node nil)
+  (blocks #())
+  (entry 0)
+  (region-tree '())
+  (reachable #())
+  (rpo '())
+  (idom #())
+  (dom-tin #())
+  (dom-tout #())
+  (dom-frontiers #())
+  (idom-iters 0))
+
+(defun ssa-sorted-unique (items)
+  "The ascending list of the distinct block indices of items."
+  (sort (remove-duplicates (copy-list items)) #'<))
+
+;;; -------------------------------------------------------------------------------------
+;;; Effect metadata of section 3.5
+;;; -------------------------------------------------------------------------------------
+
+(defparameter *ssa-typed-prefixes*
+  '("i32" "i64" "u32" "u64" "f32" "f64" "bool")
+  "The type prefixes of the typed opcode forms such as i32.add or f64.to-i32-trunc-s.")
+
+(defparameter *ssa-trapping-heads* '("unreachable" "trap" "fuel-tick")
+  "The untyped Core IR instructions that abort through a checked failure.")
+
+(defparameter *ssa-read-heads*
+  '("load" "field-get" "array-get" "tag-get" "global-get"
+    "ptr-read" "bytes-get" "slice-get" "enum-tag" "enum-payload")
+  "The Core IR instructions that read memory, per docs/SSA_OPTIMIZER.md section 3.5.")
+
+(defparameter *ssa-write-heads*
+  '("store" "field-set" "array-set" "global-set" "ptr-write" "enum-set")
+  "The Core IR instructions that write memory, per docs/SSA_OPTIMIZER.md section 3.5.")
+
+(defparameter *ssa-alloc-heads* '("alloc" "region-push" "region-pop" "closure-make")
+  "The Core IR instructions that allocate.")
+
+(defparameter *ssa-barrier-heads*
+  '("call" "call-indirect" "io" "fs" "env" "ffi" "unsafe"
+    "fuel-tick" "atomic-load" "atomic-store" "atomic-rmw" "atomic-fence" "cmpxchg"
+    "proc-exit")
+  "The instruction heads that no rewrite may cross, per sections 3.5, 5 and 6.4.")
+
+(defparameter *ssa-callee-first-heads*
+  '("call" "call-indirect" "binop" "unop" "global-get" "global-set"
+    "struct-size" "array-size" "array-len" "enum-size" "alloc" "fn-ref"
+    "addr-of")
+  "The instruction heads whose first operand slot names a callee or a type instead of a
+   value, so that the operator and element extraction skips it.")
+
+(defparameter *ssa-pure-heads*
+  '("fn-ref" "struct-size" "array-size" "array-len" "enum-size" "str-len" "bytes-len"
+    "slice-len" "addr-of" "enum-is" "opt/none" "opt/some" "res/ok" "res/err")
+  "The untyped Core IR instructions that neither trap nor touch memory nor call anything.")
+
+(defun ssa-instruction-head (node)
+  "The instruction head name of one Core IR instruction node, or of a bare head string."
+  (cond
+    ((stringp node) node)
+    ((and node (ast-node-p node) (ir-node-list-p node)) (ir-head node))
+    (t nil)))
+
+(defun ssa-instruction-opcode (node)
+  "The typed opcode a Core IR instruction applies, or nil when it applies none.
+   A head such as i32.add is its own opcode, and binop or unop carries its opcode in the
+   first operand slot."
+  (cond
+    ((stringp node) (if (find #\. node) node nil))
+    ((and node (ast-node-p node) (ir-node-list-p node))
+     (let ((head (ir-head node))
+           (kids (ir-children node)))
+       (cond
+         ((null head) nil)
+         ((find #\. head) head)
+         ((member head '("binop" "unop") :test #'string=)
+          (ir-symbol-name (second kids)))
+         (t nil))))
+    (t nil)))
+
+(defun ssa-conversion-op-p (op)
+  "True when op names a conversion, spelled to-TARGET-mode."
+  (and (stringp op) (>= (length op) 3) (string= "to-" (subseq op 0 3))))
+
+(defun ssa-truncating-conversion-op-p (op)
+  "True when op names a trapping float to integer truncation."
+  (and (stringp op)
+       (>= (length op) 3)
+       (string= "to-" (subseq op 0 3))
+       (not (null (search "trunc" op)))))
+
+(defun ssa-opcode-trapping-p (opcode)
+  "True when the typed opcode opcode may abort through a checked failure."
+  (multiple-value-bind (prefix op) (ir-opcode-parts opcode)
+    (and prefix
+         op
+         (member prefix *ssa-typed-prefixes* :test #'string=)
+         (or (ir-trapping-op-p op)
+             (ssa-truncating-conversion-op-p op)))))
+
+(defun ssa-opcode-pure-p (opcode)
+  "True when the typed opcode opcode neither traps nor touches memory nor calls anything."
+  (multiple-value-bind (prefix op) (ir-opcode-parts opcode)
+    (and prefix
+         op
+         (member prefix *ssa-typed-prefixes* :test #'string=)
+         (not (ssa-opcode-trapping-p opcode))
+         (or (member op *ir-integer-binary-ops* :test #'string=)
+             (member op *ir-integer-unary-ops* :test #'string=)
+             (member op *ir-float-binary-ops* :test #'string=)
+             (member op *ir-float-unary-ops* :test #'string=)
+             (member op *ir-bool-binary-ops* :test #'string=)
+             (member op *ir-bool-unary-ops* :test #'string=)
+             (ssa-conversion-op-p op)))))
+
+(defun ssa-classify-instr (node)
+  "The effect metadata plist of one Core IR instruction node, or of a bare instruction
+   head string: (:pure-p B :trapping-p B :reads-memory-p B :writes-memory-p B
+   :barrier-p B :allocating-p B), per docs/SSA_OPTIMIZER.md section 3.5.
+
+   The metadata is a function of the instruction head and the shared Core IR tables only,
+   and therefore never depends on the level, on a pass, or on the statistics. An
+   instruction whose head is not recognized is treated as a barrier, a write, and a trap
+   at once, which is the unknown-effect rule of section 3.5."
+  (let* ((head (ssa-instruction-head node))
+         (opcode (ssa-instruction-opcode node))
+         (memory (and head (ir-memory-op-spec head)))
+         (memory-store (and memory (ir-memory-op-store-p memory) t))
+         (reads (and head
+                     (or (not (null (member head *ssa-read-heads* :test #'string=)))
+                         (and memory (not memory-store)))))
+         (writes (and head
+                      (or (not (null (member head *ssa-write-heads* :test #'string=)))
+                          memory-store)))
+         (allocating (and head
+                          (or (not (null (member head *ssa-alloc-heads* :test #'string=)))
+                              (ir-arena-builtin-p head))))
+         (trapping (and head
+                        (or (not (null (member head *ssa-trapping-heads* :test #'string=)))
+                            (and opcode (ssa-opcode-trapping-p opcode)))))
+         (barrier (and head
+                       (or (not (null (member head *ssa-barrier-heads* :test #'string=)))
+                           (ir-io-builtin-p head)
+                           (ir-host-builtin-p head))))
+         (known (and head
+                     (or reads writes allocating barrier trapping memory
+                         (not (null (member head *ssa-pure-heads* :test #'string=)))
+                         (and opcode (ssa-opcode-pure-p opcode)))))
+         (pure (and known (not trapping) (not reads) (not writes)
+                    (not allocating) (not barrier))))
+    (unless known
+      (setf barrier t
+            writes t
+            trapping t))
+    (list :pure-p (and pure t)
+          :trapping-p (and trapping t)
+          :reads-memory-p (and reads t)
+          :writes-memory-p (and writes t)
+          :barrier-p (and barrier t)
+          :allocating-p (and allocating t))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Control flow graph builder of section 3.2
+;;; -------------------------------------------------------------------------------------
+
+(defstruct ssa-builder
+  "The mutable state of one control flow graph construction. blocks is a vector with a
+   fill pointer, values holds the ssa-values in reverse dense index order, locals maps a
+   source name to the ssa-value it currently holds, labels maps an enclosing region label
+   to its block, recur-loops is the stack of enclosing (header params) recur loops, and
+   the region stack and tree record the nesting of the source body."
+  (blocks nil)
+  (current 0)
+  (values '())
+  (value-count 0)
+  (locals '())
+  (labels '())
+  (recur-loops '())
+  (region-stack '())
+  (region-tree '()))
+
+(defun ssa-new-builder ()
+  "A fresh builder holding the single entry block at index 0."
+  (let ((b (make-ssa-builder)))
+    (setf (ssa-builder-blocks b) (make-array 8 :adjustable t :fill-pointer 0))
+    (ssa-builder-new-block b)
+    (setf (ssa-builder-current b) 0)
+    b))
+
+(defun ssa-builder-block (b index)
+  "The block of the builder b at the dense index index."
+  (aref (ssa-builder-blocks b) index))
+
+(defun ssa-builder-current-block (b)
+  "The block the builder b currently writes into."
+  (ssa-builder-block b (ssa-builder-current b)))
+
+(defun ssa-builder-current-region (b)
+  "The region tag of the innermost open region of the builder b, or nil at top level."
+  (first (ssa-builder-region-stack b)))
+
+(defun ssa-builder-new-block (b)
+  "Append one empty block to the graph of b and return its dense index."
+  (let ((index (length (ssa-builder-blocks b))))
+    (vector-push-extend (make-ssa-block :index index
+                                        :region-tag (ssa-builder-current-region b))
+                        (ssa-builder-blocks b))
+    index))
+
+(defun ssa-builder-enter-region (b kind label)
+  "Record one region of kind and label in pre-order and open it."
+  (let ((depth (length (ssa-builder-region-stack b))))
+    (setf (ssa-builder-region-tree b)
+          (append (ssa-builder-region-tree b) (list (list kind label depth))))
+    (push label (ssa-builder-region-stack b))))
+
+(defun ssa-builder-exit-region (b)
+  "Close the innermost open region of b."
+  (pop (ssa-builder-region-stack b)))
+
+(defun ssa-builder-lookup-label (b label)
+  "The block index the enclosing region labelled label names, or nil."
+  (let ((entry (and (stringp label)
+                    (assoc label (ssa-builder-labels b) :test #'string=))))
+    (cdr entry)))
+
+(defun ssa-new-value (b type def-kind def)
+  "One fresh ssa-value of the builder b, numbered in creation order."
+  (let ((value (make-ssa-value :index (ssa-builder-value-count b)
+                               :type type
+                               :def-kind def-kind
+                               :def def)))
+    (incf (ssa-builder-value-count b))
+    (push value (ssa-builder-values b))
+    value))
+
+(defun ssa-bind-local (b name value)
+  "Let the source local name hold the ssa-value value in the builder b."
+  (when (stringp name)
+    (push (cons name value) (ssa-builder-locals b)))
+  value)
+
+(defun ssa-local-value (b name)
+  "The ssa-value the source local name currently holds, or nil."
+  (let ((entry (and (stringp name)
+                    (assoc name (ssa-builder-locals b) :test #'string=))))
+    (cdr entry)))
+
+(defun ssa-type-text (node)
+  "The Core IR type text one type node names, or nil."
+  (cond
+    ((null node) nil)
+    ((ir-symbol-name node) (ir-symbol-name node))
+    ((ir-node-list-p node) (ir-head node))
+    (t nil)))
+
+(defun ssa-literal-type (node)
+  "The Core IR type text of one literal node, or nil."
+  (cond
+    ((null node) nil)
+    ((not (ast-node-p node)) nil)
+    ((member (ast-node-kind node) '(:int :float) :test #'eq)
+     (getf (ast-node-value node) :type))
+    ((eq :bool (ast-node-kind node)) "bool")
+    ((eq :unit (ast-node-kind node)) "unit")
+    ((eq :string (ast-node-kind node)) "str")
+    ((eq :bytes (ast-node-kind node)) "bytes")
+    (t nil)))
+
+(defun ssa-resolve-operand (b node)
+  "The ssa-value one operand node denotes, or nil when it denotes none. A symbol resolves
+   to the value its source local holds, and a literal becomes one literal value; anything
+   else is unknown to the graph."
+  (cond
+    ((null node) nil)
+    ((not (ast-node-p node)) nil)
+    ((ir-node-list-p node) nil)
+    ((eq :symbol (ast-node-kind node))
+     (ssa-local-value b (ast-node-value node)))
+    (t (ssa-new-value b (ssa-literal-type node) :literal node))))
+
+(defun ssa-block-append-instr (block instr)
+  "Append instr to the instruction list of block, keeping the source order."
+  (setf (ssa-block-instrs block) (append (ssa-block-instrs block) (list instr)))
+  instr)
+
+(defun ssa-block-open-p (block)
+  "True when block has no terminator yet."
+  (null (ssa-block-term block)))
+
+(defun ssa-set-term (block term)
+  "Give block the terminator term when it has none yet and return its terminator."
+  (when (null (ssa-block-term block))
+    (setf (ssa-block-term block) term))
+  (ssa-block-term block))
+
+(defun ssa-target (index args)
+  "One terminator target entry: the block index and the values the edge supplies."
+  (list index args))
+
+(defun ssa-connect-jump (from to args span)
+  "Terminate the block from with a jump to the block to when from is still open."
+  (when (ssa-block-open-p from)
+    (ssa-set-term from (make-ssa-term :kind :jump
+                                      :targets (list (ssa-target to args))
+                                      :span span)))
+  from)
+
+(defun ssa-connect-fallthrough (from to span)
+  "Terminate the block from with a jump to the block to when from is still open. Fall
+   through carries no value, so it targets only a block with no parameter."
+  (ssa-connect-jump from to '() span))
+
+(defun ssa-instr-operands (head node)
+  "The operand nodes of one linear instruction, in source order."
+  (let* ((kids (ir-children node))
+         (rest-kids (rest kids)))
+    (cond
+      ((null head) rest-kids)
+      ((member head '("let" "const") :test #'string=)
+       (let ((value-node (car (last rest-kids))))
+         (if value-node (list value-node) '())))
+      ((member head '("binop" "unop") :test #'string=) (cddr kids))
+      ((find #\. head) rest-kids)
+      ((and (member head *ssa-callee-first-heads* :test #'string=)
+            (ir-symbol-name (first rest-kids)))
+       (rest rest-kids))
+      (t (remove-if-not (lambda (kid)
+                          (and kid (ast-node-p kid) (not (ir-node-list-p kid))))
+                        rest-kids)))))
+
+(defun ssa-make-instr (b node op operands result)
+  "Build one ssa-instr of the instruction node, record the uses its operands make, and
+   append it to the current block. The span of node is kept field for field."
+  (let* ((effect-node (if (member op '("let" "const") :test #'string=)
+                          (first operands)
+                          node))
+         (meta (ssa-classify-instr effect-node))
+         (instr (make-ssa-instr :node node
+                                :op op
+                                :operands operands
+                                :result result
+                                :pure-p (getf meta :pure-p)
+                                :trapping-p (getf meta :trapping-p)
+                                :reads-memory-p (getf meta :reads-memory-p)
+                                :writes-memory-p (getf meta :writes-memory-p)
+                                :barrier-p (getf meta :barrier-p)
+                                :span (ir-span node))))
+    (dolist (operand operands)
+      (let ((value (and (ast-node-p operand)
+                        (eq :symbol (ast-node-kind operand))
+                        (ssa-local-value b (ast-node-value operand)))))
+        (when value
+          (push instr (ssa-value-uses value)))))
+    (ssa-block-append-instr (ssa-builder-current-block b) instr)
+    instr))
+
+(defun ssa-lower-sequence (b nodes)
+  "Lower one instruction sequence into the current block of b and return the block index
+   execution falls into. An instruction after a terminated block is not lowered."
+  (dolist (node nodes)
+    (when (and node (ssa-block-open-p (ssa-builder-current-block b)))
+      (ssa-lower-instruction b node)))
+  (ssa-builder-current b))
+
+(defun ssa-lower-instruction (b node)
+  "Lower one instruction node of the body of b."
+  (when (ir-node-list-p node)
+    (ssa-lower-list-instruction b node)))
+
+(defun ssa-lower-list-instruction (b node)
+  "Lower one list instruction node of the body of b."
+  (let ((head (ir-head node)))
+    (cond
+      ((null head) nil)
+      ((string= head "if") (ssa-lower-if b node))
+      ((string= head "block") (ssa-lower-block b node))
+      ((string= head "loop") (ssa-lower-loop b node))
+      ((string= head "br") (ssa-lower-br b node))
+      ((string= head "br-if") (ssa-lower-br-if b node))
+      ((string= head "recur") (ssa-lower-recur b node))
+      ((string= head "return") (ssa-lower-return b node))
+      ((string= head "unreachable") (ssa-lower-trap b node :unreachable))
+      ((string= head "trap") (ssa-lower-trap b node :trap))
+      ((string= head "let") (ssa-lower-let b node))
+      ((string= head "const") (ssa-lower-const b node))
+      (t (ssa-lower-linear b node)))))
+
+(defun ssa-lower-linear (b node)
+  "Record one linear instruction in the current block of b and return it."
+  (let ((head (ir-head node)))
+    (ssa-make-instr b node head (ssa-instr-operands head node) nil)))
+
+(defun ssa-lower-binding (b node kids)
+  "Lower one binding whose children are (name type rhs) or (name rhs). node is the AST node
+   whose span the recorded instruction keeps, and one ssa-value is its result."
+  (let* ((name (ir-symbol-name (first kids)))
+         (value-node (and (> (length kids) 1) (car (last kids))))
+         (type-node (and (> (length kids) 2) (second kids)))
+         (value (ssa-new-value b (ssa-type-text type-node) :instr node)))
+    (ssa-make-instr b node "let" (if value-node (list value-node) '()) value)
+    (ssa-bind-local b name value)
+    node))
+
+(defun ssa-lower-let (b node)
+  "Lower one let form. A binding list lowers its bindings in order and then its body, and
+   a simple binding lowers into one value of the current block."
+  (let* ((kids (ir-children node))
+         (rest-kids (rest kids)))
+    (cond
+      ((null rest-kids) nil)
+      ((ir-node-list-p (first rest-kids))
+       (dolist (entry (ir-children (first rest-kids)))
+         (when (and entry (ir-node-list-p entry))
+           (ssa-lower-binding b entry (ir-children entry))))
+       (ssa-lower-sequence b (rest rest-kids)))
+      (t (ssa-lower-binding b node rest-kids)))))
+
+(defun ssa-lower-const (b node)
+  "Lower one const form into one value of the current block."
+  (let ((rest-kids (rest (ir-children node))))
+    (if (null rest-kids)
+        nil
+        (ssa-lower-binding b node rest-kids))))
+
+(defun ssa-lower-if (b node)
+  "Lower one (if cond (then ...) (else ...)) form into a diamond and return its join
+   block. The then block is created before the else block, and the join block after both."
+  (let* ((kids (ir-children node))
+         (cond-value (ssa-resolve-operand b (second kids)))
+         (entry (ssa-builder-current-block b))
+         (then-block (ssa-builder-new-block b))
+         (else-block (ssa-builder-new-block b))
+         (span (ir-span node)))
+    (ssa-set-term entry (make-ssa-term :kind :branch
+                                       :cond cond-value
+                                       :targets (list (ssa-target then-block '())
+                                                      (ssa-target else-block '()))
+                                       :span span))
+    (setf (ssa-builder-current b) then-block)
+    (ssa-lower-sequence b (opt-arm-nodes (third kids)))
+    (let ((then-end (ssa-builder-current b)))
+      (setf (ssa-builder-current b) else-block)
+      (ssa-lower-sequence b (opt-arm-nodes (fourth kids)))
+      (let* ((else-end (ssa-builder-current b))
+             (join (ssa-builder-new-block b)))
+        (ssa-connect-fallthrough (ssa-builder-block b then-end) join span)
+        (ssa-connect-fallthrough (ssa-builder-block b else-end) join span)
+        (setf (ssa-builder-current b) join)
+        join))))
+
+(defun ssa-lower-block (b node)
+  "Lower one (block $label body ...) region and return its exit block. A br to the label
+   leaves the region, so the exit block is created when the form is entered."
+  (let* ((kids (ir-children node))
+         (label (ir-symbol-name (second kids)))
+         (span (ir-span node))
+         (saved-labels (ssa-builder-labels b))
+         (exit (ssa-builder-new-block b)))
+    (when label
+      (push (cons label exit) (ssa-builder-labels b)))
+    (ssa-builder-enter-region b :block label)
+    (ssa-lower-sequence b (cddr kids))
+    (ssa-connect-fallthrough (ssa-builder-block b (ssa-builder-current b)) exit span)
+    (ssa-builder-exit-region b)
+    (setf (ssa-builder-labels b) saved-labels)
+    (setf (ssa-builder-current b) exit)
+    exit))
+
+(defun ssa-lower-loop (b node)
+  "Lower one loop form: the checked loop (loop ((i i32 init) ...) body ...) of issue #46 or
+   the labelled WebAssembly loop form (loop $label body ...)."
+  (if (ir-node-list-p (second (ir-children node)))
+      (ssa-lower-recur-loop b node)
+      (ssa-lower-labelled-loop b node)))
+
+(defun ssa-lower-recur-loop (b node)
+  "Lower one (loop ((i i32 init) ...) body ...) form. The header block carries one
+   parameter per loop variable, the preheader supplies its initial values, and every recur
+   jumps back to the header with one value per parameter."
+  (let* ((kids (ir-children node))
+         (bindings (ir-children (second kids)))
+         (span (ir-span node))
+         (names '())
+         (params '())
+         (inits '()))
+    (ssa-builder-enter-region b :loop :recur)
+    (let ((header (ssa-builder-new-block b)))
+      (dolist (entry bindings)
+        (let* ((entry-kids (and (ir-node-list-p entry) (ir-children entry)))
+               (value (ssa-new-value b (ssa-type-text (second entry-kids)) :param entry)))
+          (push (ir-symbol-name (first entry-kids)) names)
+          (push value params)
+          (push (ssa-resolve-operand b (third entry-kids)) inits)))
+      (setf names (nreverse names)
+            params (nreverse params)
+            inits (nreverse inits))
+      (setf (ssa-block-params (ssa-builder-block b header)) params)
+      (ssa-connect-jump (ssa-builder-current-block b) header inits span)
+      (let ((saved-locals (ssa-builder-locals b)))
+        (loop for name in names
+              for value in params
+              do (ssa-bind-local b name value))
+        (push (cons header params) (ssa-builder-recur-loops b))
+        (setf (ssa-builder-current b) header)
+        (ssa-lower-sequence b (cddr kids))
+        (pop (ssa-builder-recur-loops b))
+        (ssa-builder-exit-region b)
+        (let ((exit (ssa-builder-new-block b)))
+          (ssa-connect-fallthrough (ssa-builder-block b (ssa-builder-current b)) exit span)
+          (setf (ssa-builder-locals b) saved-locals)
+          (setf (ssa-builder-current b) exit)
+          exit)))))
+
+(defun ssa-lower-labelled-loop (b node)
+  "Lower one (loop $label body ...) form. A br to the label jumps back to the header block
+   of the loop, and falling off the end of the body leaves the loop."
+  (let* ((kids (ir-children node))
+         (label (ir-symbol-name (second kids)))
+         (span (ir-span node))
+         (saved-labels (ssa-builder-labels b)))
+    (ssa-builder-enter-region b :loop label)
+    (let ((header (ssa-builder-new-block b)))
+      (ssa-connect-jump (ssa-builder-current-block b) header '() span)
+      (when label
+        (push (cons label header) (ssa-builder-labels b)))
+      (setf (ssa-builder-current b) header)
+      (ssa-lower-sequence b (cddr kids))
+      (ssa-builder-exit-region b)
+      (setf (ssa-builder-labels b) saved-labels)
+      (let ((exit (ssa-builder-new-block b)))
+        (ssa-connect-fallthrough (ssa-builder-block b (ssa-builder-current b)) exit span)
+        (setf (ssa-builder-current b) exit)
+        exit))))
+
+(defun ssa-lower-br (b node)
+  "Lower one (br $label) instruction into a jump to the block the label names."
+  (let* ((label (ir-symbol-name (second (ir-children node))))
+         (target (ssa-builder-lookup-label b label)))
+    (when target
+      (ssa-connect-jump (ssa-builder-current-block b) target '() (ir-span node)))
+    node))
+
+(defun ssa-lower-br-if (b node)
+  "Lower one (br-if $label cond) instruction into a branch to the block the label names
+   and to one fresh fall-through block."
+  (let* ((kids (ir-children node))
+         (label (ir-symbol-name (second kids)))
+         (target (ssa-builder-lookup-label b label)))
+    (when target
+      (let* ((cond-value (ssa-resolve-operand b (third kids)))
+             (entry (ssa-builder-current-block b))
+             (fall (ssa-builder-new-block b)))
+        (ssa-set-term entry (make-ssa-term :kind :branch
+                                           :cond cond-value
+                                           :targets (list (ssa-target target '())
+                                                          (ssa-target fall '()))
+                                           :span (ir-span node)))
+        (setf (ssa-builder-current b) fall)))
+    node))
+
+(defun ssa-lower-recur (b node)
+  "Lower one (recur ...) instruction into a jump back to the header of the innermost
+   enclosing checked loop."
+  (let ((loop (first (ssa-builder-recur-loops b))))
+    (when loop
+      (ssa-connect-jump (ssa-builder-current-block b)
+                        (car loop)
+                        (mapcar (lambda (arg) (ssa-resolve-operand b arg))
+                                (rest (ir-children node)))
+                        (ir-span node)))
+    node))
+
+(defun ssa-lower-return (b node)
+  "Lower one (return value) instruction into a return terminator."
+  (let ((value-node (second (ir-children node))))
+    (ssa-set-term (ssa-builder-current-block b)
+                  (make-ssa-term :kind :return
+                                 :value (and value-node (ssa-resolve-operand b value-node))
+                                 :span (ir-span node))))
+  node)
+
+(defun ssa-lower-trap (b node kind)
+  "Lower one trap instruction of kind into a terminator."
+  (ssa-set-term (ssa-builder-current-block b) (make-ssa-term :kind kind :span (ir-span node)))
+  node)
+
+(defun ssa-fn-member (fn-node head)
+  "The first member of one (ir-fn ...) node headed by head, or nil."
+  (find-if (lambda (kid) (and (ir-node-list-p kid) (equal head (ir-head kid))))
+           (ir-children fn-node)))
+
+(defun ssa-vector-copy (vector)
+  "A simple vector holding the same elements as vector."
+  (let* ((n (length vector))
+         (copy (make-array n)))
+    (dotimes (i n copy)
+      (setf (aref copy i) (aref vector i)))))
+
+(defun ssa-build-edges (blocks n)
+  "Fill the sorted predecessor and successor lists of every block from the terminators."
+  (dotimes (i n)
+    (let ((block (aref blocks i)))
+      (setf (ssa-block-preds block) '()
+            (ssa-block-succs block) '())))
+  (dotimes (i n)
+    (let ((block (aref blocks i))
+          (term (ssa-block-term (aref blocks i))))
+      (when term
+        (dolist (target (ssa-term-targets term))
+          (let ((j (first target)))
+            (when (and (integerp j) (>= j 0) (< j n))
+              (push j (ssa-block-succs block))
+              (push i (ssa-block-preds (aref blocks j)))))))))
+  (dotimes (i n)
+    (let ((block (aref blocks i)))
+      (setf (ssa-block-succs block) (ssa-sorted-unique (ssa-block-succs block))
+            (ssa-block-preds block) (ssa-sorted-unique (ssa-block-preds block)))))
+  blocks)
+
+(defun ssa-build-fn-cfg (fn-node)
+  "Build the deterministic control flow graph of one Core IR (ir-fn ...) node.
+
+   Returns its ssa-fn with the blocks, their edges, the region tree, and the value table
+   filled in. The analyses of section 3.3 are left to ssa-compute-dominance, so a caller
+   reads either the graph alone or the graph with its dominance cache."
+  (let* ((params-member (ssa-fn-member fn-node "params"))
+         (body-member (ssa-fn-member fn-node "body"))
+         (params (and params-member (rest (ir-children params-member))))
+         (body (and body-member (rest (ir-children body-member))))
+         (b (ssa-new-builder)))
+    ;; the parameters of the function are values defined at entry, in declaration order
+    (dolist (param params)
+      (let* ((entry-kids (and (ir-node-list-p param) (ir-children param)))
+             (value (ssa-new-value b (ssa-type-text (second entry-kids)) :param param)))
+        (ssa-bind-local b (ir-symbol-name (first entry-kids)) value)))
+    (ssa-lower-sequence b body)
+    ;; close the tail block when execution can fall off the end of the body
+    (let ((tail (ssa-builder-current-block b)))
+      (when (ssa-block-open-p tail)
+        (ssa-set-term tail (make-ssa-term :kind :unreachable
+                                          :span (ir-span body-member)))))
+    (let* ((blocks (ssa-builder-blocks b))
+           (n (length blocks)))
+      (ssa-build-edges blocks n)
+      ;; the use lists of one value are in encounter order
+      (dolist (value (ssa-builder-values b))
+        (setf (ssa-value-uses value) (nreverse (ssa-value-uses value))))
+      (make-ssa-fn :fn-node fn-node
+                   :blocks (ssa-vector-copy blocks)
+                   :entry 0
+                   :region-tree (ssa-builder-region-tree b)))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Dominance analysis of section 3.3
+;;; -------------------------------------------------------------------------------------
+
+(defun ssa-compute-reachable (blocks n entry)
+  "A vector of reachability flags for the n blocks of blocks, computed by a worklist that
+   visits the blocks in ascending successor index order."
+  (let ((reachable (make-array n :initial-element nil))
+        (valid (and (integerp entry) (>= entry 0) (< entry n)))
+        (worklist '()))
+    (when valid
+      (setf (aref reachable entry) t)
+      (setf worklist (list entry)))
+    (loop while worklist do
+      (let* ((b (pop worklist))
+             (succs (ssa-block-succs (aref blocks b))))
+        (dolist (s succs)
+          (unless (aref reachable s)
+            (setf (aref reachable s) t)
+            (setf worklist (append worklist (list s)))))))
+    reachable))
+
+(defun ssa-compute-rpo (blocks n entry reachable)
+  "The deterministic reverse post-order of the reachable blocks: a depth first walk from
+   the entry that pushes the successors of a block in ascending block index order. A block
+   that is unreachable is never listed."
+  (let ((visited (make-array n :initial-element nil))
+        (order '())
+        (stack '()))
+    (when (and (integerp entry) (>= entry 0) (< entry n) (aref reachable entry))
+      (setf (aref visited entry) t)
+      (push (list entry 0) stack)
+      (loop while stack do
+        (let* ((frame (first stack))
+               (b (first frame))
+               (i (second frame))
+               (succs (ssa-block-succs (aref blocks b))))
+          (if (< i (length succs))
+              (let ((s (nth i succs)))
+                (setf (second frame) (1+ i))
+                (when (and (aref reachable s) (not (aref visited s)))
+                  (setf (aref visited s) t)
+                  (push (list s 0) stack)))
+              (progn (push b order) (pop stack))))))
+    ;; a block is pushed when its walk finishes, so the accumulated list already runs
+    ;; from the entry block to the last leaf: it is the reverse post-order.
+    order))
+
+(defun ssa-idom-meet (a b idom dfn)
+  "The nearest common dominator of the two blocks a and b, by the standard intersection
+   over the reverse post-order numbering dfn."
+  (let ((x a)
+        (y b))
+    (loop while (/= x y) do
+      (loop while (> (aref dfn x) (aref dfn y)) do (setf x (aref idom x)))
+      (loop while (> (aref dfn y) (aref dfn x)) do (setf y (aref idom y))))
+    x))
+
+(defun ssa-idom-candidate (blocks b idom dfn reachable)
+  "The immediate dominator candidate of the block b from the successors of its reachable
+   predecessors, or nil when no predecessor has an immediate dominator yet."
+  (let ((result nil))
+    (dolist (p (ssa-block-preds (aref blocks b)))
+      (when (and (aref reachable p) (>= (aref dfn p) 0) (>= (aref idom p) 0))
+        (setf result (if (null result)
+                         p
+                         (ssa-idom-meet result p idom dfn)))))
+    result))
+
+(defun ssa-compute-idom (blocks n entry rpo reachable)
+  "The immediate dominator vector of the blocks of blocks, computed by the iterative
+   intersection over the reverse post-order until no immediate dominator changes.
+   Returns (values idom iters), with iters the number of iterations of the fixed point."
+  (let ((dfn (make-array n :initial-element -1))
+        (idom (make-array n :initial-element -1))
+        (position 0)
+        (iters 0)
+        (changed t))
+    (dolist (b rpo)
+      (setf (aref dfn b) position)
+      (incf position))
+    (when (and (integerp entry) (>= entry 0) (< entry n))
+      (setf (aref idom entry) entry))
+    (loop while changed do
+      (setf changed nil)
+      (incf iters)
+      (dolist (b rpo)
+        (unless (= b entry)
+          (let ((candidate (ssa-idom-candidate blocks b idom dfn reachable)))
+            (when (and candidate (/= candidate (aref idom b)))
+              (setf (aref idom b) candidate)
+              (setf changed t))))))
+    (values idom iters)))
+
+(defun ssa-compute-dom-tree (blocks n idom reachable entry)
+  "The entry and exit stamps of a pre-order walk over the dominator tree, so that the
+   dominates query of section 3.3 is O(1). Returns (values tin tout)."
+  (let ((children (make-array n :initial-element nil))
+        (tin (make-array n :initial-element -1))
+        (tout (make-array n :initial-element -1))
+        (clock 0))
+    (dotimes (i n)
+      (when (and (aref reachable i) (>= (aref idom i) 0) (/= i (aref idom i)))
+        (push i (aref children (aref idom i)))))
+    (dotimes (i n)
+      (setf (aref children i) (ssa-sorted-unique (aref children i))))
+    (labels ((walk (b)
+               (setf (aref tin b) clock)
+               (incf clock)
+               (dolist (child (aref children b))
+                 (walk child))
+               (setf (aref tout b) clock)
+               (incf clock)))
+      (when (and (integerp entry) (>= entry 0) (< entry n) (aref reachable entry))
+        (walk entry)))
+    (values tin tout)))
+
+(defun ssa-compute-dominance-frontiers (blocks n idom reachable entry)
+  "The dominance frontier of every block, each an ascending block index list. For every
+   block with two or more reachable predecessors, the walk climbs the immediate dominator
+   chain from each predecessor up to the immediate dominator of the block itself."
+  (let ((frontiers (make-array n :initial-element nil)))
+    (dotimes (i n)
+      (let ((preds (remove-if-not (lambda (p) (and (aref reachable p) (>= (aref idom p) 0)))
+                                  (ssa-block-preds (aref blocks i)))))
+        (when (>= (length preds) 2)
+          (dolist (p preds)
+            (let ((runner p))
+              (loop while (and (>= runner 0)
+                               (/= runner (aref idom i))
+                               (/= runner entry)
+                               (>= (aref idom runner) 0)
+                               (aref reachable runner))
+                    do (push i (aref frontiers runner))
+                       (setf runner (aref idom runner))))))))
+    (dotimes (i n)
+      (setf (aref frontiers i) (ssa-sorted-unique (aref frontiers i))))
+    frontiers))
+
+(defun ssa-compute-dominance (sfn)
+  "Fill the reachability, reverse post-order, immediate dominator, dominator tree, and
+   dominance frontier caches of sfn in place and return sfn."
+  (let* ((blocks (ssa-fn-blocks sfn))
+         (n (length blocks))
+         (entry (ssa-fn-entry sfn))
+         (reachable (ssa-compute-reachable blocks n entry))
+         (rpo (ssa-compute-rpo blocks n entry reachable)))
+    (multiple-value-bind (idom iters) (ssa-compute-idom blocks n entry rpo reachable)
+      (multiple-value-bind (tin tout) (ssa-compute-dom-tree blocks n idom reachable entry)
+        (setf (ssa-fn-reachable sfn) reachable
+              (ssa-fn-rpo sfn) rpo
+              (ssa-fn-idom sfn) idom
+              (ssa-fn-idom-iters sfn) iters
+              (ssa-fn-dom-tin sfn) tin
+              (ssa-fn-dom-tout sfn) tout
+              (ssa-fn-dom-frontiers sfn)
+              (ssa-compute-dominance-frontiers blocks n idom reachable entry))
+        sfn))))
+
+(defun ssa-dominates-p (sfn a b)
+  "True when the block a dominates the block b, in O(1) from the entry and exit stamps of
+   the dominator tree of sfn. A block dominates itself."
+  (let ((tin (ssa-fn-dom-tin sfn))
+        (tout (ssa-fn-dom-tout sfn))
+        (reachable (ssa-fn-reachable sfn)))
+    (and (integerp a)
+         (integerp b)
+         (>= a 0)
+         (< a (length tin))
+         (>= b 0)
+         (< b (length tin))
+         (aref reachable a)
+         (aref reachable b)
+         (<= (aref tin a) (aref tin b))
+         (>= (aref tout a) (aref tout b)))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Block parameter well formedness of section 3.4
+;;; -------------------------------------------------------------------------------------
+
+(defun ssa-roundtrip-check (sfn)
+  "Verify the block parameter form of one ssa-fn: every block ends with exactly one
+   terminator, every terminator target names an existing block, and every incoming edge
+   supplies one value per parameter of its target. Never signals: returns
+   (values ok-p reason), with reason nil when ok-p is true."
+  (handler-case
+      (let* ((blocks (ssa-fn-blocks sfn))
+             (n (length blocks))
+             (ok t)
+             (reason nil))
+        (cond
+          ((null sfn) (values nil "no ssa-fn"))
+          ((zerop n) (values nil "no blocks"))
+          (t
+           (dotimes (i n)
+             (when ok
+               (let ((term (ssa-block-term (aref blocks i))))
+                 (if (null term)
+                     (progn
+                       (setf ok nil)
+                       (setf reason (format nil "block ~D has no terminator" i)))
+                     (dolist (target (ssa-term-targets term))
+                       (when ok
+                         (let ((j (first target))
+                               (args (second target)))
+                           (cond
+                             ((not (and (integerp j) (>= j 0) (< j n)))
+                              (setf ok nil)
+                              (setf reason (format nil "block ~D jumps to missing block ~A"
+                                                   i j)))
+                             ((/= (length args)
+                                  (length (ssa-block-params (aref blocks j))))
+                              (setf ok nil)
+                              (setf reason
+                                    (format nil
+                                            "block ~D supplies ~D values to block ~D with ~D parameters"
+                                            i (length args) j
+                                            (length (ssa-block-params (aref blocks j))))))))))))))
+           (values ok reason))))
+    (error (condition)
+      (values nil (format nil "internal error: ~A" condition)))))
