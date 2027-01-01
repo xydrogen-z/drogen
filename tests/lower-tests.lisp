@@ -25,18 +25,21 @@
 (defun lt-expect-backends (label ir)
   "Check that one lowered module is accepted by the checker and by both backends."
   (multiple-value-bind (ok check-diags) (drogen:check-ir-module ir)
-    (expect-equal (format nil "~A: the checker reports no diagnostics" label)
+    (expect-equal (format nil "~A: the checker reports no diagnostics~@[ (~{~A~^, ~})~]"
+                          label (mapcar #'drogen:diagnostic-code check-diags))
                   0 (length check-diags))
     (expect-true (format nil "~A: the checker accepts the lowered Core IR" label) ok))
   (multiple-value-bind (bytes wasm-diags) (drogen:emit-wasm-module ir)
-    (expect-equal (format nil "~A: the wasm emitter reports no diagnostics" label)
+    (expect-equal (format nil "~A: the wasm emitter reports no diagnostics~@[ (~{~A~^, ~})~]"
+                          label (mapcar #'drogen:diagnostic-code wasm-diags))
                   0 (length wasm-diags))
     (expect-true (format nil "~A: the wasm module is a non-empty binary" label)
                  (and (vectorp bytes) (> (length bytes) 8)))
     (expect-true (format nil "~A: the wasm module carries the version 1 header" label)
                  (and (vectorp bytes) (wasm-magic-p bytes))))
   (multiple-value-bind (text c99-diags) (drogen:emit-c99-module ir)
-    (expect-equal (format nil "~A: the C99 emitter reports no diagnostics" label)
+    (expect-equal (format nil "~A: the C99 emitter reports no diagnostics~@[ (~{~A~^, ~})~]"
+                          label (mapcar #'drogen:diagnostic-code c99-diags))
                   0 (length c99-diags))
     (expect-true (format nil "~A: the C99 translation unit is non-empty text" label)
                  (and (stringp text) (> (length text) 0)))))
@@ -649,33 +652,6 @@
       (expect-true "lower try shape: rejected" (or (null ir) (not (null diags))))
       (expect-true "lower try shape: the lowerer reports a diagnostic"
                    (not (null diags))))))
-(defun run-lower-tests ()
-  "Run every lowering check and return the number of checks that passed."
-  (let ((*check-count* 0))
-    (lt-check-arithmetic)
-    (lt-check-let-and-if)
-    (lt-check-macro-expansion)
-    (lt-check-export-capability)
-    (lt-check-loop-recur)
-    (lt-check-recur-outside-loop)
-    (lt-check-unsupported)
-    (lt-check-arena-primitives)
-    (lt-check-mem-grow-primitives)
-    (lt-check-def-struct)
-    (lt-check-def-array)
-    (lt-check-def-enum)
-    (lt-check-opt-res-try)
-    (lt-check-view-primitives)
-    (lt-check-io-primitives)
-    (lt-check-globals)
-    (lt-check-function-references)
-    (lt-check-closures)
-    (lt-check-externs)
-    (lt-check-host-shim-primitives)
-    (lt-check-defer)
-    (when (zerop *check-count*)
-      (error "lowering checks produced no checks"))
-    *check-count*))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; View primitives and literals (issue #67)
@@ -1286,3 +1262,292 @@
                        (member "DRG-E3004"
                                (mapcar #'drogen:diagnostic-code check-diags)
                                :test #'string=)))))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Defer on the try, loop, and function exit edges (issue #179)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; A deferred expression runs at every exit edge of its lexical scope. The checks below
+;;; pin the two edges the lexical MVP of issue #179 does not reach on its own: the early
+;;; return edge of a try propagation, which leaves every lexical scope the try sits in,
+;;; and the loop body edge. They also pin the effect soundness of the expanded cleanup and
+;;; the parity of the cleanup order between the Wasm and the C99 backend.
+
+(defun lt-defer-trace-order (text needles)
+  "The labels of NEEDLES, an alist of (label . needle), in the order their needles first
+   occur in TEXT. A label whose needle is absent from TEXT is omitted."
+  (let ((found '()))
+    (dolist (entry needles)
+      (let ((position (search (cdr entry) text)))
+        (when position
+          (push (cons position (car entry)) found))))
+    (mapcar #'cdr (sort found #'< :key #'car))))
+
+(defun lt-defer-tail-from (text marker)
+  "The text from the last occurrence of MARKER to the end, or nil when MARKER is absent."
+  (let ((start (search marker text :from-end t)))
+    (and start (subseq text start))))
+
+(defun lt-defer-try-source ()
+  "A surface module whose load function defers one call in each of two scopes and then
+   propagates through a try."
+  (lt-source
+   "(module example/defer-try"
+   "  (version \"0.1\")"
+   "  (exports load)"
+   "  (imports)"
+   "  (def-fn alpha ((h i32)) -> unit ! (io) (print-str \"alpha\"))"
+   "  (def-fn beta ((h i32)) -> unit ! (io) (print-str \"beta\"))"
+   "  (def-fn step ((h i32)) -> (res i32 i32) ! (alloc panic)"
+   "    (res/ok i32 i32 h))"
+   "  (def-fn load ((h i32)) -> (res i32 i32) ! (io alloc panic)"
+   "    (let [(u1 unit (defer (alpha h)))]"
+   "      (let [(u2 unit (defer (beta h)))]"
+   "        (try (step h) (v i32) (er i32)"
+   "          (res/ok i32 i32 v))))))"))
+
+(defun lt-check-defer-exits ()
+  ;; A try that propagates returns its operand out of the enclosing function, so it exits
+  ;; every lexical scope the try sits in. Those scopes expand their deferred cleanup in
+  ;; the flush section of the try, innermost scope first, before the early return.
+  (multiple-value-bind (ir diags) (drogen:lower-source (lt-defer-try-source)
+                                                       :file "lower-test.drg")
+    (expect-equal "lower defer try: two deferred scopes report no diagnostics"
+                  0 (length diags))
+    (expect-true "lower defer try: two deferred scopes produce Core IR" (not (null ir)))
+    (when ir
+      (lt-expect-backends "lower defer try" ir)
+      (let ((text (lt-function-text ir "load")))
+        (expect-true
+         "lower defer try: the try expands the deferred cleanup of every scope it exits"
+         (and (search "(flush (call beta h) (call alpha h))" text) t)))))
+  ;; A try in a module that defers nothing carries no flush section, so a module without
+  ;; defer lowers exactly as it did before issue #179.
+  (let ((source (lt-source
+                 "(module example/plain-try"
+                 "  (version \"0.1\")"
+                 "  (exports twice)"
+                 "  (imports)"
+                 "  (def-fn step ((h i32)) -> (res i32 i32) ! (alloc panic)"
+                 "    (res/ok i32 i32 h))"
+                 "  (def-fn twice ((h i32)) -> (res i32 i32) ! (alloc panic)"
+                 "    (try (step h) (v i32) (er i32) (res/ok i32 i32 v))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower defer try: a try without defer reports no diagnostics"
+                    0 (length diags))
+      (when ir
+        (let ((text (drogen:print-node ir)))
+          (expect-true "lower defer try: a try without defer carries no flush section"
+                       (null (search "(flush" text)))))))
+  ;; A defer of the loop body arm that leaves the loop is expanded on the edge that leaves
+  ;; the loop, before the return of the value the loop produces, while the edge that recurs
+  ;; keeps the loop running and runs no cleanup.
+  (let ((source (lt-source
+                 "(module example/defer-loop"
+                 "  (version \"0.1\")"
+                 "  (exports scan)"
+                 "  (imports)"
+                 "  (def-fn alpha ((h i32)) -> unit ! (io) (print-str \"alpha\"))"
+                 "  (def-fn scan ((n i32) (h i32)) -> i32 ! (io)"
+                 "    (loop [(i i32 0i32) (acc i32 0i32)]"
+                 "      (if (i32.lt i n)"
+                 "          (recur (i32.add i 1i32) (i32.add acc i))"
+                 "          (let [(u unit (defer (alpha h)))] acc)))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower defer loop: a deferred loop scope reports no diagnostics"
+                    0 (length diags))
+      (expect-true "lower defer loop: a deferred loop scope produces Core IR"
+                   (not (null ir)))
+      (when ir
+        (lt-expect-backends "lower defer loop" ir)
+        (let* ((text (lt-function-text ir "scan"))
+               (call (search "(call alpha h)" text))
+               (loop-start (search "(loop " text))
+               (ret (search "(return " text :from-end t)))
+          (expect-true "lower defer loop: the cleanup runs inside the loop that exits it"
+                       (and call loop-start (< loop-start call)))
+          (expect-true "lower defer loop: the cleanup runs before the return edge"
+                       (and call ret (< call ret)))
+          (expect-true "lower defer loop: the recur edge runs no cleanup"
+                       (let ((recur (search "(recur " text)))
+                         (and recur (< recur call))))))))
+  ;; A defer that a loop body registers runs on every iteration, before the recur that
+  ;; re-enters the loop body, so the cleanup of the iteration is complete when it repeats.
+  (let ((source (lt-source
+                 "(module example/defer-recur"
+                 "  (version \"0.1\")"
+                 "  (exports scan)"
+                 "  (imports)"
+                 "  (def-fn alpha ((h i32)) -> unit ! (io) (print-str \"alpha\"))"
+                 "  (def-fn scan ((n i32) (h i32)) -> i32 ! (io)"
+                 "    (loop [(i i32 0i32) (acc i32 0i32)]"
+                 "      (if (i32.lt i n)"
+                 "          (recur (i32.add i 1i32)"
+                 "                 (i32.add acc (let [(u unit (defer (alpha h)))] i)))"
+                 "          acc))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower defer recur: a per iteration defer reports no diagnostics"
+                    0 (length diags))
+      (expect-true "lower defer recur: a per iteration defer produces Core IR"
+                   (not (null ir)))
+      (when ir
+        (lt-expect-backends "lower defer recur" ir)
+        (let* ((text (lt-function-text ir "scan"))
+               (call (search "(call alpha h)" text))
+               (recur (search "(recur " text)))
+          (expect-true "lower defer recur: the body cleanup is expanded before the recur"
+                       (and call recur (< call recur)))))))
+  ;; The expanded cleanup of the try propagation edge is part of the required effect set of
+  ;; the enclosing function, so a function that declares no io cannot defer an io call there.
+  (let ((source (lt-source
+                 "(module example/defer-try-effect"
+                 "  (version \"0.1\")"
+                 "  (exports bad)"
+                 "  (imports)"
+                 "  (def-fn step ((h i32)) -> (res i32 i32) ! (alloc panic)"
+                 "    (res/ok i32 i32 h))"
+                 "  (def-fn bad ((h i32)) -> (res i32 i32) ! (alloc panic)"
+                 "    (let [(u unit (defer (print-str \"alpha\")))]"
+                 "      (try (step h) (v i32) (er i32) (res/ok i32 i32 v)))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower defer try effect: the module still lowers" 0 (length diags))
+      (expect-true "lower defer try effect: the module produces Core IR" (not (null ir)))
+      (when ir
+        (multiple-value-bind (ok check-diags) (drogen:check-ir-module ir)
+          (expect-true "lower defer try effect: the checker rejects the missing io effect"
+                       (not ok))
+          (expect-true "lower defer try effect: the flush section needs DRG-E3004"
+                       (member "DRG-E3004"
+                               (mapcar #'drogen:diagnostic-code check-diags)
+                               :test #'string=)))))))
+
+(defun lt-check-defer-parity ()
+  "The Wasm and the C99 backend emit the same observable cleanup order for one module of
+   nested defer, try propagation, and a loop boundary."
+  (let ((source (lt-source
+                 "(module example/defer-parity"
+                 "  (version \"0.1\")"
+                 "  (exports load)"
+                 "  (imports)"
+                 "  (def-fn alpha ((h i32)) -> unit ! (io) (print-str \"alpha\"))"
+                 "  (def-fn beta ((h i32)) -> unit ! (io) (print-str \"beta\"))"
+                 "  (def-fn gamma ((h i32)) -> unit ! (io) (print-str \"gamma\"))"
+                 "  (def-fn step ((h i32)) -> (res i32 i32) ! (alloc panic)"
+                 "    (res/ok i32 i32 h))"
+                 "  (def-fn load ((h i32)) -> (res i32 i32) ! (io alloc panic)"
+                 "    (let [(u1 unit (defer (alpha h)))]"
+                 "      (let [(u2 unit (defer (beta h)))]"
+                 "        (try (step h) (v i32) (er i32)"
+                 "          (let [(u3 unit (defer (gamma h)))]"
+                 "            (res/ok i32 i32 v)))))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower defer parity: the module reports no diagnostics"
+                    0 (length diags))
+      (expect-true "lower defer parity: the module produces Core IR" (not (null ir)))
+      (when ir
+        (lt-expect-backends "lower defer parity" ir)
+        (multiple-value-bind (wat wat-diags) (drogen:emit-wat-module ir)
+          (multiple-value-bind (c99 c99-diags) (drogen:emit-c99-module ir)
+            (expect-equal "lower defer parity: the wasm text reports no diagnostics"
+                          0 (length wat-diags))
+            (expect-equal "lower defer parity: the C99 text reports no diagnostics"
+                          0 (length c99-diags))
+            (let ((wat-trace
+                    (lt-defer-trace-order
+                     (lt-defer-tail-from wat "(func $load ")
+                     '(("gamma" . "call $gamma")
+                       ("beta" . "call $beta")
+                       ("alpha" . "call $alpha"))))
+                  (c99-trace
+                    (lt-defer-trace-order
+                     (lt-defer-tail-from c99 "drg_fn_load(")
+                     '(("gamma" . "drg_fn_gamma(")
+                       ("beta" . "drg_fn_beta(")
+                       ("alpha" . "drg_fn_alpha(")))))
+              (expect-true "lower defer parity: both backends emit the same cleanup calls"
+                           (and (not (null wat-trace))
+                                (equal wat-trace c99-trace))))))))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Typed pointers (issue #169)
+;;; -------------------------------------------------------------------------------------
+
+(defun lt-pointer-source (pointer-type effects)
+  "A surface module that takes the address of one local, writes through the pointer and
+   reads the slot back. POINTER-TYPE is the (ptr T) or (mut-ptr T) type of the pointer
+   binding and EFFECTS is the surface effect set of the function."
+  (lt-source
+   "(module example/pointers"
+   "  (version \"0.1\")"
+   "  (exports round-trip)"
+   "  (imports)"
+   (format nil "  (def-fn round-trip ((n i32)) -> i32 ! (~A)" effects)
+   "    (let [(slot i32 n)"
+   (format nil "          (p ~A (addr-of slot))" pointer-type)
+   "          (w unit (ptr-write p 7i32))]"
+   "      (ptr-read p))))"))
+
+(defun lt-check-typed-pointers ()
+  ;; The three pointer primitives of issue #169 lower through the surface like any other
+  ;; language provided primitive, and the Core IR they build is accepted by the checker
+  ;; and by both backends.
+  (let ((source (lt-pointer-source "(mut-ptr i32)" "alloc panic")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower: the typed pointer primitives report no diagnostics"
+                    0 (length diags))
+      (expect-true "lower: the typed pointer primitives produce Core IR" (not (null ir)))
+      (when ir
+        (let ((text (drogen:print-node ir)))
+          (expect-true "lower: the lowered module carries the addr-of instruction"
+                       (not (null (search "(addr-of slot)" text))))
+          (expect-true "lower: the lowered module carries the ptr-write instruction"
+                       (not (null (search "(ptr-write p 7i32)" text))))
+          (expect-true "lower: the lowered module carries the ptr-read instruction"
+                       (not (null (search "(ptr-read p)" text))))))
+      (lt-expect-backends "lower: the typed pointer primitives" ir)))
+  ;; Writing through an immutable (ptr T) is refused at lowering time as DRG-E3003.
+  (let ((source (lt-source
+                 "(module example/immutable-pointer"
+                 "  (version \"0.1\")"
+                 "  (exports poke)"
+                 "  (imports)"
+                 "  (def-fn poke ((p (ptr i32)) (n i32)) -> i32 ! (alloc panic)"
+                 "    (let [(w unit (ptr-write p n))]"
+                 "      (ptr-read p))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (declare (ignore ir))
+      (expect-true "lower: ptr-write through an immutable pointer reports DRG-E3003"
+                   (some (lambda (diag)
+                           (string= "DRG-E3003" (drogen:diagnostic-code diag)))
+                         diags)))))
+
+(defun run-lower-tests ()
+  "Run every lowering check and return the number of checks that passed."
+  (let ((*check-count* 0))
+    (lt-check-arithmetic)
+    (lt-check-let-and-if)
+    (lt-check-macro-expansion)
+    (lt-check-export-capability)
+    (lt-check-loop-recur)
+    (lt-check-recur-outside-loop)
+    (lt-check-unsupported)
+    (lt-check-arena-primitives)
+    (lt-check-mem-grow-primitives)
+    (lt-check-def-struct)
+    (lt-check-def-array)
+    (lt-check-def-enum)
+    (lt-check-opt-res-try)
+    (lt-check-view-primitives)
+    (lt-check-io-primitives)
+    (lt-check-globals)
+    (lt-check-function-references)
+    (lt-check-closures)
+    (lt-check-externs)
+    (lt-check-host-shim-primitives)
+    (lt-check-defer)
+    (lt-check-defer-exits)
+    (lt-check-defer-parity)
+    (lt-check-typed-pointers)
+    (when (zerop *check-count*)
+      (error "lowering checks produced no checks"))
+    *check-count*))

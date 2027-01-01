@@ -383,7 +383,7 @@
     (cond
       ((and head (string= head "fn"))
        (ir-fn-type-node-text node))
-      ((and head (member head '("ptr" "slice" "opt") :test #'string=))
+      ((and head (member head '("ptr" "mut-ptr" "slice" "opt") :test #'string=))
        (let ((inner (and (= n 2) (ir-canonical-type (second kids)))))
          (and inner (format nil "(~A ~A)" head inner))))
       ((and head (string= head "array"))
@@ -414,6 +414,7 @@
          ((member name *ir-scalar-types* :test #'string=) name)
          ((not (null (nth-value 0 (ir-opt-res-parts name)))) name)
          ((not (null (ir-slice-element-type name))) name)
+         ((ir-ptr-type-p name) name)
          ((nth-value 3 (ir-fn-type-parts name)) name)
          ((nth-value 3 (ir-closure-type-parts name)) name)
          (t nil))))
@@ -1530,6 +1531,9 @@
     ;; A function reference of issue #70 and a closure of issue #88 are both carried by
     ;; one i32 word, so a field of either type is transferred as an i32.
     ((nth-value 3 (ir-fn-type-parts field-type)) "i32")
+    ;; A typed pointer of issue #169 is the one i32 carrier word of docs/ABI.md section
+    ;; 5.1, so a (ptr T) or (mut-ptr T) field is transferred as an i32.
+    ((ir-ptr-type-p field-type) "i32")
     (t nil)))
 
 (defun ir-field-memory-op (field-type kind)
@@ -2055,6 +2059,9 @@
       ((string= head "bytes-get") (values (ir-check-bytes-get node scope labels sig) scope))
       ((string= head "slice-len") (values (ir-check-slice-len node scope sig) scope))
       ((string= head "slice-get") (values (ir-check-slice-get node scope labels sig) scope))
+      ((string= head "addr-of") (values (ir-check-addr-of node scope labels sig) scope))
+      ((string= head "ptr-read") (values (ir-check-ptr-read node scope labels sig) scope))
+      ((string= head "ptr-write") (values (ir-check-ptr-write node scope labels sig) scope))
       ((string= head "enum-size") (values (ir-check-enum-size node) scope))
       ((string= head "enum-tag") (values (ir-check-enum-tag node) scope))
       ((string= head "enum-is")
@@ -3093,6 +3100,98 @@
     (or element "unit")))
 
 ;;; -------------------------------------------------------------------------------------
+;;; Typed pointer instructions (issue #169)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; A typed pointer of docs/SPEC.md section 3.4 is carried by one i32 word on both
+;;; backends, so the three instructions the lowerer and both backends share are:
+;;;
+;;;   (addr-of place)     -> (mut-ptr T) ! (alloc)
+;;;   (ptr-read p)        -> T          ! (alloc panic)
+;;;   (ptr-write p value) -> unit       ! (alloc panic)
+;;;
+;;; The place of addr-of is a local binding whose storage the MVP promotes into one eight
+;;; byte aligned arena slot of docs/ABI.md section 5.1, so the instruction carries the
+;;; alloc effect. ptr-read and ptr-write carry the alloc effect of the access and the panic
+;;; effect of the alignment and extent traps of docs/ABI.md section 5.1. A nullable
+;;; (opt (ptr T)) value is a tagged union and never a pointer, so dereferencing one is
+;;; DRG-E3003, and writing through an immutable (ptr T) is the same DRG-E3003.
+
+(defun ir-check-addr-of (node scope labels sig)
+  "Check (addr-of place) and return the mutable pointer type of the place."
+  (declare (ignore labels))
+  (ir-require-effect "alloc" (ir-span node) sig "addr-of")
+  (let ((type nil))
+    (when (ir-check-view-arg-count node 1 "addr-of place")
+      (let* ((place (second (ir-children node)))
+             (place-type (ir-check-view-atom-type place scope sig)))
+        (cond
+          ((null place-type) nil)
+          ((null (ir-field-carrier-type place-type))
+           (ir-diag "DRG-E3003" (ir-span place)
+                    :expected "a place whose type has a memory carrier"
+                    :found place-type
+                    :message "The place of addr-of must have a type with a storage carrier."
+                    :repair-hint "address a place of a scalar type such as i32, i64, or f64"))
+          (t (setf type (format nil "(mut-ptr ~A)" place-type))))))
+    (or type "unit")))
+
+(defun ir-check-ptr-deref-operand (node scope sig)
+  "The (values pointee mutable) of the pointer operand of NODE, or nil.
+   Reports DRG-E3003 when the operand has no binding, when it is a nullable
+   (opt (ptr T)) value that has to be eliminated through match or try first, and when it
+   is not a typed pointer at all."
+  (let* ((pointer (second (ir-children node)))
+         (type (ir-check-view-atom-type pointer scope sig)))
+    (cond
+      ((null type) nil)
+      ((null (ir-ptr-type-parts type))
+       (ir-diag "DRG-E3003" (ir-span pointer)
+                :expected "(ptr T) or (mut-ptr T)"
+                :found type
+                :message (format nil "The operand of ~A must be a typed pointer." (ir-head node))
+                :repair-hint (if (not (null (nth-value 0 (ir-opt-res-parts type))))
+                                 "eliminate the opt through match or try, then dereference the payload"
+                                 "declare the operand with a (ptr T) or a (mut-ptr T) type"))
+       nil)
+      (t (values (ir-ptr-pointee-type type) (ir-ptr-mutable-p type))))))
+
+(defun ir-check-ptr-read (node scope labels sig)
+  "Check (ptr-read p) and return the type of the pointee of p."
+  (declare (ignore labels))
+  (ir-require-effect "alloc" (ir-span node) sig "ptr-read")
+  (ir-require-effect "panic" (ir-span node) sig "ptr-read")
+  (let ((pointee nil))
+    (when (ir-check-view-arg-count node 1 "ptr-read p")
+      (setf pointee (ir-check-ptr-deref-operand node scope sig)))
+    (or pointee "unit")))
+
+(defun ir-check-ptr-write (node scope labels sig)
+  "Check (ptr-write p value) and return unit."
+  (declare (ignore labels))
+  (ir-require-effect "alloc" (ir-span node) sig "ptr-write")
+  (ir-require-effect "panic" (ir-span node) sig "ptr-write")
+  (when (ir-check-view-arg-count node 2 "ptr-write p value")
+    (multiple-value-bind (pointee mutable) (ir-check-ptr-deref-operand node scope sig)
+      (when pointee
+        (let* ((value (third (ir-children node)))
+               (value-type (ir-check-view-atom-type value scope sig)))
+          (cond
+            ((null mutable)
+             (ir-diag "DRG-E3003" (ir-span node)
+                      :expected "(mut-ptr T)"
+                      :found (format nil "(ptr ~A)" pointee)
+                      :message "Writing through an immutable (ptr T) is not allowed."
+                      :repair-hint "declare the pointer as a (mut-ptr T) or take the address with addr-of"))
+            ((and value-type (not (string= value-type pointee)))
+             (ir-diag "DRG-E3003" (ir-span value)
+                      :expected pointee
+                      :found value-type
+                      :message (format nil "ptr-write requires a ~A value." pointee)
+                      :repair-hint (format nil "pass a ~A value" pointee))))))))
+  "unit")
+
+;;; -------------------------------------------------------------------------------------
 ;;; Enum instructions and the exhaustive match (issue #63)
 ;;; -------------------------------------------------------------------------------------
 
@@ -3520,6 +3619,38 @@
       (when (and head (string= head "slice") (= (length parts) 2))
         (second parts)))))
 
+(defun ir-ptr-type-parts (type-text)
+  "The (values pointee mutable) of a (ptr T) or (mut-ptr T) type text, or nil.
+   POINTEE is the canonical type text of T and MUTABLE is true for a (mut-ptr T) type
+   and nil for a (ptr T) type, so the checker, the lowerer, and both backends read the
+   one rule of docs/SPEC.md section 3.4 that separates a mutable from an immutable
+   pointer. A nullable pointer is written (opt (ptr T)) or (opt (mut-ptr T)) and is not
+   a typed pointer by itself, so it yields nil here and DRG-E3003 at a dereference."
+  (when (and (stringp type-text)
+             (> (length type-text) 1)
+             (char= (char type-text 0) #\()
+             (char= (char type-text (1- (length type-text))) #\)))
+    (let* ((parts (ir-canonical-type-parts (subseq type-text 1 (1- (length type-text)))))
+           (head (first parts)))
+      (cond
+        ((and head (string= head "ptr") (= (length parts) 2))
+         (values (second parts) nil))
+        ((and head (string= head "mut-ptr") (= (length parts) 2))
+         (values (second parts) t))
+        (t nil)))))
+
+(defun ir-ptr-type-p (type-text)
+  "True when TYPE-TEXT is the canonical text of a (ptr T) or a (mut-ptr T) type."
+  (not (null (nth-value 0 (ir-ptr-type-parts type-text)))))
+
+(defun ir-ptr-pointee-type (type-text)
+  "The type text T a (ptr T) or (mut-ptr T) type points at, or nil."
+  (nth-value 0 (ir-ptr-type-parts type-text)))
+
+(defun ir-ptr-mutable-p (type-text)
+  "True when TYPE-TEXT is the canonical text of a mutable (mut-ptr T) type."
+  (nth-value 1 (ir-ptr-type-parts type-text)))
+
 (defun ir-opt-res-variants (type-text)
   "The ((variant-name . payload-type) ...) alist of an (opt T) or (res T E) type text.
    The variants are listed in discriminant order, so the first entry of an opt is the
@@ -3772,6 +3903,31 @@
        (values nil nil))
         (t (values name type-text)))))
 
+(defun ir-try-flush-node (node)
+  "The (flush ...) section of one Core IR try form, or nil when it carries none.
+   A try returns its operand out of the enclosing function when the tag of the operand is
+   the failing one, so every lexical scope it exits expands its deferred cleanup in this
+   section before that early return (issue #179, docs/CORE_IR.md section 4.8). The section
+   is absent when no lexical scope of the try holds a deferred expression, so a try in a
+   module that uses no defer lowers exactly as it did before issue #179."
+  (let ((head (first (nthcdr 4 (ir-children node)))))
+    (and (ir-node-list-p head)
+         (equal "flush" (ir-head head))
+         head)))
+
+(defun ir-try-flush-nodes (node)
+  "The deferred cleanup instructions of the optional (flush ...) section of NODE.
+   The section head is the section marker, not an instruction, so the instructions are the
+   rest of its children. Returns nil when the try carries no flush section."
+  (let ((section (ir-try-flush-node node)))
+    (and section (rest (ir-children section)))))
+
+(defun ir-try-body-nodes (node)
+  "The body instruction nodes of one Core IR try form.
+   The body starts after the operand, the two bindings, and the optional flush section."
+  (let ((rest (nthcdr 4 (ir-children node))))
+    (if (ir-try-flush-node node) (rest rest) rest)))
+
 (defun ir-check-try (node scope labels sig)
   "Check (try expr (x T) (er E) body ...) and return the type of its body.
    EXPR must evaluate to an (opt T) or a (res T E) value and the enclosing function must
@@ -3781,7 +3937,8 @@
          (expr (second kids))
          (ok-binding (third kids))
          (err-binding (fourth kids))
-         (body (nthcdr 4 kids)))
+         (flush-nodes (ir-try-flush-nodes node))
+         (body (ir-try-body-nodes node)))
     (cond
       ((< (length kids) 5)
        (ir-diag "DRG-E3002" (ir-span node)
@@ -3794,6 +3951,11 @@
        ;; A try reads the discriminant at offset 0 of the value it propagates, so it
        ;; reaches linear memory exactly like a match does and requires the alloc effect.
        (ir-require-effect "alloc" (ir-span node) sig "try")
+       ;; The flush section runs on the early return path, before the two bindings are in
+       ;; scope, so its deferred instructions are checked in the enclosing scope. Their
+       ;; effects join the required set N(f) of the enclosing function like any other.
+       (when flush-nodes
+         (ir-check-sequence flush-nodes scope labels sig))
        (let ((expr-type (and expr (ir-expr-type expr scope labels sig))))
          (if (null expr-type)
              nil

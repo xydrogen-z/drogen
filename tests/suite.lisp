@@ -29,6 +29,7 @@
                   (run-sourcemap-tests)
                   (run-lint-tests)
                   (run-doc-tests)
+                  (run-bindgen-tests)
                   (run-stdlib-alloc-tests))))
     (run-conformance-tests)
     (format t "drogen tests passed: ~D checks, version ~A~%" count (drogen:version))

@@ -844,6 +844,61 @@ DRG_MAYBE_UNUSED static inline int32_t drg_tagged_make_f64(int32_t size, int32_t
   return address;
 }
 
+/* -------------------------------------------------------------------------------------
+ * Typed pointers (issue #169)
+ *
+ * A (ptr T) and a (mut-ptr T) value of docs/ABI.md section 5.1 is one int32_t byte offset
+ * into linear memory. drg_ptr_addr enforces the alignment invariant of that section before
+ * any byte of an access is transferred, and the drg_ptr_make_ helpers build the value that
+ * addr-of produces: one eight byte aligned arena slot of the size of the pointee holding a
+ * copy of the place, handed back as the int32_t address of that slot. The extent trap of a
+ * read or a write is the one the matching drg_mem_load_ or drg_mem_store_ helper already
+ * reports, so the C99 backend and the WebAssembly backend trap on the same address.
+ * ------------------------------------------------------------------------------------- */
+
+DRG_MAYBE_UNUSED static inline int32_t drg_ptr_addr(int32_t addr, uint32_t align) {
+  if (align > 1u && (((uint32_t)addr) & (align - 1u)) != 0u) {
+    drg_trap("ptr: misaligned address");
+  }
+  return addr;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_ptr_make_i32(int32_t value) {
+  int32_t address = drg_arena_alloc_bytes(4);
+  drg_mem_store_i32(address, value);
+  return address;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_ptr_make_u32(uint32_t value) {
+  int32_t address = drg_arena_alloc_bytes(4);
+  drg_mem_store_u32(address, value);
+  return address;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_ptr_make_i64(int64_t value) {
+  int32_t address = drg_arena_alloc_bytes(8);
+  drg_mem_store_i64(address, value);
+  return address;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_ptr_make_u64(uint64_t value) {
+  int32_t address = drg_arena_alloc_bytes(8);
+  drg_mem_store_u64(address, value);
+  return address;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_ptr_make_f32(float value) {
+  int32_t address = drg_arena_alloc_bytes(4);
+  drg_mem_store_f32(address, value);
+  return address;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_ptr_make_f64(double value) {
+  int32_t address = drg_arena_alloc_bytes(8);
+  drg_mem_store_f64(address, value);
+  return address;
+}
+
 DRG_MAYBE_UNUSED static inline void *drg_arena_alloc(drg_arena *arena, size_t size) {
   size_t mask = (size_t)(DRG_ARENA_ALIGNMENT - 1u);
   size_t aligned;

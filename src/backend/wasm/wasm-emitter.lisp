@@ -367,6 +367,10 @@
     ;; to linear memory, exactly like an enum value of issue #63, so their WebAssembly
     ;; value type is i32 and the payload bytes live behind that address.
     ((not (null (nth-value 0 (ir-opt-res-parts type-text)))) #x7F)
+    ;; A (ptr T) and a (mut-ptr T) value of issue #169 are one i32 byte offset into linear
+    ;; memory, which is the rep of docs/ABI.md section 5.1, so their WebAssembly value
+    ;; type is i32 whatever the pointee type is.
+    ((ir-ptr-type-p type-text) #x7F)
     ;; A function reference of issue #70 is the i32 index of a funcref table entry, so
     ;; its WebAssembly value type is i32 whatever the signature of the function is.
     ((nth-value 3 (ir-fn-type-parts type-text)) #x7F)
@@ -737,7 +741,10 @@
    each of those constructors allocates one record out of the arena."
   (or (wasm-module-calls-p node *wasm-arena-alloc-name*)
       (some (lambda (name) (wasm-module-calls-p node name)) *wasm-opt-res-constructors*)
-      (wasm-module-calls-p node "closure-make")))
+      (wasm-module-calls-p node "closure-make")
+      ;; addr-of of issue #169 promotes its place into one arena slot, so the module
+      ;; needs the internal alloc-bytes helper even when it calls no arena primitive.
+      (wasm-module-calls-p node "addr-of")))
 
 (defun wasm-module-uses-arena-p (node)
   "True when the module node calls any arena primitive, so the module needs the Memory
@@ -1175,6 +1182,9 @@
       ((member head '("str-len" "bytes-len" "slice-len" "bytes-get" "slice-get")
                :test #'string=)
        (wasm-lower-view-primitive node))
+      ((string= head "addr-of") (wasm-lower-addr-of node))
+      ((string= head "ptr-read") (wasm-lower-ptr-access node :load))
+      ((string= head "ptr-write") (wasm-lower-ptr-access node :store))
       ((string= head "const") (wasm-lower-const node))
       ((string= head "global-get") (wasm-lower-global-get node))
       ((string= head "global-set") (wasm-lower-global-set node))
@@ -1704,14 +1714,17 @@
   "Lower (try expr (x T) (er E) body ...) into an early return of the failing variant.
    The operand is evaluated once into a scratch local, its tag at offset 0 is compared
    with the discriminant of the failing variant of the enclosing return type, and the
-   address itself is returned when the comparison holds. Otherwise the payload of the
-   remaining variant is loaded into the local the binding names and the body runs."
+   address itself is returned when the comparison holds. The deferred cleanup of every
+   lexical scope the early return exits, the flush section of issue #179, is lowered
+   inside that branch before the return. Otherwise the payload of the remaining variant is
+   loaded into the local the binding names and the body runs."
   (let* ((kids (ir-children node))
          (expr (second kids))
          (ok-binding (third kids))
          (bind-node (first (ir-children ok-binding)))
          (bind (ir-symbol-name bind-node))
-         (body (nthcdr 4 kids))
+         (flush-nodes (ir-try-flush-nodes node))
+         (body (ir-try-body-nodes node))
          (return-type *wasm-current-return*))
     (multiple-value-bind (entries offset total align)
         (and return-type (ir-enum-info return-type *wasm-enums*))
@@ -1737,9 +1750,10 @@
                          (list "i32.const" fail-tag)
                          (list "i32.eq"))
                    (list (list "if" :void))
+                   (wasm-lower-body flush-nodes)
                    (list (list "local.get" temp))
                    (list (list "return"))
-                   (list (list "end"))))) 
+                   (list (list "end")))))
            (when (and hit bind (not (string= bind "_")) (not (string= (third hit) "unit")))
              (let ((slot (cdr (assoc bind *wasm-local-table* :test #'string=))))
                (when slot
@@ -1902,6 +1916,94 @@
       (t
        (wasm-fail (ir-span node) (format nil "the view primitive ~A" head))
        '()))))
+
+(defun wasm-ptr-access-info (pointer node)
+  "The (values pointee spec align) of the typed pointer atom POINTER of NODE, or nil.
+   POINTEE is the type the pointer addresses, SPEC is the *ir-memory-ops* entry that
+   transfers one value of that type, and ALIGN is the alignment of the pointee capped at
+   *ir-max-align*, which is the alignment the trap check of docs/ABI.md section 5.1
+   compares the address against. Reports DRG-E4001 and returns nil when the operand is
+   not a typed pointer the backend can address."
+  (let* ((pointer-type (wasm-atom-type-text pointer))
+         (pointee (and pointer-type (ir-ptr-pointee-type pointer-type))))
+    (multiple-value-bind (size align) (ir-scalar-size-align pointee)
+      (let ((spec (and size (ir-field-memory-op pointee :load))))
+        (cond
+          ((null spec)
+           (wasm-fail (ir-span node)
+                      (format nil "a typed pointer access of ~A"
+                              (or pointer-type "an unknown type")))
+           nil)
+          (t (values pointee spec (min align *ir-max-align*))))))))
+
+(defun wasm-lower-ptr-alignment-check (pointer align)
+  "Instructions that trap unless the address in POINTER is aligned to ALIGN bytes.
+   The address is masked with ALIGN minus one and the mask is tested for a non zero
+   result, so a misaligned address reaches the unreachable trap before any byte of the
+   access is transferred, the rule of docs/ABI.md section 5.1."
+  (append (wasm-lower-atom pointer "i32")
+          (list (list "i32.const" (1- align))
+                (list "i32.and")
+                (list "if" :void)
+                (list "unreachable")
+                (list "end"))))
+
+(defun wasm-lower-ptr-access (node kind)
+  "Lower (ptr-read p) or (ptr-write p value) to one checked linear memory access.
+   The address of the pointer operand is checked against the natural alignment of the
+   pointee before the transfer, and the mnemonic and the alignment exponent of the access
+   come from the single *ir-memory-ops* table of the checker, so the extent trap of an
+   access that runs past the last page is the one WebAssembly reports for the address.
+   A store pops the address and the value and pushes nothing, a load pushes the value."
+  (let* ((kids (ir-children node))
+         (pointer (second kids))
+         (value (third kids)))
+    (multiple-value-bind (pointee spec align) (wasm-ptr-access-info pointer node)
+      (cond
+        ((null spec) '())
+        (t
+         (setf *wasm-memory-used* t)
+         (let ((instructions (append (wasm-lower-ptr-alignment-check pointer align)
+                                     (wasm-lower-atom pointer "i32"))))
+           (when (eq kind :store)
+             (setf instructions (append instructions (wasm-lower-atom value pointee))))
+           (append instructions
+                   (list (wasm-memory-transfer pointee kind)))))))))
+
+(defun wasm-lower-addr-of (node)
+  "Lower (addr-of place) to one eight byte aligned arena slot holding a copy of PLACE.
+   The alloc-bytes helper of the arena of issue #66 hands back an eight byte aligned non
+   zero address, so the pointer the form yields satisfies the non null and alignment
+   invariants of docs/ABI.md section 5.1 without a separate check. The value of the place
+   is stored at offset 0 of the slot and the address of the slot is the result."
+  (let* ((kids (ir-children node))
+         (place (second kids))
+         (place-type (wasm-atom-type-text place)))
+    (multiple-value-bind (size align) (ir-scalar-size-align place-type)
+      (let ((spec (and size (ir-field-memory-op place-type :store))))
+        (declare (ignore align))
+        (cond
+          ((null spec)
+           (wasm-fail (ir-span node)
+                      (format nil "an addr-of of a place of type ~A"
+                              (or place-type "unknown")))
+           '())
+          ((null *wasm-arena-alloc-index*)
+           (wasm-fail (ir-span node) "the internal alloc-bytes helper")
+           '())
+          (t
+           (setf *wasm-memory-used* t)
+           (let* ((temp (wasm-fresh-temp))
+                  (instructions
+                    (append (list (list "i32.const" size))
+                            (list (list "call" *wasm-arena-alloc-index*))
+                            (list (list "local.set" temp))
+                            (list (list "local.get" temp))
+                            (wasm-lower-atom place place-type)
+                            (list (list (ir-memory-op-wasm-mnemonic spec)
+                                        (ir-memory-op-wasm-align spec)
+                                        *wasm-memory-offset*)))))
+             (append instructions (list (list "local.get" temp))))))))))
 
 (defun wasm-collect-fn-refs (node functions)
   "An alist of function name to its funcref table slot for the module NODE.
@@ -2301,6 +2403,12 @@
          ((member head '("str-len" "bytes-len" "slice-len" "bytes-get" "slice-get")
                   :test #'string=)
           (append (wasm-lower-view-primitive node) (list (list "drop"))))
+         ((string= head "addr-of")
+          (append (wasm-lower-addr-of node) (list (list "drop"))))
+         ((string= head "ptr-read")
+          (append (wasm-lower-ptr-access node :load) (list (list "drop"))))
+         ((string= head "ptr-write")
+          (wasm-lower-ptr-access node :store))
          ((string= head "try")
           (wasm-lower-try node))
          ((member head '("alloc" "load" "store" "tag-get"
