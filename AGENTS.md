@@ -223,10 +223,11 @@ Point an MCP client at the built image:
 - No personal absolute paths in files, commits, pull request bodies, or reports.
 - No em-dashes in files, commits, pull request bodies, or reports.
 - Never claim an unimplemented feature exists. Every stage of the pipeline is implemented and
-  pinned by tests on `main`; a feature that is specified but not implemented (closures of issue
-  #88, the self-hosted checker and Wasm emitter of issue #109, the concurrency of
-  `docs/CONCURRENCY.md`) MUST be named as planned or in progress. `docs/ROADMAP.md` holds the
-  normative **v1.0.0 Readiness Checklist** of what is verified and what still gates the release.
+  pinned by tests on `main`. Closures of issue #88 (PR #166) and the stage-1 scalar checker and
+  Wasm emitter of issue #109 (PR #168) are merged on `main`; the concurrency of
+  `docs/CONCURRENCY.md` (`#187`, `#188`) and full Stage-2 == Stage-3 self-hosting (`#193`)
+  remain planned or open and MUST be named as such. `docs/ROADMAP.md` holds the normative
+  **v1.0.0 Readiness Checklist** of what is verified and what still gates the release.
 
 ## References
 

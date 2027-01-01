@@ -2,13 +2,13 @@
 
 | Field | Value |
 | --- | --- |
-| Status | Specification and implementation (v0.1) |
-| Version | 0.1 |
+| Status | Specification and implementation (v0.3) |
+| Version | 0.3 |
 | License | `AGPL-3.0-or-later` |
 | Issues | #74 (io hooks), #75 (fs and env host shims), #76 (ffi declarations) |
 | Provenance | Cleanroom, original work. No third-party source, tables, or runtime code. |
 
-This document is the normative reference for the effect lattice of Drogen v0.1, for the
+This document is the normative reference for the effect lattice of Drogen v0.3, for the
 capability tokens an export carries, and for the two host namespaces `fs` and `env` that
 issue #75 adds. It complements the effect tag table of `docs/SPEC.md` section 3.3 and the
 host import table of `docs/ABI.md` section 7.1.
@@ -69,7 +69,7 @@ entry automatically, so a surface program never spells it; a Core IR module does
 
 ## 3. The `fs` host namespace
 
-The two `fs` shims are the whole file system surface of v0.1. They are ordinary Core IR
+The two `fs` shims are the whole file system surface of v0.3. They are ordinary Core IR
 built-ins: they are spellable bare, as `(fs-read-file p l out cap)`, and through the call
 form, as `(call fs-read-file p l out cap)`, and both spellings check, lower, and emit
 identically.
@@ -89,7 +89,7 @@ identically.
 - Both return `-1i32` when the path cannot be opened, when the host refuses the operation,
   or when either buffer leaves the linear memory of the module. A missing file is an
   ordinary `-1i32`, never a trap: the caller branches on it.
-- The path bytes are an opaque host sequence of `path-len` bytes; v0.1 does not require the
+- The path bytes are an opaque host sequence of `path-len` bytes; v0.3 does not require the
   path to be UTF-8 and places no directory semantics on the shim.
 
 ## 4. The `env` host namespace

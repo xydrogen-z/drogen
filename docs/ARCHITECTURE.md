@@ -76,8 +76,8 @@ every machine.
 | Executable contract annotations | `src/lower/lower.lisp`, both backends | Implemented | #77 |
 | Standard library modules | `stdlib/` | Implemented | #73, #91, #92, #93, #94 |
 | Self-hosted stage-1 reader and printer | `selfhost/` | Implemented (Milestone M1) | #108 |
-| Self-hosted stage-1 checker and Wasm emitter | `selfhost/` | In progress, not merged | #109 |
-| Closures and first-class lambdas | `src/reader/`, `src/lower/`, both backends | In progress, not merged | #88 |
+| Self-hosted stage-1 checker and Wasm emitter | `selfhost/` | Implemented (PR #168, v0.1 scalar subset); full self-hosting fixed point tracked in #193 | #109 |
+| Closures and first-class lambdas | `src/reader/`, `src/lower/`, both backends | Implemented (PR #166) | #88 |
 
 Implemented today: the ASDF scaffold (`src/package.lisp`, `tests/package.lisp`, `tests/suite.lisp`),
 the structured diagnostics runtime (`src/diagnostics.lisp`), the canonical diagnostic
