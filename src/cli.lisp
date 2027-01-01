@@ -37,6 +37,7 @@
                (string #\Newline)
                "  query <file> [--format json|sexp]" (string #\Newline)
                "  lint <file|dir> [--format json|sexp|text] [--strict]" (string #\Newline)
+               "  doc <file|dir> -o <out-dir>" (string #\Newline)
                "  pkg verify [<dir>] [--format json|sexp]" (string #\Newline)
                "  mcp" (string #\Newline)
                "  run <file> [--target wasm|c] [--fn <name>] [--args <v1,v2,...>]"
@@ -741,6 +742,38 @@ missing path."
          (if (or (not ok) (and strict (cli-lint-warning-p diagnostics))) 1 0))))))
 
 ;;; -------------------------------------------------------------------------------------
+;;; doc (#196)
+;;; -------------------------------------------------------------------------------------
+;;; The doc subcommand writes deterministic Markdown documentation for one source file or
+;;; for every .drg file under one directory: one <module-name>.md per module and an
+;;; index.md that links them in sorted order. The exit code is 0 on success, 1 when the
+;;; reader reported a diagnostic, and 2 on invalid usage or a missing input path.
+
+(defun cli-doc (args out err)
+  "Generate Markdown documentation for the source path named in ARGS under -o OUT-DIR.
+Exit code 0 when every unit was read, 1 when the reader reported a diagnostic, and 2 on
+invalid usage or a missing input path."
+  (let* ((path (first (cli-positionals args)))
+         (out-dir (cli-option-value args "-o")))
+    (cond
+      ((null path) (cli-usage-error err "doc: missing input file"))
+      ((or (null out-dir) (string= out-dir ""))
+       (cli-usage-error err "doc: missing -o <out-dir>"))
+      ((not (cli-lint-path-p path))
+       (cli-no-file err "doc" path))
+      (t
+       (multiple-value-bind (written diagnostics) (generate-docs path out-dir)
+         (dolist (file written)
+           (write-string file out)
+           (terpri out))
+         (if diagnostics
+             (progn
+               (dolist (diag diagnostics)
+                 (write-string (cli-lint-text-line diag) err))
+               1)
+             0))))))
+
+;;; -------------------------------------------------------------------------------------
 ;;; pkg (#102)
 ;;; -------------------------------------------------------------------------------------
 ;;; The pkg verify subcommand checks a package directory against its manifest and its
@@ -1225,6 +1258,7 @@ succeeded, 1 when a stage reported a diagnostic, and 2 on invalid usage."
       ((string= command "build") (cli-build rest out err))
       ((string= command "query") (cli-query rest out err))
       ((string= command "lint") (cli-lint rest out err))
+      ((string= command "doc") (cli-doc rest out err))
       ((string= command "pkg") (cli-pkg rest out err))
       ((string= command "mcp") (cli-mcp rest out err))
       ((string= command "run") (cli-run-command rest out err))

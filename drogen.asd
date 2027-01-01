@@ -54,6 +54,9 @@
                ;; the linter reuses the reader and the shared diagnostic writers, and the
                ;; driver dispatches its lint command, so it loads before cli
                (:file "src/lint")
+               ;; the documentation generator reuses the reader and the linter directory
+               ;; walk, and the driver dispatches its doc command, so it loads before cli
+               (:file "src/doc")
                (:file "src/cli")
                ;; the MCP tool server answers with the driver and its subcommands, so it
                ;; loads after cli and before the test system that drives it
@@ -86,6 +89,7 @@
                (:file "tests/generics-tests")
                (:file "tests/sourcemap-tests")
                (:file "tests/lint-tests")
+               (:file "tests/doc-tests")
                (:file "tests/suite"))
   :perform (test-op (o s)
              (uiop:symbol-call :drogen/tests :run)))
