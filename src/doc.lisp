@@ -187,7 +187,11 @@ reads exactly like the source form."
 (defun doc-member-by-name (members name)
   "The first definition member of MEMBERS whose declared name is NAME."
   (find-if (lambda (member)
-             (and (> (length (node-children member)) 1)
+             (and (member (doc-head-name member)
+                          '("def-fn" "def-extern" "def-struct" "def-array"
+                            "def-enum" "def-const" "def-global")
+                          :test #'string=)
+                  (> (length (node-children member)) 1)
                   (equal name (node-symbol-name (second (node-children member))))))
            members))
 
