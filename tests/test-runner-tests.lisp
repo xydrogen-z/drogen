@@ -338,6 +338,106 @@
           (test-runner-expect-true "test missing file message" (search "cannot read" err))))))
 
 ;;; -------------------------------------------------------------------------------------
+;;; Coverage (#196, stage 3)
+;;; -------------------------------------------------------------------------------------
+
+(defun test-runner-coverage-source ()
+  "One module whose first function a test reaches and whose second function nothing does."
+  (concatenate 'string
+               "(module cov-sample" (string #\Newline)
+               "  (version \"0.1\")" (string #\Newline)
+               "  (exports square)" (string #\Newline)
+               "  (imports)" (string #\Newline)
+               "  (def-fn square ((x i32)) -> i32 ! (pure) (i32.mul x x))" (string #\Newline)
+               "  (def-fn unused ((x i32)) -> i32 ! (pure) (i32.add x x))" (string #\Newline)
+               "  (def-test test-square (i32.eq (square 5i32) 25i32)))" (string #\Newline)))
+
+(defun test-runner-coverage-report ()
+  "The coverage report names the covered and the uncovered function and counts lines."
+  (let ((report (drogen:test-coverage-json (test-runner-coverage-source)
+                                           :file "units/cov-sample.drg")))
+    (+ (test-runner-expect-true "coverage schema"
+                                (search "\"schema\": \"drogen-coverage/v1\"" report))
+       (test-runner-expect-true "coverage relative path"
+                                (search "\"path\": \"units/cov-sample.drg\"" report))
+       (test-runner-expect-true "coverage lines total"
+                                (search "\"lines_total\": 3" report))
+       (test-runner-expect-true "coverage lines covered"
+                                (search "\"lines_covered\": 2" report))
+       (test-runner-expect-true "coverage functions total"
+                                (search "\"functions_total\": 2" report))
+       (test-runner-expect-true "coverage functions covered"
+                                (search "\"functions_covered\": 1" report))
+       (test-runner-expect-true "coverage covered function"
+                                (search "\"covered\": true" report))
+       (test-runner-expect-true "coverage uncovered function"
+                                (search "\"covered\": false" report))
+       (test-runner-expect-true "coverage functions sort by name"
+                                (< (search "\"name\": \"square\"" report)
+                                   (search "\"name\": \"unused\"" report)))
+       (test-runner-expect-true "coverage uncovered line"
+                                (search (format nil "\"uncovered_lines\": [~%        6~%")
+                                        report))
+       (test-runner-expect-true "coverage totals count one file"
+                                (search "\"files\": 1" report)))))
+
+(defun test-runner-coverage-deterministic ()
+  "Two coverage reports of one source are byte identical and carry no host path."
+  (let* ((source (test-runner-coverage-source))
+         (first (drogen:test-coverage-json source :file "/host/units/cov-sample.drg"))
+         (second (drogen:test-coverage-json source :file "/host/units/cov-sample.drg")))
+    (+ (test-runner-expect "two coverage runs are byte identical" first second)
+       (test-runner-expect-true "coverage absolute path is reduced to its file name"
+                                (search "\"path\": \"cov-sample.drg\"" first))
+       (test-runner-expect-true "coverage report names no host directory"
+                                (not (search "/host/units" first))))))
+
+(defun test-runner-coverage-command ()
+  "The driver appends the coverage report with --coverage and writes it with
+--coverage-out."
+  (let ((path (test-runner-write-temp "coverage" (test-runner-coverage-source)))
+        (report-path (merge-pathnames
+                      (format nil "drogen-test-coverage-report-~D.json"
+                              (get-universal-time))
+                      (uiop:temporary-directory))))
+    (unwind-protect
+         (let ((name (namestring path)))
+           (+ (multiple-value-bind (code out err)
+                  (cli-test-invoke (list "test" name "--coverage"))
+                (declare (ignore err))
+                (+ (test-runner-expect-true "coverage command runs"
+                                            (member code '(0 1)))
+                   (test-runner-expect-true "coverage command schema"
+                                            (search "\"schema\": \"drogen-coverage/v1\""
+                                                    out))
+                   (test-runner-expect-true "coverage command names the file"
+                                            (search (format nil "\"path\": \"~A\""
+                                                            (file-namestring path))
+                                                    out))))
+              (multiple-value-bind (code out err)
+                  (cli-test-invoke (list "test" name
+                                         "--coverage-out" (namestring report-path)))
+                (declare (ignore err))
+                (+ (test-runner-expect-true "coverage-out command runs"
+                                            (member code '(0 1)))
+                   (test-runner-expect-true "coverage-out keeps standard output free"
+                                            (not (search "drogen-coverage" out)))
+                   (test-runner-expect-true "coverage-out writes the report"
+                                            (and (probe-file report-path)
+                                                 (search "\"schema\": \"drogen-coverage/v1\""
+                                                         (uiop:read-file-string
+                                                          report-path))))))
+              (multiple-value-bind (code out err)
+                  (cli-test-invoke (list "test" name "--coverage-out"))
+                (declare (ignore out))
+                (+ (test-runner-expect "coverage-out without a path code" 2 code)
+                   (test-runner-expect-true "coverage-out without a path message"
+                                            (search "--coverage-out" err))))))
+      (dolist (file (list path report-path))
+        (when (probe-file file)
+          (ignore-errors (delete-file file)))))))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Runner
 ;;; -------------------------------------------------------------------------------------
 
@@ -352,4 +452,7 @@
      (test-runner-failing-report)
      (test-runner-non-bool-body)
      (test-runner-duplicate-command)
-     (test-runner-usage)))
+     (test-runner-usage)
+     (test-runner-coverage-report)
+     (test-runner-coverage-deterministic)
+     (test-runner-coverage-command)))

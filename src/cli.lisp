@@ -44,7 +44,8 @@
                " [--max-mem <pages>] [--max-fuel <ticks>] [--diag-format json|sexp]"
                " [--contracts check|strip]" (string #\Newline)
                "  test <file> [--target wasm|c] [--format json|sexp|text]"
-               " [--max-mem <pages>] [--contracts check|strip]" (string #\Newline))
+               " [--max-mem <pages>] [--contracts check|strip]" (string #\Newline)
+               "        [--coverage] [--coverage-out <path>]" (string #\Newline))
   "The one line per command usage summary written to ERR on a usage error.")
 
 ;;; -------------------------------------------------------------------------------------
@@ -65,7 +66,7 @@
   "True when TOKEN is an option that consumes the next token as its value."
   (member token '("--diag-format" "--trace-format" "--target" "-o" "--format" "--fn"
                   "--args" "--max-mem" "--max-fuel" "--cache-dir" "--contracts"
-                  "--emit-sourcemap")
+                  "--emit-sourcemap" "--coverage-out")
           :test #'string=))
 
 (defun cli-positionals (args)
@@ -1196,46 +1197,94 @@ invalid usage or a missing input path."
                   (values :pass "")
                   (values :fail ""))))))))
 
+(defun cli-test-coverage-option (args)
+  "Parse the coverage options of ARGS.
+   Returns (values ok enabled out-path): ENABLED is true when --coverage or
+   --coverage-out was given, OUT-PATH is the path named by --coverage-out or nil when the
+   report goes to standard output, and OK is nil when --coverage-out carries no usable
+   value."
+  (cond
+    ((not (cli-flag-p args "--coverage-out"))
+     (values t (cli-flag-p args "--coverage") nil))
+    (t (let ((value (cli-option-value args "--coverage-out")))
+         (if (and (stringp value)
+                  (> (length value) 0)
+                  (not (and (> (length value) 1) (string= "--" (subseq value 0 2)))))
+             (values t t value)
+             (values nil nil nil))))))
+
+(defun cli-test-coverage-write (path text err)
+  "Write the coverage report TEXT to PATH. Returns t on success and nil after one line on
+   ERR when the report could not be written."
+  (handler-case
+      (progn
+        (ensure-directories-exist path)
+        (cli-write-text-file text path)
+        t)
+    (error (condition)
+      (format err "drogen: test: cannot write ~A: ~A~%" path condition)
+      nil)))
+
+(defun cli-test-coverage-emit (source file coverage-out out err)
+  "Write the deterministic coverage report of SOURCE read as FILE.
+   The report goes to COVERAGE-OUT when it names a path and to OUT otherwise. Returns t
+   when the report was written and nil when COVERAGE-OUT could not be written."
+  (let ((report (test-coverage-json source :file file)))
+    (if coverage-out
+        (cli-test-coverage-write coverage-out report err)
+        (progn (write-string report out) t))))
+
 (defun cli-test (args out err)
   "Run every def-test block of the source in ARGS and write the test report to OUT.
 The report is the human readable one by default and the JSON or S-expression one with
---format. Structured diagnostics of a rejected source are written to ERR. Exit code 0
-when every test passed, 1 when any test failed or the source was rejected, and 2 on
-invalid usage or an unreadable file."
+--format. Structured diagnostics of a rejected source are written to ERR. With
+--coverage the deterministic drogen-coverage/v1 JSON report of the executed unit is
+appended to OUT after the test report, and with --coverage-out <path> it is written to
+that path instead. Exit code 0 when every test passed, 1 when any test failed or the
+source was rejected, and 2 on invalid usage or an unreadable file."
   (let* ((file (first (cli-positionals args)))
          (target (or (cli-option-value args "--target") "wasm"))
          (record-format (or (cli-option-value args "--format") "text")))
     (multiple-value-bind (contracts-ok contracts) (cli-contracts-option args)
-      (cond
-        ((null file) (cli-usage-error err "test: missing input file"))
-        ((not (member target '("wasm" "c") :test #'string=))
-         (cli-usage-error err "test: --target must be wasm or c"))
-        ((not (member record-format '("json" "sexp" "text") :test #'string=))
-         (cli-usage-error err "test: --format must be json, sexp, or text"))
-        ((not contracts-ok)
-         (cli-usage-error err "test: --contracts must be check or strip"))
-        (t
-         (multiple-value-bind (max-mem-ok max-mem-pages)
-             (cli-max-mem-pages args "test" err)
-           (if (not max-mem-ok)
-               (cli-usage-error err "test: --max-mem must be a positive page count")
-               (let ((source (cli-read-file file)))
-                 (cond
-                   ((null source) (cli-no-file err "test" file))
-                   (t
-                    (multiple-value-bind (report diagnostics code)
-                        (run-module-tests source
-                                          :file file
-                                          :format record-format
-                                          :contracts contracts
-                                          :executor (cli-test-executor target max-mem-pages))
-                      (write-string report out)
-                      (when diagnostics
-                        (cli-emit-diagnostics diagnostics err
-                                              (if (string= record-format "sexp")
-                                                  "sexp"
-                                                  "json")))
-                      code)))))))))))
+      (multiple-value-bind (coverage-ok coverage-p coverage-out)
+          (cli-test-coverage-option args)
+        (cond
+          ((null file) (cli-usage-error err "test: missing input file"))
+          ((not (member target '("wasm" "c") :test #'string=))
+           (cli-usage-error err "test: --target must be wasm or c"))
+          ((not (member record-format '("json" "sexp" "text") :test #'string=))
+           (cli-usage-error err "test: --format must be json, sexp, or text"))
+          ((not contracts-ok)
+           (cli-usage-error err "test: --contracts must be check or strip"))
+          ((not coverage-ok)
+           (cli-usage-error err "test: --coverage-out needs a file path"))
+          (t
+           (multiple-value-bind (max-mem-ok max-mem-pages)
+               (cli-max-mem-pages args "test" err)
+             (if (not max-mem-ok)
+                 (cli-usage-error err "test: --max-mem must be a positive page count")
+                 (let ((source (cli-read-file file)))
+                   (cond
+                     ((null source) (cli-no-file err "test" file))
+                     (t
+                      (multiple-value-bind (report diagnostics code)
+                          (run-module-tests source
+                                            :file file
+                                            :format record-format
+                                            :contracts contracts
+                                            :executor (cli-test-executor
+                                                       target max-mem-pages))
+                        (write-string report out)
+                        (when diagnostics
+                          (cli-emit-diagnostics diagnostics err
+                                                (if (string= record-format "sexp")
+                                                    "sexp"
+                                                    "json")))
+                        (if (and coverage-p
+                                 (not (cli-test-coverage-emit source file
+                                                              coverage-out out err)))
+                            2
+                            code)))))))))))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Public entry points
