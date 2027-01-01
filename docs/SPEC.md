@@ -312,7 +312,7 @@ used as a module name:
 
 - Top-level heads: `module`, `version`, `exports`, `imports`, `def-type`, `def-const`,
   `def-global`, `def-fn`, `def-test`.
-- Expression heads: `let`, `if`, `match`, `loop`, `recur`, `do`, `try`, `global-set`.
+- Expression heads: `let`, `if`, `match`, `loop`, `recur`, `do`, `try`, `defer`, `global-set`.
 - Contract clause heads: `pre`, `post`, `invariant`.
 - Type heads: `fn`, `tuple`, `struct`, `enum`, `slice`, `array`, `opt`, `res`.
 - Primitive type names: `unit`, `bool`, `i32`, `i64`, `u32`, `u64`, `f32`, `f64`, `str`, `bytes`.
@@ -674,11 +674,16 @@ that declares no generic and instantiates nothing passes through the pass unchan
 Canonical spelling note: the type parameter names follow Section 2.3 like every other
 symbol, so they are lowercase (`[t]`, `[a b]`), not `[T]`.
 
-### 4.10 Defer scope cleanup (Planned, #179)
+### 4.10 Defer scope cleanup (#179)
 
-**Planned (#179), not yet implemented on `main`.** A conforming compiler rejects `(defer expr)` with `DRG-E4001` until the checker rules, lowering, and conformance tests of issue #179 land. This section is the normative target.
+A conforming compiler expands `(defer expr)` into the ordinary instructions of its scope exit
+edges as `docs/CORE_IR.md` section 4.8 fixes, so the form adds no runtime machinery and no
+opaque control flow. The checker rules, the lowering, and the conformance fixtures of issue
+#179 are in place.
 
-The single expression head is `(defer expr)`. When #179 lands, `defer` joins the expression heads reserved by section 4.1, and the grammar of section 5 gains the production `"(" "defer" expr ")"`. The form evaluates to `unit`.
+The single expression head is `(defer expr)`. `defer` is an expression head of the reserved
+table of section 4.1, the grammar of section 5 carries the production `"(" "defer" expr ")"`,
+and the form evaluates to `unit`.
 
 - **Typing.** `expr` MUST have type `unit`. A deferred expression of any other type is rejected with `DRG-E3003`. The type of the `(defer expr)` form is `unit`.
 - **Lexical scope and order.** A deferred expression belongs to the innermost lexical scope that contains the `defer` form: the body of the enclosing `def-fn`, `let`, `do`, `if` arm, `match` arm, `try` body, or `loop` body. Deferred expressions in one lexical scope run in deterministic last-in-first-out order. The most recently registered deferred expression runs first, each registered expression runs exactly once, and registration order alone determines execution order. Nested scopes contribute their deferred expressions before the deferred expressions of the scope that encloses them.
@@ -745,6 +750,7 @@ matched against whole tokens, not character prefixes.
                     | "(" "recur" { expr } ")"
                     | "(" "do" expr { expr } ")"
                     | "(" "try" expr param param expr ")"
+                    | "(" "defer" expr ")"
                     | "(" symbol { expr } ")" ;
 
     binding-list    = "[" { binding } "]" ;

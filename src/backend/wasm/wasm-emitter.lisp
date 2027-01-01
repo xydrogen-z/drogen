@@ -1704,14 +1704,17 @@
   "Lower (try expr (x T) (er E) body ...) into an early return of the failing variant.
    The operand is evaluated once into a scratch local, its tag at offset 0 is compared
    with the discriminant of the failing variant of the enclosing return type, and the
-   address itself is returned when the comparison holds. Otherwise the payload of the
-   remaining variant is loaded into the local the binding names and the body runs."
+   address itself is returned when the comparison holds. The deferred cleanup of every
+   lexical scope the early return exits, the flush section of issue #179, is lowered
+   inside that branch before the return. Otherwise the payload of the remaining variant is
+   loaded into the local the binding names and the body runs."
   (let* ((kids (ir-children node))
          (expr (second kids))
          (ok-binding (third kids))
          (bind-node (first (ir-children ok-binding)))
          (bind (ir-symbol-name bind-node))
-         (body (nthcdr 4 kids))
+         (flush-nodes (ir-try-flush-nodes node))
+         (body (ir-try-body-nodes node))
          (return-type *wasm-current-return*))
     (multiple-value-bind (entries offset total align)
         (and return-type (ir-enum-info return-type *wasm-enums*))
@@ -1737,9 +1740,10 @@
                          (list "i32.const" fail-tag)
                          (list "i32.eq"))
                    (list (list "if" :void))
+                   (wasm-lower-body flush-nodes)
                    (list (list "local.get" temp))
                    (list (list "return"))
-                   (list (list "end"))))) 
+                   (list (list "end")))))
            (when (and hit bind (not (string= bind "_")) (not (string= (third hit) "unit")))
              (let ((slot (cdr (assoc bind *wasm-local-table* :test #'string=))))
                (when slot
