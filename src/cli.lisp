@@ -40,6 +40,7 @@
                "  doc <file|dir> -o <out-dir>" (string #\Newline)
                "  pkg verify [<dir>] [--format json|sexp]" (string #\Newline)
                "  mcp" (string #\Newline)
+               "  lsp" (string #\Newline)
                "  run <file> [--target wasm|c] [--fn <name>] [--args <v1,v2,...>]"
                " [--max-mem <pages>] [--max-fuel <ticks>] [--diag-format json|sexp]"
                " [--contracts check|strip]" (string #\Newline)
@@ -821,6 +822,22 @@ invalid usage or a missing input path."
   0)
 
 ;;; -------------------------------------------------------------------------------------
+;;; lsp (#195)
+;;; -------------------------------------------------------------------------------------
+;;; The lsp subcommand hands the process over to the Language Server Protocol server of
+;;; src/lsp/server.lisp: it reads Content-Length framed JSON-RPC 2.0 messages from the
+;;; standard input and writes framed responses and notifications to the standard output
+;;; until the connection ends. Its exit status is the one docs/LSP.md section 1.1 lists,
+;;; and it takes no arguments.
+
+(defun cli-lsp (args out err)
+  "Serve the LSP server on the standard streams and return its exit status."
+  (declare (ignore out))
+  (if args
+      (cli-usage-error err "lsp: unexpected arguments")
+      (lsp-serve *standard-input* *standard-output* err)))
+
+;;; -------------------------------------------------------------------------------------
 ;;; run (#81)
 ;;; -------------------------------------------------------------------------------------
 ;;; The run subcommand compiles a source unit and executes one exported function of it in
@@ -1310,6 +1327,7 @@ succeeded, 1 when a stage reported a diagnostic, and 2 on invalid usage."
       ((string= command "doc") (cli-doc rest out err))
       ((string= command "pkg") (cli-pkg rest out err))
       ((string= command "mcp") (cli-mcp rest out err))
+      ((string= command "lsp") (cli-lsp rest out err))
       ((string= command "run") (cli-run-command rest out err))
       ((string= command "test") (cli-test rest out err))
       (t (cli-usage-error err (concatenate 'string "unknown command " command))))))

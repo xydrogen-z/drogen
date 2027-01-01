@@ -19,6 +19,7 @@
                   (run-pkg-tests)
                   (run-modules-tests)
                   (run-mcp-tests)
+                  (run-lsp-tests)
                   (run-cache-tests)
                   (run-fix-tests)
                   (run-test-runner-tests)

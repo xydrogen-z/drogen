@@ -124,6 +124,8 @@
            ;; Model Context Protocol tool server
            #:mcp-serve
            #:mcp-handle-line
+           ;; Language Server Protocol server (#195)
+           #:lsp-serve
            ;; Command line driver
            #:cli-run
            #:main))

@@ -1,12 +1,15 @@
-# Language Server Protocol surface (Planned #195)
+# Language Server Protocol surface (Partially implemented #195)
 
-> **Status: Planned (#195), not yet implemented on `main`.** This document specifies the
-> target contract for a `drogen lsp` server. The subcommand and the server implementation
-> do not exist on `main`, so nothing here describes current behavior. Until the
-> implementation lands, a client must treat the protocol as unavailable. The text is an
-> original cleanroom work product: mechanisms from the published Language Server Protocol
-> specification are described in this project's own words, and no sentence or table is
-> copied from another project.
+> **Status: partially implemented (#195).** `drogen lsp` and `src/lsp/server.lisp`
+> implement the sections of this document that cover the Content-Length framed stdio
+> transport, the lifecycle, document overlays, published diagnostics, document
+> formatting, and repair code actions. Hover, definition, and document symbols are
+> specified here and are not implemented yet, so the server does not advertise those
+> capabilities. Cancellation is accepted and ignored because every request is answered
+> synchronously before the next message is read. The text is an original cleanroom work
+> product: mechanisms from the published Language Server Protocol specification are
+> described in this project's own words, and no sentence or table is copied from another
+> project.
 
 ## 1. Transport and CLI entry point
 
@@ -109,6 +112,10 @@ The result contains `capabilities` and `serverInfo`:
   "serverInfo": { "name": "drogen-lsp", "version": "<version>" }
 }
 ```
+
+The current implementation advertises `positionEncoding`, `textDocumentSync`,
+`formattingProvider`, and `codeActionProvider`, and omits the hover, definition, and
+document symbol providers it does not implement yet.
 
 `change` is 1 (`TextDocumentSyncKind.Full`), so every change carries the complete document.
 `positionEncoding` is `utf-8`; clients that do not negotiate an encoding use the LSP default
