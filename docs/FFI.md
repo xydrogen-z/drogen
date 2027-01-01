@@ -131,3 +131,171 @@ previous output.
 `tests/conformance/ffi/ffi_demo.drg` declares an extern bound to `drogen_c_mix`, and both
 `run_ffi_demo_wasm.mjs` (supplying `env.drogen_c_mix`) and `run_ffi_demo_c99.c` (linked
 with the C implementation in `ffi_helper.c`) assert the same results on both backends.
+
+## 9. Planned Extension: Structs, Views, and Callbacks (Planned, #182)
+
+**Planned (#182), not yet implemented on `main`.** Sections 1 to 8 describe the scalar-only
+behavior of v0.1 and stay exactly as written. This section is the normative target for the
+follow-up work, and until it lands a `def-extern` whose parameter or return type is a
+struct, a pointer, a view, or a callback is still rejected with `DRG-E3003`, because
+section 2 of v0.1 admits only the scalar ABI types.
+
+Every rule below is written so that a future implementation can land each part
+independently without changing the bytes a v0.1 module produces.
+
+### 9.1 Structs by value and typed pointers (#169, #170)
+
+A C-compatible `struct` is one whose fields are all scalar ABI types of section 2, or
+another C-compatible struct, recursively. Its layout is the struct layout of
+`docs/ABI.md` section 4.1 with `MAX_ALIGN = 8`: fields in declaration order, no packing and
+no reordering, every padding byte zero, and the trailing padding part of the type. A struct
+that contains a view descriptor of section 9.2 is also C-compatible, because the descriptor
+is itself such a struct.
+
+Two spellings cross the boundary:
+
+| Spelling | Meaning | Carrier |
+| --- | --- | --- |
+| `T` where `T` is a C-compatible `struct` | the value is passed or returned by value | the aggregate rule of `docs/ABI.md` section 6.5 |
+| `(ptr T)` and `(mut-ptr T)` | a typed pointer to one value of `T`, as planned in `docs/ABI.md` section 5.1 (#169) | one 32-bit word, never an aggregate |
+
+By value, the aggregate of `docs/ABI.md` section 6.5 applies unchanged: the value crosses
+an `i32` linear memory offset, never a raw C struct, and a struct return uses the sret
+rule, so the caller supplies the destination address as the first parameter. On the C99
+backend the same bytes are transferred as the matching C struct type with the same field
+order and the same offsets.
+
+By pointer, the planned pointer rule of `docs/ABI.md` section 5.1 applies: the address MUST
+be aligned to `align-of(T)`, the extent `[addr, addr + size-of(T))` MUST lie inside linear
+memory, and a violation traps deterministically before any byte moves. `(mut-ptr T)` is a
+borrow the callee may write through, and `(ptr T)` is a read-only borrow. A nullable
+parameter is spelled `(opt (ptr T))` with the `opt` layout of `docs/ABI.md` section 4.4, and
+the null sentinel is never a valid pointer payload.
+
+The struct-layout request is tracked under #170 and the pointer spelling under #169.
+
+### 9.2 Slice and string view descriptors
+
+`str`, `bytes`, and `(slice T)` cross the boundary only as the explicit descriptor struct
+of `docs/ABI.md` section 5, which is the `{ ptr, len }` ABI struct:
+
+| Offset | Field | Type | Meaning |
+| --- | --- | --- | --- |
+| 0 | `ptr` | `u32` | byte offset of the first element in linear memory |
+| 4 | `len` | `u32` | byte count for `str` and `bytes`, element count for `(slice T)` |
+
+Size 8, alignment 4, little-endian words. The C99 side spells the same two fields as a
+struct of two `uint32_t` members, matching `drg_fat_ptr` in `include/drogen_rt.h`. The
+descriptor is a value of the boundary and never a pair of registers, so both backends agree
+byte for byte.
+
+Rules:
+
+- `len` is authoritative. No transfer reads or writes byte `len`, and a zero byte inside
+  the range is data, not a terminator. The ABI NEVER assumes, appends, or requires a NUL
+  terminator, and it never derives a length from one.
+- For `str`, `len` is a byte count of UTF-8, and a descriptor that does not hold valid UTF-8
+  traps before the callee sees it. For `bytes`, `len` is a byte count of uninterpreted data.
+  For `(slice T)`, `len` is an element count and the byte extent is `len * stride` by the
+  stride rule of `docs/ABI.md` section 4.2.
+- When `len` is `0`, `ptr` MAY be `0`. When `len` is greater than `0`, `ptr` MUST be
+  non-zero and the extent MUST lie inside the region that owns the data.
+- A write through a view is not expressible through the descriptor. A mutable buffer crosses
+  the boundary as `(mut-ptr T)` of section 9.1 or as an explicit `(mut-slice T)` once that
+  type exists, never by silently widening the descriptor.
+- A descriptor is a borrow. It MUST NOT outlive the region it points into, following
+  `docs/CORE_IR.md` section 3.5 and the ownership rules of section 9.4.
+
+Explicit copy helper rule. Some C functions require a NUL-terminated `const char*`. For
+these, the caller MUST copy the bytes into a fresh buffer and append the terminating zero
+byte itself; the ABI never appends one on the caller's behalf, and a caller that passes the
+descriptor's `ptr` as a `const char*` is a bug, not a shortcut. The planned helper has the
+shape
+
+    (def-extern drg-cstr-copy ((s str)) -> (mut-ptr u8) ! (ffi) "drg_cstr_from_str")
+
+It copies exactly `len` bytes, writes one zero byte after them, and returns a buffer owned by
+the caller under section 9.4, so the caller releases it with the matching explicit free
+helper. A zero-length string yields a one-byte buffer holding only the terminator. The
+helper name and symbol are indicative; the normative rule is the explicit copy plus explicit
+release, never an implicit terminator.
+
+### 9.3 C callback function pointers
+
+A callback passed to C is declared with an explicit signature, so its trampoline is known
+without inference:
+
+    (def-callback compare ((a i32) (b i32)) -> i32 ! (ffi))
+    (def-extern sort-ptrs ((xs (ptr i32)) (n u32) (cmp (callback compare))) -> unit ! (ffi))
+
+- The optional trailing string on `def-callback` is the explicit C symbol name, with the same
+  defaulting rule as section 1.
+- Every `def-callback` MUST carry `ffi`; a declaration without it is rejected with
+  `DRG-E3004`, exactly like a `def-extern`. The callback may run at any time while C holds
+  the pointer, so the effect is a static property of the signature and never inferred from
+  the body.
+- The compiler emits one static trampoline per callback symbol. The trampoline has the C
+  calling convention of `docs/ABI.md` section 6, unpacks the C arguments into the argument
+  carriers of section 2, calls the named Drogen function, and returns the result unchanged.
+  Because the trampoline is generated and not source, the C side sees an ordinary function
+  pointer of the matching C signature.
+- No implicit closure capture across the C boundary. The callback names a top-level function
+  and captures nothing. A `(fn ...)` value, an environment record of `docs/ABI.md` section
+  6.7, or any value that reads a local of the caller is rejected with `DRG-E3003`, because no
+  environment is transferred with the function pointer. State the callback needs is passed
+  explicitly as an argument, for example as a `(mut-ptr T)` to a context struct.
+- A callback parameter or return type is limited to the scalar ABI types of section 2, the
+  descriptors of section 9.2, and the typed pointers of section 9.1. An aggregate return
+  uses the sret rule.
+- Lifetime. A function pointer handed to C is valid for the duration of the calling extern
+  unless the declaration says the callee retains it. A callee that stores the pointer and
+  calls it after the extern returns is outside the contract, and a program that relies on it
+  is not conforming.
+- The trampoline only relates to the C ABI type check: a callback that cannot be given a C
+  signature is a `DRG-E3003` at the declaration, not at the call site.
+
+### 9.4 Ownership and borrowing at the boundary (#180)
+
+Ownership across the boundary is specified by `docs/OWNERSHIP.md` (#180, planned). Until that
+document lands, this section fixes the boundary rules a conforming implementation MUST
+satisfy, and it never contradicts the copy semantics of section 3:
+
+- A scalar or aggregate passed by value is copied. The caller keeps its argument and the
+  callee returns an unowned value; no destructor is implied for a by-value transfer.
+- A typed pointer, a view descriptor, and a callback pointer are borrows. A borrow lasts for
+  the duration of the call unless the declaration carries an explicit ownership marker, and a
+  borrow that outlives the region that owns the data is a program error, not something the
+  runtime repairs.
+- Mutation across the boundary happens only through `(mut-ptr T)`. A read-only pointer, a
+  `str`, a `bytes`, or a `(slice T)` is never written through the boundary.
+- Memory the Drogen side allocates and hands to C, such as the explicit copy of section 9.2,
+  stays owned by the Drogen side until it is released with an explicit free extern. Memory a
+  C extern returns as an owning handle MUST be named by an ownership marker in the
+  declaration, and the releasing call MUST be an explicit extern in the same module.
+- Deterministic output is preserved by keeping every release explicit in source. A leak or
+  a double free is reported, never silently repaired, and no reference counting or garbage
+  collector is introduced by this extension.
+- A module never stores a foreign pointer in a global across a call boundary unless the
+  declaration says the callee retains it.
+
+### 9.5 C header binding generator and exporter (#183)
+
+The two directions of header binding are planned under #183:
+
+- Import: generate Drogen `def-extern` declarations from a C `.h` header, using only the
+  types of section 2 and this section. A declaration whose parameter or return type cannot
+  be expressed in the boundary types is reported as a diagnostic and skipped, never guessed.
+- Export: emit a C `.h` header for the `def-extern` declarations of a module, with one
+  prototype per extern and the descriptor and callback typedefs of sections 9.2 and 9.3, in a
+  deterministic order.
+
+The generator and the exporter read the same type mapping, so a header and the declared
+bindings cannot drift apart.
+
+### 9.6 Conformance (planned)
+
+The planned conformance suite adds one fixture per capability: a struct passed by value and
+returned through sret, a struct reached through `(ptr T)` and `(mut-ptr T)`, a `str` and a
+`(slice i32)` through the `{ ptr, len }` descriptor with an embedded zero byte, the explicit
+NUL copy helper followed by its explicit release, and a callback invoked from C. As with
+section 8, the WebAssembly and C99 backends MUST agree on every observable result.
