@@ -1,0 +1,602 @@
+# Pattern Matching Guards, Nested Patterns, and Wildcard Destructuring (Planned, #178)
+
+| Field | Value |
+| --- | --- |
+| Status | Planned (#178), not yet implemented on `main` |
+| Version | 0.1 |
+| License | `AGPL-3.0-or-later` |
+| Provenance | Cleanroom, original work. No third-party source, compiler tables, or emitter tables. |
+| Issue | #178 (Add pattern matching guards, nested patterns, and wildcard destructuring) |
+| Depends on | `docs/SPEC.md`, `docs/CORE_IR.md`, `docs/DIAGNOSTICS.md`, `docs/OWNERSHIP.md`, `docs/BACKEND_WASM.md`, `docs/BACKEND_NATIVE.md` |
+
+**Status: Planned (#178).** This document is a specification of a design, not a
+description of the tree. Nothing in it adds a construct to the compiler today: no guard,
+no nested pattern, no literal pattern, no tuple or struct destructuring, and no surface
+wildcard arm exists on `main`. A program that writes one of them is rejected today, with
+`DRG-E4001` at stage `lower` from `lower-match-arm-parts` or
+`lower-match-arm-records` in `src/lower/lower.lisp`, or as an unknown enum type name. The
+single exception is the wildcard variant `_` of a Core IR `match` arm, which
+`src/checker/ir-checker.lisp` already accepts through `ir-check-match-arm` and
+`ir-check-match-coverage`; the surface language does not expose it.
+
+The normative words MUST, MUST NOT, SHOULD, and MAY carry the meaning given in
+`docs/CORE_IR.md`. A MUST states a requirement on the compiler that lands with #178, not
+a claim about the compiler of today.
+
+## Status at a glance
+
+| Section | Status | Implementation on `main` |
+| --- | --- | --- |
+| 1. Motivation and current gap | Planned (#178) | None |
+| 2. Surface syntax and grammar | Planned (#178) | None |
+| 3. Dynamic semantics and evaluation order | Planned (#178) | None |
+| 4. Exhaustiveness and reachability | Partly shipped for the flat case | `ir-check-match-coverage` reports `DRG-E3005` for a missing variant |
+| 5. Core IR lowering | Planned (#178) | Only the flat tag chain of `docs/CORE_IR.md` section 4.5.3 exists |
+| 6. Conformance test plan | Plan only | No fixtures yet |
+| 7. Non-goals | Informative | Not applicable |
+
+## 0. What `main` supports today and what it rejects
+
+The status column below is the only part of this document that describes the current
+tree. Every other table in this document is normative for the planned feature.
+
+| Construct | Status on `main` | Where the decision is made |
+| --- | --- | --- |
+| Surface `(match ptr Name (Variant body) ...)` | Supported, one arm per declared variant | `lower-match-head`, `lower-match-arm-parts` |
+| Surface `(match ptr Name (Variant bind body) ...)` with a scalar payload bind | Supported | `lower-match-arm-records` |
+| Payload bound to `_` | Supported | `lower-match-arm-records`; `ir-check-match-arm` |
+| Arm for a variant that carries no payload, written with a bind | Rejected `DRG-E3003` at stage `lower` | `lower-match-arm-records` |
+| Missing variant, no wildcard | Rejected `DRG-E3005` | `ir-check-match-coverage` |
+| Duplicate arm, unknown variant, unknown type name | Rejected `DRG-E3001` | `ir-check-match-arm` |
+| Arms that disagree on their type | Rejected `DRG-E3003` | `ir-check-match` |
+| Caller without the `alloc` effect | Rejected `DRG-E3004` | `ir-check-match` |
+| Core IR arm with the wildcard variant `_` | Supported | `ir-check-match-arm`, `ir-check-match-coverage` |
+| Surface wildcard arm `(_ body)` or `(_ bind body)` | Rejected `DRG-E4001`, because no declared variant is named `_` | `lower-enum-payload-type` returns nil |
+| Surface guard `(Variant bind (when g) body)` | Rejected `DRG-E4001`, no body expression is found | `lower-match-arm-parts` |
+| Nested pattern as a variant bind, such as `(Some (Some v))` | Rejected `DRG-E4001`, the bind is not a symbol | `lower-match-arm-parts` |
+| Literal pattern, tuple pattern, struct pattern, array pattern | Rejected `DRG-E4001` | `lower-match-arm-parts` |
+| Scrutinee that is a `bool` or an integer type | Rejected `DRG-E4001`, the surface form requires a declared enum type name | `lower-match-head` |
+| Surface pattern grammar of `docs/SPEC.md` section 4.4 beyond a bare name | Documented but not implemented | `src/lower/lower.lisp` |
+
+Two consequences follow and both MUST be resolved by #178 rather than silently left
+inconsistent:
+
+1. The surface pattern grammar printed in `docs/SPEC.md` section 4.4 lists `_`, a name, a
+   literal, `tuple`, `struct`, a named constructor, an array, and the four `opt` and `res`
+   patterns. Only `_` and a bare name are implemented. #178 is the issue that implements
+   the rest of that grammar and MUST update the section to match what ships.
+2. The `match` row of `docs/SPEC.md` section 4.4 states that the scrutinee MUST be an
+   `enum`, `opt`, `res`, `bool`, or integer type. The implementation of today accepts a
+   declared enum name only, and the `opt` and `res` scrutinees reach `match` through their
+   fixed `none`, `some`, `err`, and `ok` variants of `docs/CORE_IR.md` section 4.5.4. #178
+   extends the accepted scrutinee set to `bool`, the integer types, structs, tuples, and
+   arrays, and MUST restate the row.
+
+## 1. Motivation and the current gap
+
+A `match` on `main` is one level deep. An arm names one variant of one enum and, at most,
+binds that variant's single scalar payload to one name. Everything a realistic program
+needs to express about a value's shape therefore has to be written as a nest of `if`
+tests and `match` statements in the body of an arm, which has three costs:
+
+1. **The shape is written twice.** The pattern a program means, and the sequence of tests
+   it writes to recover it, are two different pieces of text. The second is easy to get
+   wrong and the exhaustiveness rule of `DRG-E3005` no longer covers it, so a missing case
+   becomes a runtime fallthrough instead of a compile error.
+2. **Nothing is shared across a shape.** Two arms that differ only in one nested tag must
+   repeat the outer variant, the payload bind, and the whole nested test. When the outer
+   form changes, every copy changes.
+3. **The decision tree is built by hand.** The deterministic order the specification
+   promises, outer test before inner test, left field before right field, is a property of
+   the source text rather than of the compiled artifact.
+
+The planned feature closes the gap in three parts:
+
+- **Nested patterns.** A pattern positions itself inside an aggregate: an enum variant
+  payload, a struct field, a tuple slot, an array element, an `opt`, or a `res`. A nested
+  pattern consumes the payload type of the position it sits in and MUST agree with it.
+- **Guards.** An arm may carry a `(when expr)` predicate that runs only after its
+  structural pattern has matched. A guard can therefore test a value the pattern bound, or
+  anything else its effect set allows, and the flag guard has been waiting for can be
+  tested without a second `if`.
+- **Wildcard destructuring.** `_` in any pattern position matches any value of that
+  position's type, binds nothing, and is never an error. A trailing wildcard arm makes a
+  `match` total, and a wildcard nested inside a constructor, as in `(Some _)`, lets a
+  program name the constructor it cares about while discarding the payload that comes with
+  it.
+
+The feature is purely additive at the surface. Every program that compiles on `main` MUST
+continue to compile with the same meaning, and every diagnostic on `main` MUST keep its
+code and its condition.
+
+## 2. Surface Syntax and Grammar
+
+### 2.1 Arm form
+
+The arm list of a `match` keeps the round bracket delimiters of `docs/SPEC.md` section 2.
+An arm has four optional parts in a fixed order:
+
+```
+arm     = "(" pattern [ "(" "when" expr ")" ] body ... ")"
+```
+
+- The first element is the pattern.
+- An optional guard is written as the second element of the arm, in a round bracket list
+  whose head is the symbol `when` followed by exactly one expression. A `when` list is
+  recognized by its position and its head only. A guard MUST hold exactly one expression,
+  and a `when` with zero or more than one expression is `DRG-E3002`.
+- The remaining elements are the arm body, treated exactly as the arm body of today: a
+  sequence of expressions whose last one is the arm value, or a sequence that ends in a
+  tail position. An arm with an empty body is `DRG-E3002`.
+
+The guard is not a general expression form. `(when g)` is legal only as the second element
+of a `match` arm, and any occurrence of `when` anywhere else is `DRG-E3001` at stage
+`lower`, with a repair hint that names the arm form. `when` is therefore not a reserved
+word of the module namespace: a `def-fn` or a binding named `when` is unaffected.
+
+### 2.2 Pattern grammar
+
+```
+pattern = "_"
+        | name
+        | literal
+        | "(" "Some" pattern ")"
+        | "(" "None" ")"
+        | "(" "Ok" pattern ")"
+        | "(" "Err" pattern ")"
+        | "(" TypeName pattern ")"
+        | "(" "struct" TypeName { "(" keyword pattern ")" } ")"
+        | "(" "tuple" { pattern } ")"
+        | "[" { pattern } "]"
+```
+
+- `_` is the wildcard. It matches any value, binds nothing, and MUST be accepted in every
+  position a pattern is accepted.
+- `name` is a variable binding. The name is introduced into the scope of the guard and the
+  body of that arm, and into no other scope. It MUST NOT already be bound earlier in the
+  same pattern, and it MUST NOT shadow a name visible in the enclosing scope;
+  `docs/SPEC.md` section 4.4 makes shadowing `DRG-E3001` in v0.1 and #178 does not relax
+  that rule. A repeated or shadowing name is `DRG-E3001`.
+- `literal` is one of the literal forms of `docs/SPEC.md` section 2: a `bool` literal
+  `#t` or `#f`, an integer literal with its width suffix, a `str` literal, a `bytes`
+  literal, and `#unit`. A literal pattern matches when the scrutinee at that position is
+  equal to the literal. Equality is the equality `docs/SPEC.md` section 4.5 already defines
+  for the type: bitwise for `bool`, the integer and `f32` and `f64` types, and by length
+  and content for `str` and `bytes`. A `f64` literal pattern that is not exactly
+  representable in the literal's width is `DRG-E1005` at stage `reader`, as it already is
+  outside a pattern.
+- `(Some p)`, `(None)`, `(Ok p)`, and `(Err p)` are the `opt` and `res` patterns. They are
+  spelled as written, in the canonical capital form of `docs/SPEC.md` section 2.3, and they
+  require the scrutinee position to be an `(opt T)` or a `(res T E)` with the matching
+  payload type. `(None)` takes no subpattern; a `(None p)` is `DRG-E3002`.
+- `(TypeName p)` is a declared enum variant with one nested pattern for its payload. A
+  variant that carries no payload is written `(TypeName)` and takes no subpattern. The
+  surface `opt` and `res` constructors have their own spelling above and MAY also be
+  written `(none)`, `(some p)`, `(err p)`, and `(ok p)`; both spellings lower the same way.
+- `(struct TypeName ((field p) ...))` destructures a struct by field. Every named field
+  MUST be a declared field of `TypeName`, a field MUST NOT be named twice, and a struct
+  field that is not named in the pattern is left unbound, exactly as if it were `_`. The
+  order of the `(field p)` pairs does not matter. A pattern that names a field the struct
+  does not declare is `DRG-E3001`.
+- `(tuple p1 ... pn)` destructures a tuple of arity `n`. The arity MUST match, and a
+  pattern of the wrong arity is `DRG-E3002`.
+- `[p1 ... pn]` destructures an array or a fixed-size array type of `n` elements, in index
+  order. The length MUST match and a mismatch is `DRG-E3002`.
+- A struct, tuple, or array at the top of an arm is written in the same syntax. The grammar
+  has no separate top-level form.
+
+### 2.3 Scrutinee types
+
+The scrutinee of a `match` MUST have a type the patterns can inspect. #178 admits the
+enum types of `docs/SPEC.md` section 4.3, the `(opt T)` and `(res T E)` types of
+`docs/CORE_IR.md` section 4.5.4, `bool`, the integer and float types, `str`, `bytes`, the
+struct types of `docs/SPEC.md` section 4.3, and the tuple and array types. A scrutinee of
+any other type, including a closure type, is `DRG-E3003`.
+
+### 2.4 Examples
+
+The following programs are written against the planned feature and do NOT compile on
+`main` today.
+
+```
+(def-enum shape (empty) (square i32) (rectwide i64))
+
+(def-fn area [s i32] -> i32
+  (match s shape
+    [(empty) 0i32]
+    [(square n) (i32.mul n n)]
+    [(rectwide _) 0i32]))
+```
+
+```
+(def-fn classify [v (opt (opt i32))] -> i32
+  (match v (opt (opt i32))
+    [(some (some n)) (when (i32.gt n 0i32)) n]
+    [(some (some _)) 0i32]
+    [(some (none)) (-1i32)]
+    [(_) (-2i32)]))
+```
+
+```
+(def-fn step [p point] -> i32
+  (match p point
+    [(struct point ((x 0i32) (y y))) y]
+    [(struct point ((x x) (y 0i32))) x]
+    [(_) 0i32]))
+```
+
+```
+(def-fn pair-sum [t (tuple i32 i32)] -> i32
+  (match t (tuple i32 i32)
+    [(tuple a b) (i32.add a b)]))
+```
+
+## 3. Dynamic Semantics and Evaluation Order
+
+The semantics of a `match` are fully determined by its source text. No arm may be
+reordered and no test may be skipped on a path where the specification says it runs.
+
+### 3.1 Deterministic arm order
+
+Arms are tried in source order, top to bottom. The first arm whose pattern matches and
+whose guard holds produces the value of the `match`; no later arm runs, and no later arm's
+pattern or guard is evaluated. The order is a property of the source and MUST NOT depend on
+the compiler, the backend, the map and set iteration order of the implementation language,
+or the order in which a decision tree was built.
+
+### 3.2 Left-to-right structural tests
+
+Within one pattern, the structural tests run in a fixed order that follows the writer's
+text:
+
+- For an enum or `opt` or `res` pattern, the tag test runs before any test of the payload.
+- For a struct pattern, the fields are tested in the order the declaration lists them, not
+  the order the pattern lists them, so that two patterns that name the same fields in
+  different orders produce the same sequence of tests.
+- For a tuple or array pattern, the elements are tested in index order, left to right.
+- A nested pattern runs after the test of the position that encloses it and before the test
+  of the next position of the same level.
+
+A test of a position that a previous test on the same path already decided is not repeated
+on that path. A test of a position that a pattern's wildcard or binding covers does not
+exist at all: `_` and a name match without reading a tag, a field, or an element.
+
+The observable consequence is that the order in which traps can occur is fixed. A test of a
+struct field or an array element of a scrutinee whose tag already failed MUST NOT run on
+that path, so a program cannot observe a trap from an arm that would not have been
+selected.
+
+### 3.3 Guard evaluation
+
+A guard runs only after the structural pattern of its own arm has matched. A guard MUST NOT
+be evaluated speculatively for an arm whose structural match failed, and a guard of arm
+`i` MUST NOT be evaluated while arm `j`, `j < i`, still has a chance to match.
+
+A guard is an ordinary expression. It is evaluated once per arm attempt, its value MUST
+have type `bool`, and a guard of any other type is `DRG-E3003`. A guard that evaluates to
+`#f` rejects the arm, and the next arm of the `match` is tried. A guard that traps
+aborts the whole `match` with the trap semantics of `docs/SPEC.md`; a rejected arm is not a
+trap, and a trap in a guard of an arm that is reached is not converted into a fallthrough.
+
+### 3.4 Binding scope and immutability
+
+- The names a pattern binds are in scope in that arm's guard and in that arm's body, and
+  nowhere else. They are not in scope in a later arm, in a guard of a later arm, or after
+  the `match`.
+- A binding introduced by a pattern is immutable. There is no assignment form for a local
+  in v0.1, so a pattern binding cannot be reassigned; a `let` in the arm body that reuses
+  the name is a shadowing attempt and is `DRG-E3001`, as it is today.
+- Bindings are established before the guard runs. A guard MAY read any name its own
+  pattern bound, including names bound by nested positions, and MUST NOT read a name that a
+  later arm binds.
+- Every binding of a matched arm exists on every path that enters the arm body. A guard
+  that fails leaves no binding behind, and the arm body runs only after the guard has
+  returned `#t`.
+- A pattern that binds the same name twice, directly or through nested positions, is
+  `DRG-E3001`, and the diagnostic names the position of the first binding.
+
+### 3.5 Effects and capabilities
+
+The effect rules of `docs/SPEC.md` section 4.10 are unchanged and extend to patterns and
+guards in three places:
+
+- A `match` that inspects memory requires the `alloc` effect on the enclosing function, as
+  it does today, because the tag and payload reads lower onto the same memory primitive
+  that a struct or array read uses. A caller without `alloc` is `DRG-E3004`.
+- The effect set of a `match` expression is the union of the effect sets of every guard and
+  every arm body, whether or not a particular path reaches them. A guard that calls an
+  `io` primitive therefore makes the whole `match`, and the enclosing function, require
+  `io`, and a function that declares `pure` is rejected with `DRG-E3004`.
+- A literal pattern on `str` or `bytes` reads static data that the module already holds. It
+  introduces no new effect and no runtime helper.
+
+### 3.6 Interaction with ownership (#180) and defer (#179)
+
+Both of these features are planned and neither exists on `main`.
+
+- **Ownership.** The rules of `docs/OWNERSHIP.md` section 4.2 apply unchanged to a nested
+  pattern. Matching an owned scrutinee consumes it, and the payload selected by the arm is
+  moved into the arm's bindings. A nested pattern that binds an owned value binds it
+  linearly; a position written `_` discards its value and the disposal of that value is
+  the normative scope-exit disposal of the owning scope. A guard reads its bindings but
+  MUST NOT move an owned binding out of them, because a rejected guard would then leave the
+  value moved and no arm to consume it. A guard that moves an owned binding is
+  `DRG-E3003` with a repair hint that names the guard. Testing an owned value through a
+  pattern does not copy it.
+- **Deferred cleanup.** The lexical scope rules of `docs/SPEC.md` section 4.10 make the arm
+  body the innermost scope of a `defer` written in an arm. A `(defer expr)` in an arm body
+  runs when that arm body exits, on the fallthrough of the body, on an explicit `return`
+  that leaves it, and on early propagation from a `try` inside it. A guard is NOT a lexical
+  scope of its own: a `(defer expr)` inside a guard is `DRG-E3003`, because a guard
+  expression that fails discards its value and the specification does not define a scope
+  for it to attach to. Deferred expressions of the arm body MUST NOT run for an arm whose
+  structural match or guard failed, because the body was never entered.
+
+## 4. Exhaustiveness and Reachability Checking
+
+### 4.1 The matrix model
+
+The checker models a `match` as a pattern matrix. A row is one arm and a column is one
+position of the scrutinee shape. A position is either inspected, when the pattern at that
+position is a constructor or a literal, or wild, when the pattern at that position is `_`
+or a binding.
+
+For a scrutinee type the checker enumerates the constructors of that type in the fixed
+order of this table. The order is the order the specification uses for a witness, not the
+order tests run in.
+
+| Scrutinee type | Constructors, in witness order |
+| --- | --- |
+| `bool` | `#t`, `#f` |
+| enum `T` | the declared variants, in declaration order |
+| `(opt T)` | `none`, `some` |
+| `(res T E)` | `err`, `ok` |
+| struct `T` | one constructor, with one column per declared field |
+| tuple of arity `n` | one constructor, with `n` columns |
+| array of length `n` | one constructor, with `n` columns |
+| integer, float, `str`, `bytes` | an infinite set of literals; an enumeration is only finite when a wildcard row covers the position |
+
+A usefulness test answers, for one candidate arm, whether any value can reach it. The
+specification states the test as a rule on the matrix, using the terminology of a
+matrix specialization:
+
+- A matrix is empty when it has no rows.
+- An arm is useful when the matrix of the arms above it does not cover its pattern. A
+  pattern is uncovered when some value matches it and matches none of the rows above.
+- To specialise a matrix on the constructor `c`, keep the rows whose pattern at the first
+  position is `c`, replace that position by the subpatterns of `c`, and keep the rows whose
+  pattern at that position is wild.
+- To default a matrix, keep the rows whose pattern at the first position is wild, and drop
+  the rest.
+- A matrix with an empty first column is useful when it is empty, that is, the rows above
+  cover everything. This is the base of the recursion.
+
+The rules below are the normative obligations of the checker that lands with #178:
+
+1. **Exhaustive or rejected.** A `match` MUST be rejected with `DRG-E3005` when the matrix
+   of its arms does not cover every constructor of the scrutinee type to the full depth of
+   the pattern shape. The diagnostic MUST name at least one missing value, the witness,
+   built from the constructors of the table in the fixed order, and MUST carry the witness
+   in `found` and the expected set in `expected`.
+2. **Guards do not discharge.** An arm whose pattern is followed by a `when` guard covers
+   nothing for the purpose of exhaustiveness. The reason is semantic, not syntactic: a
+   guard can fail at runtime, so a guarded arm is a test, not a guarantee. A `match` whose
+   only arms are guarded needs a final unguarded arm, usually `_`, or it is `DRG-E3005`.
+3. **Unguarded arms count.** An arm with no guard covers its pattern exactly as its pattern
+   says, and a nested unguarded pattern discharges the cases it covers one for one.
+4. **Finite witness preference.** When a type has finitely many constructors, the witness
+   the diagnostic names MUST be one of them in the witness order of the table. When a type
+   has infinitely many, the witness MUST use `_` for that position rather than a made-up
+   literal, so that the diagnostic stays stable across implementations.
+5. **Reachability.** An arm whose pattern is not useful against the matrix of the arms
+   above it is unreachable and MUST be rejected. Unreachability is reported only for arms
+   with no guard, because a guarded arm is always a reachable test. A wildcard arm that
+   follows a wildcard arm, a variant arm that follows the same variant, and a redundant
+   nested pattern such as `(Some _)` after `(Some 0i32)` and `(Some _)` are all
+   unreachable. The proposed code is `DRG-E3010` of section 4.3.
+6. **Determinism of the report.** The checker MUST report at most one diagnostic per arm,
+   MUST report the first offending arm in source order for a reachability violation, and
+   MUST produce the same diagnostic bytes for the same input on every run, in keeping with
+   `docs/DIAGNOSTICS.md` section 1.2.
+
+The `opt` and `res` patterns of `docs/CORE_IR.md` section 4.5.4 are two-constructor types
+like any enum, so a `match` on an `(opt T)` that misses `none` or `some` is the same
+`DRG-E3005` it already is on `main`. A nested wildcard makes a requirement smaller and
+never larger: `(Some _)` covers every `some` of any payload, and the checker MUST accept it
+as covering both `some` cases of the inner type.
+
+### 4.2 Worked example
+
+The matrix of the `classify` program of section 2.4 is exhaustive. Its third arm covers
+`some (none)`, the second covers the remaining `some` cases, and the fourth covers
+`none`. Remove the fourth arm and the checker MUST report `DRG-E3005` with the witness
+`(none)`, because the first arm is guarded and therefore covers nothing, the second arm
+covers `some` at the top level only, and no unguarded arm covers `none`.
+
+A `match` on `(opt i32)` with the arms `(some 0i32)`, `(some _)`, and `(_)` is exhaustive
+and every arm is reachable. The same three arms with `(_)` first make every later arm
+unreachable, and the checker MUST report `DRG-E3010` on the second arm, the first
+unreachable one in source order.
+
+### 4.3 Diagnostic code table
+
+The table aligns with the registry of `docs/DIAGNOSTICS.md` section 4.3. The last column
+records what the tree does today; only `DRG-E3005` already exists for the flat case.
+
+| Code | Name | Condition of the planned feature | Stage | Status on `main` |
+| --- | --- | --- | --- | --- |
+| `DRG-E3005` | `non-exhaustive-match` | The pattern matrix does not cover the scrutinee type, including the case where the only arm covering a constructor is guarded. The diagnostic names the witness. | `ir` | Registered and implemented for the flat enum case in `ir-check-match-coverage` |
+| `DRG-E3001` | `unbound-symbol` | A pattern binds a name twice, a pattern shadows a visible name, a guard reads a name bound by a later arm, a struct pattern names an undeclared field, an enum pattern names an undeclared variant, `when` is written outside an arm guard, or a binding is referenced outside its arm. | `ir`, `lower` | Registered and implemented |
+| `DRG-E3002` | `arity-mismatch` | A tuple or array pattern has the wrong number of subpatterns, `(None p)` carries a subpattern, a `(when ...)` guard holds other than one expression, or an arm has an empty body. | `ir`, `lower` | Registered and implemented |
+| `DRG-E3003` | `type-mismatch` | A guard is not `bool`, a literal pattern's type disagrees with its position, a nested pattern is applied to a payload of another type, arms disagree on their type, the scrutinee type is not matchable, a guard moves an owned binding (#180), or a `(defer expr)` appears in a guard (#179). | `ir` | Registered and implemented |
+| `DRG-E3004` | `undeclared-effect` | The guard or arm effect union is not covered by the enclosing declaration, or the `match` reads memory without `alloc`. | `ir` | Registered and implemented |
+| `DRG-E3010` | `unreachable-pattern-arm` | Proposed. An unguarded arm is not useful against the arms above it. Needs registration in `docs/DIAGNOSTICS.md` section 4.3 when #178 lands; `DRG-E3007` through `DRG-E3009` are already claimed by `docs/CONCURRENCY.md`. | `ir` | Not registered, not implemented |
+
+A `match` that is malformed before it reaches the checker, for example a guard with no
+body or a nested pattern in a position that is not a symbol, is rejected at stage `lower`
+with the code of the table above when one applies. Until #178 lands, the same program is
+rejected with `DRG-E4001`.
+
+## 5. Core IR Lowering
+
+### 5.1 No new Core IR node
+
+Nested patterns and guards lower onto the Core IR that already exists. No new instruction,
+no new type node, and no new runtime helper is introduced, so neither backend of
+`docs/BACKEND_WASM.md` and `docs/BACKEND_NATIVE.md` needs a change beyond the shared
+lowering in `src/lower/lower.lisp`. The instructions the lowering is allowed to use are
+`enum-is`, `enum-payload`, `enum-tag`, `field-get`, `array-get`, the typed comparisons of
+`docs/CORE_IR.md` section 4.5, `let`, `block`, `br-if`, and the `match` instruction of
+`docs/CORE_IR.md` section 4.5.3. The flat enum `match` instruction stays as it is and is
+still the lowering of a one-level enum match, so a program of today lowers to the same
+instruction sequence it lowers to on `main`.
+
+### 5.2 Decision tree
+
+The lowering builds one decision tree for the whole `match` and emits it once, in source
+order. Each internal node is one test on one position:
+
+- an enum, `opt`, or `res` position becomes an `enum-is` test against the constructor of
+the node, or an `enum-tag` read when the node tests more than two constructors;
+- a struct position becomes a `field-get` of one field;
+- a tuple or array position becomes an `array-get` of one index;
+- a literal position becomes the typed comparison of the literal's type, on the value read
+  by the enclosing position;
+- a wildcard or binding position produces no test; a binding position becomes a `let` that
+  names the value the position reads.
+
+The emission of a node follows section 3.2: the outer position is tested before the inner
+position it encloses, the fields of a struct are tested in declaration order, the elements
+of a tuple or array are tested in index order, and the arms are laid out in source order.
+A leaf of the tree is an arm body. The guard of an arm sits on the edge into its leaf, so
+the edge is taken only when the guard is `#t`: a failed guard jumps to the dispatch point
+of the next arm, which is the same decision tree node the next arm starts at.
+
+### 5.3 Determinism obligations
+
+The following obligations are the ones a test can observe.
+
+1. The tree is built from the pattern matrix alone. Two runs over the same module MUST
+   produce byte-identical Core IR and byte-identical emitted Wasm and C99 output.
+2. A sub-test that a previous node on the same path already decided MUST NOT be emitted
+   again, so the trap order of a program is fixed.
+3. A wildcard or binding position MUST NOT read the tag, field, or element it covers, so an
+   unguarded `(_)` arm is one unconditional jump and a trap cannot be introduced by a
+   position the source never inspects.
+4. A guard MUST be emitted on the path that already passed the structural tests of its arm
+   and MUST NOT be hoisted above them or duplicated.
+5. The order in which temporaries are created MUST follow the tree walk, so the temporary
+   numbering of two equivalent programs is the same.
+6. A jump table evaluating a contiguous integer-tag comparison chain MAY replace the tree
+   only when it produces the same observable behaviour: no guard, no trap-order change, and
+   no read of a position the source never inspects. When a backend takes that option, the
+   other backend MUST take it too. The decision tree of section 5.2 is the normative
+   lowering and the jump table is a permitted optimisation.
+
+### 5.4 Wasm MVP and C99 parity
+
+Because the tree is emitted once by the shared lowerer, the parity of the two backends is
+structural rather than argued. Every node maps to an available instruction of the Wasm
+MVP subset of `docs/BACKEND_WASM.md` section 2.2, which already lists `enum-is`,
+`enum-payload`, `field-get`, `array-get`, the comparisons, and structured `block` and
+`br_if`; a test on a tag is the `i32.eq` of an `i32` read against a constant, and the
+constant is the tag `enum-tag` reports. C99 emits the same tree as the same sequence of
+field reads, tag comparisons, and `if` statements, with the same temporary order and the
+same trap points. Neither backend may reorder the tests to save a branch.
+
+The `alloc` effect required by a memory reading test is the effect of the enclosing
+function, as it is today, so no new capability and no new import is introduced. A `match`
+that the checker accepted therefore compiles on both backends with no change to their
+refused construct lists.
+
+## 6. Conformance Test Plan
+
+Every fixture below is written against the planned feature. None exists today.
+
+### 6.1 Positive fixtures
+
+| Fixture | What it proves |
+| --- | --- |
+| `tests/conformance/fixtures/pos-pattern-guard.drg` | A guarded arm is taken when the guard holds, an inner tag test runs before the guard, and a guarded `str` literal test is exact. |
+| `tests/conformance/fixtures/pos-pattern-nested.drg` | Nested enum and `opt` destructuring binds the payload of a two-level pattern and returns it. |
+| `tests/conformance/fixtures/pos-pattern-struct.drg` | A struct pattern binds two fields in declaration order regardless of the order written, and leaves an unnamed field unbound. |
+| `tests/conformance/fixtures/pos-pattern-wildcard.drg` | A trailing `(_)` arm makes an otherwise partial `match` total, and a nested `(Some _)` discards its payload without reading it. |
+| `tests/conformance/fixtures/pos-pattern-array.drg` | An array pattern of fixed length destructures in index order. |
+
+### 6.2 Negative fixtures
+
+The conformance runner compares a `neg-*.drg` fixture against the code in the matching
+`neg-*.expected` file, as it does for the four fixtures of today.
+
+| Fixture | Expected code |
+| --- | --- |
+| `neg-pattern-guard-exhaustive.drg` | `DRG-E3005`, because guarded arms cover nothing |
+| `neg-pattern-nested-missing.drg` | `DRG-E3005`, witness built from the constructors in witness order |
+| `neg-pattern-guard-type.drg` | `DRG-E3003`, a guard of a type other than `bool` |
+| `neg-pattern-duplicate-bind.drg` | `DRG-E3001`, one name bound twice in one pattern |
+| `neg-pattern-wildcard-unreachable.drg` | `DRG-E3010`, an unguarded arm after a covering arm |
+| `neg-pattern-arity.drg` | `DRG-E3002`, a tuple pattern of the wrong arity |
+| `neg-pattern-guard-effect.drg` | `DRG-E3004`, an `io` call in a guard of a `pure` function |
+
+### 6.3 Unit assertions
+
+- `tests/lower-tests.lisp`: the tree walk of section 5.2 emits tests in the order of
+  section 3.2, a wildcard position emits no read, and the lowering of a one-level enum
+  match is byte-identical to the instruction sequence `main` emits today.
+- `tests/checker-tests.lisp`: an exhaustiveness witness is stable and names the missing
+  constructors in witness order; a guarded arm never discharges a case; an unreachable arm
+  is reported once, on the first offending arm; a repeated or shadowing pattern binding is
+  `DRG-E3001`; a struct pattern that names an undeclared field is `DRG-E3001`.
+- `tests/wasm-backend-tests.lisp` and `tests/c99-backend-tests.lisp`: a module using nested
+  patterns compiles with no new refusal, and the diagnostic count is zero.
+
+### 6.4 Backend parity
+
+One differential fixture runs under both backends exactly as the existing `run_*_wasm.mjs`
+and `run_*_c99.c` drivers do. The fixture must print the same bytes and exit with the same
+code from both, for every arm of a guarded and nested `match`, including:
+
+- a match whose guard fails on every value but one;
+- a match whose nested pattern fails at the second level;
+- a match whose guard traps, which must abort with the same trap on both backends;
+- a match whose `(_)` arm is taken because every earlier guard failed.
+
+The parity check compares the two runs byte for byte, and a difference in the trap point
+or in the number of `alloc` bytes consumed by a nested `match` fails the check.
+
+## 7. Non-Goals
+
+- No binding in a pattern other than a plain name. There is no `as` alias, no rest
+  pattern, no slice pattern, and no pattern that binds two positions at once.
+- No refinement type or type test inside a pattern. A pattern tests structure and
+  equality against a literal, never the type of a value at runtime, so there is no
+  polymorphic pattern and no downcast.
+- No mutation of a scrutinee through a pattern. A pattern reads and binds; it cannot write
+  a field, an element, or a tag.
+- No or-pattern. A disjunction of patterns would change the reachability model of section
+  4, and it is out of scope for #178.
+- No partial move out of an aggregate, which `docs/OWNERSHIP.md` section 4.2 also excludes.
+- No change to the diagnostic envelope, the encodings, or the sort order of
+  `docs/DIAGNOSTICS.md`.
+- No new backend opcode, import, or runtime helper, and no change to the `alloc` effect of a
+  memory reading test.
+- No syntactic sugar that expands a pattern into a `match`, such as a `(let (p) e)` or a
+  lambda pattern. Pattern positions are the scrutinee of a `match` and nothing else.
+
+## 8. Related Documents
+
+- `docs/SPEC.md` section 4.4: the `match` row and the pattern grammar that #178 completes.
+- `docs/SPEC.md` section 4.10 and issue #179: `(defer expr)` scope cleanup, which the arm
+  body participates in.
+- `docs/CORE_IR.md` sections 4.5.3 and 4.5.4: the enum `match` instruction and the `opt`
+  and `res` constructors the patterns lower onto.
+- `docs/DIAGNOSTICS.md` section 4.3: the registry the table of section 4.3 of this
+  document aligns with.
+- `docs/OWNERSHIP.md` section 4.2 and issue #180: the move and disposal rules a matched
+  scrutinee follows.
+- `docs/BACKEND_WASM.md` sections 2.2 and 2.3, and `docs/BACKEND_NATIVE.md` section 0.1:
+  the instructions and the refused construct lists of the two backends.
+- `docs/ABI.md` sections 4.1, 4.2, 4.3, and 4.4: the struct, array, enum, `opt`, and `res`
+  layouts the tests read.
+- `docs/ROADMAP.md`: the issue list this proposal belongs to.
+
