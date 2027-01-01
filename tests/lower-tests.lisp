@@ -25,18 +25,21 @@
 (defun lt-expect-backends (label ir)
   "Check that one lowered module is accepted by the checker and by both backends."
   (multiple-value-bind (ok check-diags) (drogen:check-ir-module ir)
-    (expect-equal (format nil "~A: the checker reports no diagnostics" label)
+    (expect-equal (format nil "~A: the checker reports no diagnostics~@[ (~{~A~^, ~})~]"
+                          label (mapcar #'drogen:diagnostic-code check-diags))
                   0 (length check-diags))
     (expect-true (format nil "~A: the checker accepts the lowered Core IR" label) ok))
   (multiple-value-bind (bytes wasm-diags) (drogen:emit-wasm-module ir)
-    (expect-equal (format nil "~A: the wasm emitter reports no diagnostics" label)
+    (expect-equal (format nil "~A: the wasm emitter reports no diagnostics~@[ (~{~A~^, ~})~]"
+                          label (mapcar #'drogen:diagnostic-code wasm-diags))
                   0 (length wasm-diags))
     (expect-true (format nil "~A: the wasm module is a non-empty binary" label)
                  (and (vectorp bytes) (> (length bytes) 8)))
     (expect-true (format nil "~A: the wasm module carries the version 1 header" label)
                  (and (vectorp bytes) (wasm-magic-p bytes))))
   (multiple-value-bind (text c99-diags) (drogen:emit-c99-module ir)
-    (expect-equal (format nil "~A: the C99 emitter reports no diagnostics" label)
+    (expect-equal (format nil "~A: the C99 emitter reports no diagnostics~@[ (~{~A~^, ~})~]"
+                          label (mapcar #'drogen:diagnostic-code c99-diags))
                   0 (length c99-diags))
     (expect-true (format nil "~A: the C99 translation unit is non-empty text" label)
                  (and (stringp text) (> (length text) 0)))))

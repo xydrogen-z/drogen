@@ -1412,7 +1412,7 @@
          (ok-binding (third kids))
          (bind-kids (ir-children ok-binding))
          (bind (ir-symbol-name (first bind-kids)))
-         (flush-node (ir-try-flush-node node))
+         (flush-nodes (ir-try-flush-nodes node))
          (body (ir-try-body-nodes node))
          (return-type *c99-current-return*))
     (multiple-value-bind (entries offset total align)
@@ -1431,7 +1431,7 @@
                    (list (format nil "~Aint32_t ~A = ~A;" indent temp (c99-expression expr))
                          (format nil "~Aif (drg_mem_load_i32(drg_i32_add(~A, 0)) == ~D) {"
                                  indent temp fail-tag))
-                   (c99-body-lines (ir-children flush-node) (1+ level))
+                   (c99-body-lines flush-nodes (1+ level))
                    (list (format nil "~A  return ~A;" indent temp)
                          (format nil "~A}" indent)))))
            (when (and hit bind (not (string= bind "_")) (not (string= (third hit) "unit")))

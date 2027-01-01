@@ -3784,6 +3784,13 @@
          (equal "flush" (ir-head head))
          head)))
 
+(defun ir-try-flush-nodes (node)
+  "The deferred cleanup instructions of the optional (flush ...) section of NODE.
+   The section head is the section marker, not an instruction, so the instructions are the
+   rest of its children. Returns nil when the try carries no flush section."
+  (let ((section (ir-try-flush-node node)))
+    (and section (rest (ir-children section)))))
+
 (defun ir-try-body-nodes (node)
   "The body instruction nodes of one Core IR try form.
    The body starts after the operand, the two bindings, and the optional flush section."
@@ -3799,7 +3806,7 @@
          (expr (second kids))
          (ok-binding (third kids))
          (err-binding (fourth kids))
-         (flush-node (ir-try-flush-node node))
+         (flush-nodes (ir-try-flush-nodes node))
          (body (ir-try-body-nodes node)))
     (cond
       ((< (length kids) 5)
@@ -3816,8 +3823,8 @@
        ;; The flush section runs on the early return path, before the two bindings are in
        ;; scope, so its deferred instructions are checked in the enclosing scope. Their
        ;; effects join the required set N(f) of the enclosing function like any other.
-       (when flush-node
-         (ir-check-sequence (ir-children flush-node) scope labels sig))
+       (when flush-nodes
+         (ir-check-sequence flush-nodes scope labels sig))
        (let ((expr-type (and expr (ir-expr-type expr scope labels sig))))
          (if (null expr-type)
              nil
