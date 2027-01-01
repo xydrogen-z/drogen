@@ -1968,7 +1968,7 @@
            (when (eq kind :store)
              (setf instructions (append instructions (wasm-lower-atom value pointee))))
            (append instructions
-                   (wasm-memory-transfer pointee kind))))))))
+                   (list (wasm-memory-transfer pointee kind)))))))))
 
 (defun wasm-lower-addr-of (node)
   "Lower (addr-of place) to one eight byte aligned arena slot holding a copy of PLACE.
