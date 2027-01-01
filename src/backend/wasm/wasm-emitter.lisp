@@ -443,11 +443,22 @@
   "The local index of the first temporary of the function being emitted, which is one
   past its last declared parameter or local slot.")
 
-(defun wasm-fresh-temp ()
-  "The local index of one fresh i32 temporary of the function being emitted."
+(defvar *wasm-temp-types* nil
+  "The Core IR type of every scratch temporary of the function being emitted so far, in
+  claim order. Most temporaries are i32; the checked pointer arithmetic of issue #172
+  also claims i64 temporaries, so the local declaration prefix reads the type of each
+  one from here instead of assuming one run of i32.")
+
+(defun wasm-fresh-temp-of-type (type)
+  "The local index of one fresh scratch temporary of TYPE in the function being emitted."
   (let ((index (+ *wasm-temp-base* *wasm-temp-count*)))
     (setf *wasm-temp-count* (1+ *wasm-temp-count*))
+    (push type *wasm-temp-types*)
     index))
+
+(defun wasm-fresh-temp ()
+  "The local index of one fresh i32 temporary of the function being emitted."
+  (wasm-fresh-temp-of-type "i32"))
 
 (defvar *wasm-memory-used* nil
   "True when the module being emitted requires a linear memory.")
@@ -744,7 +755,9 @@
       (wasm-module-calls-p node "closure-make")
       ;; addr-of of issue #169 promotes its place into one arena slot, so the module
       ;; needs the internal alloc-bytes helper even when it calls no arena primitive.
-      (wasm-module-calls-p node "addr-of")))
+      (wasm-module-calls-p node "addr-of")
+      ;; slice-sub of issue #172 writes its eight byte result descriptor into the arena.
+      (wasm-module-calls-p node "slice-sub")))
 
 (defun wasm-module-uses-arena-p (node)
   "True when the module node calls any arena primitive, so the module needs the Memory
@@ -915,6 +928,7 @@
   (body-nodes '())
   (instructions '())
   (temp-count 0 :type integer)
+  (temp-types '())
   (index 0))
 
 (defun wasm-function-type (fn)
@@ -1185,6 +1199,10 @@
       ((string= head "addr-of") (wasm-lower-addr-of node))
       ((string= head "ptr-read") (wasm-lower-ptr-access node :load))
       ((string= head "ptr-write") (wasm-lower-ptr-access node :store))
+      ((string= head "ptr-offset") (wasm-lower-ptr-offset node :add))
+      ((string= head "ptr-sub") (wasm-lower-ptr-offset node :sub))
+      ((string= head "ptr-diff") (wasm-lower-ptr-diff node))
+      ((string= head "slice-sub") (wasm-lower-slice-sub node))
       ((string= head "const") (wasm-lower-const node))
       ((string= head "global-get") (wasm-lower-global-get node))
       ((string= head "global-set") (wasm-lower-global-set node))
@@ -1970,6 +1988,199 @@
            (append instructions
                    (list (wasm-memory-transfer pointee kind)))))))))
 
+;;; -------------------------------------------------------------------------------------
+;;; Pointer arithmetic and slice sub-ranging (issue #172)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; The four checked primitives of docs/POINTER_ARITH.md sections 2 and 4 build on the
+;;; typed pointers of issue #169. The element step step(T) is size-of(T) read from the
+;;; shared ir-scalar-size-align helper of the checker, never from a backend table. Every
+;;; address is computed in the 64 bit signed arithmetic of section 3.3 and is narrowed by
+;;; one i32.wrap_i64 after the range check of section 2.3, so the emitted code contains no
+;;; wrapping path and no 32 bit signed overflow. ptr-offset, ptr-sub, and ptr-diff read no
+;;; byte of the linear memory, so they leave the memory flag alone; slice-sub writes the
+;;; two words of its result descriptor with the ordinary store of the target.
+
+(defparameter *wasm-ptr-mem-guard* 8
+  "The first allocatable address of the region map of docs/ABI.md section 3.3, the
+  DRG_MEM_GUARD of docs/POINTER_ARITH.md section 2.3. A pointer arithmetic result below
+  it is a trap on both backends.")
+
+(defun wasm-ptr-arith-step (pointer node)
+  "The element step step(T) of the typed pointer atom POINTER, or nil.
+   Reports DRG-E4001 and returns nil when the operand is not a typed pointer whose element
+   type has a byte size, which is the rule of docs/POINTER_ARITH.md section 2.2."
+  (let* ((pointer-type (wasm-atom-type-text pointer))
+         (pointee (and pointer-type (ir-ptr-pointee-type pointer-type))))
+    (multiple-value-bind (size align) (ir-scalar-size-align pointee)
+      (declare (ignore align))
+      (cond
+        ((or (null size) (< size 1))
+         (wasm-fail (ir-span node)
+                    (format nil "pointer arithmetic on ~A"
+                            (or pointer-type "an unknown type")))
+         nil)
+        (t size)))))
+
+(defun wasm-ptr-arith-range-check (temp)
+  "Instructions that trap unless the 64 bit signed address in TEMP is usable.
+   The two comparisons are the checked contract of docs/POINTER_ARITH.md section 2.3 in
+   the order that section fixes: first the guard of 0x0008, then the byte size of the
+   linear memory. A result equal to the memory size is the one past the end pointer and
+   is a legal result, so the second comparison is strictly greater than."
+  (list (list "local.get" temp)
+        (list "i64.const" *wasm-ptr-mem-guard*)
+        (list "i64.lt_s")
+        (list "if" :void)
+        (list "unreachable")
+        (list "end")
+        (list "local.get" temp)
+        (list "i64.const" *wasm-mem-size*)
+        (list "i64.gt_s")
+        (list "if" :void)
+        (list "unreachable")
+        (list "end")))
+
+(defun wasm-lower-ptr-offset (node kind)
+  "Lower (ptr-offset p n) or (ptr-sub p n) to the checked address arithmetic.
+   KIND is :add for (ptr-offset p n) and :sub for (ptr-sub p n). The address is computed
+   once in 64 bit signed arithmetic, held in one i64 scratch local across the range check
+   of section 2.3, and narrowed by one i32.wrap_i64 that runs after the check."
+  (let* ((kids (ir-children node))
+         (pointer (second kids))
+         (count (third kids))
+         (step (wasm-ptr-arith-step pointer node)))
+    (cond
+      ((null step) '())
+      (t
+       (let ((temp (wasm-fresh-temp-of-type "i64")))
+         (append (wasm-lower-atom pointer "i32")
+                 (list (list "i64.extend_i32_s"))
+                 (wasm-lower-atom count "i32")
+                 (list (list "i64.extend_i32_s")
+                       (list "i64.const" step)
+                       (list "i64.mul")
+                       (list (if (eq kind :sub) "i64.sub" "i64.add"))
+                       (list "local.set" temp))
+                 (wasm-ptr-arith-range-check temp)
+                 (list (list "local.get" temp)
+                       (list "i32.wrap_i64"))))))))
+
+(defun wasm-lower-ptr-diff (node)
+  "Lower (ptr-diff a b) to the signed element distance of section 2.5.
+   The byte delta of the two carriers is computed in 64 bit signed arithmetic, the
+   remainder of the division by step(T) is the trap of section 3.2, and the quotient is
+   the i64 result."
+  (let* ((kids (ir-children node))
+         (a (second kids))
+         (b (third kids))
+         (step (wasm-ptr-arith-step a node)))
+    (cond
+      ((null step) '())
+      (t
+       (let ((temp (wasm-fresh-temp-of-type "i64")))
+         (append (wasm-lower-atom a "i32")
+                 (list (list "i64.extend_i32_s"))
+                 (wasm-lower-atom b "i32")
+                 (list (list "i64.extend_i32_s")
+                       (list "i64.sub")
+                       (list "local.set" temp)
+                       (list "i64.const" step)
+                       (list "i64.rem_s")
+                       (list "i64.eqz")
+                       (list "i32.eqz")
+                       (list "if" :void)
+                       (list "unreachable")
+                       (list "end")
+                       (list "local.get" temp)
+                       (list "i64.const" step)
+                       (list "i64.div_s"))))))))
+
+(defun wasm-lower-slice-sub (node)
+  "Lower (slice-sub s start end) to the half open range check and result descriptor of
+   docs/POINTER_ARITH.md section 4.2.
+   The four comparisons of the half open rule run first, then the payload offset is
+   computed in the 64 bit arithmetic of section 2.3 with the same range check, and the
+   two words of the new descriptor are stored ptr then len into one eight byte arena
+   slot, which is the address the form yields."
+  (let* ((kids (ir-children node))
+         (view (second kids))
+         (start (third kids))
+         (end (fourth kids))
+         (view-type (wasm-atom-type-text view))
+         (element (and view-type (ir-slice-element-type view-type)))
+         (step (and element (nth-value 0 (ir-scalar-size-align element)))))
+    (cond
+      ((or (null step) (< step 1))
+       (wasm-fail (ir-span node)
+                  (format nil "a slice-sub of ~A" (or view-type "an unknown type")))
+       '())
+      ((null *wasm-arena-alloc-index*)
+       (wasm-fail (ir-span node) "the internal alloc-bytes helper")
+       '())
+      (t
+       (setf *wasm-memory-used* t)
+       (let ((start-temp (wasm-fresh-temp))
+             (end-temp (wasm-fresh-temp))
+             (slot-temp (wasm-fresh-temp))
+             (address (wasm-fresh-temp-of-type "i64")))
+         (append (wasm-lower-atom start "i32")
+                 (list (list "local.set" start-temp)
+                       (list "local.get" start-temp)
+                       (list "i32.const" 0)
+                       (list "i32.lt_s")
+                       (list "if" :void)
+                       (list "unreachable")
+                       (list "end"))
+                 (wasm-lower-atom end "i32")
+                 (list (list "local.set" end-temp)
+                       (list "local.get" end-temp)
+                       (list "i32.const" 0)
+                       (list "i32.lt_s")
+                       (list "if" :void)
+                       (list "unreachable")
+                       (list "end")
+                       (list "local.get" start-temp)
+                       (list "local.get" end-temp)
+                       (list "i32.gt_s")
+                       (list "if" :void)
+                       (list "unreachable")
+                       (list "end")
+                       (list "local.get" end-temp))
+                 (wasm-lower-atom view "i32")
+                 (list (list "i32.const" 4)
+                       (list "i32.add")
+                       (list "i32.load" 2)
+                       (list "i32.gt_u")
+                       (list "if" :void)
+                       (list "unreachable")
+                       (list "end")
+                       (list "i32.const" 8)
+                       (list "call" *wasm-arena-alloc-index*)
+                       (list "local.set" slot-temp))
+                 (wasm-lower-atom view "i32")
+                 (list (list "i32.load" 2)
+                       (list "i64.extend_i32_s")
+                       (list "local.get" start-temp)
+                       (list "i64.extend_i32_s")
+                       (list "i64.const" step)
+                       (list "i64.mul")
+                       (list "i64.add")
+                       (list "local.set" address))
+                 (wasm-ptr-arith-range-check address)
+                 (list (list "local.get" slot-temp)
+                       (list "local.get" address)
+                       (list "i32.wrap_i64")
+                       (list "i32.store" 2)
+                       (list "local.get" slot-temp)
+                       (list "i32.const" 4)
+                       (list "i32.add")
+                       (list "local.get" end-temp)
+                       (list "local.get" start-temp)
+                       (list "i32.sub")
+                       (list "i32.store" 2)
+                       (list "local.get" slot-temp))))))))
+
 (defun wasm-lower-addr-of (node)
   "Lower (addr-of place) to one eight byte aligned arena slot holding a copy of PLACE.
    The alloc-bytes helper of the arena of issue #66 hands back an eight byte aligned non
@@ -2409,6 +2620,14 @@
           (append (wasm-lower-ptr-access node :load) (list (list "drop"))))
          ((string= head "ptr-write")
           (wasm-lower-ptr-access node :store))
+         ((string= head "ptr-offset")
+          (append (wasm-lower-ptr-offset node :add) (list (list "drop"))))
+         ((string= head "ptr-sub")
+          (append (wasm-lower-ptr-offset node :sub) (list (list "drop"))))
+         ((string= head "ptr-diff")
+          (append (wasm-lower-ptr-diff node) (list (list "drop"))))
+         ((string= head "slice-sub")
+          (append (wasm-lower-slice-sub node) (list (list "drop"))))
          ((string= head "try")
           (wasm-lower-try node))
          ((member head '("alloc" "load" "store" "tag-get"
@@ -2743,13 +2962,15 @@
         (*wasm-labels* nil)
         (*wasm-loop-context* nil)
         (*wasm-temp-count* 0)
+        (*wasm-temp-types* nil)
         (*wasm-temp-base* (length (wasm-local-table fn)))
         (*wasm-current-return* (wasm-function-return-type fn)))
     (setf (wasm-function-instructions fn)
           (wasm-guard-fallthrough
            (wasm-lower-body (wasm-function-body-nodes fn))
            (wasm-function-return-type fn)))
-    (setf (wasm-function-temp-count fn) *wasm-temp-count*))
+    (setf (wasm-function-temp-count fn) *wasm-temp-count*)
+    (setf (wasm-function-temp-types fn) (reverse *wasm-temp-types*)))
   fn)
 
 (defun wasm-collect-exports (members functions)
@@ -3080,10 +3301,15 @@
             (progn
               (when current (push (cons count current) runs))
               (setf current type count 1)))))
+    ;; The scratch temporaries of issue #64 and issue #172 follow every named slot in the
+    ;; order they were claimed, each one with the type it was claimed with.
+    (dolist (type (wasm-function-temp-types fn))
+      (if (equal type current)
+          (setf count (1+ count))
+          (progn
+            (when current (push (cons count current) runs))
+            (setf current type count 1))))
     (when current (push (cons count current) runs))
-    ;; The scratch temporaries of issue #64 follow every named slot as one run of i32.
-    (when (plusp (wasm-function-temp-count fn))
-      (push (cons (wasm-function-temp-count fn) "i32") runs))
     (let ((payload (wasm-buffer 8)))
       (wasm-append-bytes payload (encode-u32-leb128 (length runs)))
       (dolist (run (nreverse runs))

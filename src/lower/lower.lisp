@@ -187,6 +187,13 @@
   operand. slice-get is lowered separately because its result type is the element type
   of the slice it indexes.")
 
+(defparameter *lower-pointer-arith-primitives*
+  '("ptr-add" "ptr-offset" "ptr-sub" "ptr-diff" "slice-sub")
+  "The surface spellings of the pointer arithmetic and slice sub-ranging primitives of
+  issue #172. ptr-add and ptr-offset lower to the one Core IR node ptr-offset that
+  docs/POINTER_ARITH.md section 2.1 fixes, so the two spellings away from the form name
+  are indistinguishable after lowering.")
+
 (defparameter *lower-arena-primitives*
   '(;; name result-type ordered argument types (issue #66)
     ("alloc-bytes" "i32" "i32")
@@ -912,6 +919,7 @@
             ((string= head "addr-of") (lower-addr-of-expr node env))
             ((string= head "ptr-read") (lower-ptr-read-expr node env))
             (t (lower-ptr-write-expr node env))))
+         ((lower-pointer-arith-p head env) (lower-pointer-arith-expr node env))
          ((string= head "struct-size") (lower-struct-size-expr node env))
          ((string= head "field-get") (lower-field-access-expr node env :load))
          ((string= head "field-set") (lower-field-access-expr node env :store))
@@ -1183,6 +1191,82 @@
                 (values (append instructions (list instruction))
                         (lower-unit node)
                         "unit"))))))))))
+
+(defun lower-pointer-arith-p (head env)
+  "True when HEAD names one of the pointer arithmetic primitives of issue #172.
+   Like the three typed pointer primitives of issue #169 a module is free to declare a
+   def-fn of the same name, and a name the module declared or a scope binding shadows
+   stays an ordinary call."
+  (and (stringp head)
+       (member head *lower-pointer-arith-primitives* :test #'string=)
+       (null (assoc head *lower-fn-table* :test #'string=))
+       (null (assoc head env :test #'string=))))
+
+(defun lower-pointer-arith-expr (node env)
+  "Lower one pointer arithmetic primitive of issue #172 to its Core IR instruction.
+   The result type of ptr-add, ptr-offset, and ptr-sub is the pointer type of the first
+   operand, ptr-diff yields i64 as docs/POINTER_ARITH.md section 2.5 fixes, and slice-sub
+   yields the slice type of its source view."
+  (let* ((kids (node-children node))
+         (head (node-symbol-name (first kids)))
+         (args (rest kids))
+         (arity (if (string= head "slice-sub") 3 2)))
+    (cond
+      ((/= (length args) arity)
+       (lower-diag node
+                   :expected (format nil "~D arguments" arity)
+                   :found (format nil "~D arguments" (length args))
+                   :message (format nil "The primitive ~A requires ~D arguments." head arity)
+                   :repair-hint (if (= arity 3)
+                                    "write (slice-sub s start end)"
+                                    "write (ptr-add p n)"))
+       (values '() nil nil))
+      (t
+       (multiple-value-bind (instructions atoms) (lower-argument-atoms args env)
+         (let* ((first-type (and (first atoms) (lower-atom-type (first atoms) env)))
+                (count-type (and (second atoms) (lower-atom-type (second atoms) env)))
+                (count-p (member head '("ptr-add" "ptr-offset" "ptr-sub") :test #'string=))
+                (result-type (cond
+                               ((string= head "ptr-diff") "i64")
+                               ((string= head "slice-sub")
+                                (and first-type (ir-slice-element-type first-type) first-type))
+                               ((and first-type (ir-ptr-type-p first-type)) first-type)
+                               (t nil)))
+                (core-head (if (string= head "ptr-add") "ptr-offset" head)))
+           (cond
+             ((some #'null atoms) (values instructions nil nil))
+             ((null result-type)
+              (lower-diag (or (first args) node)
+                          :expected (if (string= head "slice-sub")
+                                        "a (slice T) operand"
+                                        "a (ptr T) or (mut-ptr T) operand")
+                          :found (or first-type "an unknown type")
+                          :message (format nil "The first argument of ~A has no type this primitive accepts."
+                                           head)
+                          :repair-hint (if (string= head "slice-sub")
+                                           "pass a value declared with a (slice T) type"
+                                           "pass a value declared with a (ptr T) or (mut-ptr T) type")
+                          :code "DRG-E3003")
+              (values instructions nil nil))
+             ((and count-p count-type (not (string= count-type "i32")))
+              ;; The element count of the checked arithmetic is an i32 element count, the
+              ;; rule of docs/POINTER_ARITH.md section 2.3, so a count of another type is
+              ;; DRG-E3003 here as well as in the checker.
+              (lower-diag (or (second args) node)
+                          :expected "i32"
+                          :found count-type
+                          :message (format nil "The element count of ~A must have type i32." head)
+                          :repair-hint "pass an i32 element count"
+                          :code "DRG-E3003")
+              (values instructions nil nil))
+             (t
+              (let* ((instruction (lower-form (cons (lower-sym core-head node) atoms) node))
+                     (temp (lower-fresh-temp result-type node)))
+                (values (append instructions
+                                (list (lower-bind (ast-node-value temp) result-type
+                                                  instruction node)))
+                        temp
+                        result-type))))))))))
 
 (defun lower-memory-primitive (node env)
   "Lower a nested (mem-load-i32 addr) or (mem-store-i32 addr value) into ANF, and every

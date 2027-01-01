@@ -2739,6 +2739,7 @@
     (test-checker-externs)
     (test-checker-host-shims)
     (test-checker-typed-pointers)
+    (test-checker-pointer-arith)
     *check-count*))
 
 ;;; -------------------------------------------------------------------------------------
@@ -3689,3 +3690,202 @@
           (exports)))
     (expect-rejected "addr-of without the alloc effect" diagnostics ok "DRG-E3004")
     (expect-diagnostic-fields "addr-of without the alloc effect" diagnostics)))
+
+;;; -------------------------------------------------------------------------------------
+;;; Pointer arithmetic and slice sub-ranging (issue #172)
+;;; -------------------------------------------------------------------------------------
+
+(defun test-checker-pointer-arith ()
+  (expect-clean
+   "element scaled pointer offset and subtraction of one element type"
+   '(ir-module example/ptr-arith
+      (version "0.1")
+      (imports)
+      (globals)
+      (types)
+      (fns
+        (ir-fn step
+          (params (p (mut-ptr i32)) (n i32))
+          (ret i32)
+          (effects panic)
+          (locals (q (mut-ptr i32)) (r (mut-ptr i32)))
+          (body
+            (let q (mut-ptr i32) (ptr-offset p n))
+            (let r (mut-ptr i32) (ptr-sub q n))
+            (return n))))
+      (exports)))
+  (expect-clean
+   "the signed element distance of two pointers of one element type"
+   '(ir-module example/ptr-diff
+      (version "0.1")
+      (imports)
+      (globals)
+      (types)
+      (fns
+        (ir-fn distance
+          (params (a (ptr i32)) (b (ptr i32)))
+          (ret i64)
+          (effects panic)
+          (locals (d i64))
+          (body
+            (let d i64 (ptr-diff a b))
+            (return d))))
+      (exports)))
+  (expect-clean
+   "a slice narrowed by a half open range"
+   '(ir-module example/slice-sub
+      (version "0.1")
+      (imports)
+      (globals)
+      (types)
+      (fns
+        (ir-fn head-two
+          (params (s (slice i32)))
+          (ret (slice i32))
+          (effects alloc panic)
+          (locals (t (slice i32)))
+          (body
+            (let t (slice i32) (slice-sub s (:int "i32" 0) (:int "i32" 2)))
+            (return t))))
+      (exports)))
+  ;; An element count is an i32 element count, not an i64 byte count.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/ptr-add-count-type
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn step
+              (params (p (ptr i32)) (n i64))
+              (ret i32)
+              (effects panic)
+              (locals (q (ptr i32)))
+              (body
+                (let q (ptr i32) (ptr-offset p n))
+                (return n))))
+          (exports)))
+    (expect-rejected "ptr-offset with a count that is not i32" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "ptr-offset with a count that is not i32" diagnostics))
+  ;; Arithmetic never acquires a mutability the operand did not have, and it never
+  ;; accepts an operand that is not a typed pointer at all.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/ptr-sub-not-a-pointer
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn step
+              (params (p i32) (n i32))
+              (ret i32)
+              (effects panic)
+              (locals (q i32))
+              (body
+                (let q i32 (ptr-sub p n))
+                (return q))))
+          (exports)))
+    (expect-rejected "ptr-sub of a plain i32" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "ptr-sub of a plain i32" diagnostics))
+  ;; Both operands of ptr-diff carry the same element type T.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/ptr-diff-element-mismatch
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn distance
+              (params (a (ptr i32)) (b (ptr i64)))
+              (ret i64)
+              (effects panic)
+              (locals (d i64))
+              (body
+                (let d i64 (ptr-diff a b))
+                (return d))))
+          (exports)))
+    (expect-rejected "ptr-diff of two different element types" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "ptr-diff of two different element types" diagnostics))
+  ;; A slice bound is an i32 element index.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/slice-sub-bound-type
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn head-two
+              (params (s (slice i32)) (k i64))
+              (ret (slice i32))
+              (effects alloc panic)
+              (locals (t (slice i32)))
+              (body
+                (let t (slice i32) (slice-sub s k (:int "i32" 2)))
+                (return t))))
+          (exports)))
+    (expect-rejected "slice-sub with a bound that is not i32" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "slice-sub with a bound that is not i32" diagnostics))
+  ;; The view of slice-sub is a (slice T) and nothing else.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/slice-sub-not-a-slice
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn head-two
+              (params (n i32))
+              (ret i32)
+              (effects alloc panic)
+              (locals (t i32))
+              (body
+                (let t i32 (slice-sub n (:int "i32" 0) (:int "i32" 1)))
+                (return t))))
+          (exports)))
+    (expect-rejected "slice-sub of a plain i32" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "slice-sub of a plain i32" diagnostics))
+  ;; The checked primitives trap, so a caller that does not declare panic is DRG-E3004.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/ptr-arith-without-panic
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn step
+              (params (p (ptr i32)) (n i32))
+              (ret i32)
+              (effects pure)
+              (locals (q (ptr i32)))
+              (body
+                (let q (ptr i32) (ptr-offset p n))
+                (return n))))
+          (exports)))
+    (expect-rejected "ptr-offset without the panic effect" diagnostics ok "DRG-E3004")
+    (expect-diagnostic-fields "ptr-offset without the panic effect" diagnostics))
+  ;; slice-sub traps on an out of range bound and so it carries alloc and panic.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/slice-sub-without-alloc
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn head-two
+              (params (s (slice i32)))
+              (ret (slice i32))
+              (effects panic)
+              (locals (t (slice i32)))
+              (body
+                (let t (slice i32) (slice-sub s (:int "i32" 0) (:int "i32" 2)))
+                (return t))))
+          (exports)))
+    (expect-rejected "slice-sub without the alloc effect" diagnostics ok "DRG-E3004")
+    (expect-diagnostic-fields "slice-sub without the alloc effect" diagnostics)))

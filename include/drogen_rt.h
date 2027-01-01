@@ -899,6 +899,64 @@ DRG_MAYBE_UNUSED static inline int32_t drg_ptr_make_f64(double value) {
   return address;
 }
 
+/* -------------------------------------------------------------------------------------
+ * Pointer arithmetic and slice sub-ranging (issue #172)
+ *
+ * docs/POINTER_ARITH.md section 2 fixes the element stride step(T) = size-of(T) and
+ * section 3.3 fixes the width of the address arithmetic: one offset is computed once in
+ * 64 bit signed arithmetic and is only narrowed to the int32_t carrier after the range
+ * check of section 2.3 has passed. The narrow step is the unsigned conversion to uint32_t
+ * and back, so the emitted unit contains no signed overflow. Each helper below traps
+ * before it produces a value and reports the message of section 3.2.
+ * ------------------------------------------------------------------------------------- */
+
+#define DRG_PTR_MEM_GUARD 0x0008
+
+DRG_MAYBE_UNUSED static inline int32_t drg_ptr_offset(int32_t addr, int32_t count,
+                                                      uint32_t step) {
+  int64_t computed = (int64_t)addr + (int64_t)count * (int64_t)step;
+  if (computed < (int64_t)DRG_PTR_MEM_GUARD || computed > (int64_t)DRG_MEM_SIZE) {
+    drg_trap("ptr-add: out of bounds");
+  }
+  return (int32_t)(uint32_t)computed;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_ptr_sub(int32_t addr, int32_t count,
+                                                   uint32_t step) {
+  int64_t computed = (int64_t)addr - (int64_t)count * (int64_t)step;
+  if (computed < (int64_t)DRG_PTR_MEM_GUARD || computed > (int64_t)DRG_MEM_SIZE) {
+    drg_trap("ptr-sub: out of bounds");
+  }
+  return (int32_t)(uint32_t)computed;
+}
+
+DRG_MAYBE_UNUSED static inline int64_t drg_ptr_diff(int32_t a, int32_t b, uint32_t step) {
+  int64_t delta = (int64_t)a - (int64_t)b;
+  if (step == 0u || (delta % (int64_t)step) != 0) {
+    drg_trap("ptr-diff: not a whole number of elements");
+  }
+  return delta / (int64_t)step;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_slice_sub(int32_t fat, int32_t start,
+                                                     int32_t end, uint32_t step) {
+  uint32_t len = drg_fat_len(fat);
+  int32_t ptr = drg_mem_load_i32(fat);
+  int64_t base;
+  int32_t address;
+  if (start < 0 || end < 0 || start > end || (uint32_t)end > len) {
+    drg_trap("slice-sub: range out of bounds");
+  }
+  base = (int64_t)ptr + (int64_t)start * (int64_t)step;
+  if (base < (int64_t)DRG_PTR_MEM_GUARD || base > (int64_t)DRG_MEM_SIZE) {
+    drg_trap("slice-sub: range out of bounds");
+  }
+  address = drg_arena_alloc_bytes(8);
+  drg_mem_store_i32(address, (int32_t)(uint32_t)base);
+  drg_mem_store_u32(drg_i32_add(address, 4), (uint32_t)end - (uint32_t)start);
+  return address;
+}
+
 DRG_MAYBE_UNUSED static inline void *drg_arena_alloc(drg_arena *arena, size_t size) {
   size_t mask = (size_t)(DRG_ARENA_ALIGNMENT - 1u);
   size_t aligned;

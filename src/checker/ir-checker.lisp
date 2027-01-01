@@ -2065,6 +2065,10 @@
       ((string= head "addr-of") (values (ir-check-addr-of node scope labels sig) scope))
       ((string= head "ptr-read") (values (ir-check-ptr-read node scope labels sig) scope))
       ((string= head "ptr-write") (values (ir-check-ptr-write node scope labels sig) scope))
+      ((string= head "ptr-offset") (values (ir-check-ptr-offset node scope labels sig) scope))
+      ((string= head "ptr-sub") (values (ir-check-ptr-sub node scope labels sig) scope))
+      ((string= head "ptr-diff") (values (ir-check-ptr-diff node scope labels sig) scope))
+      ((string= head "slice-sub") (values (ir-check-slice-sub node scope labels sig) scope))
       ((string= head "enum-size") (values (ir-check-enum-size node) scope))
       ((string= head "enum-tag") (values (ir-check-enum-tag node) scope))
       ((string= head "enum-is")
@@ -3193,6 +3197,155 @@
                       :message (format nil "ptr-write requires a ~A value." pointee)
                       :repair-hint (format nil "pass a ~A value" pointee))))))))
   "unit")
+
+;;; -------------------------------------------------------------------------------------
+;;; Pointer arithmetic and slice sub-ranging (issue #172)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; The four checked primitives of docs/POINTER_ARITH.md sections 2 and 4 build directly on
+;;; the typed pointers of issue #169:
+;;;
+;;;   (ptr-offset p n)        (p (ptr T))(n i32) -> (ptr T)  ! (panic), traps out of range
+;;;   (ptr-sub p n)           (p (ptr T))(n i32) -> (ptr T)  ! (panic), traps out of range
+;;;   (ptr-diff a b)          (a (ptr T))(b (ptr T)) -> i64  ! (panic), traps on a remainder
+;;;   (slice-sub s a b)       (s (slice T))(a i32)(b i32) -> (slice T) ! (alloc panic)
+;;;
+;;; The element stride is step(T) = size-of(T) of docs/ABI.md section 4 and is read from the
+;;; shared ir-scalar-size-align helper, never from a backend table. The mutability of the
+;;; result of ptr-offset and ptr-sub is the mutability of the operand, so arithmetic never
+;;; acquires a right the program did not have. ptr-add and ptr-offset are one Core IR node
+;;; spelled ptr-offset, which is what keeps the emitted bytes of the two spellings equal.
+
+(defun ir-ptr-element-step (pointer-type)
+  "The element step step(T) of a (ptr T) or (mut-ptr T) type text, or nil.
+   The step is size-of(T) as docs/ABI.md section 4 fixes it, and it exists only when T has
+   a memory carrier, so a pointer to unit has no step to scale by."
+  (let ((pointee (ir-ptr-pointee-type pointer-type)))
+    (when (and pointee (ir-field-carrier-type pointee))
+      (nth-value 0 (ir-scalar-size-align pointee)))))
+
+(defun ir-check-ptr-offset-form (node scope sig head)
+  "Check (ptr-offset p n) or (ptr-sub p n) and return the pointer type of the operand.
+   HEAD is the Core IR head, so a diagnostic names the primitive the module wrote.
+   The result type is the pointer type of the operand, so the mutability of the result is
+   the mutability of the operand and arithmetic never acquires a right the program did
+   not have, the rule of docs/POINTER_ARITH.md section 2.3."
+  (ir-require-effect "panic" (ir-span node) sig head)
+  (let ((result nil))
+    (when (ir-check-view-arg-count node 2 (format nil "~A p n" head))
+      (let* ((kids (ir-children node))
+             (pointer (second kids))
+             (count (third kids))
+             (pointer-type (ir-check-view-atom-type pointer scope sig))
+             (count-type (ir-check-view-atom-type count scope sig)))
+        (cond
+          ((null pointer-type) nil)
+          ((null (ir-ptr-type-parts pointer-type))
+           (ir-diag "DRG-E3003" (ir-span pointer)
+                    :expected "(ptr T) or (mut-ptr T)"
+                    :found pointer-type
+                    :message (format nil "The pointer operand of ~A must be a typed pointer." head)
+                    :repair-hint "declare the operand with a (ptr T) or a (mut-ptr T) type"))
+          ((null (ir-ptr-element-step pointer-type))
+           (ir-diag "DRG-E3003" (ir-span pointer)
+                    :expected "a typed pointer whose element has a byte size"
+                    :found pointer-type
+                    :message (format nil "The element type of a ~A operand must have a byte size."
+                                     head)
+                    :repair-hint "point at a scalar element such as i32, i64, or f64"))
+          (t (setf result pointer-type)))
+        (when (and count-type (not (string= count-type "i32")))
+          (ir-diag "DRG-E3003" (ir-span count)
+                   :expected "i32"
+                   :found count-type
+                   :message (format nil "The element count of ~A must have type i32." head)
+                   :repair-hint "pass an i32 element count"))))
+    (or result "unit")))
+
+(defun ir-check-ptr-offset (node scope labels sig)
+  "Check (ptr-offset p n) and return the pointer type of the operand."
+  (declare (ignore labels))
+  (ir-check-ptr-offset-form node scope sig "ptr-offset"))
+
+(defun ir-check-ptr-sub (node scope labels sig)
+  "Check (ptr-sub p n) and return the pointer type of the operand."
+  (declare (ignore labels))
+  (ir-check-ptr-offset-form node scope sig "ptr-sub"))
+
+(defun ir-check-ptr-diff (node scope labels sig)
+  "Check (ptr-diff a b) and return i64.
+   Both operands must address the same element type, so a pointer to i32 and a pointer to
+   i64 are DRG-E3003 even though both carriers are one i32 word."
+  (declare (ignore labels))
+  (ir-require-effect "panic" (ir-span node) sig "ptr-diff")
+  (when (ir-check-view-arg-count node 2 "ptr-diff a b")
+    (let* ((kids (ir-children node))
+           (a (second kids))
+           (b (third kids))
+           (a-type (ir-check-view-atom-type a scope sig))
+           (b-type (ir-check-view-atom-type b scope sig)))
+      (cond
+        ((and a-type (null (ir-ptr-type-parts a-type)))
+         (ir-diag "DRG-E3003" (ir-span a)
+                  :expected "(ptr T) or (mut-ptr T)"
+                  :found a-type
+                  :message "The minuend of ptr-diff must be a typed pointer."
+                  :repair-hint "declare the operand with a (ptr T) or a (mut-ptr T) type"))
+        ((and b-type (null (ir-ptr-type-parts b-type)))
+         (ir-diag "DRG-E3003" (ir-span b)
+                  :expected "(ptr T) or (mut-ptr T)"
+                  :found b-type
+                  :message "The subtrahend of ptr-diff must be a typed pointer."
+                  :repair-hint "declare the operand with a (ptr T) or a (mut-ptr T) type"))
+        ((and a-type b-type
+              (not (string= (ir-ptr-pointee-type a-type) (ir-ptr-pointee-type b-type))))
+         (ir-diag "DRG-E3003" (ir-span node)
+                  :expected (format nil "(ptr ~A) or (mut-ptr ~A)"
+                                    (ir-ptr-pointee-type a-type)
+                                    (ir-ptr-pointee-type a-type))
+                  :found (format nil "~A and ~A" a-type b-type)
+                  :message "Both operands of ptr-diff must address the same element type."
+                  :repair-hint "subtract two pointers of one element type"))
+        (t nil))))
+  "i64")
+
+(defun ir-check-slice-sub (node scope labels sig)
+  "Check (slice-sub s start end) and return the slice type of the source view.
+   The bounds are the half open interval rule of docs/POINTER_ARITH.md section 4.2 and are
+   checked at runtime, so the checker only validates the operand types."
+  (declare (ignore labels))
+  (ir-require-effect "alloc" (ir-span node) sig "slice-sub")
+  (ir-require-effect "panic" (ir-span node) sig "slice-sub")
+  (let ((result nil))
+    (when (ir-check-view-arg-count node 3 "slice-sub s start end")
+      (let* ((kids (ir-children node))
+             (view (second kids))
+             (start (third kids))
+             (end (fourth kids))
+             (view-type (ir-check-view-atom-type view scope sig))
+             (start-type (ir-check-view-atom-type start scope sig))
+             (end-type (ir-check-view-atom-type end scope sig)))
+        (cond
+          ((and view-type (null (ir-slice-element-type view-type)))
+           (ir-diag "DRG-E3003" (ir-span view)
+                    :expected "(slice T)"
+                    :found view-type
+                    :message "The view operand of slice-sub must have a slice type."
+                    :repair-hint "pass a (slice T) operand"))
+          (view-type (setf result view-type)))
+        (when (and start-type (not (string= start-type "i32")))
+          (ir-diag "DRG-E3003" (ir-span start)
+                   :expected "i32"
+                   :found start-type
+                   :message "The start bound of slice-sub must have type i32."
+                   :repair-hint "pass an i32 start bound"))
+        (when (and end-type (not (string= end-type "i32")))
+          (ir-diag "DRG-E3003" (ir-span end)
+                   :expected "i32"
+                   :found end-type
+                   :message "The end bound of slice-sub must have type i32."
+                   :repair-hint "pass an i32 end bound"))))
+    (or result "unit")))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Enum instructions and the exhaustive match (issue #63)

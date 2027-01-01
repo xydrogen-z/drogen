@@ -1750,6 +1750,7 @@
     (lt-check-defer-exits)
     (lt-check-defer-parity)
     (lt-check-typed-pointers)
+    (lt-check-pointer-arith)
     (lt-check-unsafe)
     (lt-check-match-wildcard)
     (lt-check-match-literals)
@@ -1926,3 +1927,84 @@
   (expect-equal "lower unsafe: the canonical type of a set without unsafe is unchanged"
                 "(fn (i32) i32 (effects alloc))"
                 (drogen::ir-fn-type-text '("i32") "i32" '("alloc"))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Pointer arithmetic and slice sub-ranging (issue #172)
+;;; -------------------------------------------------------------------------------------
+
+(defun lt-pointer-arith-source ()
+  "A surface module that steps a typed pointer with ptr-add and ptr-sub, measures the
+   distance between two cursors with ptr-diff, and narrows a slice with slice-sub."
+  (lt-source
+   "(module example/ptr-arith"
+   "  (version \"0.1\")"
+   "  (exports walk)"
+   "  (imports)"
+   "  (def-fn walk ((n i32)) -> i32 ! (alloc panic)"
+   "    (let [(slot i32 n)"
+   "          (base (mut-ptr i32) (addr-of slot))"
+   "          (next (mut-ptr i32) (ptr-add base 1i32))"
+   "          (back (mut-ptr i32) (ptr-sub next 1i32))"
+   "          (d i64 (ptr-diff next base))]"
+   "      (ptr-read back)))"
+   "  (def-fn head ((s (slice i32))) -> (slice i32) ! (alloc panic)"
+   "    (slice-sub s 0i32 1i32)))"))
+
+(defun lt-check-pointer-arith ()
+  ;; The pointer arithmetic and slice sub-ranging primitives of issue #172 lower through
+  ;; the surface like any other language provided primitive, and the Core IR they build
+  ;; is accepted by the checker and by both backends.
+  (let ((source (lt-pointer-arith-source)))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower: the pointer arithmetic primitives report no diagnostics"
+                    0 (length diags))
+      (expect-true "lower: the pointer arithmetic primitives produce Core IR"
+                   (not (null ir)))
+      (when ir
+        (let ((text (drogen:print-node ir)))
+          ;; ptr-add and ptr-offset are one Core IR node spelled ptr-offset, which is
+          ;; what keeps the emitted bytes of the two surface spellings equal.
+          (expect-true "lower: ptr-add lowers onto the ptr-offset instruction"
+                       (not (null (search "(ptr-offset base 1i32)" text))))
+          (expect-true "lower: the lowered module carries the ptr-sub instruction"
+                       (not (null (search "(ptr-sub next 1i32)" text))))
+          (expect-true "lower: the lowered module carries the ptr-diff instruction"
+                       (not (null (search "(ptr-diff next base)" text))))
+          (expect-true "lower: the lowered module carries the slice-sub instruction"
+                       (not (null (search "(slice-sub s 0i32 1i32)" text))))))
+      (lt-expect-backends "lower: the pointer arithmetic primitives" ir)))
+  ;; The ptr-offset spelling of section 2.1 lowers onto the same Core IR node.
+  (let ((source (lt-source
+                 "(module example/ptr-offset"
+                 "  (version \"0.1\")"
+                 "  (exports step)"
+                 "  (imports)"
+                 "  (def-fn step ((n i32)) -> i32 ! (alloc panic)"
+                 "    (let [(slot i32 n)"
+                 "          (base (mut-ptr i32) (addr-of slot))"
+                 "          (next (mut-ptr i32) (ptr-offset base 1i32))]"
+                 "      (ptr-read next))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower: the ptr-offset spelling reports no diagnostics"
+                    0 (length diags))
+      (when ir
+        (let ((text (drogen:print-node ir)))
+          (expect-true "lower: ptr-offset lowers onto the ptr-offset instruction"
+                       (not (null (search "(ptr-offset base 1i32)" text))))))))
+  ;; A count that is not an i32 is refused with DRG-E3003 at lowering time.
+  (let ((source (lt-source
+                 "(module example/ptr-add-count"
+                 "  (version \"0.1\")"
+                 "  (exports step)"
+                 "  (imports)"
+                 "  (def-fn step ((n i64)) -> i32 ! (alloc panic)"
+                 "    (let [(slot i32 0i32)"
+                 "          (base (mut-ptr i32) (addr-of slot))"
+                 "          (next (mut-ptr i32) (ptr-add base n))]"
+                 "      (ptr-read next))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (declare (ignore ir))
+      (expect-true "lower: ptr-add with a count that is not i32 reports DRG-E3003"
+                   (some (lambda (diag)
+                           (string= "DRG-E3003" (drogen:diagnostic-code diag)))
+                         diags)))))
