@@ -109,6 +109,10 @@
            #:apply-text-edits
            #:fix-source
            #:fix-diagnostics
+           ;; Deterministic source lint checks (#196)
+           #:lint-source
+           #:lint-file
+           #:lint-path
            ;; Built-in def-test blocks and the test runner (#80)
            #:extract-module-tests
            #:run-module-tests

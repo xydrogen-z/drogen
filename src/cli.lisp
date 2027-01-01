@@ -36,6 +36,7 @@
                " [--no-cache] [--cache-dir <dir>]"
                (string #\Newline)
                "  query <file> [--format json|sexp]" (string #\Newline)
+               "  lint <file|dir> [--format json|sexp|text] [--strict]" (string #\Newline)
                "  pkg verify [<dir>] [--format json|sexp]" (string #\Newline)
                "  mcp" (string #\Newline)
                "  run <file> [--target wasm|c] [--fn <name>] [--args <v1,v2,...>]"
@@ -688,6 +689,58 @@ and 2 on invalid usage."
                    (progn (write-string text out) 0)))))))))
 
 ;;; -------------------------------------------------------------------------------------
+;;; lint (#196)
+;;; -------------------------------------------------------------------------------------
+;;; The lint subcommand reports the stage 1 lint warnings of src/lint.lisp for one source
+;;; file or for every .drg file under one directory. The JSON envelope is the default, the
+;;; S-expression mirror and a concise file:line:col report are available with --format.
+;;; Warnings alone never fail the command: the exit code is 1 only when a record of
+;;; severity error exists or when --strict is given and a warning was reported, and 2 on
+;;; invalid usage or a missing path.
+
+(defun cli-lint-text-line (diag)
+  "The concise one line text report of the lint diagnostic DIAG."
+  (let ((span (diagnostic-span diag)))
+    (format nil "~A:~D:~D: ~A ~A~%"
+            (if span (or (source-span-file span) "<input>") "<input>")
+            (if span (or (source-span-line-start span) 1) 1)
+            (if span (or (source-span-col-start span) 1) 1)
+            (diagnostic-code diag)
+            (diagnostic-message diag))))
+
+(defun cli-lint-warning-p (diagnostics)
+  "True when DIAGNOSTICS holds a record of severity warning."
+  (not (null (some (lambda (diag) (eq (diagnostic-severity diag) :warning))
+                   diagnostics))))
+
+(defun cli-lint-path-p (path)
+  "True when PATH names an existing directory or an existing file."
+  (or (uiop:directory-exists-p path)
+      (not (null (probe-file path)))))
+
+(defun cli-lint (args out err)
+  "Lint the source file or directory named in ARGS and write the report to OUT.
+Exit code 0 when the unit is clean or only carries warnings, 1 when an error was
+reported or when --strict is given and a warning exists, and 2 on invalid usage or a
+missing path."
+  (let* ((path (first (cli-positionals args)))
+         (record-format (or (cli-option-value args "--format") "json"))
+         (strict (cli-flag-p args "--strict")))
+    (cond
+      ((null path) (cli-usage-error err "lint: missing input file"))
+      ((not (member record-format '("json" "sexp" "text") :test #'string=))
+       (cli-usage-error err "lint: --format must be json, sexp, or text"))
+      ((not (cli-lint-path-p path))
+       (cli-no-file err "lint" path))
+      (t
+       (multiple-value-bind (diagnostics ok) (lint-path path)
+         (if (string= record-format "text")
+             (dolist (diag diagnostics)
+               (write-string (cli-lint-text-line diag) out))
+             (cli-emit-diagnostics diagnostics out record-format))
+         (if (or (not ok) (and strict (cli-lint-warning-p diagnostics))) 1 0))))))
+
+;;; -------------------------------------------------------------------------------------
 ;;; pkg (#102)
 ;;; -------------------------------------------------------------------------------------
 ;;; The pkg verify subcommand checks a package directory against its manifest and its
@@ -1171,6 +1224,7 @@ succeeded, 1 when a stage reported a diagnostic, and 2 on invalid usage."
       ((string= command "expand") (cli-expand rest out err))
       ((string= command "build") (cli-build rest out err))
       ((string= command "query") (cli-query rest out err))
+      ((string= command "lint") (cli-lint rest out err))
       ((string= command "pkg") (cli-pkg rest out err))
       ((string= command "mcp") (cli-mcp rest out err))
       ((string= command "run") (cli-run-command rest out err))
