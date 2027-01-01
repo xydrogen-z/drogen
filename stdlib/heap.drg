@@ -111,9 +111,9 @@
         (let [(parent i32 (i32.shr-u (i32.sub idx 1i32) 1i32))
               (pval i32 (mem-load-i32 (addr-of data parent)))]
           (if (i32.le pval val)
-              (let [(u0 unit (mem-store-i32 (addr-of data idx) val))]
+              (let [(u1 unit (mem-store-i32 (addr-of data idx) val))]
                 1i32)
-              (let [(u0 unit (mem-store-i32 (addr-of data idx) pval))]
+              (let [(u2 unit (mem-store-i32 (addr-of data idx) pval))]
                 (heap-sift-up data parent val))))))
 
   ;; Store val in slot len of data, record the new length in the header, and sift up so
@@ -166,9 +166,9 @@
                                   left))]
             (let [(sval i32 (mem-load-i32 (addr-of data smallest)))]
               (if (i32.ge sval val)
-                  (let [(u0 unit (mem-store-i32 (addr-of data idx) val))]
+                  (let [(u1 unit (mem-store-i32 (addr-of data idx) val))]
                     1i32)
-                  (let [(u0 unit (mem-store-i32 (addr-of data idx) sval))]
+                  (let [(u2 unit (mem-store-i32 (addr-of data idx) sval))]
                     (heap-sift-down data smallest len val))))))))
 
   (def-fn heap-pop ((h i32)) -> i32 ! (alloc panic)
