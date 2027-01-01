@@ -1,0 +1,292 @@
+;; stdlib/bufio.drg: deterministic, arena-backed buffered I/O over linear memory for Drogen.
+;;
+;; The module provides a byte buffered writer and a byte buffered reader. Both are laid
+;; out explicitly in linear memory through alloc-bytes, mem-load-i32, mem-store-i32,
+;; mem-load-u8, and mem-store-u8, so every function carries the alloc effect and the
+;; documented traps carry the panic effect. No host syscall is performed and no hidden
+;; state is kept: the caller owns the arena lifetime by taking and restoring a mark.
+;;
+;; Layout (byte offsets from the header pointer, every header is 16 bytes):
+;;
+;;   buf-writer  [buf @0, cap @4, len @8, flushed @12]
+;;   buf-reader  [buf @0, len @4, pos @8, cap @12]
+;;
+;; The writer header points at a freshly allocated cap-byte buffer that is zeroed
+;; explicitly at construction, because arena memory is never assumed to be zero. len is
+;; the number of bytes currently buffered and flushed is the cumulative count handed out
+;; by bw-flush-to. A partial flush shifts the unflushed tail down to offset zero, so the
+;; buffer always holds a contiguous run of len bytes starting at buf.
+;;
+;; The reader header wraps a caller supplied [src-ptr, src-ptr + src-len) range without
+;; copying it. pos is the next unread offset and cap records the wrapped length. Reads
+;; never write through buf.
+;;
+;; Exported writer surface:
+;;   bw-new(cap) -> ptr. Traps when cap <= 0.
+;;   bw-len(w) -> i32, the buffered byte count.
+;;   bw-cap(w) -> i32, the buffer capacity.
+;;   bw-remaining(w) -> i32, cap - len.
+;;   bw-write-byte(w, b) -> i32, 1 when the low eight bits of b were appended, else 0.
+;;   bw-write-bytes(w, src-ptr, src-len) -> i32, the count copied. Traps when src-len < 0.
+;;   bw-flush-to(w, dst-ptr, dst-cap) -> i32, the count flushed. Traps when dst-cap < 0.
+;;   bw-flushed-total(w) -> i32, the cumulative flushed byte count.
+;;
+;; Exported reader surface:
+;;   br-new(src-ptr, src-len) -> ptr. Traps when src-len < 0.
+;;   br-remaining(r) -> i32, len - pos.
+;;   br-read-byte(r) -> i32, unsigned byte 0..255 and pos advances, or -1 at EOF.
+;;   br-peek-byte(r) -> i32, unsigned byte 0..255 without advancing, or -1 at EOF.
+;;   br-read-bytes(r, dst-ptr, dst-cap) -> i32, the count read. Traps when dst-cap < 0.
+;;   br-read-line(r, dst-ptr, dst-cap) -> i32, the count copied excluding the newline,
+;;                   consuming the newline when hit and stopping when dst-cap is reached,
+;;                   or -1 when already at EOF. Traps when dst-cap < 0.
+;;
+;; Traps:
+;;   Every documented trap reaches trap-fail, which divides a parameter by zero. That is a
+;;   deterministic trap in both backends: WebAssembly raises the integer divide by zero
+;;   trap and the C99 runtime reaches drg_trap through drg_i32_div_s.
+;;
+;; Compile it straight from the command line:
+;;   drogen check stdlib/bufio.drg
+;;   drogen build stdlib/bufio.drg --target wasm -o bufio.wasm
+;;   drogen build stdlib/bufio.drg --target c -o bufio.c
+;;
+;; tests/conformance/run_stdlib_bufio_wasm.mjs and
+;; tests/conformance/run_stdlib_bufio_c99.c execute both emitted artifacts and assert the
+;; same results; the Wasm harness also pins every documented trap.
+
+(module stdlib-bufio
+  (version "0.1")
+  (exports bw-new bw-len bw-cap bw-remaining bw-write-byte bw-write-bytes
+           bw-flush-to bw-flushed-total
+           br-new br-remaining br-read-byte br-peek-byte br-read-bytes br-read-line
+           bufio-byte-write bufio-byte-read bufio-word-read)
+  (imports)
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Shared helpers
+  ;; ------------------------------------------------------------------------------------
+
+  ;; The documented trap helper: division by zero traps in both backends. The parameter is
+  ;; unused on purpose so the divisor stays zero for every call site; code is only a
+  ;; carrier that keeps the trap helper total in the type system.
+  (def-fn trap-fail ((code i32)) -> i32 ! (panic)
+    (i32.div-s code 0i32))
+
+  ;; Zero the byte at base + i and return the next index, so the loop body stays a plain
+  ;; tail call.
+  (def-fn zero-byte-at ((base i32) (i i32)) -> i32 ! (alloc)
+    (let [(u0 unit (mem-store-u8 (i32.add base i) 0u32))]
+      (i32.add i 1i32)))
+
+  ;; Zero n bytes starting at base. Returns unit because the walk is a pure side effect.
+  (def-fn zero-bytes ((base i32) (n i32)) -> unit ! (alloc)
+    (loop [(i i32 0i32)]
+      (if (i32.lt i n)
+          (recur (zero-byte-at base i))
+          #unit)))
+
+  ;; Zero the four byte header word at word index i and return the next word index.
+  (def-fn zero-word-at ((base i32) (i i32)) -> i32 ! (alloc)
+    (let [(u0 unit (mem-store-i32 (i32.add base (i32.mul i 4i32)) 0i32))]
+      (i32.add i 1i32)))
+
+  ;; Zero n four byte header words starting at base. Arena memory is never assumed zero.
+  (def-fn zero-words ((base i32) (n i32)) -> unit ! (alloc)
+    (loop [(i i32 0i32)]
+      (if (i32.lt i n)
+          (recur (zero-word-at base i))
+          #unit)))
+
+  ;; Copy the byte at src + i to dst + i and return the next index.
+  (def-fn copy-byte-at ((src i32) (dst i32) (i i32)) -> i32 ! (alloc)
+    (let [(u0 unit (mem-store-u8 (i32.add dst i)
+                                 (mem-load-u8 (i32.add src i))))]
+      (i32.add i 1i32)))
+
+  ;; Copy n bytes forward from src to dst. The ranges must not overlap in the direction of
+  ;; the copy, which every call site in this module guarantees.
+  (def-fn copy-bytes ((src i32) (dst i32) (n i32)) -> unit ! (alloc)
+    (loop [(i i32 0i32)]
+      (if (i32.lt i n)
+          (recur (copy-byte-at src dst i))
+          #unit)))
+
+  ;; Shift the byte at buf[i + shift] down to buf[i] and return the next index.
+  (def-fn shift-byte-at ((buf i32) (shift i32) (i i32)) -> i32 ! (alloc)
+    (let [(u0 unit (mem-store-u8 (i32.add buf i)
+                                 (mem-load-u8 (i32.add buf (i32.add i shift)))))]
+      (i32.add i 1i32)))
+
+  ;; Shift n bytes at buf[shift..shift+n] down to buf[0..n] in place. A forward walk is
+  ;; safe because every destination sits below every unread source byte.
+  (def-fn shift-down ((buf i32) (shift i32) (n i32)) -> unit ! (alloc)
+    (loop [(i i32 0i32)]
+      (if (i32.lt i n)
+          (recur (shift-byte-at buf shift i))
+          #unit)))
+
+  ;; Load an unsigned byte and widen it to a non-negative i32 through the casts defined by
+  ;; stdlib/str.drg, so 128..255 stay positive on both backends.
+  (def-fn u8-to-i32 ((addr i32)) -> i32 ! (alloc)
+    (i64.to-i32-wrap (u64.to-i64 (u32.to-u64 (mem-load-u8 addr)))))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; buf-writer: header [buf @0, cap @4, len @8, flushed @12]
+  ;; ------------------------------------------------------------------------------------
+
+  (def-fn bw-buf ((w i32)) -> i32 ! (alloc)
+    (mem-load-i32 w))
+
+  (def-fn bw-len ((w i32)) -> i32 ! (alloc)
+    (mem-load-i32 (i32.add w 8i32)))
+
+  (def-fn bw-cap ((w i32)) -> i32 ! (alloc)
+    (mem-load-i32 (i32.add w 4i32)))
+
+  (def-fn bw-remaining ((w i32)) -> i32 ! (alloc)
+    (i32.sub (bw-cap w) (bw-len w)))
+
+  (def-fn bw-flushed-total ((w i32)) -> i32 ! (alloc)
+    (mem-load-i32 (i32.add w 12i32)))
+
+  (def-fn bw-new ((cap i32)) -> i32 ! (alloc panic)
+    (if (i32.le cap 0i32)
+        (trap-fail 1i32)
+        (let [(h i32 (alloc-bytes 16i32))
+              (buf i32 (alloc-bytes cap))]
+          (let [(z0 unit (zero-words h 4i32))
+                (z1 unit (zero-bytes buf cap))]
+            (let [(u0 unit (mem-store-i32 h buf))
+                  (u1 unit (mem-store-i32 (i32.add h 4i32) cap))]
+              h)))))
+
+  (def-fn bw-write-byte ((w i32) (b i32)) -> i32 ! (alloc)
+    (let [(len i32 (bw-len w))
+          (cap i32 (bw-cap w))]
+      (if (i32.lt len cap)
+          (let [(buf i32 (bw-buf w))
+                (u0 unit (mem-store-u8 (i32.add buf len) (i32.to-u32 b)))
+                (u1 unit (mem-store-i32 (i32.add w 8i32) (i32.add len 1i32)))]
+            1i32)
+          0i32)))
+
+  (def-fn bw-write-bytes ((w i32) (src i32) (src-len i32)) -> i32 ! (alloc panic)
+    (if (i32.lt src-len 0i32)
+        (trap-fail 2i32)
+        (let [(len i32 (bw-len w))
+              (rem i32 (bw-remaining w))
+              (n i32 (if (i32.lt src-len rem) src-len rem))
+              (buf i32 (bw-buf w))]
+          (let [(c0 unit (copy-bytes src (i32.add buf len) n))
+                (u0 unit (mem-store-i32 (i32.add w 8i32) (i32.add len n)))]
+            n))))
+
+  (def-fn bw-flush-to ((w i32) (dst i32) (dst-cap i32)) -> i32 ! (alloc panic)
+    (if (i32.lt dst-cap 0i32)
+        (trap-fail 3i32)
+        (let [(len i32 (bw-len w))
+              (n i32 (if (i32.lt len dst-cap) len dst-cap))
+              (rest i32 (i32.sub len n))
+              (buf i32 (bw-buf w))]
+          (let [(c0 unit (copy-bytes buf dst n))
+                (s0 unit (shift-down buf n rest))
+                (u0 unit (mem-store-i32 (i32.add w 8i32) rest))]
+            (let [(fl i32 (bw-flushed-total w))
+                  (u1 unit (mem-store-i32 (i32.add w 12i32) (i32.add fl n)))]
+              n)))))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; buf-reader: header [buf @0, len @4, pos @8, cap @12]
+  ;; ------------------------------------------------------------------------------------
+
+  (def-fn br-buf ((r i32)) -> i32 ! (alloc)
+    (mem-load-i32 r))
+
+  (def-fn br-len ((r i32)) -> i32 ! (alloc)
+    (mem-load-i32 (i32.add r 4i32)))
+
+  (def-fn br-pos ((r i32)) -> i32 ! (alloc)
+    (mem-load-i32 (i32.add r 8i32)))
+
+  (def-fn br-new ((src-ptr i32) (src-len i32)) -> i32 ! (alloc panic)
+    (if (i32.lt src-len 0i32)
+        (trap-fail 4i32)
+        (let [(h i32 (alloc-bytes 16i32))]
+          (let [(z0 unit (zero-words h 4i32))]
+            (let [(u0 unit (mem-store-i32 h src-ptr))
+                  (u1 unit (mem-store-i32 (i32.add h 4i32) src-len))
+                  (u2 unit (mem-store-i32 (i32.add h 8i32) 0i32))
+                  (u3 unit (mem-store-i32 (i32.add h 12i32) src-len))]
+              h)))))
+
+  (def-fn br-remaining ((r i32)) -> i32 ! (alloc)
+    (i32.sub (br-len r) (br-pos r)))
+
+  (def-fn br-read-byte ((r i32)) -> i32 ! (alloc)
+    (let [(len i32 (br-len r))
+          (pos i32 (br-pos r))]
+      (if (i32.lt pos len)
+          (let [(buf i32 (br-buf r))
+                (b i32 (u8-to-i32 (i32.add buf pos)))
+                (u0 unit (mem-store-i32 (i32.add r 8i32) (i32.add pos 1i32)))]
+            b)
+          (i32.sub 0i32 1i32))))
+
+  (def-fn br-peek-byte ((r i32)) -> i32 ! (alloc)
+    (let [(len i32 (br-len r))
+          (pos i32 (br-pos r))]
+      (if (i32.lt pos len)
+          (u8-to-i32 (i32.add (br-buf r) pos))
+          (i32.sub 0i32 1i32))))
+
+  (def-fn br-read-bytes ((r i32) (dst i32) (dst-cap i32)) -> i32 ! (alloc panic)
+    (if (i32.lt dst-cap 0i32)
+        (trap-fail 5i32)
+        (let [(rem i32 (br-remaining r))
+              (pos i32 (br-pos r))
+              (n i32 (if (i32.lt rem dst-cap) rem dst-cap))
+              (buf i32 (br-buf r))]
+          (let [(c0 unit (copy-bytes (i32.add buf pos) dst n))
+                (u0 unit (mem-store-i32 (i32.add r 8i32) (i32.add pos n)))]
+            n))))
+
+  ;; The line scan walks from i to len, copying bytes into dst until a newline is hit, the
+  ;; output cap is reached, or the source ends. pos is stored once at every exit so a
+  ;; partial line leaves the unread tail in place for the next call.
+  (def-fn line-scan ((r i32) (buf i32) (dst i32) (dst-cap i32) (len i32) (i i32) (n i32)) -> i32 ! (alloc)
+    (if (i32.ge i len)
+        (let [(u0 unit (mem-store-i32 (i32.add r 8i32) i))]
+          n)
+        (if (i32.ge n dst-cap)
+            (let [(u1 unit (mem-store-i32 (i32.add r 8i32) i))]
+              n)
+            (let [(b i32 (u8-to-i32 (i32.add buf i)))]
+              (if (i32.eq b 10i32)
+                  (let [(u2 unit (mem-store-i32 (i32.add r 8i32) (i32.add i 1i32)))]
+                    n)
+                  (let [(u3 unit (mem-store-u8 (i32.add dst n) (i32.to-u32 b)))]
+                    (line-scan r buf dst dst-cap len
+                               (i32.add i 1i32) (i32.add n 1i32))))))))
+
+  (def-fn br-read-line ((r i32) (dst i32) (dst-cap i32)) -> i32 ! (alloc panic)
+    (if (i32.lt dst-cap 0i32)
+        (trap-fail 6i32)
+        (let [(len i32 (br-len r))
+              (pos i32 (br-pos r))]
+          (if (i32.ge pos len)
+              (i32.sub 0i32 1i32)
+              (let [(buf i32 (br-buf r))]
+                (line-scan r buf dst dst-cap len pos 0i32))))))
+
+  ;; Byte and word accessors for out-of-process harnesses, matching stdlib/str.drg and
+  ;; stdlib/algo.drg since standalone Wasm builds do not export linear memory directly.
+  (def-fn bufio-byte-write ((addr i32) (b u32)) -> unit ! (alloc)
+    (mem-store-u8 addr b))
+
+  (def-fn bufio-byte-read ((addr i32)) -> u32 ! (alloc)
+    (mem-load-u8 addr))
+
+  (def-fn bufio-word-read ((addr i32)) -> i32 ! (alloc)
+    (mem-load-i32 addr))
+)
