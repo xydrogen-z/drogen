@@ -1,0 +1,313 @@
+;; stdlib/algo.drg: deterministic i32 sorting and search helpers for Drogen.
+;;
+;; Every helper works on a contiguous array of n i32 elements that starts at the linear
+;; memory byte address base, so element i lives at base + i * 4 and a caller decides where
+;; the array lives. The module owns no hidden state and never allocates: the only effect it
+;; needs beyond panic is the alloc effect every memory primitive carries.
+;;
+;; Because the byte address is a plain i32 and the element width is fixed at four bytes,
+;; every helper is bit for bit identical in both backends: the WebAssembly build and the
+;; strict C99 build of this module run the same wrapping i32 arithmetic in the same order.
+;;
+;; Exported helpers:
+;;
+;;   algo-is-sorted     (base i32) (n i32) -> bool ! (alloc panic)
+;;                      traps when n < 0; returns #t when n <= 1 or a[i] <= a[i+1] for every
+;;                      i in [0, n - 1], so a duplicated neighbour still counts as sorted.
+;;   algo-sort-i32      (base i32) (n i32) -> unit ! (alloc panic)
+;;                      traps when n < 0; sorts the n words in place, ascending, with a
+;;                      deterministic heapsort: a bottom-up max-heap build followed by a
+;;                      drain that swaps the maximum of the live heap to the end one slot at
+;;                      a time. The sort is in place, needs no allocation of its own, holds
+;;                      no recursion depth at all, and is O(n log n) in the worst case. It
+;;                      is stable only in the sense that duplicates are indistinguishable
+;;                      as i32 words; equal elements may exchange places.
+;;   algo-lower-bound   (base i32) (n i32) (target i32) -> i32 ! (alloc panic)
+;;                      traps when n < 0; binary search over an ascending array returning the
+;;                      smallest index i in [0, n] whose element is at least target, so n
+;;                      is the answer when every element is smaller. The midpoint is
+;;                      lo + ((hi - lo) >>u 1), which never overflows.
+;;   algo-binary-search (base i32) (n i32) (target i32) -> i32 ! (alloc panic)
+;;                      traps when n < 0; returns the index of the first occurrence of
+;;                      target in an ascending array, or -1 when target is absent.
+;;   algo-reverse       (base i32) (n i32) -> unit ! (alloc panic)
+;;                      traps when n < 0; reverses the n words in place.
+;;   algo-sum-i32       (base i32) (n i32) -> i32 ! (alloc panic)
+;;                      traps when n < 0; the wrapping i32 sum of the n words, which folds
+;;                      with the WebAssembly two's-complement add rule and so never traps.
+;;   algo-count-lt      (base i32) (n i32) (pivot i32) -> i32 ! (alloc panic)
+;;                      traps when n < 0; counts the elements strictly less than pivot.
+;;
+;; The two word accessors are the harness surface, exactly like str-byte-write and
+;; str-byte-read of stdlib/str.drg: the WebAssembly build exports its memory only for a
+;; print-str or host buffer shim, so an out of process harness lays its input array into
+;; linear memory and reads the results back through these two exports.
+;;
+;;   algo-word-write    (addr i32) (value i32) -> unit ! (alloc)
+;;                      writes the four bytes of value at the byte address addr.
+;;   algo-word-read     (addr i32) -> i32 ! (alloc)
+;;                      reads the i32 word at the byte address addr.
+;;
+;; Traps:
+;;   Every documented trap reaches trap-fail, which divides a parameter by zero. That is a
+;;   deterministic trap in both backends: WebAssembly raises the integer divide by zero
+;;   trap (a WebAssembly.RuntimeError in the host) and the C99 runtime reaches drg_trap
+;;   through drg_i32_div_s. The trap helper returns i32 so it can sit inside any i32 typed
+;;   branch, and the bool and unit returning callers reach it through a thin wrapper.
+;;
+;; Compile it straight from the command line:
+;;   drogen check stdlib/algo.drg
+;;   drogen build stdlib/algo.drg --target wasm -o algo.wasm
+;;   drogen build stdlib/algo.drg --target c -o algo.c
+;;
+;; tests/conformance/run_stdlib_algo_wasm.mjs and tests/conformance/run_stdlib_algo_c99.c
+;; execute both emitted artifacts and assert the same results; the Wasm harness also pins
+;; every documented trap.
+
+(module stdlib-algo
+  (version "0.1")
+  (exports algo-is-sorted algo-sort-i32 algo-lower-bound algo-binary-search
+           algo-reverse algo-sum-i32 algo-count-lt
+           algo-word-write algo-word-read)
+  (imports)
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Shared helpers
+  ;; ------------------------------------------------------------------------------------
+
+  ;; The documented trap helper: division by zero traps in both backends. The parameter is
+  ;; unused on purpose so the divisor stays zero for every call site; code is only a
+  ;; carrier that keeps the trap helper total in the type system.
+  (def-fn trap-fail ((code i32)) -> i32 ! (panic)
+    (i32.div-s code 0i32))
+
+  ;; The same trap for a caller that returns unit. The i32 result of trap-fail is bound and
+  ;; discarded, so the unit wrapper never branches on a unit value.
+  (def-fn trap-fail-unit ((code i32)) -> unit ! (panic)
+    (let [(r i32 (trap-fail code))]
+      #unit))
+
+  ;; The same trap for a caller that returns bool.
+  (def-fn trap-fail-bool ((code i32)) -> bool ! (panic)
+    (i32.eq (trap-fail code) 0i32))
+
+  ;; Byte address of element idx of an array of i32 words starting at base.
+  (def-fn addr-of ((base i32) (idx i32)) -> i32 ! (pure)
+    (i32.add base (i32.mul idx 4i32)))
+
+  ;; The i32 word at element idx, and the store of one i32 word into element idx. Both are
+  ;; the only place the element width of four bytes appears besides addr-of.
+  (def-fn word-at ((base i32) (idx i32)) -> i32 ! (alloc)
+    (mem-load-i32 (addr-of base idx)))
+
+  (def-fn put-word ((base i32) (idx i32) (value i32)) -> unit ! (alloc)
+    (mem-store-i32 (addr-of base idx) value))
+
+  ;; Exchange two elements. Both words are read before either is written, so the exchange
+  ;; is correct for equal indices as well.
+  (def-fn swap-at ((base i32) (a i32) (b i32)) -> unit ! (alloc)
+    (let [(va i32 (word-at base a))
+          (vb i32 (word-at base b))
+          (u0 unit (put-word base a vb))
+          (u1 unit (put-word base b va))]
+      #unit))
+
+  ;; The midpoint of a binary search range [lo, hi): the half difference is taken as an
+  ;; unsigned shift, so the sum can never overflow for any lo <= hi.
+  (def-fn mid-of ((lo i32) (hi i32)) -> i32 ! (pure)
+    (i32.add lo (i32.shr-u (i32.sub hi lo) 1i32)))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Harness word accessors
+  ;; ------------------------------------------------------------------------------------
+
+  (def-fn algo-word-write ((addr i32) (value i32)) -> unit ! (alloc)
+    (mem-store-i32 addr value))
+
+  (def-fn algo-word-read ((addr i32)) -> i32 ! (alloc)
+    (mem-load-i32 addr))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; algo-is-sorted
+  ;; ------------------------------------------------------------------------------------
+
+  ;; Scan the adjacent pairs from the front. The walk stops with #t once i + 1 reaches n,
+  ;; which covers the empty and single element arrays without a separate test. It is a
+  ;; self-recursive helper rather than a loop because a loop of this language has type
+  ;; unit while this scan hands a bool back to its caller.
+  (def-fn sorted-scan-loop ((base i32) (i i32) (n i32)) -> bool ! (alloc)
+    (if (i32.ge (i32.add i 1i32) n)
+        #t
+        (if (i32.le (word-at base i) (word-at base (i32.add i 1i32)))
+            (sorted-scan-loop base (i32.add i 1i32) n)
+            #f)))
+
+  (def-fn sorted-scan ((base i32) (n i32)) -> bool ! (alloc)
+    (sorted-scan-loop base 0i32 n))
+
+  (def-fn algo-is-sorted ((base i32) (n i32)) -> bool ! (alloc panic)
+    (if (i32.lt n 0i32)
+        (trap-fail-bool 1i32)
+        (sorted-scan base n)))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; algo-sort-i32: in place heapsort
+  ;; ------------------------------------------------------------------------------------
+  ;;
+  ;; The array is first turned into a max-heap, so element i dominates its two children
+  ;; 2i + 1 and 2i + 2, and then the heap is drained: the root, which is the maximum of
+  ;; every element still in the heap, is exchanged with the last live slot and the heap
+  ;; shrinks by one. After n - 1 drain steps the array is ascending. The heap property is
+  ;; restored by a sift that walks one root to its leaf, so no helper recurses and the
+  ;; whole sort runs in O(n log n) steps with no allocation at all.
+
+  ;; The index of the larger of the children of root, or root itself when root has no child
+  ;; that is larger than the element it holds. A missing right child falls back to the left
+  ;; child, so an even sized heap is handled by the same test.
+  (def-fn child-max ((base i32) (root i32) (size i32)) -> i32 ! (alloc)
+    (let [(left i32 (i32.add (i32.mul root 2i32) 1i32))
+          (right i32 (i32.add (i32.mul root 2i32) 2i32))
+          (rv i32 (word-at base root))]
+      (if (i32.ge left size)
+          root
+          (let [(lv i32 (word-at base left))]
+            (if (i32.ge right size)
+                (if (i32.gt lv rv) left root)
+                (let [(rrv i32 (word-at base right))]
+                  (if (i32.gt rrv lv)
+                      (if (i32.gt rrv rv) right root)
+                      (if (i32.gt lv rv) left root))))))))
+
+  ;; Exchange root with its larger child and return the index of that child, which is the
+  ;; next root to sift from.
+  (def-fn sift-swap ((base i32) (root i32) (size i32)) -> i32 ! (alloc)
+    (let [(best i32 (child-max base root size))
+          (u0 unit (swap-at base root best))]
+      best))
+
+  ;; Sift one root down until the max-heap property holds again. The loop ends when the
+  ;; element already dominates both children, which is exactly when child-max returns the
+  ;; current root.
+  (def-fn sift-down ((base i32) (root i32) (size i32)) -> unit ! (alloc)
+    (loop [(cur i32 root)]
+      (if (i32.eq (child-max base cur size) cur)
+          #unit
+          (recur (sift-swap base cur size)))))
+
+  ;; One bottom-up heap build step: sift the heap at start and hand back the next index to
+  ;; look at, so the loop below keeps recur in the tail of its body.
+  (def-fn heap-build-step ((base i32) (start i32) (n i32)) -> i32 ! (alloc)
+    (let [(u0 unit (sift-down base start n))]
+      (i32.sub start 1i32)))
+
+  ;; Walk the internal nodes from the last parent down to the root: every child subtree is
+  ;; already a heap when its parent is sifted, so one downward pass builds the max-heap.
+  (def-fn heap-build ((base i32) (n i32)) -> unit ! (alloc panic)
+    (loop [(start i32 (i32.sub (i32.div-s n 2i32) 1i32))]
+      (if (i32.lt start 0i32)
+          #unit
+          (recur (heap-build-step base start n)))))
+
+  ;; One drain step: move the heap maximum to the last live slot and restore the heap over
+  ;; the n remaining slots. Returns the next end index.
+  (def-fn heap-drain-step ((base i32) (end i32)) -> i32 ! (alloc)
+    (let [(u0 unit (swap-at base 0i32 end))
+          (u1 unit (sift-down base 0i32 end))]
+      (i32.sub end 1i32)))
+
+  (def-fn heap-drain ((base i32) (n i32)) -> unit ! (alloc)
+    (loop [(end i32 (i32.sub n 1i32))]
+      (if (i32.le end 0i32)
+          #unit
+          (recur (heap-drain-step base end)))))
+
+  (def-fn algo-sort-i32 ((base i32) (n i32)) -> unit ! (alloc panic)
+    (if (i32.lt n 0i32)
+        (trap-fail-unit 2i32)
+        (if (i32.le n 1i32)
+            #unit
+            (let [(u0 unit (heap-build base n))]
+              (heap-drain base n)))))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; algo-lower-bound and algo-binary-search
+  ;; ------------------------------------------------------------------------------------
+
+  ;; The bound walk: lo and hi bracket the answer, the range shrinks by half every step,
+  ;; and the walk stops when the range is empty, where lo is the smallest index whose
+  ;; element is at least target. It recurses instead of looping because a loop of this
+  ;; language has type unit and this walk hands the index back to its caller.
+  (def-fn lower-bound-loop ((base i32) (lo i32) (hi i32) (target i32)) -> i32 ! (alloc)
+    (if (i32.ge lo hi)
+        lo
+        (if (i32.lt (word-at base (mid-of lo hi)) target)
+            (lower-bound-loop base (i32.add (mid-of lo hi) 1i32) hi target)
+            (lower-bound-loop base lo (mid-of lo hi) target))))
+
+  (def-fn algo-lower-bound ((base i32) (n i32) (target i32)) -> i32 ! (alloc panic)
+    (if (i32.lt n 0i32)
+        (trap-fail 3i32)
+        (lower-bound-loop base 0i32 n target)))
+
+  ;; The presence walk: the first occurrence is the lower bound, and it is a hit only when
+  ;; that index is inside the array and its element is exactly target.
+  (def-fn algo-binary-search ((base i32) (n i32) (target i32)) -> i32 ! (alloc panic)
+    (if (i32.lt n 0i32)
+        (trap-fail 4i32)
+        (let [(i i32 (algo-lower-bound base n target))]
+          (if (i32.lt i n)
+              (if (i32.eq (word-at base i) target)
+                  i
+                  (i32.sub 0i32 1i32))
+              (i32.sub 0i32 1i32)))))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; algo-reverse
+  ;; ------------------------------------------------------------------------------------
+
+  ;; One reversal step: exchange the two ends and hand back the moved right index.
+  (def-fn reverse-step ((base i32) (i i32) (j i32)) -> i32 ! (alloc)
+    (let [(u0 unit (swap-at base i j))]
+      (i32.sub j 1i32)))
+
+  (def-fn algo-reverse ((base i32) (n i32)) -> unit ! (alloc panic)
+    (if (i32.lt n 0i32)
+        (trap-fail-unit 5i32)
+        (loop [(i i32 0i32) (j i32 (i32.sub n 1i32))]
+          (if (i32.ge i j)
+              #unit
+              (recur (i32.add i 1i32) (reverse-step base i j))))))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; algo-sum-i32 and algo-count-lt
+  ;; ------------------------------------------------------------------------------------
+
+  ;; The sum folds with the wrapping i32.add of the WebAssembly rule, so an overflow wraps
+  ;; instead of trapping and both backends report the same word. The fold recurses because
+  ;; a loop of this language has type unit and the sum hands a word back to its caller.
+  (def-fn sum-loop ((base i32) (i i32) (n i32) (acc i32)) -> i32 ! (alloc)
+    (if (i32.ge i n)
+        acc
+        (sum-loop base (i32.add i 1i32) n (i32.add acc (word-at base i)))))
+
+  (def-fn algo-sum-i32 ((base i32) (n i32)) -> i32 ! (alloc panic)
+    (if (i32.lt n 0i32)
+        (trap-fail 6i32)
+        (sum-loop base 0i32 n 0i32)))
+
+  ;; The count walks every element once and adds one when the element is below pivot. It
+  ;; recurses instead of looping because a loop of this language has type unit.
+  (def-fn count-lt-loop ((base i32) (i i32) (n i32) (pivot i32) (acc i32)) -> i32 ! (alloc)
+    (if (i32.ge i n)
+        acc
+        (count-lt-loop base (i32.add i 1i32) n pivot
+                       (if (i32.lt (word-at base i) pivot)
+                           (i32.add acc 1i32)
+                           acc))))
+
+  (def-fn algo-count-lt ((base i32) (n i32) (pivot i32)) -> i32 ! (alloc panic)
+    (if (i32.lt n 0i32)
+        (trap-fail 7i32)
+        (count-lt-loop base 0i32 n pivot 0i32)))
+
+)
