@@ -744,10 +744,13 @@
 
 (defstruct ssa-instr
   "One Core IR instruction: its node, its operands, its result, its effect metadata of
-   section 3.5, and its source span of section 3.6."
+   section 3.5, and its source span of section 3.6. operand-refs is the value graph of
+   section 6.1: one (symbol-node . ssa-value) pair per operand symbol occurrence, in
+   source order."
   (node nil)
   (op nil)
   (operands '())
+  (operand-refs '())
   (result nil)
   (pure-p nil)
   (trapping-p nil)
@@ -790,7 +793,8 @@
   (dom-tin #())
   (dom-tout #())
   (dom-frontiers #())
-  (idom-iters 0))
+  (idom-iters 0)
+  (values #()))
 
 (defun ssa-sorted-unique (items)
   "The ascending list of the distinct block indices of items."
@@ -1112,6 +1116,23 @@
                           (and kid (ast-node-p kid) (not (ir-node-list-p kid))))
                         rest-kids)))))
 
+(defun ssa-operand-refs (b node acc)
+  "The acc list extended with one (symbol-node . ssa-value) pair per symbol occurrence
+   inside the operand expression node, in source order. A literal occurrence reads no
+   value, and a symbol the builder never bound reads none either, so the whole value
+   graph stays a function of the source body alone."
+  (cond
+    ((null node) acc)
+    ((not (ast-node-p node)) acc)
+    ((eq :symbol (ast-node-kind node))
+     (let ((value (ssa-local-value b (ast-node-value node))))
+       (if value (append acc (list (cons node value))) acc)))
+    ((ir-node-list-p node)
+     (let ((inner acc))
+       (dolist (child (ir-children node) inner)
+         (setf inner (ssa-operand-refs b child inner)))))
+    (t acc)))
+
 (defun ssa-make-instr (b node op operands result)
   "Build one ssa-instr of the instruction node, record the uses its operands make, and
    append it to the current block. The span of node is kept field for field."
@@ -1119,9 +1140,13 @@
                           (first operands)
                           node))
          (meta (ssa-classify-instr effect-node))
+         (refs (let ((acc '()))
+                 (dolist (operand operands acc)
+                   (setf acc (ssa-operand-refs b operand acc)))))
          (instr (make-ssa-instr :node node
                                 :op op
                                 :operands operands
+                                :operand-refs refs
                                 :result result
                                 :pure-p (getf meta :pure-p)
                                 :trapping-p (getf meta :trapping-p)
@@ -1129,12 +1154,8 @@
                                 :writes-memory-p (getf meta :writes-memory-p)
                                 :barrier-p (getf meta :barrier-p)
                                 :span (ir-span node))))
-    (dolist (operand operands)
-      (let ((value (and (ast-node-p operand)
-                        (eq :symbol (ast-node-kind operand))
-                        (ssa-local-value b (ast-node-value operand)))))
-        (when value
-          (push instr (ssa-value-uses value)))))
+    (dolist (ref refs)
+      (push instr (ssa-value-uses (cdr ref))))
     (ssa-block-append-instr (ssa-builder-current-block b) instr)
     instr))
 
@@ -1401,6 +1422,22 @@
             (ssa-block-preds block) (ssa-sorted-unique (ssa-block-preds block)))))
   blocks)
 
+(defun ssa-note-term-uses (blocks)
+  "Record the values read by the terminators of blocks, so that the use list of a value
+   counts a branch condition, a return value, or a jump argument. Never signals and
+   returns blocks."
+  (dotimes (i (length blocks))
+    (let ((term (ssa-block-term (aref blocks i))))
+      (when term
+        (let ((cond (ssa-term-cond term))
+              (value (ssa-term-value term)))
+          (when cond (push term (ssa-value-uses cond)))
+          (when value (push term (ssa-value-uses value))))
+        (dolist (target (ssa-term-targets term))
+          (dolist (arg (second target))
+            (when arg (push term (ssa-value-uses arg))))))))
+  blocks)
+
 (defun ssa-build-fn-cfg (fn-node)
   "Build the deterministic control flow graph of one Core IR (ir-fn ...) node.
 
@@ -1426,13 +1463,15 @@
     (let* ((blocks (ssa-builder-blocks b))
            (n (length blocks)))
       (ssa-build-edges blocks n)
+      (ssa-note-term-uses blocks)
       ;; the use lists of one value are in encounter order
       (dolist (value (ssa-builder-values b))
         (setf (ssa-value-uses value) (nreverse (ssa-value-uses value))))
       (make-ssa-fn :fn-node fn-node
                    :blocks (ssa-vector-copy blocks)
                    :entry 0
-                   :region-tree (ssa-builder-region-tree b)))))
+                   :region-tree (ssa-builder-region-tree b)
+                   :values (coerce (reverse (ssa-builder-values b)) 'vector)))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Dominance analysis of section 3.3
@@ -1657,3 +1696,456 @@
                   (values ok reason)))))
     (error (condition)
       (values nil (format nil "internal error: ~A" condition)))))
+
+;;; -------------------------------------------------------------------------------------
+;;; P2 copy and constant propagation, and P7 dead pure instruction elimination (phase M3)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; The passes of docs/SSA_OPTIMIZER.md sections 4.3, 4.4 and 4.8 are run here over the
+;;; facts the SSA form of section 3 proves about one function:
+;;;
+;;;   constant propagation   an ssa-value is constant when it is a literal, when its
+;;;                          definition binds a literal, or when its definition applies the
+;;;                          audited folding set of opt-fold-opcode-node to constants. A
+;;;                          block parameter is constant when every incoming edge supplies
+;;;                          the same constant of the same type and the same bits.
+;;;   copy propagation       an ssa-value whose definition copies another value, or which
+;;;                          is the identity result of a pure integer operator, is
+;;;                          congruent to that other value and inherits its constant. A
+;;;                          block parameter whose incoming edges all name one value is
+;;;                          congruent to that value.
+;;;   dead pure elimination  a binding whose result value no use reads, whose temporary
+;;;                          name the rest of the body never mentions, and whose effect
+;;;                          metadata is strictly pure is removed.
+;;;
+;;; No pass here removes a trapping, reading, writing, allocating, barrier, call, or
+;;; fuel-tick instruction: ssa-instr-pure-p is false for every one of them, so the removal
+;;; test rejects them whatever their use count is. No pass reads a hash table, a clock, or
+;;; any host state: every traversal runs over the ascending block index, the ascending
+;;; value index, or the source instruction order, so two runs over one input emit the same
+;;; module and report the same counters.
+
+(defparameter *ssa-identity-zero-ops*
+  '("add" "sub" "or" "xor" "shl" "shr-s" "shr-u")
+  "The integer operators that return the left operand unchanged when the right operand is
+   zero, per docs/SSA_OPTIMIZER.md section 4.4.")
+
+(defparameter *ssa-identity-one-ops* '("mul")
+  "The integer operators that return the left operand unchanged when the right operand is
+   one, per docs/SSA_OPTIMIZER.md section 4.4.")
+
+(defparameter *ssa-identity-all-ones-ops* '("and")
+  "The integer operators that return the left operand unchanged when the right operand is
+   all ones of the operand width, per docs/SSA_OPTIMIZER.md section 4.4.")
+
+(defun ssa-ref-value (node refs)
+  "The ssa-value the operand node reads through the operand reference list refs, or nil."
+  (let ((entry (and node (assoc node refs :test #'eq))))
+    (and entry (cdr entry))))
+
+(defun ssa-const-index (value const)
+  "The constant literal node the ssa-value value holds in the table const, or nil."
+  (let ((index (and value (ssa-value-index value))))
+    (if (and (integerp index) (>= index 0) (< index (length const)))
+        (aref const index)
+        nil)))
+
+(defun ssa-operand-const (node refs const)
+  "The constant literal node the operand node evaluates to under the table const, or nil.
+   A literal operand is its own constant, and a symbol operand is constant when the value
+   it reads is."
+  (cond
+    ((null node) nil)
+    ((opt-int-literal-p node) node)
+    ((opt-bool-literal-p node) node)
+    (t (ssa-const-index (ssa-ref-value node refs) const))))
+
+(defun ssa-rhs-opcode (node)
+  "The typed opcode head of one value expression node and its argument nodes, as
+   (values opcode args). Returns (values nil nil) when the node applies no typed opcode."
+  (if (not (and node (ir-node-list-p node)))
+      (values nil nil)
+      (let ((head (ir-head node))
+            (kids (ir-children node)))
+        (cond
+          ((null head) (values nil nil))
+          ((find #\. head) (values head (rest kids)))
+          ((member head '("binop" "unop") :test #'string=)
+           (let ((op (ir-symbol-name (second kids))))
+             (if op (values op (cddr kids)) (values nil nil))))
+          (t (values nil nil))))))
+
+(defun ssa-identity-source (prefix op args refs)
+  "The ssa-value an integer identity operator returns unchanged, or nil.
+   The left operand must be pure and non trapping, so the rewrite can neither move nor
+   remove a trap, and the right operand must be the identity element of the operand width.
+   A float operator is never rewritten this way, because of NaN and the signed zero."
+  (when (and (member prefix *ir-integer-prefixes* :test #'string=)
+             (stringp op)
+             (= (length args) 2)
+             (not (ir-trapping-op-p op)))
+    (let* ((left-node (first args))
+           (right-node (second args))
+           (width (opt-width prefix))
+           (right-p (and (opt-int-literal-p right-node)
+                         (string= prefix (opt-int-type right-node))))
+           (value (and right-p (opt-int-value right-node)))
+           (identity-p (and right-p
+                            (cond
+                              ((member op *ssa-identity-zero-ops* :test #'string=)
+                               (= value 0))
+                              ((member op *ssa-identity-one-ops* :test #'string=)
+                               (= value 1))
+                              ((member op *ssa-identity-all-ones-ops* :test #'string=)
+                               (= (opt-unsigned-value value width) (1- (ash 1 width))))
+                              (t nil)))))
+      (when (and identity-p (opt-pure-rhs-p left-node))
+        (ssa-ref-value left-node refs)))))
+
+(defun ssa-definition-constant (node refs const)
+  "The definition facts of one `let` or `const` binding node under the constant table
+   const, as (values constant source), where constant is the literal node the binding
+   computes and source is the ssa-value it copies. Both are nil when the binding proves
+   neither."
+  (let* ((kids (ir-children node))
+         (rhs (and (> (length kids) 1) (car (last kids)))))
+    (cond
+      ((null rhs) (values nil nil))
+      ((opt-int-literal-p rhs) (values rhs nil))
+      ((opt-bool-literal-p rhs) (values rhs nil))
+      ((and (ast-node-p rhs) (eq :symbol (ast-node-kind rhs)))
+       (values nil (ssa-ref-value rhs refs)))
+      (t
+       (multiple-value-bind (opcode args) (ssa-rhs-opcode rhs)
+         (if (null opcode)
+             (values nil nil)
+             (let ((folded (let ((operands (mapcar (lambda (arg)
+                                                     (ssa-operand-const arg refs const))
+                                                   args)))
+                             (when (and args (every #'identity operands))
+                               (opt-fold-opcode-node opcode operands (ir-span rhs))))))
+               (if folded
+                   (values folded nil)
+                   (multiple-value-bind (prefix op) (ir-opcode-parts opcode)
+                     (values nil (and prefix op
+                                      (ssa-identity-source prefix op args refs))))))))))))
+
+(defun ssa-instruction-const (instr const)
+  "The definition facts of one ssa-instr under the constant table const, as
+   (values constant source) exactly like ssa-definition-constant. An instruction that is
+   not a binding proves no definition at all."
+  (let ((node (ssa-instr-node instr)))
+    (if (and node
+             (ir-node-list-p node)
+             (member (ir-head node) '("let" "const") :test #'string=))
+        (ssa-definition-constant node (ssa-instr-operand-refs instr) const)
+        (values nil nil))))
+
+(defun ssa-block-param-incoming (blocks)
+  "A vector mapping a block index of blocks to the list of the argument lists of every
+   edge that targets it, in ascending source block index order."
+  (let ((incoming (make-array (length blocks) :initial-element '())))
+    (dotimes (i (length blocks))
+      (let ((term (ssa-block-term (aref blocks i))))
+        (when term
+          (dolist (target (ssa-term-targets term))
+            (let ((j (first target)))
+              (when (and (integerp j) (>= j 0) (< j (length blocks)))
+                (setf (aref incoming j)
+                      (append (aref incoming j) (list (second target))))))))))
+    incoming))
+
+(defun ssa-block-instrs-ordered (sfn)
+  "Every ssa-instr of sfn in ascending block index order and source instruction order."
+  (let ((blocks (ssa-fn-blocks sfn))
+        (acc '()))
+    (dotimes (i (length blocks))
+      (dolist (instr (ssa-block-instrs (aref blocks i)))
+        (push instr acc)))
+    (nreverse acc)))
+
+(defun ssa-propagate-const (sfn)
+  "The constant table of sfn: a vector mapping one ssa-value index to the literal node the
+   value is known to hold in every run of the function, or nil when it is unknown. The
+   table is computed by a fixed point over the ascending value index, at most twice the
+   *opt-max-passes* cap of section 4.11, and stops as soon as one round proves nothing new."
+  (let* ((values (ssa-fn-values sfn))
+         (n (length values))
+         (const (make-array n :initial-element nil))
+         (rep (make-array n :initial-element -1))
+         (blocks (ssa-fn-blocks sfn))
+         (incoming (ssa-block-param-incoming blocks))
+         (instrs (ssa-block-instrs-ordered sfn))
+         (changed t)
+         (rounds 0))
+    ;; a literal value is its own constant
+    (dotimes (i n)
+      (let ((value (aref values i)))
+        (when (eq :literal (ssa-value-def-kind value))
+          (let ((node (ssa-value-def value)))
+            (when (or (opt-int-literal-p node) (opt-bool-literal-p node))
+              (setf (aref const i) node))))))
+    (loop while (and changed (< rounds (* 2 *opt-max-passes*))) do
+      (setf changed nil)
+      (incf rounds)
+      ;; the definitions of the bindings, in source order
+      (dolist (instr instrs)
+        (let* ((result (ssa-instr-result instr))
+               (index (and result (ssa-value-index result))))
+          (when (and (integerp index) (>= index 0) (< index n)
+                     (null (aref const index)))
+            (multiple-value-bind (constant source) (ssa-instruction-const instr const)
+              (when constant
+                (setf (aref const index) constant
+                      changed t))
+              (when (and source (integerp (ssa-value-index source))
+                         (= (aref rep index) -1))
+                (setf (aref rep index) (ssa-value-index source)
+                      changed t))))))
+      ;; a copy inherits the constant of the value it is congruent to
+      (dotimes (i n)
+        (let ((source (aref rep i)))
+          (when (and (null (aref const i))
+                     (integerp source) (>= source 0) (< source n)
+                     (aref const source))
+            (setf (aref const i) (aref const source)
+                  changed t))))
+      ;; a block parameter is constant when every edge agrees, and is a copy when every
+      ;; edge supplies the same value
+      (dotimes (i (length blocks))
+        (let ((params (ssa-block-params (aref blocks i)))
+              (edges (aref incoming i)))
+          (when (and params (> (length edges) 0))
+            (loop for param in params
+                  for k from 0
+                  do (let ((index (ssa-value-index param)))
+                       (when (and (integerp index) (>= index 0) (< index n))
+                         (let* ((first-args (first edges))
+                                (first-arg (and (> (length first-args) k)
+                                                (nth k first-args)))
+                                (first-const (ssa-const-index first-arg const)))
+                           (when (and (null (aref const index))
+                                      first-const
+                                      (every (lambda (args)
+                                               (let ((other (and (> (length args) k)
+                                                                 (ssa-const-index
+                                                                  (nth k args) const))))
+                                                 (and other
+                                                      (opt-node-same-p other first-const))))
+                                             edges))
+                             (setf (aref const index) first-const
+                                   changed t))
+                           (when (and (= (aref rep index) -1)
+                                      first-arg
+                                      (every (lambda (args)
+                                               (and (> (length args) k)
+                                                    (eq (nth k args) first-arg)))
+                                             edges))
+                             (setf (aref rep index) (ssa-value-index first-arg)
+                                   changed t))))))))))
+    const))
+
+(defun ssa-rewrite-children (nodes repl drops)
+  "Rebuild the child list nodes, replacing every operand node of the alist repl by its
+   constant and dropping every node of the list drops. Returns (values new-nodes
+   changed-p)."
+  (let ((changed nil)
+        (acc '()))
+    (dolist (node nodes)
+      (if (and node (member node drops :test #'eq))
+          (setf changed t)
+          (multiple-value-bind (new-node node-changed)
+              (ssa-rewrite-node node repl drops)
+            (when node-changed (setf changed t))
+            (push new-node acc))))
+    (values (nreverse acc) changed)))
+
+(defun ssa-rewrite-node (node repl drops)
+  "Rewrite one node: an operand of repl becomes its constant, a list node is rebuilt from
+   its rewritten children, and any other node is returned unchanged. Returns (values
+   node changed-p)."
+  (cond
+    ((null node) (values node nil))
+    ((not (ast-node-p node)) (values node nil))
+    ((not (ir-node-list-p node))
+     (let ((replacement (assoc node repl :test #'eq)))
+       (if replacement (values (cdr replacement) t) (values node nil))))
+    (t
+     (let ((replacement (assoc node repl :test #'eq)))
+       (if replacement
+           (values (cdr replacement) t)
+           (multiple-value-bind (kids changed)
+               (ssa-rewrite-children (ir-children node) repl drops)
+             (if changed
+                 (values (opt-make-list-node (ast-node-kind node) kids
+                                             (ast-node-span node))
+                         t)
+                 (values node nil))))))))
+
+(defun ssa-binding-node-p (node)
+  "True when node is a whole `let` or `const` binding instruction, the only shape the dead
+   pure elimination of section 4.8 removes. A binding entry of a binding list is not one,
+   because dropping it alone could leave an empty binding list behind."
+  (and node
+       (ir-node-list-p node)
+       (let ((head (ir-head node)))
+         (and (stringp head)
+              (or (string= head "let") (string= head "const"))))))
+
+(defun ssa-binding-rhs (node)
+  "The right hand side of one binding instruction node, or nil."
+  (let ((kids (and node (ir-node-list-p node) (ir-children node))))
+    (and kids (> (length kids) 1) (car (last kids)))))
+
+(defun ssa-binding-atom-rhs-p (instr)
+  "True when the right hand side of the binding instr is one symbol or one literal.
+   Such a right hand side reads a value and traps nothing, so the binding is pure even
+   though the shared classifier of section 3.5 records an atom as an unknown head and
+   therefore as a barrier."
+  (let ((rhs (ssa-binding-rhs (ssa-instr-node instr))))
+    (and rhs (ast-node-p rhs) (not (ir-node-list-p rhs)) t)))
+
+(defun ssa-binding-pure-p (instr)
+  "True when the value the binding instr computes is strictly pure: an atom right hand
+   side, or a compound right hand side whose own effect metadata says pure and says it
+   neither traps, reads, writes, allocates, nor acts as a barrier."
+  (or (ssa-binding-atom-rhs-p instr)
+      (and (ssa-instr-pure-p instr)
+           (not (ssa-instr-trapping-p instr))
+           (not (ssa-instr-barrier-p instr))
+           (not (ssa-instr-writes-memory-p instr))
+           (not (ssa-instr-reads-memory-p instr)))))
+
+(defun ssa-removable-p (instr names)
+  "True when the binding instr is a dead pure instruction of section 4.8: its result
+   value no use reads, its bound name the rest of the body never mentions, and its effect
+   metadata strictly pure. An effectful, trapping, reading, writing, allocating, barrier,
+   call, or fuel-tick instruction is never removable, whatever its use count is."
+  (let ((node (ssa-instr-node instr))
+        (result (ssa-instr-result instr)))
+    (and (ssa-binding-node-p node)
+         (ssa-binding-pure-p instr)
+         (null (ssa-value-uses result))
+         (let ((name (ir-symbol-name (second (ir-children node)))))
+           (and name (not (member name names :test #'string=)))))))
+
+(defun ssa-optimize-fn-node (fn-node stats)
+  "Run the copy and constant propagation of section 4.3 and the dead pure elimination of
+   section 4.8 over one (ir-fn ...) node and return the rewritten node, or fn-node itself
+   when the pass rewrote nothing. stats is the mutable count list of this round, whose
+   third field counts the removed instructions. Never signals."
+  (handler-case
+      (if (not (and fn-node (ir-node-list-p fn-node) (equal "ir-fn" (ir-head fn-node))))
+          fn-node
+          (let* ((body-member (ssa-fn-member fn-node "body"))
+                 (sfn (ssa-compute-dominance (ssa-build-fn-cfg fn-node)))
+                 (const (ssa-propagate-const sfn))
+                 (instrs (ssa-block-instrs-ordered sfn))
+                 (names (and body-member
+                             (opt-referenced-names (rest (ir-children body-member)))))
+                 (repl '())
+                 (drops '()))
+            ;; constant substitution at every operand occurrence the table proves, and at
+            ;; the whole right hand side of a binding whose result value the table proves
+            (dolist (instr instrs)
+              (dolist (ref (ssa-instr-operand-refs instr))
+                (let ((constant (ssa-const-index (cdr ref) const)))
+                  (when constant
+                    (push (cons (car ref) constant) repl))))
+              (let* ((rhs (ssa-binding-rhs (ssa-instr-node instr)))
+                     (constant (ssa-const-index (ssa-instr-result instr) const)))
+                (when (and constant rhs (ast-node-p rhs)
+                           (not (opt-node-same-p rhs constant)))
+                  (push (cons rhs constant) repl))))
+            ;; dead pure binding removal, in source order
+            (dolist (instr instrs)
+              (when (ssa-removable-p instr names)
+                (push (ssa-instr-node instr) drops)))
+            (if (not (and body-member (or repl drops)))
+                fn-node
+                (multiple-value-bind (kids changed)
+                    (ssa-rewrite-children (rest (ir-children body-member)) repl drops)
+                  (if (not changed)
+                      fn-node
+                      (let ((new-body
+                             (opt-rebuild
+                              body-member
+                              (cons (first (ir-children body-member)) kids))))
+                        (incf (first stats))
+                        (when drops
+                          (incf (third stats) (length drops)))
+                        (opt-rebuild
+                         fn-node
+                         (mapcar (lambda (kid)
+                                   (if (eq kid body-member) new-body kid))
+                                 (ir-children fn-node)))))))))
+    (error () fn-node)))
+
+(defun ssa-optimize-fns-member (member stats)
+  "Rewrite every ir-fn declaration of one (fns ...) member with the SSA passes."
+  (let ((kids (ir-children member)))
+    (if (null kids)
+        member
+        (opt-rebuild member
+                     (cons (first kids)
+                           (mapcar (lambda (entry)
+                                     (ssa-optimize-fn-node entry stats))
+                                   (rest kids)))))))
+
+(defun ssa-optimize-module (node stats)
+  "Rewrite every function body of one ir-module node with the SSA passes."
+  (if (and (ir-node-list-p node) (equal "ir-module" (ir-head node)))
+      (opt-rebuild node
+                   (mapcar (lambda (member)
+                             (if (and (ir-node-list-p member)
+                                      (equal "fns" (ir-head member)))
+                                 (ssa-optimize-fns-member member stats)
+                                 member))
+                           (ir-children node)))
+      node))
+
+(defun optimize-ir-pipeline (node &key (level :O0))
+  "Optimize one Core IR module node with the pipeline of docs/SSA_OPTIMIZER.md section 4 at
+   the optimization level of section 2.2.
+
+   LEVEL is one of the four keywords :O0, :O1, :O2, or :Os. Returns (values node stats),
+   where stats is the plist (:folded N :branches N :dce N :passes K :ssa-dce N).
+
+   :O0 is the pure identity of section 2.2: it returns node itself, unchanged, and reports
+   every counter as zero. Every optimizing level runs the #72 rewrite set and then the SSA
+   constant propagation, copy propagation, and dead pure instruction elimination of
+   sections 4.3, 4.4 and 4.8 to a fixed point of at most *opt-max-passes* rounds. The
+   result is re-validated by the output verification of section 4.10, and the input is
+   returned unchanged whenever that check fails, so the pipeline never emits a module the
+   validator rejects."
+  (let ((effective (or level :O0)))
+    (cond
+      ((null node)
+       (values node (list :folded 0 :branches 0 :dce 0 :passes 0 :ssa-rounds 0 :ssa-dce 0)))
+      ((eq effective :O0)
+       (values node (list :folded 0 :branches 0 :dce 0 :passes 0 :ssa-rounds 0 :ssa-dce 0)))
+      (t
+       (multiple-value-bind (rewritten stats) (optimize-ir-module node :level 1)
+         (let ((current rewritten)
+               (rounds 0)
+               (ssa-dce 0)
+               (done nil))
+           (loop while (and (not done) (< rounds *opt-max-passes*)) do
+             (let* ((counters (list 0 0 0 0))
+                    (next (ssa-optimize-module current counters)))
+               (incf rounds)
+               (if (zerop (+ (first counters) (third counters)))
+                   (setf done t)
+                   (progn
+                     (incf ssa-dce (third counters))
+                     (setf current next)))))
+           (if (not (check-ir-module current))
+               (values node (list :folded 0 :branches 0 :dce 0 :passes 0 :ssa-rounds 0
+                                  :ssa-dce 0))
+               (values current
+                       (list :folded (getf stats :folded)
+                             :branches (getf stats :branches)
+                             :dce (getf stats :dce)
+                             :passes (getf stats :passes)
+                             :ssa-rounds rounds
+                             :ssa-dce ssa-dce)))))))))

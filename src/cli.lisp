@@ -34,6 +34,7 @@
                " [--max-fuel <ticks>] [--diag-format json|sexp]" (string #\Newline)
                "        [--contracts check|strip] [--emit-sourcemap <path>]"
                " [--public-name <name>]"
+               " [-O0|-O1|-O2|-Os|--opt-level 0|1|2|s]"
                " [--no-cache] [--cache-dir <dir>]"
                (string #\Newline)
                "  query <file> [--format json|sexp]" (string #\Newline)
@@ -49,8 +50,10 @@
                "  run <file> [--target wasm|c] [--fn <name>] [--args <v1,v2,...>]"
                " [--max-mem <pages>] [--max-fuel <ticks>] [--diag-format json|sexp]"
                " [--contracts check|strip]" (string #\Newline)
+               "        [-O0|-O1|-O2|-Os|--opt-level 0|1|2|s]" (string #\Newline)
                "  test <file> [--target wasm|c] [--format json|sexp|text]"
                " [--max-mem <pages>] [--contracts check|strip]" (string #\Newline)
+               "        [-O0|-O1|-O2|-Os|--opt-level 0|1|2|s]" (string #\Newline)
                "        [--coverage] [--coverage-out <path>]" (string #\Newline))
   "The one line per command usage summary written to ERR on a usage error.")
 
@@ -72,7 +75,7 @@
   "True when TOKEN is an option that consumes the next token as its value."
   (member token '("--diag-format" "--trace-format" "--target" "-o" "--format" "--fn"
                   "--args" "--max-mem" "--max-fuel" "--cache-dir" "--contracts"
-                  "--emit-sourcemap" "--coverage-out" "--public-name")
+                  "--emit-sourcemap" "--coverage-out" "--public-name" "--opt-level")
           :test #'string=))
 
 (defun cli-positionals (args)
@@ -109,6 +112,74 @@
   "The cache key text of a contract lowering mode."
   (cond ((eq mode :strip) "strip")
         (t "check")))
+
+(defparameter *cli-opt-level-short-spellings*
+  '(("-O0" . "0") ("-O1" . "1") ("-O2" . "2") ("-Os" . "s"))
+  "The four short optimization level spellings of docs/SSA_OPTIMIZER.md section 2.1 and the
+   value token each one names.")
+
+(defun cli-opt-level-keyword (value)
+  "The level keyword the value token VALUE names, or nil when VALUE names no level.
+   The value token is 0, 1, 2, or s, and the keywords are :O0, :O1, :O2, and :Os."
+  (cond
+    ((not (stringp value)) nil)
+    ((string= value "0") :O0)
+    ((string= value "1") :O1)
+    ((string= value "2") :O2)
+    ((string-equal value "s") :Os)
+    (t nil)))
+
+(defun cli-opt-level-option (args)
+  "Parse the optimization level option group of ARGS into one level keyword.
+   Returns (values ok level), where level is one of the four keywords :O0, :O1, :O2, or
+   :Os, and :O0 when no level option is present. -O0, -O1, -O2, and -Os are the short
+   spellings and --opt-level <value> is the long one; when several level options are
+   given the last one wins, exactly as docs/SSA_OPTIMIZER.md section 2.1 requires. ok is
+   nil when a level option carries no usable value, and the caller then reports a usage
+   error."
+  (let ((text :none)
+        (rest args))
+    (loop while rest do
+      (let ((arg (first rest))
+            (tail (rest rest)))
+        (cond
+          ((not (stringp arg))
+           (setf rest tail))
+          ((assoc arg *cli-opt-level-short-spellings* :test #'string=)
+           (setf text (cdr (assoc arg *cli-opt-level-short-spellings* :test #'string=)))
+           (setf rest tail))
+          ((string= arg "--opt-level")
+           (let ((value (first tail)))
+             (setf text (if (stringp value) value :bad))
+             (setf rest (if tail (rest tail) tail))))
+          ((and (> (length arg) 1) (string= "-O" (subseq arg 0 2)))
+           (setf text :bad)
+           (setf rest tail))
+          (t (setf rest tail)))))
+    (if (eq text :none)
+        (values t :O0)
+        (let ((level (cli-opt-level-keyword text)))
+          (if level (values t level) (values nil nil))))))
+
+(defun cli-opt-level-text (level)
+  "The canonical cache key text of one optimization level, per section 2.4."
+  (case level
+    (:O1 "O1")
+    (:O2 "O2")
+    (:Os "Os")
+    (t "O0")))
+
+(defun cli-optimize-ir (ir level)
+  "Optimize one Core IR module node IR with the pipeline of docs/SSA_OPTIMIZER.md
+   section 4 at LEVEL and return the optimized node. :O0 returns IR itself, so a build at
+   the default level is byte for byte the build of a compiler without the optimizer. Never
+   signals: the pipeline itself falls back to its input whenever the output verification of
+   section 4.10 rejects its result."
+  (if (or (null ir) (eq (or level :O0) :O0))
+      ir
+      (multiple-value-bind (optimized stats) (optimize-ir-pipeline ir :level level)
+        (declare (ignore stats))
+        optimized)))
 
 (defparameter *cli-default-max-mem-pages* 16
   "The linear memory page ceiling a build uses when --max-mem is absent: sixteen 64 KiB
@@ -564,43 +635,72 @@ run, and the envelope of the repaired text after --apply."
                              public-name)))))
 
 (defun cli-build-ir (ir output target err diag-format &optional
-                     (max-mem-pages *cli-default-max-mem-pages*) max-fuel)
-  "Validate the lowered Core IR node IR and emit TARGET into OUTPUT, metered at MAX-FUEL
+                     (max-mem-pages *cli-default-max-mem-pages*) max-fuel &key (opt :O0))
+  "Validate the lowered Core IR node IR, optimize it at the OPT level of issue #189 when
+   that level is not the default :O0, and emit TARGET into OUTPUT, metered at MAX-FUEL
    when given."
   (multiple-value-bind (ok diagnostics) (check-ir-module ir)
     (if (not ok)
         (progn (cli-emit-diagnostics diagnostics err diag-format) 1)
-        (cond
-          ((string= target "wasm")
-           (multiple-value-bind (bytes emit-diagnostics)
-               (emit-wasm-module ir :max-mem-pages max-mem-pages :max-fuel max-fuel)
-             (if emit-diagnostics
-                 (progn (cli-emit-diagnostics emit-diagnostics err diag-format) 1)
-                 (progn (write-wasm-file bytes output) 0))))
-          ((string= target "c")
-           (multiple-value-bind (text emit-diagnostics)
-               (emit-c99-module ir :max-mem-pages max-mem-pages :max-fuel max-fuel)
-             (if emit-diagnostics
-                 (progn (cli-emit-diagnostics emit-diagnostics err diag-format) 1)
-                 (progn (write-c99-file text output) 0))))
-          (t
-           (multiple-value-bind (text emit-diagnostics)
-               (emit-wat-module ir :max-fuel max-fuel)
-             (if emit-diagnostics
-                 (progn (cli-emit-diagnostics emit-diagnostics err diag-format) 1)
-                 (progn (cli-write-text-file text output) 0))))))))
+        (let ((ir (cli-optimize-ir ir opt)))
+          (cond
+            ((string= target "wasm")
+             (multiple-value-bind (bytes emit-diagnostics)
+                 (emit-wasm-module ir :max-mem-pages max-mem-pages :max-fuel max-fuel)
+               (if emit-diagnostics
+                   (progn (cli-emit-diagnostics emit-diagnostics err diag-format) 1)
+                   (progn (write-wasm-file bytes output) 0))))
+            ((string= target "c")
+             (multiple-value-bind (text emit-diagnostics)
+                 (emit-c99-module ir :max-mem-pages max-mem-pages :max-fuel max-fuel)
+               (if emit-diagnostics
+                   (progn (cli-emit-diagnostics emit-diagnostics err diag-format) 1)
+                   (progn (write-c99-file text output) 0))))
+            (t
+             (multiple-value-bind (text emit-diagnostics)
+                 (emit-wat-module ir :max-fuel max-fuel)
+               (if emit-diagnostics
+                   (progn (cli-emit-diagnostics emit-diagnostics err diag-format) 1)
+                   (progn (cli-write-text-file text output) 0)))))))))
+
+(defun cli-build-core-ir (source file target output err diag-format max-mem-pages
+                          max-fuel opt public-name)
+  "Read, validate, and emit the Core IR source SOURCE for TARGET into OUTPUT at the OPT
+   optimization level of issue #189. It is the optimizing companion of the unchanged
+   cli-build-wasm, cli-build-c99, and cli-build-wat paths, which stay the :O0 path."
+  (multiple-value-bind (nodes read-diagnostics) (read-source source :file file)
+    (cond
+      (read-diagnostics
+       (cli-emit-diagnostics read-diagnostics err diag-format)
+       1)
+      ((/= (length nodes) 1)
+       (cli-emit-diagnostics
+        (list (cli-form-count-diagnostic "backend-wasm" (length nodes)))
+        err
+        diag-format)
+       1)
+      ((string= target "c-lib")
+       (cli-build-c-lib-ir (cli-optimize-ir (first nodes) opt) output err diag-format
+                           max-mem-pages max-fuel public-name))
+      (t (cli-build-ir (first nodes) output target err diag-format max-mem-pages max-fuel
+                       :opt opt)))))
 
 (defun cli-build-compile (source file target output err diag-format max-mem-pages
-                          &optional max-fuel &key (contracts :check) public-name)
+                          &optional max-fuel &key (contracts :check) public-name
+                            (opt :O0))
   "Compile SOURCE for TARGET into OUTPUT without consulting the build cache, with
    MAX-MEM-PAGES as the linear memory page ceiling of the emitted artifact, MAX-FUEL as
    the deterministic fuel budget when it is given, CONTRACTS as the contract lowering
-   mode, and PUBLIC-NAME as the public library name of a c-lib build."
+   mode, PUBLIC-NAME as the public library name of a c-lib build, and OPT as the
+   optimization level of issue #189. The default :O0 compiles the module unchanged."
   (multiple-value-bind (surface-p ir lower-diagnostics)
       (cli-lower-surface source file :contracts contracts)
     (cond
       ((not surface-p)
        (cond
+         ((not (eq (or opt :O0) :O0))
+          (cli-build-core-ir source file target output err diag-format max-mem-pages
+                             max-fuel opt public-name))
          ((string= target "wasm")
           (cli-build-wasm source file output err diag-format max-mem-pages max-fuel))
          ((string= target "c")
@@ -613,8 +713,10 @@ run, and the envelope of the repaired text after --apply."
        (cli-emit-diagnostics lower-diagnostics err diag-format)
        1)
       ((string= target "c-lib")
-       (cli-build-c-lib-ir ir output err diag-format max-mem-pages max-fuel public-name))
-      (t (cli-build-ir ir output target err diag-format max-mem-pages max-fuel)))))
+       (cli-build-c-lib-ir (cli-optimize-ir ir opt) output err diag-format max-mem-pages
+                           max-fuel public-name))
+      (t (cli-build-ir ir output target err diag-format max-mem-pages max-fuel
+                       :opt opt)))))
 
 (defun cli-build-cache-directory (args)
   "The build cache directory of one invocation: the value of --cache-dir when it is
@@ -679,7 +781,8 @@ run, and the envelope of the repaired text after --apply."
                        (not (equal target "c-lib"))))
          (cache-dir (cli-build-cache-directory args)))
     (multiple-value-bind (contracts-ok contracts) (cli-contracts-option args)
-      (cond
+      (multiple-value-bind (opt-ok opt) (cli-opt-level-option args)
+       (cond
         ((null file) (cli-usage-error err "build: missing input file"))
         ((null target) (cli-usage-error err "build: missing --target wasm|c|c-lib|wat"))
         ((null output) (cli-usage-error err "build: missing -o <out>"))
@@ -689,6 +792,9 @@ run, and the envelope of the repaired text after --apply."
          (cli-usage-error err "build: --diag-format must be json or sexp"))
         ((not contracts-ok)
          (cli-usage-error err "build: --contracts must be check or strip"))
+        ((not opt-ok)
+         (cli-usage-error err
+                          "build: -O0|-O1|-O2|-Os or --opt-level 0|1|2|s is required"))
         ((and emit-map-p (null emit-map-path))
          (cli-usage-error err "build: --emit-sourcemap requires a path"))
         ((and emit-map-p (string= target "c-lib"))
@@ -713,7 +819,8 @@ run, and the envelope of the repaired text after --apply."
                                       (cache-key source target
                                                  :max-mem max-mem-pages
                                                  :max-fuel max-fuel
-                                                 :contracts (cli-contracts-text contracts))))
+                                                 :contracts (cli-contracts-text contracts)
+                                                 :opt (cli-opt-level-text opt))))
                             (hit (and key (cache-lookup cache-dir key target))))
                        (if (and hit (cli-copy-bytes-file hit output))
                            0
@@ -721,6 +828,7 @@ run, and the envelope of the repaired text after --apply."
                                                           diag-format max-mem-pages
                                                           max-fuel
                                                           :contracts contracts
+                                                          :opt opt
                                                           :public-name public-name)))
                              (when (and emit-map-p (= code 0))
                                (cli-write-sourcemap source file target output
@@ -730,7 +838,7 @@ run, and the envelope of the repaired text after --apply."
                                  (when bytes
                                    (ignore-errors
                                     (cache-store cache-dir key target bytes)))))
-                             code)))))))))))))))
+                             code))))))))))))))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; query (#78)
@@ -1033,24 +1141,24 @@ invalid usage or a missing input path."
                       t))))))
     (values nil nil nil)))
 
-(defun cli-run-check-source (source file &key (contracts :check))
+(defun cli-run-check-source (source file &key (contracts :check) (opt :O0))
   "Validate SOURCE and return (values ir diagnostics).
    ir is the validated (ir-module ...) node, or nil when any diagnostic was recorded.
-   CONTRACTS is the contract lowering mode."
+   CONTRACTS is the contract lowering mode and OPT the optimization level of issue #189."
   (multiple-value-bind (surface-p ir lower-diagnostics)
       (cli-lower-surface source file :contracts contracts)
     (if surface-p
         (if lower-diagnostics
             (values nil lower-diagnostics)
             (multiple-value-bind (ok diagnostics) (check-ir-module ir)
-              (values (and ok ir) diagnostics)))
+              (values (and ok (cli-optimize-ir ir opt)) diagnostics)))
         (multiple-value-bind (nodes read-diagnostics) (read-source source :file file)
           (cond
             (read-diagnostics (values nil read-diagnostics))
             ((/= (length nodes) 1)
              (values nil (list (cli-form-count-diagnostic "cli-run" (length nodes)))))
             (t (multiple-value-bind (ok diagnostics) (check-ir-module (first nodes))
-                 (values (and ok (first nodes)) diagnostics))))))))
+                 (values (and ok (cli-optimize-ir (first nodes) opt)) diagnostics))))))))
 
 (defun cli-run-message (err message)
   "Write the concise run message MESSAGE to ERR and return the usage exit code."
@@ -1199,6 +1307,7 @@ invalid usage or a missing input path."
          (fn-name (or (cli-option-value args "--fn") "main"))
          (diag-format (or (cli-option-value args "--diag-format") "json")))
     (multiple-value-bind (contracts-ok contracts) (cli-contracts-option args)
+     (multiple-value-bind (opt-ok opt) (cli-opt-level-option args)
       (cond
         ((null file) (cli-usage-error err "run: missing input file"))
         ((not (member target '("wasm" "c") :test #'string=))
@@ -1207,6 +1316,9 @@ invalid usage or a missing input path."
          (cli-usage-error err "run: --diag-format must be json or sexp"))
         ((not contracts-ok)
          (cli-usage-error err "run: --contracts must be check or strip"))
+        ((not opt-ok)
+         (cli-usage-error err
+                          "run: -O0|-O1|-O2|-Os or --opt-level 0|1|2|s is required"))
         (t
          (multiple-value-bind (args-ok arg-values)
              (cli-run-parse-args (cli-option-value args "--args"))
@@ -1226,7 +1338,8 @@ invalid usage or a missing input path."
                       ((null source) (cli-no-file err "run" file))
                       (t
                        (multiple-value-bind (ir check-diagnostics)
-                           (cli-run-check-source source file :contracts contracts)
+                           (cli-run-check-source source file :contracts contracts
+                                                          :opt opt)
                          (if (null ir)
                              (progn (cli-emit-diagnostics check-diagnostics err diag-format) 1)
                              (multiple-value-bind (params return-type found-p)
@@ -1250,7 +1363,7 @@ invalid usage or a missing input path."
                                   (cli-run-native ir fn-name arg-values return-type out err
                                                   max-mem-pages max-fuel))
                                  (t (cli-run-wasm ir fn-name arg-values out err
-                                                  max-mem-pages max-fuel)))))))))))))))))))
+                                                  max-mem-pages max-fuel))))))))))))))))))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; test (#80)
@@ -1260,13 +1373,15 @@ invalid usage or a missing input path."
 ;;; the driver only owns the usage checks and the executor that runs one wrapper through
 ;;; the same backend probe the run subcommand uses.
 
-(defun cli-test-executor (target max-mem-pages)
+(defun cli-test-executor (target max-mem-pages &key (opt :O0))
   "The executor the test runner calls to run one wrapper function of the synthesized test
    module. It returns (values :pass detail) when the wrapper returned true and
-   (values :fail detail) when it returned false or could not be executed at all."
+   (values :fail detail) when it returned false or could not be executed at all. OPT is
+   the optimization level of issue #189 applied to the synthesized module."
   (lambda (ir fn-name)
     (let ((out (make-string-output-stream))
-          (err (make-string-output-stream)))
+          (err (make-string-output-stream))
+          (ir (cli-optimize-ir ir opt)))
       (let ((code (if (string= target "c")
                       (cli-run-native ir fn-name '() "bool" out err max-mem-pages)
                       (cli-run-wasm ir fn-name '() out err max-mem-pages))))
@@ -1328,6 +1443,7 @@ source was rejected, and 2 on invalid usage or an unreadable file."
          (target (or (cli-option-value args "--target") "wasm"))
          (record-format (or (cli-option-value args "--format") "text")))
     (multiple-value-bind (contracts-ok contracts) (cli-contracts-option args)
+     (multiple-value-bind (opt-ok opt) (cli-opt-level-option args)
       (multiple-value-bind (coverage-ok coverage-p coverage-out)
           (cli-test-coverage-option args)
         (cond
@@ -1338,6 +1454,9 @@ source was rejected, and 2 on invalid usage or an unreadable file."
            (cli-usage-error err "test: --format must be json, sexp, or text"))
           ((not contracts-ok)
            (cli-usage-error err "test: --contracts must be check or strip"))
+          ((not opt-ok)
+           (cli-usage-error err
+                            "test: -O0|-O1|-O2|-Os or --opt-level 0|1|2|s is required"))
           ((not coverage-ok)
            (cli-usage-error err "test: --coverage-out needs a file path"))
           (t
@@ -1355,7 +1474,7 @@ source was rejected, and 2 on invalid usage or an unreadable file."
                                             :format record-format
                                             :contracts contracts
                                             :executor (cli-test-executor
-                                                       target max-mem-pages))
+                                                       target max-mem-pages :opt opt))
                         (write-string report out)
                         (when diagnostics
                           (cli-emit-diagnostics diagnostics err
@@ -1366,7 +1485,7 @@ source was rejected, and 2 on invalid usage or an unreadable file."
                                  (not (cli-test-coverage-emit source file
                                                               coverage-out out err)))
                             2
-                            code)))))))))))))
+                            code))))))))))))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Public entry points

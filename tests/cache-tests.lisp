@@ -492,10 +492,39 @@
        (cache-test-expect-true "cache build usage names --cache-dir"
                                (and (search "--cache-dir" err) t)))))
 
+
+(defun cache-test-opt-level ()
+  "The optimization level of docs/SSA_OPTIMIZER.md section 2.4 in the cache key."
+  (let ((plain (drogen:cache-key *cache-test-source-a* "wasm")))
+    (+ (cache-test-expect "cache key: an absent level is the default key"
+                          plain
+                          (drogen:cache-key *cache-test-source-a* "wasm" :opt nil))
+       (cache-test-expect "cache key: an explicit O0 is the default key"
+                          plain
+                          (drogen:cache-key *cache-test-source-a* "wasm" :opt "O0"))
+       (cache-test-expect-true "cache key: O1 is its own key"
+                               (not (string= plain
+                                             (drogen:cache-key *cache-test-source-a* "wasm"
+                                                               :opt "O1"))))
+       (cache-test-expect-true "cache key: O2 is its own key"
+                               (not (string= (drogen:cache-key *cache-test-source-a* "wasm"
+                                                               :opt "O1")
+                                             (drogen:cache-key *cache-test-source-a* "wasm"
+                                                               :opt "O2"))))
+       (cache-test-expect-true "cache key: Os is its own key"
+                               (not (string= (drogen:cache-key *cache-test-source-a* "wasm"
+                                                               :opt "O2")
+                                             (drogen:cache-key *cache-test-source-a* "wasm"
+                                                               :opt "Os"))))
+       (cache-test-expect "cache key: one level is stable"
+                          (drogen:cache-key *cache-test-source-a* "wasm" :opt "O1")
+                          (drogen:cache-key *cache-test-source-a* "wasm" :opt "O1")))))
+
 (defun run-cache-tests ()
   "Run the build cache tests and return the number of checks performed."
   (+ (cache-test-key-determinism)
      (cache-test-key-sensitivity)
+     (cache-test-opt-level)
      (cache-test-store-roundtrip)
      (cache-test-clear)
      (cache-test-default-directory)

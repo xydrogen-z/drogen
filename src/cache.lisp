@@ -45,10 +45,22 @@ and non-empty, and build/cache/ otherwise. Returned as a string."
   "VALUE as a string."
   (if (stringp value) value (format nil "~A" value)))
 
-(defun cache-key (source-text target &key version max-mem max-fuel contracts)
+(defun cache-opt-part (opt)
+  "The bytes the optimization level OPT contributes to one cache key, as the canonical
+level text of docs/SSA_OPTIMIZER.md section 2.4 followed by a newline, or the empty
+string when OPT names the default level. A NIL OPT, an empty OPT, and the canonical O0
+text all contribute nothing, so a build without a level flag, a build with an explicit
+-O0, and every key of a build from before issue #189 all stay the same key."
+  (let ((text (and opt (cache-text opt))))
+    (if (and text (> (length text) 0) (not (string= text "O0")))
+        (concatenate 'string text (string #\Newline))
+        "")))
+
+(defun cache-key (source-text target &key version max-mem max-fuel contracts opt)
   "The 64 character lower case SHA-256 digest of the compiler VERSION, the TARGET name,
 the MAX-MEM linear memory page ceiling, the MAX-FUEL metering budget, the CONTRACTS
-lowering mode, and the SOURCE-TEXT, joined by newline bytes. VERSION defaults to the
+lowering mode, the OPT optimization level, and the SOURCE-TEXT, joined by newline
+bytes. VERSION defaults to the
 drogen version, so a compiler release that changes emission never reuses an older
 artifact, and MAX-MEM is part of the key because the ceiling is written into the emitted
 artifact, so two builds of one source with different --max-mem limits can never share an
@@ -58,7 +70,9 @@ with the unmetered build of the same source. MAX-MEM is a page count, and NIL re
 ceiling as 0; a MAX-FUEL of NIL records an unmetered build as 0, and a budget is always
 positive, so the two cases can never collide. CONTRACTS is the contract lowering mode of
 issue #77 when given; a NIL CONTRACTS leaves the key of a build without contract clauses
-unchanged."
+unchanged. OPT is the canonical optimization level text of issue #189, one of O1, O2, or
+Os, and joins the digest only when it is not the default O0, so a NIL OPT, an explicit
+-O0, and a build without a level flag all share one key."
   (let ((version-text (cache-text (or version (version))))
         (target-text (cache-text target))
         (memory-text (cache-text (or max-mem 0)))
@@ -66,6 +80,7 @@ unchanged."
         (contracts-part (if contracts
                             (concatenate 'string (cache-text contracts) (string #\Newline))
                             ""))
+        (opt-part (cache-opt-part opt))
         (source (cache-text source-text)))
     (query-sha256-hex (concatenate 'string
                                    version-text
@@ -77,6 +92,7 @@ unchanged."
                                    fuel-text
                                    (string #\Newline)
                                    contracts-part
+                                   opt-part
                                    source))))
 
 ;;; -------------------------------------------------------------------------------------

@@ -65,6 +65,8 @@
            #:check-ir-source
            ;; Core IR optimizer
            #:optimize-ir-module
+           ;; Deterministic SSA optimization pipeline (#189)
+           #:optimize-ir-pipeline
            ;; Deterministic fuel metering (#96)
            #:instrument-ir-fuel
            #:fuel-remaining

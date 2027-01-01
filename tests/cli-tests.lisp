@@ -810,6 +810,153 @@
      (cli-test-run-wasm)
      (cli-test-run-native)))
 
+
+(defun cli-test-opt-level-option ()
+  "The optimization level option group of docs/SSA_OPTIMIZER.md section 2.1."
+  (let ((checks 0))
+    (labels ((parse-level (args)
+               (multiple-value-bind (ok level)
+                   (drogen::cli-opt-level-option args)
+                 (if ok level :invalid))))
+      (incf checks (cli-test-expect "opt level: absent means O0"
+                                    :O0 (parse-level '())))
+      (incf checks (cli-test-expect "opt level: -O0"
+                                    :O0 (parse-level '("-O0"))))
+      (incf checks (cli-test-expect "opt level: -O1"
+                                    :O1 (parse-level '("-O1"))))
+      (incf checks (cli-test-expect "opt level: -O2"
+                                    :O2 (parse-level '("-O2"))))
+      (incf checks (cli-test-expect "opt level: -Os"
+                                    :Os (parse-level '("-Os"))))
+      (incf checks (cli-test-expect "opt level: --opt-level 0"
+                                    :O0 (parse-level '("--opt-level" "0"))))
+      (incf checks (cli-test-expect "opt level: --opt-level 1"
+                                    :O1 (parse-level '("--opt-level" "1"))))
+      (incf checks (cli-test-expect "opt level: --opt-level 2"
+                                    :O2 (parse-level '("--opt-level" "2"))))
+      (incf checks (cli-test-expect "opt level: --opt-level s"
+                                    :Os (parse-level '("--opt-level" "s"))))
+      (incf checks (cli-test-expect "opt level: the last option wins"
+                                    :O1 (parse-level '("-O2" "--opt-level" "1"))))
+      (incf checks (cli-test-expect "opt level: a repeated level is not an error"
+                                    :O2 (parse-level '("-O2" "-O2"))))
+      (incf checks (cli-test-expect "opt level: a bad --opt-level value is rejected"
+                                    :invalid (parse-level '("--opt-level" "9"))))
+      (incf checks (cli-test-expect "opt level: --opt-level needs a value"
+                                    :invalid (parse-level '("--opt-level"))))
+      (incf checks (cli-test-expect "opt level: an unknown -O spelling is rejected"
+                                    :invalid (parse-level '("-O9"))))
+      (incf checks (cli-test-expect "opt level: --opt-level is a value option"
+                                    t (not (null (drogen::cli-value-option-p
+                                                  "--opt-level"))))))
+    checks))
+
+(defun cli-test-opt-level-build ()
+  "Build one fixture at every optimizing level and once with a rejected level."
+  (let* ((source (namestring (cli-test-fixture "pos-add")))
+         (path (merge-pathnames "drogen-cli-test-opt.wat"
+                                (uiop:temporary-directory)))
+         (checks 0))
+    (when (probe-file path)
+      (ignore-errors (delete-file path)))
+    (unwind-protect
+         (progn
+           (dolist (level '("-O1" "-O2" "-Os"))
+             (multiple-value-bind (code out err)
+                 (cli-test-invoke (list "build" source "--target" "wat" "-o"
+                                        (namestring path) level "--no-cache"))
+               (declare (ignore out))
+               (incf checks (cli-test-expect (format nil "opt build ~A code" level)
+                                             0 code))
+               (incf checks (cli-test-expect (format nil "opt build ~A stderr" level)
+                                             "" err))
+               (incf checks (cli-test-expect-true
+                             (format nil "opt build ~A writes a file" level)
+                             (not (null (probe-file path)))))))
+           (multiple-value-bind (code out err)
+               (cli-test-invoke (list "build" source "--target" "wat" "-o"
+                                      (namestring path) "--opt-level" "9"))
+             (declare (ignore out))
+             (incf checks (cli-test-expect "opt build: a bad level exits 2" 2 code))
+             (incf checks (cli-test-expect-true
+                           "opt build: a bad level reports a usage error"
+                           (search "opt-level" err)))
+             (incf checks (cli-test-expect-true
+                           "opt build: a bad level prints the usage text"
+                           (search "usage: drogen" err)))))
+      (when (probe-file path)
+        (ignore-errors (delete-file path))))
+    checks))
+
+(defun cli-test-opt-level-commands ()
+  "run and test accept the level flags and reject a bad one."
+  (let ((source (namestring (cli-test-fixture "pos-add")))
+        (checks 0))
+    (multiple-value-bind (code out err)
+        (cli-test-invoke (list "run" source "--target" "wasm" "--fn" "main" "-O9"))
+      (declare (ignore out))
+      (incf checks (cli-test-expect "opt commands: run rejects a bad level" 2 code))
+      (incf checks (cli-test-expect-true "opt commands: run explains the level options"
+                                         (search "opt-level" err))))
+    (multiple-value-bind (code out err)
+        (cli-test-invoke (list "test" source "-O9"))
+      (declare (ignore out))
+      (incf checks (cli-test-expect "opt commands: test rejects a bad level" 2 code))
+      (incf checks (cli-test-expect-true "opt commands: test explains the level options"
+                                         (search "opt-level" err))))
+    checks))
+
+(defun cli-test-file-bytes (path)
+  "The bytes of PATH as a list, or nil when PATH cannot be read."
+  (handler-case
+      (with-open-file (stream path :element-type '(unsigned-byte 8))
+        (loop for byte = (read-byte stream nil nil)
+              while byte collect byte))
+    (error () nil)))
+
+(defun cli-test-opt-level-o0-parity ()
+  "A build with no level flag and a build with an explicit -O0 emit the same bytes."
+  (let* ((source (namestring (cli-test-fixture "pos-add")))
+         (plain (namestring (merge-pathnames "drogen-cli-test-o0-none.bin"
+                                             (uiop:temporary-directory))))
+         (explicit (namestring (merge-pathnames "drogen-cli-test-o0-explicit.bin"
+                                                (uiop:temporary-directory))))
+         (checks 0))
+    (dolist (path (list plain explicit))
+      (when (probe-file path)
+        (ignore-errors (delete-file path))))
+    (unwind-protect
+         (progn
+           (multiple-value-bind (code out err)
+               (cli-test-invoke (list "build" source "--target" "wat" "-o" plain
+                                      "--no-cache"))
+             (declare (ignore out))
+             (incf checks (cli-test-expect "opt O0 parity: default build code" 0 code))
+             (incf checks (cli-test-expect "opt O0 parity: default build stderr" "" err)))
+           (multiple-value-bind (code out err)
+               (cli-test-invoke (list "build" source "--target" "wat" "-o" explicit
+                                      "-O0" "--no-cache"))
+             (declare (ignore out))
+             (incf checks (cli-test-expect "opt O0 parity: -O0 build code" 0 code))
+             (incf checks (cli-test-expect "opt O0 parity: -O0 build stderr" "" err)))
+           (let ((plain-bytes (cli-test-file-bytes plain))
+                 (explicit-bytes (cli-test-file-bytes explicit)))
+             (incf checks (cli-test-expect-true "opt O0 parity: both builds wrote a file"
+                                                (and plain-bytes explicit-bytes)))
+             (incf checks (cli-test-expect "opt O0 parity: -O0 is byte for byte the default"
+                                           plain-bytes explicit-bytes))))
+      (dolist (path (list plain explicit))
+        (when (probe-file path)
+          (ignore-errors (delete-file path)))))
+    checks))
+
+(defun cli-test-opt-levels ()
+  "The optimization level option group of issue #189 and the checks it drives."
+  (+ (cli-test-opt-level-option)
+     (cli-test-opt-level-build)
+     (cli-test-opt-level-commands)
+     (cli-test-opt-level-o0-parity)))
+
 ;;; -------------------------------------------------------------------------------------
 ;;; Suite entry point
 ;;; -------------------------------------------------------------------------------------
@@ -827,4 +974,5 @@
      (cli-test-surface-example)
      (cli-test-query)
      (cli-test-usage)
-     (cli-test-run)))
+     (cli-test-run)
+     (cli-test-opt-levels)))
