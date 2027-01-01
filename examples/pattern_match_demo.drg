@@ -1,0 +1,61 @@
+;; pattern_match_demo.drg: nested patterns, guards, and wildcard destructuring (issue #178).
+;;
+;; This is the dogfood example of the pattern matching work of issue #178. It writes the
+;; three surface forms that the lowerer compiles into one chain of Core IR tests:
+;;
+;;   (square 0i32 10i32)                  a nested literal pattern on a variant payload
+;;   (square v (when (i32.gt v 0i32)) b)  a guard that runs after the tag test matched
+;;   (_ body)                             a wildcard arm that matches every remaining value
+;;
+;; and one struct pattern:
+;;
+;;   (struct point ((x 0i32) (y val)) b)  a field pattern on a struct scrutinee
+;;
+;; A nested literal pattern is one more step of the chain of its own arm: the tag test
+;; runs first, then the payload is read with enum-payload, and only then does the typed
+;; equality test of the payload type decide. A struct pattern reads its fields with
+;; field-get in the declaration order of the struct, so the two patterns below that name
+;; the same fields reach the same instructions in the same order. A field or a payload
+;; written as _ is never read at all.
+;;
+;; Neither backend changes: the chain of if instructions, the enum-is, enum-payload, and
+;; field-get instructions, and the typed comparisons it emits are all instructions that
+;; wasm and c99 already emit, so the two backends cannot disagree about a value.
+;;
+;; A match whose unguarded arms do not cover every variant, or every value of a struct, is
+;; rejected with DRG-E3005, exactly as a partial enum match already is.
+;;
+;; Compile it straight from the command line:
+;;   drogen check examples/pattern_match_demo.drg
+;;   drogen build examples/pattern_match_demo.drg --target wasm -o pattern_match_demo.wasm
+;;   drogen build examples/pattern_match_demo.drg --target c -o pattern_match_demo.c
+
+(module pattern-match-demo
+  (version "0.1")
+  (exports classify-score point-score)
+  (imports)
+  ;; A tagged union of three variants: empty carries nothing, square carries an i32, and
+  ;; rectwide carries an i64.
+  (def-enum shape (empty) (square i32) (rectwide i64))
+  ;; A struct of two i32 fields: x at offset 0 and y at offset 4.
+  (def-struct point (x i32) (y i32))
+  ;; The nested literal pattern of the first arm is taken only for the square variant whose
+  ;; payload is exactly 0. Every other square reaches the guarded arm, then the plain arm,
+  ;; so the chain falls through in source order, and the trailing wildcard arm carries every
+  ;; value that no arm above it names.
+  (def-fn classify-score ((p i32)) -> i32 ! (alloc)
+    (match p shape
+      (square 0i32 10i32)
+      (square v (when (i32.gt v 0i32)) (i32.add v 1i32))
+      (square w 0i32)
+      (empty 0i32)
+      (rectwide _ 20i32)
+      (_ 99i32)))
+  ;; Two struct patterns that name the same two fields, plus the wildcard arm that makes
+  ;; the match total. The first arm reads x and y and tests x against 0i32, the second
+  ;; reads x and y and tests y against 0i32, and the last arm reads nothing at all.
+  (def-fn point-score ((p i32)) -> i32 ! (alloc)
+    (match p point
+      (struct point ((x 0i32) (y yv)) yv)
+      (struct point ((x xv) (y 0i32)) xv)
+      (_ 7i32))))
