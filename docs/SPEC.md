@@ -674,6 +674,19 @@ that declares no generic and instantiates nothing passes through the pass unchan
 Canonical spelling note: the type parameter names follow Section 2.3 like every other
 symbol, so they are lowercase (`[t]`, `[a b]`), not `[T]`.
 
+### 4.10 Defer scope cleanup (Planned, #179)
+
+**Planned (#179), not yet implemented on `main`.** A conforming compiler rejects `(defer expr)` with `DRG-E4001` until the checker rules, lowering, and conformance tests of issue #179 land. This section is the normative target.
+
+The single expression head is `(defer expr)`. When #179 lands, `defer` joins the expression heads reserved by section 4.1, and the grammar of section 5 gains the production `"(" "defer" expr ")"`. The form evaluates to `unit`.
+
+- **Typing.** `expr` MUST have type `unit`. A deferred expression of any other type is rejected with `DRG-E3003`. The type of the `(defer expr)` form is `unit`.
+- **Lexical scope and order.** A deferred expression belongs to the innermost lexical scope that contains the `defer` form: the body of the enclosing `def-fn`, `let`, `do`, `if` arm, `match` arm, `try` body, or `loop` body. Deferred expressions in one lexical scope run in deterministic last-in-first-out order. The most recently registered deferred expression runs first, each registered expression runs exactly once, and registration order alone determines execution order. Nested scopes contribute their deferred expressions before the deferred expressions of the scope that encloses them.
+- **Every scope exit.** Deferred expressions run on every exit of their lexical scope: normal fallthrough of the scope body, an explicit `return` that leaves the scope, early propagation from `try` that leaves the scope, and loop or `break` exit when the `defer` form is inside the exited loop scope.
+- **Return value preservation.** The expression of an explicit `return` is evaluated to a value before any deferred cleanup runs. That value is saved, the deferred expressions of every exited scope run in LIFO order, and the saved value is returned unchanged. A deferred expression produces no value: its type MUST be `unit`, and a non-`unit` deferred expression is rejected with `DRG-E3003` rather than discarding a value silently.
+- **Effect soundness.** The declared effect set of the enclosing function MUST cover the union of the effect sets of every deferred expression lexically enclosed by that function, together with the effects of its ordinary body. When the declared set omits any tag required by a deferred expression, the program is rejected with `DRG-E3004`. A `pure` function therefore cannot defer an `io`, `alloc`, `ffi`, or `panic` expression.
+- **No silent panic swallowing.** A trap inside a deferred expression propagates deterministically with the same semantics as a trap in ordinary code. It aborts at the defined trap point, no handler or unwinding frame catches or suppresses it, and deferred expressions registered after the trapping one do not run. The enclosing function MUST declare `panic` whenever any deferred expression may trap (`DRG-E3004` otherwise).
+
 ## 5. Formal EBNF Grammar (v0.1)
 
 Tokens are the categories of Section 2. `Digit`, `Lower` are ASCII classes. `{ x }` is repetition

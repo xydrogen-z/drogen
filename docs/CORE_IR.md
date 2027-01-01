@@ -782,6 +782,56 @@ the nesting without building a control flow graph first.
 | `return` | none | union of the effects of the returned expression that produced the atom |
 | `br`, `br-if`, `unreachable` | none | `unreachable` reports `panic`; the others report none |
 
+### 4.8 Defer scope cleanup lowering (Planned, #179)
+
+**Planned (#179), not yet implemented on `main`.** This section is the normative lowering target. No new Core IR instruction and no new runtime machinery are added: `defer` exists only while lowering, and the complete instruction list of section 4.7 is unchanged. A backend that consumes the Core IR never sees a `defer` form.
+
+- **Lexical defer stack.** While lowering a function body, the lowerer maintains an explicit stack of deferred expressions per lexical scope, mirroring the scoping rules of `docs/SPEC.md` section 4.10. Each `(defer expr)` encountered pushes the lowered instruction sequence of `expr` onto the stack of the current scope. The stack is fixed at check time and is not a runtime object.
+- **Expansion at every exit edge.** At every exit edge of a scope, the lowerer emits the accumulated deferred sequences inline in deterministic LIFO order, before the edge transfers control. The exit edges are normal fallthrough, every `return`, and every early return edge produced by `try` propagation (section 4.5.4). Each deferred sequence is emitted as sequential `let` bindings whose result is discarded as a `unit` statement; the deferred expression MUST have type `unit` (`DRG-E3003` otherwise), and lowering MUST NOT repair a rejected program.
+- **Return value preservation.** Lowering evaluates the returned expression first and saves it in a `let` result local of the declared return type. It then expands the deferred sequences of every exited scope, and the edge terminates with `(return <result-local>)`. The deferred bindings never overwrite the saved result local, so cleanup cannot alter the returned value.
+- **Loop and `try` edges.** A `try` whose failing tag returns early expands the deferred sequences of all scopes it exits before the early `return` of the failing value. A `defer` inside a `loop` body belongs to that loop body scope and is expanded at every exit edge of that body, including the edge that leaves the loop. `recur` re-enters the body without leaving the function, and the deferred sequences of the body scope are expanded on the body exit edge before the branch to the loop header.
+- **Effect checking.** The required set `N(f)` of section 5.3 is computed over the fully expanded body, so it includes the effects of every deferred expression's instructions and calls. `N(f) subset-of D(f)` therefore rejects a declaration whose effect set does not cover the union of all deferred expressions with `DRG-E3004` (section 5.5). No hidden call, allocation, or trap is introduced: the emitted instructions carry the effects they already have, and a trapping instruction in a deferred sequence propagates through the ordinary trap semantics without any catching instruction.
+
+Worked target shape, Core IR only. A function with two deferred calls in one lexical scope saves its return value first, then expands the deferred calls in reverse registration order and returns the saved local:
+
+```
+(ir-module drogen-example/defer
+  (version "0.1")
+  (imports
+    (import drogen/read-int
+      (params (h i32))
+      (ret i32)
+      (effects io)
+      (capability io))
+    (import drogen/release
+      (params (h i32))
+      (ret unit)
+      (effects io)
+      (capability io))
+    (import drogen/close
+      (params (h i32))
+      (ret unit)
+      (effects io)
+      (capability io)))
+  (globals)
+  (types)
+  (fns
+    (ir-fn load-and-close
+      (params (h i32))
+      (ret i32)
+      (effects io)
+      (locals (%t0 i32) (%t1 unit) (%t2 unit))
+      (body
+        (let %t0 (call drogen/read-int h))
+        (let %t1 (call drogen/release h))
+        (let %t2 (call drogen/close h))
+        (return %t0))))
+  (exports (load-and-close (capability io))))
+```
+
+- Source registration order was `(defer (close h))` then `(defer (release h))`, so the expanded order is `release` then `close`.
+- `%t0` holds the saved return value and is the atom of the final `return`; `%t1` and `%t2` are the `unit` results of the deferred calls and are discarded after their side effects.
+- `N(load-and-close)` is `{io}`, the union of the call effects, and equals `D(load-and-close)`; a declaration missing `io` is rejected with `DRG-E3004`.
 
 ## 5. Effect and Capability Lattice
 
