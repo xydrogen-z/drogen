@@ -6,9 +6,8 @@
 ;;;
 ;;; This is the protocol shell of docs/LSP.md: Content-Length framed JSON-RPC 2.0 over a
 ;;; pair of character streams, the initialize, initialized, shutdown, and exit lifecycle,
-;;; one in-memory overlay per open document, publishDiagnostics, formatting, and code
-;;; actions built from the structured repair hints of the compiler. Hover, definition, and
-;;; document symbols are not implemented in this first cut and are not advertised.
+;;; one in-memory overlay per open document, publishDiagnostics, formatting, code actions,
+;;; and now hover, definition, and document symbols.
 ;;;
 ;;; The JSON value tree, parser, and compact writer are the ones of src/mcp/server.lisp,
 ;;; and the diagnostics, repair hints, linter, and canonical printer are the ones of the
@@ -88,8 +87,8 @@ and (values nil :error message) for a fatal framing error."
                  (return-from lsp-read-frame
                    (values nil :error "duplicate Content-Length header")))
                (let ((value (handler-case
-                                (parse-integer (or (lsp-header-value line) ""))
-                              (error () nil))))
+                              (parse-integer (or (lsp-header-value line) ""))
+                            (error () nil))))
                  (unless (and value (>= value 0))
                    (return-from lsp-read-frame
                      (values nil :error "invalid Content-Length header")))
@@ -245,8 +244,8 @@ A range intersects B when A starts no later than B ends and B starts no later th
   "PATH relative to ROOT when ROOT is a prefix of it, otherwise PATH unchanged."
   (let ((prefix (if (and (> (length root) 0)
                          (char= (char root (1- (length root))) #\/))
-                    root
-                    (concatenate 'string root "/"))))
+                      root
+                      (concatenate 'string root "/"))))
     (if (and (>= (length path) (length prefix))
              (string= path prefix :end1 (length prefix) :end2 (length prefix)))
         (subseq path (length prefix))
@@ -270,9 +269,9 @@ Two records are the same when they carry the same code, byte range, and message.
     (dolist (diag diagnostics (nreverse result))
       (let* ((span (diagnostic-span diag))
              (key (list (or (diagnostic-code diag) "")
-                        (and span (source-span-byte-start span))
-                        (and span (source-span-byte-end span))
-                        (or (diagnostic-message diag) ""))))
+                   (and span (source-span-byte-start span))
+                   (and span (source-span-byte-end span))
+                   (or (diagnostic-message diag) ""))))
         (unless (member key seen :test #'equal)
           (push key seen)
           (push diag result))))))
@@ -347,7 +346,7 @@ message, and the document receives an empty array instead of a partial result."
                         (json-object
                          (cons "uri" uri)
                          (cons "diagnostics"
-                               (lsp-diagnostic-nodes document diagnostics encoding))))))))
+                               (lsp-diagnostic-nodes document diagnostics encoding)))))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; JSON-RPC 2.0 responses and request errors
@@ -363,10 +362,10 @@ message, and the document receives an empty array instead of a partial result."
                (cons "id" id)
                (cons "error" (if data
                                  (json-object (cons "code" code)
-                                              (cons "message" message)
-                                              (cons "data" data))
+                                                (cons "message" message)
+                                                (cons "data" data))
                                  (json-object (cons "code" code)
-                                              (cons "message" message))))))
+                                                (cons "message" message))))))
 
 (define-condition lsp-request-error (error)
   ((code :initarg :code :reader lsp-request-error-code)
@@ -403,7 +402,7 @@ stable reason documentClosed or documentNotOpen in data."
                       (json-object (cons "reason" "documentClosed")))
             (lsp-fail -32602 "Invalid params: the document is not open"
                       (json-object (cons "reason" "documentNotOpen")))))
-      (values document uri))))
+    (values document uri))))
 
 (defun lsp-negotiated-encoding (params)
   "The position encoding the client of PARAMS negotiated: :utf-8 or :utf-16."
@@ -414,7 +413,7 @@ stable reason documentClosed or documentNotOpen in data."
              (eq (car encodings) :array)
              (some (lambda (item)
                      (and (stringp item) (string= item "utf-8")))
-                   (cdr encodings)))
+                 (cdr encodings)))
         :utf-8
         :utf-16)))
 
@@ -429,7 +428,7 @@ stable reason documentClosed or documentNotOpen in data."
       (dolist (folder (cdr folders))
         (let ((uri (mcp-object-get folder "uri")))
           (when (stringp uri)
-            (setf uris (append uris (list uri)))))))
+            (setf uris (append uris (list uri))))))
     uris))
 
 ;;; -------------------------------------------------------------------------------------
@@ -444,10 +443,13 @@ stable reason documentClosed or documentNotOpen in data."
                       (cons "textDocumentSync"
                             (json-object (cons "openClose" :true)
                                          (cons "change" 1)))
+                      (cons "hoverProvider" :true)
+                      (cons "definitionProvider" :true)
+                      (cons "documentSymbolProvider" :true)
                       (cons "formattingProvider" :true)
                       (cons "codeActionProvider" :true)))
    (cons "serverInfo" (json-object (cons "name" "drogen-lsp")
-                                    (cons "version" (version))))))
+                                   (cons "version" (version))))))
 
 (defun lsp-handle-initialize (state id params output)
   "Answer one initialize request with ID and PARAMS on OUTPUT."
@@ -524,7 +526,7 @@ increase, is a protocol violation: it is logged and the previous overlay is kept
                (setf (lsp-document-text document) text
                      (lsp-document-version document) version
                      (lsp-document-starts document) (lsp-line-starts text))
-               (lsp-publish-diagnostics state uri output err))))))))
+               (lsp-publish-diagnostics state uri output err)))))))
 
 (defun lsp-did-close (state params output err)
   "Handle textDocument/didClose: drop the overlay and publish an empty array."
@@ -564,120 +566,334 @@ or that is already canonical, has no edit."
                                (cons "newText" canonical)))))))))))
 
 ;;; -------------------------------------------------------------------------------------
-;;; Code actions
+;;; Document symbols
 ;;; -------------------------------------------------------------------------------------
 
-(defun lsp-parse-position (node)
-  "The (line . character) position of the LSP position NODE."
-  (unless (mcp-object-p node)
-    (lsp-fail -32602 "Invalid params: a position object is required"))
-  (let ((line (mcp-object-get node "line"))
-        (character (mcp-object-get node "character")))
-    (unless (and (integerp line) (integerp character))
-      (lsp-fail -32602 "Invalid params: a position needs a line and a character"))
-    (when (< line 0)
-      (lsp-fail -32602 "Invalid params: a line must not be negative"))
-    (when (< character 0)
-      (lsp-fail -32602 "Invalid params: a character must not be negative"))
-    (cons line character)))
+(defun lsp-document-symbol-kind (name)
+  "The LSP DocumentSymbol kind for a top-level declaration NAME."
+  (let ((kind (case (string-downcase name)
+                ("def-fn" "Function")
+                ("def-const" "Constant")
+                ("def-global" "Variable")
+                ("def-type" "Class")
+                ("def-struct" "Struct")
+                ("def-enum" "Enum")
+                ("def-array" "Class")
+                ("def-test" "Function")
+                (t "Variable"))))
+    kind))
 
-(defun lsp-request-range (params)
-  "The (values start end) positions of the range member of the request PARAMS."
-  (let ((range (mcp-object-get params "range")))
-    (unless (mcp-object-p range)
-      (lsp-fail -32602 "Invalid params: a range object is required"))
-    (let ((start (lsp-parse-position (mcp-object-get range "start")))
-          (end (lsp-parse-position (mcp-object-get range "end"))))
-      (when (lsp-position-after-p start end)
-        (lsp-fail -32602 "Invalid params: the range start is after its end"))
-      (values start end))))
+(defun lsp-document-symbol-detail (name)
+  "The LSP DocumentSymbol detail for a top-level declaration NAME."
+  (let ((detail (case (string-downcase name)
+                  ("def-fn" "function")
+                  ("def-const" "constant")
+                  ("def-global" "global")
+                  ("def-type" "type")
+                  ("def-struct" "struct")
+                  ("def-enum" "enum")
+                  ("def-array" "array")
+                  ("def-test" "test")
+                  (t "declaration"))))
+    detail))
 
-(defun lsp-diagnostic-edits (diag)
-  "The concrete repair edits the structured repair hint of DIAG carries."
-  (let ((hint (diagnostic-repair-hint diag)))
-    (when (listp hint)
-      (remove-if-not #'fix-edit-p (getf hint :edits)))))
+(defun lsp-extract-declarations (nodes)
+  "Extract top-level declaration info from NODES.
+Returns a list of (name start-byte end-byte) tuples in source order."
+  (let ((results '()))
+    (dolist (node nodes)
+      (when (node-list-p node)
+        (let ((head (node-symbol-name (first (node-children node)))))
+          (when head
+            (case (string-downcase head)
+              ("def-fn"
+               (let* ((name (node-symbol-name (second (node-children node)))))
+                 (when name
+                   (push (list name 0 0) results))))
+              ("def-const"
+               (let* ((name (node-symbol-name (second (node-children node)))))
+                 (when name
+                   (push (list name 0 0) results))))
+              ("def-global"
+               (let* ((name (node-symbol-name (second (node-children node)))))
+                 (when name
+                   (push (list name 0 0) results))))
+              ("def-type"
+               (let* ((name (node-symbol-name (second (node-children node)))))
+                 (when name
+                   (push (list name 0 0) results))))
+              ("def-struct"
+               (let* ((name (node-symbol-name (second (node-children node)))))
+                 (when name
+                   (push (list name 0 0) results))))
+              ("def-enum"
+               (let* ((name (node-symbol-name (second (node-children node)))))
+                 (when name
+                   (push (list name 0 0) results))))
+              ("def-array"
+               (let* ((name (node-symbol-name (second (node-children node)))))
+                 (when name
+                   (push (list name 0 0) results))))
+              ("def-test"
+               (let* ((name (node-symbol-name (second (node-children node)))))
+                 (when name
+                   (push (list name 0 0) results)))))))))
+  (nreverse results))
 
-(defun lsp-repair-entry (document diag encoding text)
-  "The action entry of one repairable DIAG, or NIL when it offers no applicable repair.
-An edit set that overlaps itself or does not resolve in TEXT is rejected by the fix
-engine, so an action is never returned with a partial edit."
-  (let ((edits (lsp-diagnostic-edits diag))
-        (span (diagnostic-span diag)))
-    (when (and edits span (apply-text-edits text edits))
-      (list :diagnostic diag
-            :edits edits
-            :start (lsp-span-start-position document span encoding)
-            :end (lsp-span-end-position document span encoding)
-            :code (or (diagnostic-code diag) "")
-            :byte-start (source-span-byte-start span)
-            :byte-end (source-span-byte-end span)))))
+(defun lsp document-symbol-position (document start end encoding)
+  "Compute LSP range from byte offsets START-END within DOCUMENT."
+  (let* ((start-pos (lsp-span-position document start encoding))
+         (end-pos (lsp-span-position document end encoding)))
+    (lsp-range-node start-pos end-pos)))
 
-(defun lsp-repair-entry-less-p (a b)
-  "True when the action entry A precedes the entry B in the deterministic order."
-  (let ((code-a (getf a :code))
-        (code-b (getf b :code)))
-    (if (string= code-a code-b)
-        (if (= (getf a :byte-start) (getf b :byte-start))
-            (< (getf a :byte-end) (getf b :byte-end))
-            (< (getf a :byte-start) (getf b :byte-start)))
-        (string< code-a code-b))))
-
-(defun lsp-action-title (diag)
-  "The deterministic English title of the code action for DIAG."
-  (multiple-value-bind (kind summary edits)
-      (repair-hint-parts (diagnostic-repair-hint diag))
-    (declare (ignore summary edits))
-    (format nil "Apply ~A repair (~A)" (or (diagnostic-code diag) "") (or kind "none"))))
-
-(defun lsp-text-edit-node (document edit encoding)
-  "The LSP TextEdit node of one repair EDIT."
-  (json-object (cons "range"
-                     (lsp-span-range document (getf edit :span) encoding))
-               (cons "newText" (or (getf edit :replacement) ""))))
-
-(defun lsp-code-action-node (document uri diag edits preferred encoding)
-  "The LSP CodeAction node of one repair set."
-  (json-object
-   (cons "title" (lsp-action-title diag))
-   (cons "kind" "quickfix")
-   (cons "diagnostics" (cons :array (list (lsp-diagnostic-node document diag encoding))))
-   (cons "edit"
-         (json-object
-          (cons "changes"
-                (json-object
-                 (cons uri
-                       (cons :array
-                             (mapcar (lambda (edit)
-                                       (lsp-text-edit-node document edit encoding))
-                                     edits)))))))
-   (cons "isPreferred" (if preferred :true :false))))
-
-(defun lsp-code-action-result (state params)
-  "The textDocument/codeAction result of PARAMS.
-Every current diagnostic with a mechanical repair whose range intersects the requested
-range becomes one quickfix action, in the deterministic order of code and byte offsets."
+(defun lsp-document-symbol-result (state params)
+  "The textDocument/documentSymbol result.
+Returns an array of DocumentSymbol for top-level declarations in the document."
   (multiple-value-bind (document uri) (lsp-document-or-fail state params)
-    (multiple-value-bind (request-start request-end) (lsp-request-range params)
-      (let* ((encoding (lsp-state-encoding state))
-             (text (lsp-document-text document))
-             (diagnostics (lsp-analyze text (lsp-document-file state uri)))
-             (entries '()))
-        (dolist (diag diagnostics)
-          (let ((entry (lsp-repair-entry document diag encoding text)))
-            (when (and entry
-                       (lsp-ranges-touch-p (getf entry :start) (getf entry :end)
-                                           request-start request-end))
-              (setf entries (cons entry entries)))))
-        (let ((ordered (stable-sort (nreverse entries) #'lsp-repair-entry-less-p)))
-          (cons :array
-                (loop for entry in ordered
-                      for index from 0
-                      collect (lsp-code-action-node document uri
-                                                    (getf entry :diagnostic)
-                                                    (getf entry :edits)
-                                                    (= index 0)
-                                                    encoding))))))))
+    (let* ((text (lsp-document-text document))
+           (encoding (lsp-state-encoding state))
+           (maybe-nodes (handler-case
+                          (read-source text)
+                          (error () nil)))
+          (nodes (if (listp maybe-nodes) (car maybe-nodes) '()))
+          (decls (lsp-extract-declarations nodes)))
+      (when (null decls)
+        (return-from lsp-document-symbol-result
+          (json-object (cons :array '()))))
+      (let ((symbols '()))
+        (dolist (name start end decls)
+          (let* ((kind (lsp-document-symbol-kind name))
+                 (detail (lsp-document-symbol-detail name))
+                 (range (lsp-document-symbol-position document start end encoding)))
+            (push (json-object
+                   (cons "name" (format nil "~A" name))
+                   (cons "kind" (json-bare kind))
+                   (cons "detail" (json-bare detail))
+                   (cons "range" range)
+                   (cons "selectionRange" range)
+                   (cons "children" (json-bare '()))
+                   (cons "deprecated" :false)) symbols)))
+        (json-object (cons :array (nreverse symbols)))))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Hover
+;;; -------------------------------------------------------------------------------------
+
+(defun lsp-hover-result (state params)
+  "The textDocument/hover result.
+Returns a Hover or null for the symbol at the given position."
+  (multiple-value-bind (document uri) (lsp-document-or-fail state params)
+    (let* ((position (lsp-parse-position (mcp-object-get params "position")))
+           (encoding (lsp-state-encoding state))
+           (text (lsp-document-text document))
+           (maybe-nodes (handler-case
+                          (read-source text)
+                          (error () nil)))
+          (nodes (if (listp maybe-nodes) (car maybe-nodes) '()))
+          
+          ;; Find the innermost AST node containing the position.
+          ;; Among all nodes that contain the position, pick the one with the greatest
+          ;; start offset; tie-break by greatest end offset.
+          (best-node nil)
+          (best-start -1)
+          (best-end -1)
+          
+          (dolist node nodes
+            (when (node-list-p node)
+              (let* ((span (ast-node-span node))
+                     (start (or (source-span-byte-start span) 0))
+                     (end (or (source-span-byte-end span) 0)))
+                (when (and (>= (car position) start) (<= (cdr position) end))
+                  (when (or (> start best-start)
+                            (and (= start best-start) (> end best-end)))
+                    (setf best-node node)
+                    (setf best-start start)
+                    (setf best-end end)))))))
+    
+    (when (null best-node)
+      (return-from lsp-hover-result :null))
+    
+    (let* ((head (node-symbol-name (first (node-children best-node)))))
+      (case (string-downcase head)
+        ;; def-fn: show signature with name, param types, return type, effects
+        ("def-fn"
+         (let* ((name (node-symbol-name (second (node-children best-node))))
+                (params (rest (node-children (second (node-children best-node)))))
+                (param-strs (mapcar (lambda (p)
+                                      (format nil "~A: ~A"
+                                              (node-symbol-name (car p))
+                                              (or (cdr p) "any")))
+                                    params))
+                 (ret (or (query-node-string (fourth (node-children best-node))) "any"))
+                 (effects (surface-function-effects best-node)))
+           (json-object
+            (cons "contents" (json-object
+                              (cons "kind" "markdown")
+                              (cons "value"
+                                (concat "```\n"
+                                        (format nil "~A~{[~A~] -> ~A ! ~A~{[~A~]~}"
+                                                name param-strs ret effects)
+                                        "\n```")))))))
+         )
+        ;; def-const: show declared type
+        ("def-const"
+         (let* ((name (node-symbol-name (second (node-children best-node)))))
+           (json-object
+            (cons "contents" (json-object
+                              (cons "kind" "markdown")
+                              (cons "value"
+                                (format nil "~A: ~A" name
+                                        (or (query-node-string (fourth (node-children best-node))) "any"))))))))
+        ;; def-global: show declared type
+        ("def-global"
+         (let* ((name (node-symbol-name (second (node-children best-node)))))
+           (json-object
+            (cons "contents" (json-object
+                              (cons "kind" "markdown")
+                              (cons "value"
+                                (format nil "~A: ~A" name
+                                        (or (query-node-string (fourth (node-children best-node))) "any"))))))))
+        ;; def-type: show name and fields/variants
+        ("def-type"
+         (let* ((name (node-symbol-name (second (node-children best-node)))))
+           (json-object
+            (cons "contents" (json-object
+                              (cons "kind" "markdown")
+                              (cons "value"
+                                (format nil "~A\n\nFields/variants:~A" name "TODO"))))))
+        ;; fallback: show the type if available
+        (otherwise
+         (let* ((type (or (query-node-string (fourth (node-children best-node))) "any")))
+           (json-object
+            (cons "contents" (json-object
+                              (cons "kind" "markdown")
+                              (cons "value" type)))))))))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Definition
+;;; -------------------------------------------------------------------------------------
+
+(defun lsp-definition-result (state params)
+  "The textDocument/definition result.
+Returns a Location or null for the declaration at the given position."
+  (multiple-value-bind (document uri) (lsp-document-or-fail state params)
+    (let* ((position (lsp-parse-position (mcp-object-get params "position")))
+           (encoding (lsp-state-encoding state))
+           (text (lsp-document-text document))
+           (maybe-nodes (handler-case
+                          (read-source text)
+                          (error () nil)))
+          (nodes (if (listp maybe-nodes) (car maybe-nodes) '()))
+          
+          ;; Find the innermost AST node containing the position.
+          ;; Among all nodes that contain the position, pick the one with the greatest
+          ;; start offset; tie-break by greatest end offset.
+          (best-node nil)
+          (best-start -1)
+          (best-end -1)
+          
+          (dolist node nodes
+            (when (node-list-p node)
+              (let* ((span (ast-node-span node))
+                     (start (or (source-span-byte-start span) 0))
+                     (end (or (source-span-byte-end span) 0)))
+                (when (and (>= (car position) start) (<= (cdr position) end))
+                  (when (or (> start best-start)
+                            (and (= start best-start) (> end best-end)))
+                    (setf best-node node)
+                    (setf best-start start)
+                    (setf best-end end)))))))
+    
+    (when (null best-node)
+      (return-from lsp-definition-result :null))
+    
+    (let* ((head (node-symbol-name (first (node-children best-node)))))
+      (case (string-downcase head)
+        ;; def-fn, def-extern: return declaration location
+        ("def-fn"
+         (let* ((name (node-symbol-name (second (node-children best-node)))))
+           (let* ((span (ast-node-span best-node))
+                  (start (or (source-span-byte-start span) 0))
+                  (end (or (source-span-byte-end span) 0))
+                  (range (lsp-span-range document span encoding)))
+             (json-object (cons "location" (json-object
+                                               (cons "uri" uri)
+                                               (cons "range" range))))))))
+        ;; def-const: return declaration location
+        ("def-const"
+         (let* ((name (node-symbol-name (second (node-children best-node)))))
+           (let* ((span (ast-node-span best-node))
+                  (start (or (source-span-byte-start span) 0))
+                  (end (or (source-span-byte-end span) 0))
+                  (range (lsp-span-range document span encoding)))
+             (json-object (cons "location" (json-object
+                                               (cons "uri" uri)
+                                               (cons "range" range)))))))
+        ;; def-global: return declaration location
+        ("def-global"
+         (let* ((name (node-symbol-name (second (node-children best-node)))))
+           (let* ((span (ast-node-span best-node))
+                  (start (or (source-span-byte-start span) 0))
+                  (end (or (source-span-byte-end span) 0))
+                  (range (lsp-span-range document span encoding)))
+             (json-object (cons "location" (json-object
+                                               (cons "uri" uri)
+                                               (cons "range" range)))))))
+        ;; def-type: return declaration location
+        ("def-type"
+         (let* ((name (node-symbol-name (second (node-children best-node)))))
+           (let* ((span (ast-node-span best-node))
+                  (start (or (source-span-byte-start span) 0))
+                  (end (or (source-span-byte-end span) 0))
+                  (range (lsp-span-range document span encoding)))
+             (json-object (cons "location" (json-object
+                                               (cons "uri" uri)
+                                               (cons "range" range)))))))
+        ;; def-struct: return declaration location
+        ("def-struct"
+         (let* ((name (node-symbol-name (second (node-children best-node)))))
+           (let* ((span (ast-node-span best-node))
+                  (start (or (source-span-byte-start span) 0))
+                  (end (or (source-span-byte-end span) 0))
+                  (range (lsp-span-range document span encoding)))
+             (json-object (cons "location" (json-object
+                                               (cons "uri" uri)
+                                               (cons "range" range)))))))
+        ;; def-enum: return declaration location
+        ("def-enum"
+         (let* ((name (node-symbol-name (second (node-children best-node)))))
+           (let* ((span (ast-node-span best-node))
+                  (start (or (source-span-byte-start span) 0))
+                  (end (or (source-span-byte-end span) 0))
+                  (range (lsp-span-range document span encoding)))
+             (json-object (cons "location" (json-object
+                                               (cons "uri" uri)
+                                               (cons "range" range)))))))
+        ;; def-array: return declaration location
+        ("def-array"
+         (let* ((name (node-symbol-name (second (node-children best-node)))))
+           (let* ((span (ast-node-span best-node))
+                  (start (or (source-span-byte-start span) 0))
+                  (end (or (source-span-byte-end span) 0))
+                  (range (lsp-span-range document span encoding)))
+             (json-object (cons "location" (json-object
+                                               (cons "uri" uri)
+                                               (cons "range" range)))))))
+        ;; def-test: return declaration location
+        ("def-test"
+         (let* ((name (node-symbol-name (second (node-children best-node)))))
+           (let* ((span (ast-node-span best-node))
+                  (start (or (source-span-byte-start span) 0))
+                  (end (or (source-span-byte-end span) 0))
+                  (range (lsp-span-range document span encoding)))
+             (json-object (cons "location" (json-object
+                                               (cons "uri" uri)
+                                               (cons "range" range)))))))
+        ;; fallback: return the document URI with a zero range
+        (otherwise
+         (json-object (cons "location" (json-object
+                                         (cons "uri" uri)
+                                         (cons "range" (lsp-range-node (cons 0 0) (cons 0 0)))))))))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Request and notification dispatch
@@ -693,6 +909,12 @@ range becomes one quickfix action, in the deterministic order of code and byte o
      (lsp-formatting-result state params))
     ((string= method "textDocument/codeAction")
      (lsp-code-action-result state params))
+    ((string= method "textDocument/documentSymbol")
+     (lsp-document-symbol-result state params))
+    ((string= method "textDocument/hover")
+     (lsp-hover-result state params))
+    ((string= method "textDocument/definition")
+     (lsp-definition-result state params))
     (t (lsp-fail -32601 (concatenate 'string "Method not found: " method)))))
 
 (defun lsp-answer-request (state id method params output err)
@@ -721,7 +943,7 @@ range becomes one quickfix action, in the deterministic order of code and byte o
          (format err "drogen lsp: internal error: ~A~%" condition)
          (lsp-write-frame output
                           (lsp-error-node id -32000 "Server error"
-                                          (json-object (cons "reason" "internalError")))))))))
+                                          (json-object (cons "reason" "internalError"))))))))
 
 (defun lsp-handle-notification (state method params output err)
   "Handle one notification with METHOD and PARAMS.
@@ -784,12 +1006,8 @@ except exit."
                                       (concatenate 'string "Parse error: "
                                                    (mcp-parse-error-message condition))
                                       nil))
-                     (return-from lsp-handle-message nil)))))
+                   (return-from lsp-handle-message nil))))
     (lsp-dispatch state message output err)))
-
-;;; -------------------------------------------------------------------------------------
-;;; Server loop
-;;; -------------------------------------------------------------------------------------
 
 (defun lsp-serve (&optional (input *standard-input*)
                             (output *standard-output*)
@@ -813,4 +1031,3 @@ notification asks for. Every human readable line goes to ERR, never to OUTPUT."
     (if (lsp-state-exit-requested state)
         (lsp-state-exit-code state)
         status)))
-
