@@ -1,0 +1,211 @@
+;; stdlib/bitset.drg: deterministic, arena-backed fixed-length bitsets for Drogen.
+;;
+;; A bitset is laid out explicitly in linear memory through alloc-bytes, mem-load-i32, and
+;; mem-store-i32, so it carries the alloc effect wherever it touches memory and the panic
+;; effect wherever a documented trap needs it. The module owns no hidden state and never
+;; touches the host heap: the caller decides where a bitset lives by taking and restoring an
+;; arena mark around its own allocation, and the lifetime of a bitset is exactly the arena
+;; region it was allocated in.
+;;
+;; Layout (all fields are four byte i32 words, byte offsets from the base pointer):
+;;
+;;   bitset  [nbits @0, nwords @4, data_ptr @8]  12 bytes, then nwords i32 words
+;;
+;; The word count is nwords = (nbits + 31) / 32, computed with the unsigned shift
+;; (i32.shr-u (i32.add nbits 31i32) 5i32), so a set of nbits bits always owns the whole
+;; number of words that covers bit nbits - 1.
+;;
+;; bitset:
+;;   bitset-new(nbits) -> ptr. A length of zero or less is a documented trap, so a bitset
+;;   always owns at least one word. Every word is zeroed explicitly, because arena memory is
+;;   never assumed to be zero.
+;;   bitset-len(b) -> i32 returns nbits.
+;;   bitset-set(b, idx) -> unit sets bit idx, and traps when idx < 0 or idx >= nbits.
+;;   bitset-clear(b, idx) -> unit clears bit idx, and traps when idx < 0 or idx >= nbits.
+;;   bitset-toggle(b, idx) -> unit flips bit idx, and traps when idx < 0 or idx >= nbits.
+;;   bitset-get(b, idx) -> bool returns #t when bit idx is one, and traps when idx < 0 or
+;;   idx >= nbits.
+;;   bitset-count(b) -> i32 returns the number of set bits. Because every mutator rejects
+;;   an index at or past nbits, the bits past nbits in the last word are always zero, so
+;;   counting every word counts exactly the live bits.
+;;   bitset-clear-all(b) -> unit zeroes every word and keeps nbits.
+;;
+;; Word and bit arithmetic: bit idx lives in word (i32.shr-u idx 5i32) at bit offset
+;; (i32.and idx 31i32), and the mask of that bit is (i32.shl 1i32 offset).
+;;
+;; Traps:
+;;   Every documented trap reaches trap-fail, which divides a parameter by zero. That is a
+;;   deterministic trap in both backends: WebAssembly raises the integer divide by zero
+;;   trap (a WebAssembly.RuntimeError in the host) and the C99 runtime reaches drg_trap
+;;   through drg_i32_div_s. The trap helper returns i32 so it can sit inside any i32 typed
+;;   branch, and unit returning wrappers reach it through their i32 helper.
+;;
+;; Compile it straight from the command line:
+;;   drogen check stdlib/bitset.drg
+;;   drogen build stdlib/bitset.drg --target wasm -o bitset.wasm
+;;   drogen build stdlib/bitset.drg --target c -o bitset.c
+;;
+;; tests/conformance/run_stdlib_bitset_wasm.mjs and
+;; tests/conformance/run_stdlib_bitset_c99.c execute both emitted artifacts and assert the
+;; same results; the Wasm harness also pins every documented trap.
+
+(module stdlib-bitset
+  (version "0.1")
+  (exports bitset-new bitset-len bitset-set bitset-clear bitset-toggle bitset-get
+           bitset-count bitset-clear-all)
+  (imports)
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Shared helpers
+  ;; ------------------------------------------------------------------------------------
+
+  ;; The documented trap helper: division by zero traps in both backends. The parameter is
+  ;; unused on purpose so the divisor stays zero for every call site; code is only a
+  ;; carrier that keeps the trap helper total in the type system.
+  (def-fn trap-fail ((code i32)) -> i32 ! (panic)
+    (i32.div-s code 0i32))
+
+  ;; Byte address of element idx of an array of i32 words starting at base.
+  (def-fn addr-of ((base i32) (idx i32)) -> i32 ! (pure)
+    (i32.add base (i32.mul idx 4i32)))
+
+  ;; Popcount of one 32 bit word: shift the word right one bit at a time and add the low
+  ;; bit, stopping as soon as nothing is left. The recursion is bounded by the word width.
+  (def-fn popcount-step ((w i32) (acc i32)) -> i32 ! (pure)
+    (if (i32.eq w 0i32)
+        acc
+        (popcount-step (i32.shr-u w 1i32) (i32.add acc (i32.and w 1i32)))))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; bitset: fixed-length bit array, header [nbits @0, nwords @4, data_ptr @8]
+  ;; ------------------------------------------------------------------------------------
+
+  ;; The pointer to the word buffer of b.
+  (def-fn bitset-data ((b i32)) -> i32 ! (alloc)
+    (mem-load-i32 (i32.add b 8i32)))
+
+  ;; The word count of b.
+  (def-fn bitset-nwords ((b i32)) -> i32 ! (alloc)
+    (mem-load-i32 (i32.add b 4i32)))
+
+  (def-fn bitset-len ((b i32)) -> i32 ! (alloc)
+    (mem-load-i32 b))
+
+  ;; Byte address of the word that holds bit idx.
+  (def-fn bitset-word-addr ((b i32) (idx i32)) -> i32 ! (alloc)
+    (addr-of (bitset-data b) (i32.shr-u idx 5i32)))
+
+  ;; The single bit mask of bit idx inside its word.
+  (def-fn bitset-bit-mask ((idx i32)) -> i32 ! (pure)
+    (i32.shl 1i32 (i32.and idx 31i32)))
+
+  ;; Zero the word at index i and every word after it. Arena memory is never assumed to be
+  ;; zero, so a new bitset writes all nwords words explicitly. Returns 1 after the last
+  ;; word, so the caller binds the result as a unit side effect.
+  (def-fn zero-words ((data i32) (i i32) (nwords i32)) -> i32 ! (alloc)
+    (if (i32.lt i nwords)
+        (let [(u0 unit (mem-store-i32 (addr-of data i) 0i32))]
+          (zero-words data (i32.add i 1i32) nwords))
+        1i32))
+
+  (def-fn bitset-new ((nbits i32)) -> i32 ! (alloc panic)
+    (if (i32.le nbits 0i32)
+        (trap-fail 1i32)
+        (let [(nwords i32 (i32.shr-u (i32.add nbits 31i32) 5i32))
+              (b i32 (alloc-bytes 12i32))
+              (data i32 (alloc-bytes (i32.mul nwords 4i32)))]
+          (let [(zeroed i32 (zero-words data 0i32 nwords))]
+            (let [(u0 unit (mem-store-i32 b nbits))
+                  (u1 unit (mem-store-i32 (i32.add b 4i32) nwords))
+                  (u2 unit (mem-store-i32 (i32.add b 8i32) data))]
+              b)))))
+
+  ;; Bounds checked set of bit idx. Returns 1 on success so the public unit wrapper never
+  ;; has to branch on a unit value.
+  (def-fn bitset-set-impl ((b i32) (idx i32)) -> i32 ! (alloc panic)
+    (if (i32.lt idx 0i32)
+        (trap-fail 2i32)
+        (if (i32.ge idx (bitset-len b))
+            (trap-fail 2i32)
+            (let [(word-addr i32 (bitset-word-addr b idx))
+                  (cur i32 (mem-load-i32 word-addr))]
+              (let [(u0 unit (mem-store-i32 word-addr
+                                             (i32.or cur (bitset-bit-mask idx))))]
+                1i32)))))
+
+  (def-fn bitset-set ((b i32) (idx i32)) -> unit ! (alloc panic)
+    (let [(r i32 (bitset-set-impl b idx))]
+      #unit))
+
+  ;; Bounds checked clear of bit idx: xor the word with the bit only when it is currently
+  ;; set, which leaves every other bit of the word untouched.
+  (def-fn bitset-clear-impl ((b i32) (idx i32)) -> i32 ! (alloc panic)
+    (if (i32.lt idx 0i32)
+        (trap-fail 3i32)
+        (if (i32.ge idx (bitset-len b))
+            (trap-fail 3i32)
+            (let [(word-addr i32 (bitset-word-addr b idx))
+                  (cur i32 (mem-load-i32 word-addr))
+                  (mask i32 (bitset-bit-mask idx))]
+              (let [(u0 unit (mem-store-i32 word-addr (i32.xor cur (i32.and cur mask))))]
+                1i32)))))
+
+  (def-fn bitset-clear ((b i32) (idx i32)) -> unit ! (alloc panic)
+    (let [(r i32 (bitset-clear-impl b idx))]
+      #unit))
+
+  ;; Bounds checked flip of bit idx: xoring the word with the bit mask flips only that bit.
+  (def-fn bitset-toggle-impl ((b i32) (idx i32)) -> i32 ! (alloc panic)
+    (if (i32.lt idx 0i32)
+        (trap-fail 4i32)
+        (if (i32.ge idx (bitset-len b))
+            (trap-fail 4i32)
+            (let [(word-addr i32 (bitset-word-addr b idx))
+                  (cur i32 (mem-load-i32 word-addr))]
+              (let [(u0 unit (mem-store-i32 word-addr
+                                             (i32.xor cur (bitset-bit-mask idx))))]
+                1i32)))))
+
+  (def-fn bitset-toggle ((b i32) (idx i32)) -> unit ! (alloc panic)
+    (let [(r i32 (bitset-toggle-impl b idx))]
+      #unit))
+
+  ;; Bounds checked read of bit idx. Returns 1 when the bit is set and 0 when it is clear,
+  ;; so the bool wrapper is a single comparison on an i32.
+  (def-fn bitset-get-impl ((b i32) (idx i32)) -> i32 ! (alloc panic)
+    (if (i32.lt idx 0i32)
+        (trap-fail 5i32)
+        (if (i32.ge idx (bitset-len b))
+            (trap-fail 5i32)
+            (let [(cur i32 (mem-load-i32 (bitset-word-addr b idx)))]
+              (if (i32.eq (i32.and cur (bitset-bit-mask idx)) 0i32)
+                  0i32
+                  1i32)))))
+
+  (def-fn bitset-get ((b i32) (idx i32)) -> bool ! (alloc panic)
+    (i32.ne (bitset-get-impl b idx) 0i32))
+
+  ;; Walk every word of the buffer and add its popcount to acc. The walk stops after the
+  ;; last word and returns the accumulated count.
+  (def-fn bitset-count-words ((data i32) (i i32) (nwords i32) (acc i32)) -> i32 ! (alloc)
+    (if (i32.lt i nwords)
+        (bitset-count-words data
+                            (i32.add i 1i32)
+                            nwords
+                            (i32.add acc (popcount-step (mem-load-i32 (addr-of data i)) 0i32)))
+        acc))
+
+  ;; Every mutator rejects an index at or past nbits, so the unused high bits of the last
+  ;; word stay zero and the walk over all nwords words counts exactly the live bits.
+  (def-fn bitset-count ((b i32)) -> i32 ! (alloc)
+    (bitset-count-words (bitset-data b) 0i32 (bitset-nwords b) 0i32))
+
+  ;; Zero every word of the buffer. Returns 1 so the public unit wrapper never has to
+  ;; branch on a unit value.
+  (def-fn bitset-clear-all-impl ((b i32)) -> i32 ! (alloc)
+    (zero-words (bitset-data b) 0i32 (bitset-nwords b)))
+
+  (def-fn bitset-clear-all ((b i32)) -> unit ! (alloc)
+    (let [(r i32 (bitset-clear-all-impl b))]
+      #unit))
+)
