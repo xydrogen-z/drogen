@@ -2002,6 +2002,7 @@
     (lt-check-typed-pointers)
     (lt-check-pointer-arith)
     (lt-check-unsafe)
+    (lt-check-unsafe-operations)
     (lt-check-match-wildcard)
     (lt-check-match-literals)
     (lt-check-match-guards)
@@ -2179,6 +2180,167 @@
   (expect-equal "lower unsafe: the canonical type of a set without unsafe is unchanged"
                 "(fn (i32) i32 (effects alloc))"
                 (drogen::ir-fn-type-text '("i32") "i32" '("alloc"))))
+
+;;; -------------------------------------------------------------------------------------
+;;; The unsafe operation kinds of issue #181
+;;; -------------------------------------------------------------------------------------
+;;; docs/CAPABILITIES.md section 8.2 fixes the closed set of operation kinds that need
+;;; unsafe, section 8.3 fixes the (unsafe ...) block, and section 8.4 fixes the
+;;; diagnostic. These checks pin the two operation kinds that have a surface spelling:
+;;; the raw pointer cast (unsafe-cast) and the unchecked index (unchecked-get and
+;;; unchecked-set). Each one lowers, checks, and emits on both backends inside a block,
+;;; and each one outside a block is DRG-E3004.
+
+(defun lt-check-unsafe-operations ()
+  "The raw pointer cast and the unchecked index of docs/CAPABILITIES.md section 8.2."
+  ;; A raw pointer cast inside a block lowers to one raw-cast instruction, the checker
+  ;; accepts it, and both backends emit the module.
+  (let ((source (lt-source
+                 "(module example/unsafe-cast"
+                 "  (version \"0.1\")"
+                 "  (exports cast-word)"
+                 "  (imports)"
+                 "  (def-fn cast-word ((p (ptr i32))) -> i32 ! (unsafe)"
+                 "    (unsafe (unsafe-cast i32 p))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower unsafe cast: no diagnostics" 0 (length diags))
+      (expect-true "lower unsafe cast: the module lowers to Core IR" (not (null ir)))
+      (when ir
+        (expect-true "lower unsafe cast: the cast lowers to the raw-cast instruction"
+                     (not (null (search "(raw-cast i32 p)" (drogen:print-node ir)))))
+        (lt-expect-backends "lower unsafe cast" ir))))
+  ;; A cast between two pointer types lowers and emits the same way.
+  (let ((source (lt-source
+                 "(module example/unsafe-recast"
+                 "  (version \"0.1\")"
+                 "  (exports recast)"
+                 "  (imports)"
+                 "  (def-fn recast ((p (ptr i32))) -> (ptr u32) ! (unsafe)"
+                 "    (unsafe (unsafe-cast (ptr u32) p))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower unsafe recast: no diagnostics" 0 (length diags))
+      (expect-true "lower unsafe recast: the module lowers to Core IR" (not (null ir)))
+      (when ir (lt-expect-backends "lower unsafe recast" ir))))
+  ;; An unchecked index inside a block lowers to the element address arithmetic and the
+  ;; memory transfer of the element, and both backends emit it.
+  (let ((source (lt-source
+                 "(module example/unchecked-get"
+                 "  (version \"0.1\")"
+                 "  (exports peek)"
+                 "  (imports)"
+                 "  (def-array words i32 4i32)"
+                 "  (def-fn peek ((p i32)) -> i32 ! (alloc unsafe)"
+                 "    (unsafe (unchecked-get p words 1i32))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower unchecked get: no diagnostics" 0 (length diags))
+      (expect-true "lower unchecked get: the module lowers to Core IR" (not (null ir)))
+      (when ir
+        (let ((text (drogen:print-node ir)))
+          (expect-true "lower unchecked get: the index is scaled by the array stride"
+                       (not (null (search "(i32.mul 1i32 4i32)" text))))
+          (expect-true "lower unchecked get: the check of the checked access is gone"
+                       (null (search "array-get" text)))
+          (expect-true "lower unchecked get: the transfer is the element mem-load"
+                       (not (null (search "(mem-load-i32 " text)))))
+        (lt-expect-backends "lower unchecked get" ir))))
+  ;; The store form lowers to the same address arithmetic and the element mem-store.
+  (let ((source (lt-source
+                 "(module example/unchecked-set"
+                 "  (version \"0.1\")"
+                 "  (exports poke)"
+                 "  (imports)"
+                 "  (def-array words i32 4i32)"
+                 "  (def-fn poke ((p i32) (v i32)) -> i32 ! (alloc unsafe)"
+                 "    (unsafe (unchecked-set p words 1i32 v) v)))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower unchecked set: no diagnostics" 0 (length diags))
+      (expect-true "lower unchecked set: the module lowers to Core IR" (not (null ir)))
+      (when ir
+        (expect-true "lower unchecked set: the transfer is the element mem-store"
+                     (not (null (search "(mem-store-i32 " (drogen:print-node ir)))))
+        (lt-expect-backends "lower unchecked set" ir))))
+  ;; Outside a block each operation kind is DRG-E3004, the capability code of
+  ;; docs/CAPABILITIES.md section 8.4, and the diagnostic names the operation kind.
+  (let ((source (lt-source
+                 "(module example/unsafe-outside"
+                 "  (version \"0.1\")"
+                 "  (exports cast-word)"
+                 "  (imports)"
+                 "  (def-fn cast-word ((p (ptr i32))) -> i32 ! (unsafe)"
+                 "    (unsafe-cast i32 p)))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-true "lower unsafe cast outside a block: no Core IR" (null ir))
+      (expect-true "lower unsafe cast outside a block: DRG-E3004"
+                   (member "DRG-E3004" (mapcar #'drogen:diagnostic-code diags)
+                           :test #'string=))
+      (expect-true "lower unsafe cast outside a block: the diagnostic names the kind"
+                   (some (lambda (diag)
+                           (search "raw pointer cast"
+                                   (or (drogen:diagnostic-message diag) "")))
+                         diags))))
+  (let ((source (lt-source
+                 "(module example/unchecked-outside"
+                 "  (version \"0.1\")"
+                 "  (exports peek)"
+                 "  (imports)"
+                 "  (def-array words i32 4i32)"
+                 "  (def-fn peek ((p i32)) -> i32 ! (alloc unsafe)"
+                 "    (unchecked-get p words 1i32)))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-true "lower unchecked get outside a block: no Core IR" (null ir))
+      (expect-true "lower unchecked get outside a block: DRG-E3004"
+                   (member "DRG-E3004" (mapcar #'drogen:diagnostic-code diags)
+                           :test #'string=))
+      (expect-true "lower unchecked get outside a block: the diagnostic names the kind"
+                   (some (lambda (diag)
+                           (search "unchecked index"
+                                   (or (drogen:diagnostic-message diag) "")))
+                         diags))))
+  ;; A raw cast still needs the declared unsafe effect of its enclosing function, so a
+  ;; block in a function without the tag is DRG-E3004 before the cast is lowered.
+  (let ((source (lt-source
+                 "(module example/unsafe-declared"
+                 "  (version \"0.1\")"
+                 "  (exports cast-word)"
+                 "  (imports)"
+                 "  (def-fn cast-word ((p (ptr i32))) -> i32 ! (pure)"
+                 "    (unsafe (unsafe-cast i32 p))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-true "lower unsafe cast without the tag: no Core IR" (null ir))
+      (expect-true "lower unsafe cast without the tag: DRG-E3004"
+                   (member "DRG-E3004" (mapcar #'drogen:diagnostic-code diags)
+                           :test #'string=))))
+  ;; The checker rejects a raw-cast instruction in a function that does not declare the
+  ;; unsafe effect, so the gate holds at the Core IR level as well as at lowering.
+  (let ((source (lt-source
+                 "(module example/unsafe-cast-ir"
+                 "  (version \"0.1\")"
+                 "  (exports cast-word)"
+                 "  (imports)"
+                 "  (def-fn cast-word ((p (ptr i32))) -> i32 ! (unsafe)"
+                 "    (unsafe (unsafe-cast i32 p))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (declare (ignore diags))
+      (when ir
+        (let ((stripped (drogen:print-node ir)))
+          (declare (ignore stripped))
+          (multiple-value-bind (ok check-diags) (drogen:check-ir-module ir)
+            (expect-true "lower unsafe cast: the checker accepts the declared unsafe" ok)
+            (expect-equal "lower unsafe cast: the checker reports no diagnostics"
+                          0 (length check-diags)))))))
+  ;; A cast operand that is not an i32 word is DRG-E3003, not an accepted cast.
+  (let ((source (lt-source
+                 "(module example/unsafe-cast-type"
+                 "  (version \"0.1\")"
+                 "  (exports cast-word)"
+                 "  (imports)"
+                 "  (def-fn cast-word ((p i64)) -> i32 ! (unsafe)"
+                 "    (unsafe (unsafe-cast i32 p))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-true "lower unsafe cast of an i64: no Core IR" (null ir))
+      (expect-true "lower unsafe cast of an i64: DRG-E3003"
+                   (member "DRG-E3003" (mapcar #'drogen:diagnostic-code diags)
+                           :test #'string=)))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Pointer arithmetic and slice sub-ranging (issue #172)

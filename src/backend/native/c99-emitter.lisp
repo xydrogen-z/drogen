@@ -323,6 +323,7 @@
       ((string= head "ptr-write") (c99-ptr-write-expression node))
       ((member head '("ptr-offset" "ptr-sub" "ptr-diff" "slice-sub") :test #'string=)
        (c99-pointer-arith-expression node))
+      ((string= head "raw-cast") (c99-raw-cast-expression node))
       ((c99-opt-res-constructor-p head) (c99-opt-res-constructor-text node))
       ((c99-arena-builtin-p head) (c99-arena-expression head (rest kids) node))
       ((string= head "const") (c99-const-expression node))
@@ -1100,6 +1101,27 @@
                  (format nil "the pointer arithmetic primitive ~A" head))
        "0"))))
 
+(defun c99-raw-cast-expression (node)
+  "The C99 expression text of one (raw-cast T x) form of issue #181.
+   A raw pointer cast of docs/CAPABILITIES.md section 8.2 reinterprets one i32 address word
+   between an integer address and a typed pointer, and both are the int32_t rep of
+   docs/ABI.md section 5.1 on this backend, so a cast to i32 or to a pointer type emits the
+   operand itself and only a cast to u32 spells a C conversion. The translation unit stays
+   strict C99: the cast is a value cast between two integer types, never a function pointer
+   cast."
+  (let* ((kids (ir-children node))
+         (type-node (second kids))
+         (value (third kids))
+         (target (ir-canonical-type type-node))
+         (c-type (and target (c99-type-name target))))
+    (cond
+      ((null c-type)
+       (c99-fail (ir-span node)
+                 (format nil "a raw-cast to ~A" (or target "an unknown type")))
+       "0")
+      ((string= c-type "int32_t") (c99-expression value))
+      (t (format nil "((~A)(~A))" c-type (c99-expression value))))))
+
 (defun c99-addr-of-expression (node)
   "The C99 expression text of one (addr-of place) form.
    The drg_ptr_make_ helper of the carrier type allocates one arena slot of the size of
@@ -1743,6 +1765,8 @@
            ((member head '("ptr-offset" "ptr-sub" "ptr-diff" "slice-sub")
                     :test #'string=)
             (list (format nil "~A(void)(~A);" indent (c99-pointer-arith-expression node))))
+           ((string= head "raw-cast")
+            (list (format nil "~A(void)(~A);" indent (c99-raw-cast-expression node))))
            ((string= head "enum-set") (c99-enum-set-lines node level))
            ((string= head "match") (c99-match-lines node level))
            ((c99-opt-res-constructor-p head)

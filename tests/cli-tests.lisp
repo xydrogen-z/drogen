@@ -628,6 +628,47 @@
                                                   (setf start (+ found 6)))
                                          count))))))))))))
 
+(defun cli-test-query-unsafe-kinds ()
+  "The operation kinds of docs/CAPABILITIES.md section 8.2 inside a query block."
+  (let* ((cast-source
+          (format nil "(module demo/unsafe-cast~%  (version \"0.1\")~%  (exports cast-word)~%  (imports)~%  (def-fn cast-word ((p (ptr i32))) -> i32 ! (unsafe) (unsafe (unsafe-cast i32 p))))~%"))
+         (index-source
+          (format nil "(module demo/unchecked~%  (version \"0.1\")~%  (exports peek)~%  (imports)~%  (def-array words i32 4i32)~%  (def-fn peek ((p i32)) -> i32 ! (alloc unsafe) (unsafe (unchecked-get p words 1i32))))~%"))
+         (both-source
+          (format nil "(module demo/unsafe-both~%  (version \"0.1\")~%  (exports mix)~%  (imports)~%  (def-array words i32 4i32)~%  (def-fn mix ((p i32) (q (ptr i32))) -> i32 ! (alloc unsafe) (unsafe (unchecked-get p words (unsafe-cast i32 q)))))~%")))
+    (multiple-value-bind (cast cast-diags)
+        (drogen:query-source cast-source :file "unsafe-cast.drg")
+      (multiple-value-bind (index index-diags)
+          (drogen:query-source index-source :file "unchecked.drg")
+        (multiple-value-bind (both both-diags)
+            (drogen:query-source both-source :file "unsafe-both.drg")
+          (+ (cli-test-expect "query unsafe cast reports no diagnostics"
+                              nil cast-diags)
+             (cli-test-expect "query unchecked index reports no diagnostics"
+                              nil index-diags)
+             (cli-test-expect "query unsafe both reports no diagnostics"
+                              nil both-diags)
+             (let ((cast-tail (cli-test-query-unsafe-tail cast))
+                   (index-tail (cli-test-query-unsafe-tail index))
+                   (both-tail (cli-test-query-unsafe-tail both)))
+               (cli-test-expect-true "query unsafe cast reports the raw pointer cast kind"
+                                     (and cast-tail
+                                          (search "\"kinds\"" cast-tail)
+                                          (search "\"raw-pointer-cast\"" cast-tail)))
+               (cli-test-expect-true "query unchecked index reports the unchecked index kind"
+                                     (and index-tail
+                                          (search "\"unchecked-index\"" index-tail)))
+               (cli-test-expect-true "query unsafe both lists one kind per operation"
+                                     (and both-tail
+                                          (search "\"raw-pointer-cast\"" both-tail)
+                                          (search "\"unchecked-index\"" both-tail)
+                                          (< (search "\"raw-pointer-cast\"" both-tail)
+                                             (search "\"unchecked-index\"" both-tail))))
+               (cli-test-expect-true "query unsafe reports the kind only inside the unsafe member"
+                                     (let ((member (search "\"unsafe\": {" cast))
+                                           (kind (search "\"raw-pointer-cast\"" cast)))
+                                       (and member kind (< member kind)))))))))))
+
 (defun cli-test-query ()
   "Run the query subcommand tests and return the checks performed."
   (+ (cli-test-query-sha256)
@@ -636,7 +677,8 @@
      (cli-test-query-sexp)
      (cli-test-query-invalid)
      (cli-test-query-usage)
-     (cli-test-query-unsafe)))
+     (cli-test-query-unsafe)
+     (cli-test-query-unsafe-kinds)))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; run (#81)
