@@ -2738,6 +2738,7 @@
     (test-checker-closures)
     (test-checker-externs)
     (test-checker-host-shims)
+    (test-checker-typed-pointers)
     *check-count*))
 
 ;;; -------------------------------------------------------------------------------------
@@ -3548,3 +3549,143 @@
                "(ir-module example/shadow-shim~%  (version \"0.1\")~%  (imports)~%  (globals)~%  (types)~%  (fns~%    (ir-fn fs-read-file~%      (params (a i32))~%      (ret i32)~%      (effects pure)~%      (locals)~%      (body (return a))))~%  (exports))~%"))
     (expect-rejected "a function may not shadow the fs-read-file shim" diagnostics ok
                      "DRG-E3001")))
+
+;;; -------------------------------------------------------------------------------------
+;;; Typed pointers (issue #169)
+;;; -------------------------------------------------------------------------------------
+
+(defun test-checker-typed-pointers ()
+  (expect-clean
+   "typed pointer read and write through a mutable pointer"
+   '(ir-module example/typed-pointers
+      (version "0.1")
+      (imports)
+      (globals)
+      (types)
+      (fns
+        (ir-fn round-trip
+          (params (n i32))
+          (ret i32)
+          (effects alloc panic)
+          (locals (slot i32) (p (mut-ptr i32)) (got i32))
+          (body
+            (let slot i32 n)
+            (let p (mut-ptr i32) (addr-of slot))
+            (ptr-write p (:int "i32" 7))
+            (let got i32 (ptr-read p))
+            (return got))))
+      (exports)))
+  (expect-clean
+   "a pointer parameter read through an immutable pointer"
+   '(ir-module example/read-only-pointer
+      (version "0.1")
+      (imports)
+      (globals)
+      (types)
+      (fns
+        (ir-fn peek
+          (params (p (ptr i32)))
+          (ret i32)
+          (effects alloc panic)
+          (locals)
+          (body
+            (return (ptr-read p)))))
+      (exports)))
+  ;; Dereferencing a nullable (opt (ptr T)) value without eliminating the opt first is
+  ;; the DRG-E3003 of docs/SPEC.md section 3.4.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/nullable-pointer
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn peek
+              (params (p (opt (ptr i32))))
+              (ret i32)
+              (effects alloc panic)
+              (locals)
+              (body
+                (return (ptr-read p)))))
+          (exports)))
+    (expect-rejected "ptr-read of a nullable pointer" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "ptr-read of a nullable pointer" diagnostics))
+  ;; Writing through an immutable (ptr T) is the DRG-E3003 of docs/SPEC.md section 3.4.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/immutable-pointer-write
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn poke
+              (params (p (ptr i32)) (n i32))
+              (ret i32)
+              (effects alloc panic)
+              (locals)
+              (body
+                (ptr-write p n)
+                (return (ptr-read p)))))
+          (exports)))
+    (expect-rejected "ptr-write through an immutable pointer" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "ptr-write through an immutable pointer" diagnostics))
+  ;; A value that is not a typed pointer is never dereferenced.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/plain-i32-deref
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn peek
+              (params (n i32))
+              (ret i32)
+              (effects alloc panic)
+              (locals)
+              (body
+                (return (ptr-read n)))))
+          (exports)))
+    (expect-rejected "ptr-read of a plain i32" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "ptr-read of a plain i32" diagnostics))
+  ;; The pointer primitives carry the alloc and panic effects of docs/ABI.md section 5.1.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/pointer-without-panic
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn peek
+              (params (p (ptr i32)))
+              (ret i32)
+              (effects alloc)
+              (locals)
+              (body
+                (return (ptr-read p)))))
+          (exports)))
+    (expect-rejected "ptr-read without the panic effect" diagnostics ok "DRG-E3004")
+    (expect-diagnostic-fields "ptr-read without the panic effect" diagnostics))
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/addr-of-without-alloc
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn slot-address
+              (params (n i32))
+              (ret i32)
+              (effects pure)
+              (locals (slot i32) (p (mut-ptr i32)))
+              (body
+                (let slot i32 n)
+                (let p (mut-ptr i32) (addr-of slot))
+                (return n))))
+          (exports)))
+    (expect-rejected "addr-of without the alloc effect" diagnostics ok "DRG-E3004")
+    (expect-diagnostic-fields "addr-of without the alloc effect" diagnostics)))

@@ -52,7 +52,7 @@ of both backends and covered by the test suite, or it is planned and refused.
 | Arena and region allocation beyond the implemented bump arena, and the `region-push` and `region-pop` instructions | Planned (sections 3.3 and 4) | `DRG-E4001` |
 | Capability namespaces beyond `io`, `fs`, and `env` | Planned (section 7.2) | `DRG-E4001` |
 | `i8` and `u8` byte lanes | Planned (section 2) | `DRG-E4001` |
-| Typed pointers `(ptr T)` and `(mut-ptr T)`, and the `addr-of`, `ptr-read`, and `ptr-write` primitives (issue #169) | Planned (section 5.1) | `DRG-E4001` |
+| Typed pointers `(ptr T)` and `(mut-ptr T)`, and the `addr-of`, `ptr-read`, and `ptr-write` primitives (issue #169) | Implemented (section 5.1, MVP) | `DRG-E4001` for raw pointer arithmetic of issue #172 |
 
 ### 0.3 Normative rule
 
@@ -383,11 +383,13 @@ Passing rules:
 | WebAssembly | the eight byte fat pointer lives in the static data region (for a literal) or in the bump arena (for a value a program builds with `alloc-bytes` and `mem-store-i32`), and a view value is the `i32` byte offset of that descriptor. Because the v0.1 carrier is one `i32`, a view is passed and returned like any other `i32` pointer, and multi-value returns are not needed. `str-len`, `bytes-len`, and `slice-len` load the `len` word at offset 4, and `bytes-get` and `slice-get` load the `ptr` word at offset 0 and bounds check the index against `len`. |
 | C99 | a view value is the `int32_t` byte offset of the same descriptor. The helpers `drg_fat_len`, `drg_bytes_get`, and `drg_slice_addr` of `include/drogen_rt.h` read the two words through `drg_mem_load_*` and trap through `drg_trap` on an out of range index, so the addresses and bytes agree with the WebAssembly backend. The `typedef struct { uint32_t ptr; uint32_t len; } drg_fat_ptr;` layout is exactly the table above and is only ever transferred with `memcpy`. |
 
-### 5.1 Typed Pointers: `(ptr T)` and `(mut-ptr T)` (Planned, #169)
+### 5.1 Typed Pointers: `(ptr T)` and `(mut-ptr T)` (#169)
 
-**Planned (#169), not implemented on `main` yet.** Both backends refuse `(ptr T)` and
-`(mut-ptr T)` with `DRG-E4001` until issue #169 lands. This section is the normative target
-the implementation MUST satisfy.
+**Implemented (issue #169, MVP).** The type rules of docs/SPEC.md section 3.4, the three
+primitives `addr-of`, `ptr-read`, and `ptr-write`, and the alignment and nullability rules
+below are checked, lowered, and emitted by both backends. The raw pointer arithmetic that
+moves such a pointer by whole elements is still planned (issue #172) and stays `DRG-E4001`.
+This section is the normative target the implementation satisfies.
 
 Representation:
 
@@ -431,6 +433,16 @@ Null invariant and nullable representation:
   pointer carrier; the tag occupies bytes `0..3` and the payload begins at byte `4`, giving
   size 8 and alignment 4, identical to `(opt i32)` in section 4.4. Zero-initialized storage
   reads as `none`, and the null sentinel never appears as a valid payload.
+
+Storage rule of the MVP:
+
+- `(addr-of place)` promotes the place it names into one eight byte aligned slot of the bump
+  arena and stores the value of the place at offset 0 of that slot, so the pointer it yields
+  addresses the slot. The slot is eight byte aligned and never zero, because the `alloc-bytes`
+  primitive of section 3.3 always returns an eight byte aligned non-zero address, so the
+  alignment and non-null invariants above hold without a separate check. The arena never
+  frees, so the slot outlives the form that created it. Because the promotion allocates,
+  `(addr-of place)` carries the `alloc` effect on its caller.
 
 ## 5.2 Stack-Allocated Aggregates: Structs and Fixed-Size Arrays (Planned, #170)
 

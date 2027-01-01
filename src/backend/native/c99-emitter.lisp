@@ -161,6 +161,10 @@
     ;; to linear memory, exactly like an enum value of issue #63, so their C99 type is the
     ;; int32_t address the constructors of issue #64 hand back.
     ((not (null (nth-value 0 (ir-opt-res-parts type-text)))) "int32_t")
+    ;; A (ptr T) and a (mut-ptr T) value of issue #169 are one int32_t byte offset into
+    ;; linear memory, which is the rep of docs/ABI.md section 5.1, so their C99 type is
+    ;; the int32_t address the pointer helpers take and hand back.
+    ((ir-ptr-type-p type-text) "int32_t")
     ;; A function reference of issue #70 is the int32_t slot of one entry of the module
     ;; function table, and a call-indirect dispatches through the matching typed
     ;; dispatch function, so a (fn ...) value carries an int32_t slot index.
@@ -308,6 +312,9 @@
       ((member head '("str-len" "bytes-len" "slice-len" "bytes-get" "slice-get")
                :test #'string=)
        (c99-view-expression node))
+      ((string= head "addr-of") (c99-addr-of-expression node))
+      ((string= head "ptr-read") (c99-ptr-read-expression node))
+      ((string= head "ptr-write") (c99-ptr-write-expression node))
       ((c99-opt-res-constructor-p head) (c99-opt-res-constructor-text node))
       ((c99-arena-builtin-p head) (c99-arena-expression head (rest kids) node))
       ((string= head "const") (c99-const-expression node))
@@ -960,6 +967,69 @@
        (c99-fail (ir-span node) (format nil "the view primitive ~A" head))
        "0"))))
 
+(defun c99-ptr-carrier (pointer node)
+  "The (values pointee carrier align) of the typed pointer atom POINTER in NODE, or nil.
+   POINTEE is the type the pointer addresses, CARRIER is the scalar carrier type that the
+   drg_mem_load_ and drg_mem_store_ helpers of include/drogen_rt.h transfer it with, and
+   ALIGN is the alignment of the pointee capped at *ir-max-align*, which is the alignment
+   the drg_ptr_addr helper checks the address against. Reports DRG-E4001 and returns nil
+   when the operand is not a typed pointer the backend can address."
+  (let* ((pointer-type (c99-atom-type-text pointer))
+         (pointee (and pointer-type (ir-ptr-pointee-type pointer-type))))
+    (multiple-value-bind (size align) (ir-scalar-size-align pointee)
+      (let ((carrier (and size (ir-field-carrier-type pointee))))
+        (cond
+          ((null carrier)
+           (c99-fail (ir-span node)
+                     (format nil "a typed pointer access of ~A"
+                             (or pointer-type "an unknown type")))
+           nil)
+          (t (values pointee carrier (min align *ir-max-align*))))))))
+
+(defun c99-ptr-read-expression (node)
+  "The C99 expression text of one (ptr-read p) access.
+   The address is checked against the alignment of the pointee by drg_ptr_addr of
+   include/drogen_rt.h first, then the drg_mem_load_ helper of the carrier type transfers
+   the value and traps when the extent runs past the end of linear memory."
+  (let ((pointer (second (ir-children node))))
+    (multiple-value-bind (pointee carrier align) (c99-ptr-carrier pointer node)
+      (declare (ignore pointee))
+      (if (null carrier)
+          "0"
+          (format nil "drg_mem_load_~A(drg_ptr_addr(~A, ~Du))"
+                  carrier (c99-expression pointer) align)))))
+
+(defun c99-ptr-write-expression (node)
+  "The C99 expression text of one (ptr-write p value) access."
+  (let* ((kids (ir-children node))
+         (pointer (second kids))
+         (value (third kids)))
+    (multiple-value-bind (pointee carrier align) (c99-ptr-carrier pointer node)
+      (declare (ignore pointee))
+      (if (null carrier)
+          "0"
+          (format nil "drg_mem_store_~A(drg_ptr_addr(~A, ~Du), ~A)"
+                  carrier (c99-expression pointer) align (c99-expression value))))))
+
+(defun c99-addr-of-expression (node)
+  "The C99 expression text of one (addr-of place) form.
+   The drg_ptr_make_ helper of the carrier type allocates one arena slot of the size of
+   the place type, stores the value of the place at offset 0 of it, and hands back the
+   int32_t address of the slot, which is the same rep the WebAssembly backend builds."
+  (let* ((kids (ir-children node))
+         (place (second kids))
+         (place-type (c99-atom-type-text place)))
+    (multiple-value-bind (size align) (ir-scalar-size-align place-type)
+      (declare (ignore align))
+      (let ((carrier (and size (ir-field-carrier-type place-type))))
+        (cond
+          ((null carrier)
+           (c99-fail (ir-span node)
+                     (format nil "an addr-of of a place of type ~A"
+                             (or place-type "unknown")))
+           "0")
+          (t (format nil "drg_ptr_make_~A(~A)" carrier (c99-expression place))))))))
+
 (defparameter *c99-arena-builtins*
   '(("alloc-bytes" "drg_arena_alloc_bytes" 1 "i32")
     ("arena-mark" "drg_arena_mark" 0 "i32")
@@ -1575,6 +1645,12 @@
             (list (format nil "~A(void)(~A);" indent (c99-view-expression node))))
            ((string= head "enum-payload")
             (list (format nil "~A(void)(~A);" indent (c99-enum-access-expression node :payload))))
+           ((string= head "addr-of")
+            (list (format nil "~A(void)(~A);" indent (c99-addr-of-expression node))))
+           ((string= head "ptr-read")
+            (list (format nil "~A(void)(~A);" indent (c99-ptr-read-expression node))))
+           ((string= head "ptr-write")
+            (list (format nil "~A~A;" indent (c99-ptr-write-expression node))))
            ((string= head "enum-set") (c99-enum-set-lines node level))
            ((string= head "match") (c99-match-lines node level))
            ((c99-opt-res-constructor-p head)

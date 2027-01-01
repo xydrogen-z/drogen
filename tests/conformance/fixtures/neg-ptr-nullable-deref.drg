@@ -1,0 +1,17 @@
+;; Negative conformance fixture: a nullable (opt (ptr i32)) value is dereferenced without
+;; first eliminating the opt through match or try. docs/SPEC.md section 3.4 makes that a
+;; DRG-E3003, so the checker must reject the module instead of emitting any bytes.
+(ir-module example/nullable-pointer-deref
+  (version "0.1")
+  (imports)
+  (globals)
+  (types)
+  (fns
+    (ir-fn peek
+      (params (p (opt (ptr i32))))
+      (ret i32)
+      (effects alloc panic)
+      (locals)
+      (body
+        (return (ptr-read p)))))
+  (exports (peek)))

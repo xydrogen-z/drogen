@@ -1468,6 +1468,59 @@
                            (and (not (null wat-trace))
                                 (equal wat-trace c99-trace))))))))))
 
+;;; -------------------------------------------------------------------------------------
+;;; Typed pointers (issue #169)
+;;; -------------------------------------------------------------------------------------
+
+(defun lt-pointer-source (pointer-type effects)
+  "A surface module that takes the address of one local, writes through the pointer and
+   reads the slot back. POINTER-TYPE is the (ptr T) or (mut-ptr T) type of the pointer
+   binding and EFFECTS is the surface effect set of the function."
+  (lt-source
+   "(module example/pointers"
+   "  (version \"0.1\")"
+   "  (exports round-trip)"
+   "  (imports)"
+   (format nil "  (def-fn round-trip ((n i32)) -> i32 ! (~A)" effects)
+   "    (let [(slot i32 n)"
+   (format nil "          (p ~A (addr-of slot))" pointer-type)
+   "          (w unit (ptr-write p 7i32))]"
+   "      (ptr-read p))))"))
+
+(defun lt-check-typed-pointers ()
+  ;; The three pointer primitives of issue #169 lower through the surface like any other
+  ;; language provided primitive, and the Core IR they build is accepted by the checker
+  ;; and by both backends.
+  (let ((source (lt-pointer-source "(mut-ptr i32)" "alloc panic")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower: the typed pointer primitives report no diagnostics"
+                    0 (length diags))
+      (expect-true "lower: the typed pointer primitives produce Core IR" (not (null ir)))
+      (when ir
+        (let ((text (drogen:print-node ir)))
+          (expect-true "lower: the lowered module carries the addr-of instruction"
+                       (not (null (search "(addr-of slot)" text))))
+          (expect-true "lower: the lowered module carries the ptr-write instruction"
+                       (not (null (search "(ptr-write p 7i32)" text))))
+          (expect-true "lower: the lowered module carries the ptr-read instruction"
+                       (not (null (search "(ptr-read p)" text))))))
+      (lt-expect-backends "lower: the typed pointer primitives" ir)))
+  ;; Writing through an immutable (ptr T) is refused at lowering time as DRG-E3003.
+  (let ((source (lt-source
+                 "(module example/immutable-pointer"
+                 "  (version \"0.1\")"
+                 "  (exports poke)"
+                 "  (imports)"
+                 "  (def-fn poke ((p (ptr i32)) (n i32)) -> i32 ! (alloc panic)"
+                 "    (let [(w unit (ptr-write p n))]"
+                 "      (ptr-read p))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (declare (ignore ir))
+      (expect-true "lower: ptr-write through an immutable pointer reports DRG-E3003"
+                   (some (lambda (diag)
+                           (string= "DRG-E3003" (drogen:diagnostic-code diag)))
+                         diags)))))
+
 (defun run-lower-tests ()
   "Run every lowering check and return the number of checks that passed."
   (let ((*check-count* 0))
@@ -1494,6 +1547,7 @@
     (lt-check-defer)
     (lt-check-defer-exits)
     (lt-check-defer-parity)
+    (lt-check-typed-pointers)
     (when (zerop *check-count*)
       (error "lowering checks produced no checks"))
     *check-count*))
