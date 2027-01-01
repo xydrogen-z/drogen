@@ -2051,7 +2051,8 @@
    the pattern in that order, each with the field read it needs inside the same step so
    that the read runs only after the earlier tests of the arm passed. SETUP holds the
    bindings of the fields written as a name, BINDINGS the (name . type) alist they add to
-   the arm environment, COVERS is STRUCT-NAME when the pattern tests no literal at all,
+   the arm environment, and each of those names is recorded in *lower-locals* so both
+   backends give it a slot, COVERS is STRUCT-NAME when the pattern tests no literal at all,
    because that pattern matches every value of the struct, and OK-P is nil after a
    diagnostic was reported."
   (let* ((kids (node-children node))
@@ -2110,6 +2111,7 @@
                      ((node-symbol-name sub)
                       (multiple-value-bind (instructions atom)
                           (lower-field-atom node struct-name field-name field-type pointer-atom)
+                        (push (cons (node-symbol-name sub) field-type) *lower-locals*)
                         (setf setup (append setup
                                             instructions
                                             (list (lower-bind (node-symbol-name sub)
@@ -2466,7 +2468,7 @@
                       ok extra-ok)
                 (when (and extra-ok (node-symbol-name sub)
                            (not (lower-wildcard-name-p (node-symbol-name sub))))
-                  (setf arm-env (cons (cons (node-symbol-name sub) payload) env))))))))
+                  (setf arm-env (cons (cons (node-symbol-name sub) payload) env)))))))))
       (if (not ok)
           (values nil nil)
           (multiple-value-bind (body-instructions body-atom body-type body-ok)
@@ -2484,7 +2486,7 @@
                                           :body-instructions body-instructions
                                           :body-atom body-atom
                                           :body-type body-type)
-                          t)))))))))
+                          t))))))))
 
 (defun lower-chain-covered-names (records)
   "The constructor names the unguarded arms of a match chain fully cover (issue #178).
