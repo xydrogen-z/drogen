@@ -131,15 +131,19 @@
   ;; algo-is-sorted
   ;; ------------------------------------------------------------------------------------
 
-  ;; Scan the adjacent pairs from the front. The loop exits with #t once i + 1 reaches n,
-  ;; which covers the empty and single element arrays without a separate test.
+  ;; Scan the adjacent pairs from the front. The walk stops with #t once i + 1 reaches n,
+  ;; which covers the empty and single element arrays without a separate test. It is a
+  ;; self-recursive helper rather than a loop because a loop of this language has type
+  ;; unit while this scan hands a bool back to its caller.
+  (def-fn sorted-scan-loop ((base i32) (i i32) (n i32)) -> bool ! (alloc)
+    (if (i32.ge (i32.add i 1i32) n)
+        #t
+        (if (i32.le (word-at base i) (word-at base (i32.add i 1i32)))
+            (sorted-scan-loop base (i32.add i 1i32) n)
+            #f)))
+
   (def-fn sorted-scan ((base i32) (n i32)) -> bool ! (alloc)
-    (loop [(i i32 0i32)]
-      (if (i32.ge (i32.add i 1i32) n)
-          #t
-          (if (i32.le (word-at base i) (word-at base (i32.add i 1i32)))
-              (recur (i32.add i 1i32))
-              #f))))
+    (sorted-scan-loop base 0i32 n))
 
   (def-fn algo-is-sorted ((base i32) (n i32)) -> bool ! (alloc panic)
     (if (i32.lt n 0i32)
@@ -230,17 +234,20 @@
   ;; ------------------------------------------------------------------------------------
 
   ;; The bound walk: lo and hi bracket the answer, the range shrinks by half every step,
-  ;; and the loop stops when the range is empty, where lo is the smallest index whose
-  ;; element is at least target.
+  ;; and the walk stops when the range is empty, where lo is the smallest index whose
+  ;; element is at least target. It recurses instead of looping because a loop of this
+  ;; language has type unit and this walk hands the index back to its caller.
+  (def-fn lower-bound-loop ((base i32) (lo i32) (hi i32) (target i32)) -> i32 ! (alloc)
+    (if (i32.ge lo hi)
+        lo
+        (if (i32.lt (word-at base (mid-of lo hi)) target)
+            (lower-bound-loop base (i32.add (mid-of lo hi) 1i32) hi target)
+            (lower-bound-loop base lo (mid-of lo hi) target))))
+
   (def-fn algo-lower-bound ((base i32) (n i32) (target i32)) -> i32 ! (alloc panic)
     (if (i32.lt n 0i32)
         (trap-fail 3i32)
-        (loop [(lo i32 0i32) (hi i32 n)]
-          (if (i32.ge lo hi)
-              lo
-              (if (i32.lt (word-at base (mid-of lo hi)) target)
-                  (recur (i32.add (mid-of lo hi) 1i32) hi)
-                  (recur lo (mid-of lo hi)))))))
+        (lower-bound-loop base 0i32 n target)))
 
   ;; The presence walk: the first occurrence is the lower bound, and it is a hit only when
   ;; that index is inside the array and its element is exactly target.
@@ -276,24 +283,31 @@
   ;; ------------------------------------------------------------------------------------
 
   ;; The sum folds with the wrapping i32.add of the WebAssembly rule, so an overflow wraps
-  ;; instead of trapping and both backends report the same word.
+  ;; instead of trapping and both backends report the same word. The fold recurses because
+  ;; a loop of this language has type unit and the sum hands a word back to its caller.
+  (def-fn sum-loop ((base i32) (i i32) (n i32) (acc i32)) -> i32 ! (alloc)
+    (if (i32.ge i n)
+        acc
+        (sum-loop base (i32.add i 1i32) n (i32.add acc (word-at base i)))))
+
   (def-fn algo-sum-i32 ((base i32) (n i32)) -> i32 ! (alloc panic)
     (if (i32.lt n 0i32)
         (trap-fail 6i32)
-        (loop [(i i32 0i32) (acc i32 0i32)]
-          (if (i32.ge i n)
-              acc
-              (recur (i32.add i 1i32) (i32.add acc (word-at base i)))))))
+        (sum-loop base 0i32 n 0i32)))
+
+  ;; The count walks every element once and adds one when the element is below pivot. It
+  ;; recurses instead of looping because a loop of this language has type unit.
+  (def-fn count-lt-loop ((base i32) (i i32) (n i32) (pivot i32) (acc i32)) -> i32 ! (alloc)
+    (if (i32.ge i n)
+        acc
+        (count-lt-loop base (i32.add i 1i32) n pivot
+                       (if (i32.lt (word-at base i) pivot)
+                           (i32.add acc 1i32)
+                           acc))))
 
   (def-fn algo-count-lt ((base i32) (n i32) (pivot i32)) -> i32 ! (alloc panic)
     (if (i32.lt n 0i32)
         (trap-fail 7i32)
-        (loop [(i i32 0i32) (acc i32 0i32)]
-          (if (i32.ge i n)
-              acc
-              (recur (i32.add i 1i32)
-                     (if (i32.lt (word-at base i) pivot)
-                         (i32.add acc 1i32)
-                         acc))))))
+        (count-lt-loop base 0i32 n pivot 0i32)))
 
 )
