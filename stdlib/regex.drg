@@ -1,0 +1,556 @@
+;; stdlib/regex.drg: linear-time Thompson NFA regular expression matcher for Drogen.
+;;
+;; Why Thompson and not backtracking: the pattern is compiled once into a flat NFA
+;; instruction table, and the matcher then simulates the whole NFA at once with an active
+;; thread list that advances one text byte per step. A generation stamped visited array
+;; makes sure every state enters the list at most once per input position, so the worst
+;; case is O(states * text-bytes) with no backtracking and no exponential blow-up. The
+;; classic catastrophic pattern (a+)+b against thirty a bytes is a short linear scan here
+;; instead of an exponential search.
+;;
+;; Everything lives in linear memory through alloc-bytes and the mem-load/mem-store
+;; primitives, so every helper carries the alloc effect and nothing touches the host heap.
+;; The caller owns the lifetime of a compiled pattern: it is exactly the arena region the
+;; compiler allocated it in, so a caller that wants to reclaim it takes an arena mark
+;; before regex-compile and restores it afterwards.
+;;
+;; Supported syntax (a small but complete core):
+;;   literals          any byte other than the metacharacters below
+;;   escapes           \ \ . * + ? | ( ) ^ $ , matching that byte literally
+;;   .                 any byte except newline (10)
+;;   concatenation     juxtaposition
+;;   quantifiers       * (zero or more), + (one or more), ? (zero or one)
+;;   alternation       |
+;;   grouping          ( ... )
+;;   anchors           ^ start of input, $ end of input
+;;
+;; NFA instruction layout: four i32 words, 16 bytes per instruction.
+;;   [op @0, arg @4, out1 @8, out2 @12]
+;;   op 0 MATCH, 1 LIT (arg = the byte), 2 ANY, 3 SPLIT (out1, out2), 4 JMP (out1),
+;;   5 BOL, 6 EOL. An unfilled edge holds -1.
+;;
+;; Compiled regex header: four i32 words, 16 bytes.
+;;   [code_ptr @0, start_state @4, state_count @8, match_state @12]
+;;
+;; Compiling: parsing and emitting are one recursive descent pass over the pattern. Every
+;; fragment that a parse helper returns ends with one trailing JMP, so its single exit edge
+;; is always the last emitted instruction. That single-exit invariant removes the need for
+;; patch lists: a caller patches the exit of the fragment it just parsed to the entry of
+;; the next one, and every helper returns the entry state while the exit stays at
+;; (next_state - 1).
+;;
+;; Simulating: two thread lists (a buffer of pairs [state @0, match_start @4], 8 bytes per
+;; entry) are swapped each step, and a visited array stamped with the current generation
+;; dedupes states. Threads are kept in non-decreasing match_start order and a state is
+;; claimed by the first thread that reaches it, so a match always reports the smallest
+;; start offset that can reach it. The whole text is scanned and the smallest start offset
+;; seen across all positions is returned, which is the leftmost match start.
+;;
+;; Exports:
+;;   regex-compile(pat-ptr, pat-len) -> i32 ! (alloc panic)
+;;       the compiled regex header pointer, or 0i32 when the pattern is invalid (unmatched
+;;       parenthesis, dangling quantifier, dangling alternation, empty group, trailing
+;;       backslash, empty pattern, trailing bytes after the last group, or a pattern longer
+;;       than 65535 bytes). Traps when pat-len is negative.
+;;   regex-is-valid(rx) -> bool ! (pure)
+;;       true when rx is a non-zero compiled handle.
+;;   regex-match(rx, text-ptr, text-len) -> bool ! (alloc panic)
+;;       true when the regex matches somewhere in the text, honoring ^ and $. Traps when
+;;       rx is 0 or text-len is negative.
+;;   regex-find-start(rx, text-ptr, text-len) -> i32 ! (alloc panic)
+;;       the 0 based byte offset of the leftmost match start, or -1 when there is no match.
+;;       Traps when rx is 0 or text-len is negative.
+;;
+;; The documented traps reach trap-fail, which divides a parameter by zero: WebAssembly
+;; raises the integer divide by zero trap and the C99 runtime reaches drg_trap.
+;;
+;; Compile it straight from the command line:
+;;   drogen check stdlib/regex.drg
+;;   drogen build stdlib/regex.drg --target wasm -o regex.wasm
+;;   drogen build stdlib/regex.drg --target c -o regex.c
+;;
+;; tests/conformance/run_stdlib_regex_wasm.mjs and tests/conformance/run_stdlib_regex_c99.c
+;; execute both emitted artifacts and assert the same results; the Wasm harness also pins
+;; every documented trap and the linear-time behaviour on the (a+)+b ReDoS pattern.
+
+(module stdlib-regex
+  (version "0.1")
+  (exports regex-compile regex-is-valid regex-match regex-find-start
+           regex-alloc regex-byte-write regex-byte-read)
+  (imports)
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Shared helpers
+  ;; ------------------------------------------------------------------------------------
+
+  ;; The documented trap helper: division by zero traps in both backends. The parameter is
+  ;; only a carrier that keeps the helper total in the type system.
+  (def-fn trap-fail ((code i32)) -> i32 ! (panic)
+    (i32.div-s code 0i32))
+
+  ;; Zero n i32 words starting at data. Arena memory is never assumed to be zero.
+  (def-fn zero-words ((data i32) (i i32) (n i32)) -> i32 ! (alloc)
+    (if (i32.lt i n)
+        (let [(u unit (mem-store-i32 (i32.add data (i32.mul i 4i32)) 0i32))]
+          (zero-words data (i32.add i 1i32) n))
+        1i32))
+
+  ;; Read one byte of linear memory as a zero extended i32.
+  (def-fn byte-load ((addr i32)) -> i32 ! (alloc)
+    (u32.to-i32 (mem-load-u8 addr)))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; NFA instruction table accessors
+  ;; ------------------------------------------------------------------------------------
+
+  (def-fn inst-out1-set ((code i32) (idx i32) (v i32)) -> unit ! (alloc)
+    (mem-store-i32 (i32.add (i32.add code (i32.mul idx 16i32)) 8i32) v))
+
+  (def-fn inst-out2-set ((code i32) (idx i32) (v i32)) -> unit ! (alloc)
+    (mem-store-i32 (i32.add (i32.add code (i32.mul idx 16i32)) 12i32) v))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Compile cursor
+  ;;   [code_ptr @0, next_state @4, capacity @8, pat_pos @12, pat_ptr @16, pat_len @20,
+  ;;    err @24, spare @28]
+  ;; ------------------------------------------------------------------------------------
+
+  (def-fn cx-code ((cx i32)) -> i32 ! (alloc)
+    (mem-load-i32 cx))
+
+  (def-fn cx-next ((cx i32)) -> i32 ! (alloc)
+    (mem-load-i32 (i32.add cx 4i32)))
+
+  (def-fn cx-err ((cx i32)) -> i32 ! (alloc)
+    (mem-load-i32 (i32.add cx 24i32)))
+
+  (def-fn cx-set-err ((cx i32)) -> unit ! (alloc)
+    (mem-store-i32 (i32.add cx 24i32) 1i32))
+
+  (def-fn cx-advance ((cx i32)) -> unit ! (alloc)
+    (let [(p i32 (i32.add (mem-load-i32 (i32.add cx 12i32)) 1i32))]
+      (mem-store-i32 (i32.add cx 12i32) p)))
+
+  ;; The byte at the parse position, or -1 when the pattern is exhausted.
+  (def-fn cx-peek ((cx i32)) -> i32 ! (alloc)
+    (let [(p i32 (mem-load-i32 (i32.add cx 12i32)))]
+      (if (i32.lt p (mem-load-i32 (i32.add cx 20i32)))
+          (byte-load (i32.add (mem-load-i32 (i32.add cx 16i32)) p))
+          (i32.sub 0i32 1i32))))
+
+  ;; Append one instruction with both edges unfilled and return its index.
+  (def-fn emit ((cx i32) (op i32) (arg i32)) -> i32 ! (alloc)
+    (let [(code i32 (mem-load-i32 cx))
+          (idx i32 (mem-load-i32 (i32.add cx 4i32)))
+          (base i32 (i32.add code (i32.mul idx 16i32)))
+          (none i32 (i32.sub 0i32 1i32))
+          (u0 unit (mem-store-i32 base op))
+          (u1 unit (mem-store-i32 (i32.add base 4i32) arg))
+          (u2 unit (mem-store-i32 (i32.add base 8i32) none))
+          (u3 unit (mem-store-i32 (i32.add base 12i32) none))
+          (u4 unit (mem-store-i32 (i32.add cx 4i32) (i32.add idx 1i32)))]
+      idx))
+
+  ;; Append the trailing JMP that carries the single exit edge of every fragment.
+  (def-fn emit-jmp ((cx i32)) -> unit ! (alloc)
+    (let [(j i32 (emit cx 4i32 0i32))]
+      #unit))
+
+  ;; Append an <op, trailing JMP> pair and return the index of the op instruction. The
+  ;; trailing JMP sits at (next_state - 1), which is the fragment exit, and the consuming
+  ;; instruction points its own out1 at that JMP so a thread that consumes a byte has an
+  ;; explicit successor to follow. A quantifier that wraps the fragment only ever patches
+  ;; the trailing JMP, so the pair stays linked whichever side rewrites the exit.
+  (def-fn class-atom ((cx i32) (op i32) (arg i32)) -> i32 ! (alloc)
+    (let [(u0 unit (cx-advance cx))]
+      (let [(e i32 (emit cx op arg))
+            (u1 unit (inst-out1-set (cx-code cx) e (i32.add e 1i32)))
+            (u2 unit (emit-jmp cx))]
+        e)))
+
+  (def-fn atom-error ((cx i32)) -> i32 ! (alloc)
+    (let [(u unit (cx-set-err cx))]
+      0i32))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Recursive descent parser and NFA emitter
+  ;; ------------------------------------------------------------------------------------
+
+  ;; A group consumes '(' alternation ')'. Everything inside the parentheses shares the
+  ;; single exit of the inner alternation, so the group adds no instruction of its own.
+  (def-fn parse-group ((cx i32)) -> i32 ! (alloc panic)
+    (let [(u0 unit (cx-advance cx))]
+      (let [(e i32 (parse-alt cx))]
+        (if (i32.ne (cx-err cx) 0i32)
+            0i32
+            (if (i32.eq (cx-peek cx) 41i32)
+                (let [(u1 unit (cx-advance cx))]
+                  e)
+                (atom-error cx))))))
+
+  ;; A backslash escapes exactly one byte. A backslash with nothing after it is invalid.
+  (def-fn parse-escape ((cx i32)) -> i32 ! (alloc panic)
+    (let [(u0 unit (cx-advance cx))]
+      (let [(c i32 (cx-peek cx))]
+        (if (i32.lt c 0i32)
+            (atom-error cx)
+            (class-atom cx 1i32 c)))))
+
+  (def-fn parse-atom ((cx i32)) -> i32 ! (alloc panic)
+    (let [(c i32 (cx-peek cx))]
+      (if (i32.lt c 0i32)
+          (atom-error cx)
+          (if (i32.eq c 40i32)
+              (parse-group cx)
+              (if (i32.eq c 46i32)
+                  (class-atom cx 2i32 0i32)
+                  (if (i32.eq c 94i32)
+                      (class-atom cx 5i32 0i32)
+                      (if (i32.eq c 36i32)
+                          (class-atom cx 6i32 0i32)
+                          (if (i32.eq c 92i32)
+                              (parse-escape cx)
+                              (if (bool.or (bool.or (i32.eq c 42i32) (i32.eq c 43i32))
+                                           (i32.eq c 63i32))
+                                  (atom-error cx)
+                                  (if (bool.or (i32.eq c 124i32) (i32.eq c 41i32))
+                                      (atom-error cx)
+                                      (class-atom cx 1i32 c)))))))))))
+
+  ;; x* : the split either enters the body or skips to the exit, and the body loops back.
+  (def-fn quant-star ((cx i32) (e i32) (exit-a i32)) -> i32 ! (alloc)
+    (let [(code i32 (cx-code cx))
+          (s i32 (emit cx 3i32 0i32))
+          (j i32 (emit cx 4i32 0i32))
+          (u0 unit (inst-out1-set code s e))
+          (u1 unit (inst-out2-set code s j))
+          (u2 unit (inst-out1-set code exit-a s))]
+      s))
+
+  ;; x+ : the body runs first, then the split either loops back or leaves. The entry stays
+  ;; the entry of the body, and the exit is the trailing JMP emitted here.
+  (def-fn quant-plus ((cx i32) (e i32) (exit-a i32)) -> i32 ! (alloc)
+    (let [(code i32 (cx-code cx))
+          (s i32 (emit cx 3i32 0i32))
+          (j i32 (emit cx 4i32 0i32))
+          (u0 unit (inst-out1-set code s e))
+          (u1 unit (inst-out2-set code s j))
+          (u2 unit (inst-out1-set code exit-a s))]
+      e))
+
+  ;; x? : the split either enters the body or skips it, and both arms join at the exit.
+  (def-fn quant-quest ((cx i32) (e i32) (exit-a i32)) -> i32 ! (alloc)
+    (let [(code i32 (cx-code cx))
+          (s i32 (emit cx 3i32 0i32))
+          (j i32 (emit cx 4i32 0i32))
+          (u0 unit (inst-out1-set code s e))
+          (u1 unit (inst-out2-set code s j))
+          (u2 unit (inst-out1-set code exit-a j))]
+      s))
+
+  (def-fn parse-quant ((cx i32)) -> i32 ! (alloc panic)
+    (let [(e i32 (parse-atom cx))]
+      (if (i32.ne (cx-err cx) 0i32)
+          0i32
+          (let [(exit-a i32 (i32.sub (cx-next cx) 1i32))
+                (c i32 (cx-peek cx))]
+            (if (i32.eq c 42i32)
+                (let [(u0 unit (cx-advance cx))]
+                  (quant-star cx e exit-a))
+                (if (i32.eq c 43i32)
+                    (let [(u1 unit (cx-advance cx))]
+                      (quant-plus cx e exit-a))
+                    (if (i32.eq c 63i32)
+                        (let [(u2 unit (cx-advance cx))]
+                          (quant-quest cx e exit-a))
+                        e)))))))
+
+  ;; True when the byte can begin a fresh atom, that is it is not the end of the pattern
+  ;; and not a delimiter that closes a group or an alternation.
+  (def-fn atom-start-p ((c i32)) -> bool ! (pure)
+    (bool.and (i32.ge c 0i32)
+              (bool.and (i32.ne c 124i32) (i32.ne c 41i32))))
+
+  ;; Concatenation: chain the exit of each fragment to the entry of the next one, so the
+  ;; concatenated fragment keeps the trailing JMP of its last part as its single exit.
+  (def-fn concat-tail ((cx i32) (entry i32) (exit i32)) -> i32 ! (alloc panic)
+    (if (i32.ne (cx-err cx) 0i32)
+        0i32
+        (if (atom-start-p (cx-peek cx))
+            (let [(e2 i32 (parse-quant cx))]
+              (if (i32.ne (cx-err cx) 0i32)
+                  0i32
+                  (let [(u0 unit (inst-out1-set (cx-code cx) exit e2))
+                        (next-exit i32 (i32.sub (cx-next cx) 1i32))]
+                    (concat-tail cx entry next-exit))))
+            entry)))
+
+  (def-fn parse-concat ((cx i32)) -> i32 ! (alloc panic)
+    (let [(e i32 (parse-quant cx))]
+      (if (i32.ne (cx-err cx) 0i32)
+          0i32
+          (concat-tail cx e (i32.sub (cx-next cx) 1i32)))))
+
+  ;; Alternation, right associative: the split enters the left branch or recurses into the
+  ;; remaining branches, and every branch exit is patched to one shared trailing JMP.
+  (def-fn parse-alt ((cx i32)) -> i32 ! (alloc panic)
+    (let [(ea i32 (parse-concat cx))]
+      (if (i32.ne (cx-err cx) 0i32)
+          0i32
+          (if (i32.eq (cx-peek cx) 124i32)
+              (let [(exit-a i32 (i32.sub (cx-next cx) 1i32))
+                    (u0 unit (cx-advance cx))]
+                (let [(eb i32 (parse-alt cx))]
+                  (if (i32.ne (cx-err cx) 0i32)
+                      0i32
+                      (let [(exit-b i32 (i32.sub (cx-next cx) 1i32))
+                            (code i32 (cx-code cx))
+                            (s i32 (emit cx 3i32 0i32))
+                            (j i32 (emit cx 4i32 0i32))
+                            (u1 unit (inst-out1-set code s ea))
+                            (u2 unit (inst-out2-set code s eb))
+                            (u3 unit (inst-out1-set code exit-a j))
+                            (u4 unit (inst-out1-set code exit-b j))]
+                        s))))
+              ea))))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; regex-compile
+  ;; ------------------------------------------------------------------------------------
+
+  (def-fn regex-compile ((pat-ptr i32) (pat-len i32)) -> i32 ! (alloc panic)
+    (if (i32.lt pat-len 0i32)
+        (trap-fail 1i32)
+        (if (bool.or (i32.eq pat-len 0i32) (i32.gt pat-len 65535i32))
+            0i32
+            (let [(cap i32 (i32.add (i32.mul pat-len 2i32) 8i32))
+                  (code i32 (alloc-bytes (i32.mul cap 16i32)))
+                  (cx i32 (alloc-bytes 32i32))
+                  (hdr i32 (alloc-bytes 16i32))
+                  (u0 unit (mem-store-i32 cx code))
+                  (u1 unit (mem-store-i32 (i32.add cx 4i32) 0i32))
+                  (u2 unit (mem-store-i32 (i32.add cx 8i32) cap))
+                  (u3 unit (mem-store-i32 (i32.add cx 12i32) 0i32))
+                  (u4 unit (mem-store-i32 (i32.add cx 16i32) pat-ptr))
+                  (u5 unit (mem-store-i32 (i32.add cx 20i32) pat-len))
+                  (u6 unit (mem-store-i32 (i32.add cx 24i32) 0i32))
+                  (u7 unit (mem-store-i32 (i32.add cx 28i32) 0i32))]
+              (compile-finish cx hdr pat-len)))))
+
+  ;; Run the parser and, when the whole pattern was consumed without error, hang the final
+  ;; exit edge on a fresh MATCH state and fill in the header.
+  (def-fn compile-finish ((cx i32) (hdr i32) (pat-len i32)) -> i32 ! (alloc panic)
+    (let [(start i32 (parse-alt cx))]
+      (if (i32.ne (cx-err cx) 0i32)
+          0i32
+          (if (i32.ne (mem-load-i32 (i32.add cx 12i32)) pat-len)
+              0i32
+              (let [(code i32 (cx-code cx))
+                    (top-exit i32 (i32.sub (cx-next cx) 1i32))
+                    (m i32 (emit cx 0i32 0i32))
+                    (u0 unit (inst-out1-set code top-exit m))
+                    (count i32 (cx-next cx))
+                    (u1 unit (mem-store-i32 hdr code))
+                    (u2 unit (mem-store-i32 (i32.add hdr 4i32) start))
+                    (u3 unit (mem-store-i32 (i32.add hdr 8i32) count))
+                    (u4 unit (mem-store-i32 (i32.add hdr 12i32) m))]
+                hdr)))))
+
+  (def-fn regex-is-valid ((rx i32)) -> bool ! (pure)
+    (i32.ne rx 0i32))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Simulation context
+  ;;   [code_ptr @0, state_count @4, text_ptr @8, text_len @12, start_state @16,
+  ;;    visited @20, generation @24, cur_list @28, next_list @32, spare @36]
+  ;; ------------------------------------------------------------------------------------
+
+  (def-fn sc-code ((sc i32)) -> i32 ! (alloc)
+    (mem-load-i32 sc))
+
+  (def-fn sc-nstates ((sc i32)) -> i32 ! (alloc)
+    (mem-load-i32 (i32.add sc 4i32)))
+
+  (def-fn sc-text ((sc i32)) -> i32 ! (alloc)
+    (mem-load-i32 (i32.add sc 8i32)))
+
+  (def-fn sc-tlen ((sc i32)) -> i32 ! (alloc)
+    (mem-load-i32 (i32.add sc 12i32)))
+
+  (def-fn sc-cur ((sc i32)) -> i32 ! (alloc)
+    (mem-load-i32 (i32.add sc 28i32)))
+
+  (def-fn sc-nxt ((sc i32)) -> i32 ! (alloc)
+    (mem-load-i32 (i32.add sc 32i32)))
+
+  ;; The generation counter: every epsilon closure gets a fresh stamp so a state is added
+  ;; at most once per input position.
+  (def-fn bump-gen ((sc i32)) -> i32 ! (alloc)
+    (let [(g i32 (i32.add (mem-load-i32 (i32.add sc 24i32)) 1i32))]
+      (let [(u unit (mem-store-i32 (i32.add sc 24i32) g))]
+        g)))
+
+  (def-fn swap-lists ((sc i32)) -> unit ! (alloc)
+    (let [(a i32 (mem-load-i32 (i32.add sc 28i32)))
+          (b i32 (mem-load-i32 (i32.add sc 32i32)))]
+      (let [(u0 unit (mem-store-i32 (i32.add sc 28i32) b))
+            (u1 unit (mem-store-i32 (i32.add sc 32i32) a))]
+        #unit)))
+
+  (def-fn sim-new ((rx i32) (text-ptr i32) (text-len i32)) -> i32 ! (alloc)
+    (let [(ns i32 (mem-load-i32 (i32.add rx 8i32)))
+          (sc i32 (alloc-bytes 40i32))
+          (vis i32 (alloc-bytes (i32.mul ns 4i32)))
+          (b1 i32 (alloc-bytes (i32.mul ns 8i32)))
+          (b2 i32 (alloc-bytes (i32.mul ns 8i32)))
+          (z i32 (zero-words vis 0i32 ns))
+          (u0 unit (mem-store-i32 sc (mem-load-i32 rx)))
+          (u1 unit (mem-store-i32 (i32.add sc 4i32) ns))
+          (u2 unit (mem-store-i32 (i32.add sc 8i32) text-ptr))
+          (u3 unit (mem-store-i32 (i32.add sc 12i32) text-len))
+          (u4 unit (mem-store-i32 (i32.add sc 16i32) (mem-load-i32 (i32.add rx 4i32))))
+          (u5 unit (mem-store-i32 (i32.add sc 20i32) vis))
+          (u6 unit (mem-store-i32 (i32.add sc 24i32) 0i32))
+          (u7 unit (mem-store-i32 (i32.add sc 28i32) b1))
+          (u8 unit (mem-store-i32 (i32.add sc 32i32) b2))]
+      sc))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Epsilon closure
+  ;; ------------------------------------------------------------------------------------
+
+  ;; Add the epsilon closure of state pc to list, recording start as the offset the
+  ;; thread began at. An assertion that fails at this position contributes nothing. A
+  ;; consuming state or MATCH is appended as one pair, and the new list length is returned.
+  (def-fn add-thread
+    ((sc i32) (list i32) (len i32) (pc i32) (start i32) (pos i32) (gen i32)) -> i32 ! (alloc)
+    (if (i32.lt pc 0i32)
+        len
+        (if (i32.ge pc (sc-nstates sc))
+            len
+            (let [(vis-addr i32 (i32.add (mem-load-i32 (i32.add sc 20i32)) (i32.mul pc 4i32)))]
+              (if (i32.eq (mem-load-i32 vis-addr) gen)
+                  len
+                  (let [(u0 unit (mem-store-i32 vis-addr gen))
+                        (base i32 (i32.add (sc-code sc) (i32.mul pc 16i32)))
+                        (op i32 (mem-load-i32 base))
+                        (o1 i32 (mem-load-i32 (i32.add base 8i32)))
+                        (o2 i32 (mem-load-i32 (i32.add base 12i32)))]
+                    (if (i32.eq op 3i32)
+                        (let [(l1 i32 (add-thread sc list len o1 start pos gen))]
+                          (add-thread sc list l1 o2 start pos gen))
+                        (if (i32.eq op 4i32)
+                            (add-thread sc list len o1 start pos gen)
+                            (if (i32.eq op 5i32)
+                                (if (i32.eq pos 0i32)
+                                    (add-thread sc list len o1 start pos gen)
+                                    len)
+                                (if (i32.eq op 6i32)
+                                    (if (i32.eq pos (sc-tlen sc))
+                                        (add-thread sc list len o1 start pos gen)
+                                        len)
+                                    (let [(at i32 (i32.add list (i32.mul len 8i32)))
+                                          (u1 unit (mem-store-i32 at pc))
+                                          (u2 unit (mem-store-i32 (i32.add at 4i32) start))]
+                                      (i32.add len 1i32))))))))))))
+
+  ;; The start offset of the MATCH entry in a list, or -1 when the list holds no match.
+  ;; Threads are kept in non-decreasing start order, so at most one MATCH entry exists.
+  (def-fn list-match-start ((sc i32) (list i32) (len i32) (k i32)) -> i32 ! (alloc)
+    (if (i32.ge k len)
+        (i32.sub 0i32 1i32)
+        (let [(at i32 (i32.add list (i32.mul k 8i32)))
+              (pc i32 (mem-load-i32 at))
+              (op i32 (mem-load-i32 (i32.add (sc-code sc) (i32.mul pc 16i32))))]
+          (if (i32.eq op 0i32)
+              (mem-load-i32 (i32.add at 4i32))
+              (list-match-start sc list len (i32.add k 1i32))))))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Step
+  ;; ------------------------------------------------------------------------------------
+
+  ;; For every active thread that consumes the byte ch, add the closure of its successor to
+  ;; the next list. The successor inherits the thread start offset, and the generation stamp
+  ;; keeps the earliest start for a state.
+  (def-fn step-list
+    ((sc i32) (list i32) (len i32) (k i32) (ch i32) (pos i32) (out-len i32)) -> i32 ! (alloc)
+    (if (i32.ge k len)
+        out-len
+        (let [(at i32 (i32.add list (i32.mul k 8i32)))
+              (pc i32 (mem-load-i32 at))
+              (start i32 (mem-load-i32 (i32.add at 4i32)))
+              (base i32 (i32.add (sc-code sc) (i32.mul pc 16i32)))
+              (op i32 (mem-load-i32 base))
+              (arg i32 (mem-load-i32 (i32.add base 4i32)))
+              (o1 i32 (mem-load-i32 (i32.add base 8i32)))]
+          (if (bool.or (bool.and (i32.eq op 1i32) (i32.eq arg ch))
+                       (bool.and (i32.eq op 2i32) (i32.ne ch 10i32)))
+              (let [(nl i32 (add-thread sc (sc-nxt sc) out-len o1 start pos
+                                        (mem-load-i32 (i32.add sc 24i32))))]
+                (step-list sc list len (i32.add k 1i32) ch pos nl))
+              (step-list sc list len (i32.add k 1i32) ch pos out-len)))))
+
+  ;; The smaller of two match starts where -1 means no match.
+  (def-fn best-of ((m i32) (best i32)) -> i32 ! (pure)
+    (if (i32.lt m 0i32)
+        best
+        (if (i32.lt best 0i32)
+            m
+            (if (i32.lt m best) m best))))
+
+  ;; One input position: read the match start the current list reports, then transition on
+  ;; the next byte and add the fresh thread that starts at that position.
+  (def-fn sim-step ((sc i32) (i i32) (clen i32) (best i32)) -> i32 ! (alloc)
+    (let [(m i32 (list-match-start sc (sc-cur sc) clen 0i32))
+          (nb i32 (best-of m best))]
+      (if (i32.eq nb 0i32)
+          0i32
+          (if (i32.ge i (sc-tlen sc))
+              nb
+              (let [(ch i32 (byte-load (i32.add (sc-text sc) i)))
+                    (g i32 (bump-gen sc))
+                    (nl i32 (step-list sc (sc-cur sc) clen 0i32 ch (i32.add i 1i32) 0i32))
+                    (nl2 i32 (add-thread sc (sc-nxt sc) nl (mem-load-i32 (i32.add sc 16i32))
+                                         (i32.add i 1i32) (i32.add i 1i32) g))
+                    (u0 unit (swap-lists sc))]
+                (sim-step sc (i32.add i 1i32) nl2 nb))))))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Public matchers
+  ;; ------------------------------------------------------------------------------------
+
+  (def-fn find-start-impl ((rx i32) (text-ptr i32) (text-len i32)) -> i32 ! (alloc panic)
+    (if (i32.eq rx 0i32)
+        (trap-fail 2i32)
+        (if (i32.lt text-len 0i32)
+            (trap-fail 2i32)
+            (let [(sc i32 (sim-new rx text-ptr text-len))
+                  (g i32 (bump-gen sc))
+                  (clen i32 (add-thread sc (sc-cur sc) 0i32 (mem-load-i32 (i32.add sc 16i32))
+                                        0i32 0i32 g))]
+              (sim-step sc 0i32 clen (i32.sub 0i32 1i32))))))
+
+  (def-fn regex-match ((rx i32) (text-ptr i32) (text-len i32)) -> bool ! (alloc panic)
+    (i32.ge (find-start-impl rx text-ptr text-len) 0i32))
+
+  (def-fn regex-find-start ((rx i32) (text-ptr i32) (text-len i32)) -> i32 ! (alloc panic)
+    (find-start-impl rx text-ptr text-len))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Harness accessors
+  ;; ------------------------------------------------------------------------------------
+
+  ;; A standalone Wasm build does not export linear memory, so a harness that wants to hand
+  ;; a pattern and a text to regex-compile and regex-match allocates them through these
+  ;; accessors from the same arena the matcher uses. regex-alloc reserves n bytes and
+  ;; returns the address, and the byte accessors read and write one byte of that region.
+  (def-fn regex-alloc ((n i32)) -> i32 ! (alloc)
+    (alloc-bytes n))
+
+  (def-fn regex-byte-write ((addr i32) (b u32)) -> unit ! (alloc)
+    (mem-store-u8 addr b))
+
+  (def-fn regex-byte-read ((addr i32)) -> u32 ! (alloc)
+    (mem-load-u8 addr))
+)
