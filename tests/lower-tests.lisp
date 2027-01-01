@@ -1521,6 +1521,208 @@
                            (string= "DRG-E3003" (drogen:diagnostic-code diag)))
                          diags)))))
 
+;;; -------------------------------------------------------------------------------------
+;;; Wildcard, literal, and guarded match arms (issue #178)
+;;; -------------------------------------------------------------------------------------
+
+(defun lt-check-match-wildcard ()
+  ;; A trailing wildcard arm makes an enum match total. It lowers onto the wildcard
+  ;; variant of the Core IR match instruction, which the checker already accepts.
+  (let ((source (lt-source
+                 "(module example/wildcard-arm"
+                 "  (version \"0.1\")"
+                 "  (exports area)"
+                 "  (imports)"
+                 "  (def-enum shape (empty) (square i32) (rectwide i64))"
+                 "  (def-fn area ((p i32)) -> i32 ! (alloc)"
+                 "    (match p shape"
+                 "      (empty 0i32)"
+                 "      (_ 7i32))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower wildcard: no diagnostics" 0 (length diags))
+      (expect-true "lower wildcard: the module lowers to Core IR" (not (null ir)))
+      (when ir
+        (lt-expect-backends "lower wildcard" ir)
+        (let ((text (drogen:print-node ir)))
+          (expect-true "lower wildcard: the arm carries the wildcard variant"
+                       (not (null (search "(_ _" text))))
+          (expect-true "lower wildcard: the other arm keeps its own variant"
+                       (not (null (search "(empty _" text))))))))
+  ;; The same wildcard arm in tail position, where every arm ends with a terminator.
+  (let ((source (lt-source
+                 "(module example/wildcard-tail"
+                 "  (version \"0.1\")"
+                 "  (exports area)"
+                 "  (imports)"
+                 "  (def-enum shape (empty) (square i32) (rectwide i64))"
+                 "  (def-fn area ((p i32)) -> i32 ! (alloc)"
+                 "    (match p shape"
+                 "      (square v (i32.add v 1i32))"
+                 "      (_ 0i32))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower wildcard tail: no diagnostics" 0 (length diags))
+      (expect-true "lower wildcard tail: the module lowers to Core IR" (not (null ir)))
+      (when ir (lt-expect-backends "lower wildcard tail" ir))))
+  ;; A wildcard arm that names a binding is rejected at stage lower.
+  (let ((source (lt-source
+                 "(module example/wildcard-bind"
+                 "  (version \"0.1\")"
+                 "  (exports area)"
+                 "  (imports)"
+                 "  (def-enum shape (empty) (square i32))"
+                 "  (def-fn area ((p i32)) -> i32 ! (alloc)"
+                 "    (match p shape"
+                 "      (empty 0i32)"
+                 "      (_ v 7i32))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-true "lower wildcard bind: returns no Core IR" (null ir))
+      (expect-true "lower wildcard bind: reports DRG-E4001"
+                   (has-code-p diags "DRG-E4001")))))
+
+(defun lt-check-match-literals ()
+  ;; An i32 literal match lowers to equality tests over one if chain, and the trailing
+  ;; wildcard arm supplies the value of every other case. Both backends accept it.
+  (let ((source (lt-source
+                 "(module example/literal-i32"
+                 "  (version \"0.1\")"
+                 "  (exports classify)"
+                 "  (imports)"
+                 "  (def-fn classify ((n i32)) -> i32 ! (pure)"
+                 "    (match n"
+                 "      (0i32 10i32)"
+                 "      (1i32 20i32)"
+                 "      (_ 30i32))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower literal i32: no diagnostics" 0 (length diags))
+      (expect-true "lower literal i32: the module lowers to Core IR" (not (null ir)))
+      (when ir
+        (lt-expect-backends "lower literal i32" ir)
+        (let ((text (drogen:print-node ir)))
+          (expect-true "lower literal i32: the first arm tests equality against its literal"
+                       (not (null (search "(i32.eq n 0i32)" text))))
+          (expect-true "lower literal i32: the second arm tests equality against its literal"
+                       (not (null (search "(i32.eq n 1i32)" text))))
+          (expect-true "lower literal i32: the literals lower to one if chain, not a match"
+                       (null (search "(match " text)))))))
+  ;; The same for a bool scrutinee, whose equality operator is bool.eq.
+  (let ((source (lt-source
+                 "(module example/literal-bool"
+                 "  (version \"0.1\")"
+                 "  (exports pick)"
+                 "  (imports)"
+                 "  (def-fn pick ((b bool)) -> i32 ! (pure)"
+                 "    (match b"
+                 "      (#t 1i32)"
+                 "      (_ 0i32))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower literal bool: no diagnostics" 0 (length diags))
+      (expect-true "lower literal bool: the module lowers to Core IR" (not (null ir)))
+      (when ir
+        (expect-true "lower literal bool: the arm tests equality against #t"
+                     (not (null (search "(bool.eq b #t)" (drogen:print-node ir)))))
+        (lt-expect-backends "lower literal bool" ir))))
+  ;; A literal match in tail position.
+  (let ((source (lt-source
+                 "(module example/literal-tail"
+                 "  (version \"0.1\")"
+                 "  (exports classify)"
+                 "  (imports)"
+                 "  (def-fn classify ((n i32)) -> i32 ! (pure)"
+                 "    (match n"
+                 "      (9i32 90i32)"
+                 "      (_ 0i32))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower literal tail: no diagnostics" 0 (length diags))
+      (expect-true "lower literal tail: the module lowers to Core IR" (not (null ir)))
+      (when ir (lt-expect-backends "lower literal tail" ir))))
+  ;; A literal match with no wildcard arm covers no other value and is DRG-E3005.
+  (let ((source (lt-source
+                 "(module example/literal-partial"
+                 "  (version \"0.1\")"
+                 "  (exports classify)"
+                 "  (imports)"
+                 "  (def-fn classify ((n i32)) -> i32 ! (pure)"
+                 "    (match n"
+                 "      (0i32 10i32))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-true "lower literal partial: returns no Core IR" (null ir))
+      (expect-true "lower literal partial: reports DRG-E3005"
+                   (has-code-p diags "DRG-E3005")))))
+
+(defun lt-check-match-guards ()
+  ;; A guard is an ordinary bool expression that runs after the structural test of its own
+  ;; arm, and a failed guard falls through to the next arm of the match.
+  (let ((form '(module example/guarded-arm
+                 (version "0.1")
+                 (exports area)
+                 (imports)
+                 (def-enum shape (empty) (square i32) (rectwide i64))
+                 (def-fn area ((p i32)) -> i32 ! (alloc)
+                   (match p shape
+                     (square v (when (i32.gt v (:int "i32" 0))) (i32.add v (:int "i32" 1)))
+                     (_ (:int "i32" 0)))))))
+    (multiple-value-bind (ir diags) (lt-lower-ast form)
+      (expect-equal "lower guard: no diagnostics" 0 (length diags))
+      (expect-true "lower guard: the module lowers to Core IR" (not (null ir)))
+      (when ir
+        (let ((text (drogen:print-node ir)))
+          (expect-true "lower guard: the structural test is an enum-is instruction"
+                       (not (null (search "(enum-is p shape square)" text))))
+          (expect-true "lower guard: the payload is read with enum-payload"
+                       (not (null (search "(enum-payload p shape square)" text))))
+          (expect-true "lower guard: the guard lowers to a comparison of the payload"
+                       (not (null (search "(i32.gt v 0i32)" text)))))
+        (lt-expect-backends "lower guard" ir))))
+  ;; A guard on a literal arm of a scalar match as well.
+  (let ((form '(module example/guarded-literal
+                 (version "0.1")
+                 (exports classify)
+                 (imports)
+                 (def-fn classify ((n i32)) -> i32 ! (pure)
+                   (match n
+                     ((:int "i32" 1) (when (i32.gt n (:int "i32" 5))) (:int "i32" 100))
+                     (_ (:int "i32" 0)))))))
+    (multiple-value-bind (ir diags) (lt-lower-ast form)
+      (expect-equal "lower guard literal: no diagnostics" 0 (length diags))
+      (expect-true "lower guard literal: the module lowers to Core IR" (not (null ir)))
+      (when ir (lt-expect-backends "lower guard literal" ir))))
+  ;; A guarded arm covers nothing, so a match whose only arm for a variant is guarded is
+  ;; DRG-E3005 even though every variant is named.
+  (let ((form '(module example/guarded-only
+                 (version "0.1")
+                 (exports area)
+                 (imports)
+                 (def-enum shape (empty) (square i32) (rectwide i64))
+                 (def-fn area ((p i32)) -> i32 ! (alloc)
+                   (match p shape
+                     (square v (when (i32.gt v (:int "i32" 0))) (i32.add v (:int "i32" 1)))
+                     (empty (:int "i32" 0))
+                     (rectwide w (:int "i32" 0)))))))
+    (multiple-value-bind (ir diags) (lt-lower-ast form)
+      (expect-true "lower guard only: returns no Core IR" (null ir))
+      (expect-true "lower guard only: reports DRG-E3005"
+                   (has-code-p diags "DRG-E3005"))))
+  ;; A guard that is not a bool is rejected by the checker as DRG-E3003.
+  (let ((form '(module example/guarded-not-bool
+                 (version "0.1")
+                 (exports classify)
+                 (imports)
+                 (def-fn classify ((n i32)) -> i32 ! (pure)
+                   (match n
+                     ((:int "i32" 1) (when n) (:int "i32" 100))
+                     (_ (:int "i32" 0)))))))
+    (multiple-value-bind (ir diags) (lt-lower-ast form)
+      (declare (ignore diags))
+      (expect-true "lower guard not bool: the module lowers to Core IR"
+                   (not (null ir)))
+      (when ir
+        (multiple-value-bind (ok check-diags) (drogen:check-ir-module ir)
+          (declare (ignore ok))
+          (expect-true "lower guard not bool: the checker reports DRG-E3003"
+                       (some (lambda (diag)
+                               (string= "DRG-E3003" (drogen:diagnostic-code diag)))
+                             check-diags)))))))
+
 (defun run-lower-tests ()
   "Run every lowering check and return the number of checks that passed."
   (let ((*check-count* 0))
@@ -1549,6 +1751,9 @@
     (lt-check-defer-parity)
     (lt-check-typed-pointers)
     (lt-check-unsafe)
+    (lt-check-match-wildcard)
+    (lt-check-match-literals)
+    (lt-check-match-guards)
     (when (zerop *check-count*)
       (error "lowering checks produced no checks"))
     *check-count*))
