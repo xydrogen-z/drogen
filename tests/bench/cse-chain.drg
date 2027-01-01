@@ -1,0 +1,16 @@
+;; cse-chain.drg: the same pure expression computed twice.
+;;
+;; (i32.add x y) is bound to a and again to c, so the value numbering of
+;; docs/SSA_OPTIMIZER.md section 4.6 has one congruent pair to merge at -O2. The result of
+;; compute(3, 4) is 2 * (3 + 4) + 3 * 4, which is 26.
+
+(module bench-cse
+  (version "0.1")
+  (exports compute)
+  (imports)
+  (def-fn compute ((x i32) (y i32)) -> i32 ! (pure)
+    (let [(a i32 (i32.add x y))
+          (b i32 (i32.mul x y))
+          (c i32 (i32.add x y))
+          (d i32 (i32.add a b))]
+      (i32.add d c))))

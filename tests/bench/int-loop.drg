@@ -1,0 +1,16 @@
+;; int-loop.drg: one tight integer loop benchmark of the #189 optimization suite.
+;;
+;; The program sums the integers below n, so the result is a closed form the harness can
+;; check: sum-loop(10) is 45. Nothing in the body is loop invariant, so the loop motion of
+;; docs/SSA_OPTIMIZER.md section 4.7 has nothing to move here and the program measures the
+;; plain code a level emits.
+
+(module bench-int-loop
+  (version "0.1")
+  (exports sum-loop)
+  (imports)
+  (def-fn sum-loop ((n i32)) -> i32 ! (pure)
+    (loop [(acc i32 0i32) (i i32 0i32)]
+      (if (i32.lt i n)
+          (recur (i32.add acc i) (i32.add i 1i32))
+          acc))))

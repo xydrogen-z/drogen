@@ -10,16 +10,25 @@
 | Depends on | `docs/CORE_IR.md`, `docs/DIAGNOSTICS.md`, `docs/ABI.md`, `docs/CAPABILITIES.md`, `docs/CONCURRENCY.md`, `docs/DEBUG_INFO.md`, `docs/NATIVE_CODEGEN.md` |
 | Related issues | #72 (implemented local peephole optimizer), #179 (`defer` scope cleanup), #181 (`unsafe` capability and blocks), #188 (atomic orderings), #190 (bounds check elimination and escape analysis), #192 (debug info spans) |
 
-**The SSA optimizer of this document is planned (#189) and is not implemented today on
-`main`.** No `-O0`, `-O1`, `-O2`, or `-Os` flag exists in `src/cli.lisp`: the option table
-of `cli-value-option-p` lists no optimization level option, `*cli-usage-text*` documents
-none, and the build, run, and test commands of that file call no optimizer at all. The
-optimizer that does exist, `optimize-ir-module` in `src/opt/optimize.lisp` (#72), is
-exported from `src/package.lisp` and exercised only by `tests/opt-tests.lisp`; no reader,
-expander, checker, lowerer, driver, or backend stage invokes it. Nothing in this document
-MAY be read as a claim that any pass, flag, statistic, diagnostic, or level described here
-is shipped. Every item becomes real only when issue #189 lands with tests and updates the
-affected specification documents.
+**The SSA optimizer of this document is implemented up to phase M5 of section 9.2.** The
+`-O0`, `-O1`, `-O2`, and `-Os` flags of `src/cli.lisp` select a level, the level joins the
+cache key of `src/cache.lisp`, and `optimize-ir-pipeline` in `src/opt/passes.lisp` runs
+the passes of section 4 that phases M1 to M5 name. What is shipped, with its tests, is:
+the level group of section 2.1 and the cache key of section 2.4; the CFG, the dominance
+analysis, the effect metadata, and the span recording of sections 3.2 to 3.6 as internal
+`ssa-` scaffolding in `src/opt/optimize.lisp`; the copy and constant propagation of
+section 4.3, the constant folding and identity rules of section 4.4, and the dead pure
+instruction elimination of section 4.8 at `-O1`; the function inlining of section 4.5,
+the value numbering and common subexpression elimination of section 4.6, the loop
+invariant code motion of section 4.7, and the unreachable function elimination of section
+4.8 at `-O2` and `-Os`; and the benchmark set of section 8 under `tests/bench` with its
+report script `scripts/opt-benchmark.lisp`. What is still planned is: the materialized SSA
+destruction and re-emission of section 4.9 (the passes of this revision rewrite the
+structured Core IR under an SSA analysis, exactly as phase M3 does), the `--opt-stats`
+statistics record of section 7.2, the `--dump-ir` dump of section 7.3, the two internal
+diagnostics of section 7.1, and the remaining `-Os` guards of section 2.2 beyond the
+inline size guard. Nothing in this document MAY be read as a claim that a pass, flag,
+statistic, diagnostic, or level it does not name above is shipped.
 
 The key words MUST, MUST NOT, SHOULD, and MAY are normative and carry the meaning given in
 `docs/CORE_IR.md`.
@@ -109,8 +118,13 @@ The facts an implementer of #189 starts from, each verifiable in the named file:
 | Fuel metering `instrument-ir-fuel` | Implemented and called inside both emitters when `--max-fuel` is given | `src/opt/fuel.lisp`, `src/backend/wasm/wasm-emitter.lisp`, `src/backend/native/c99-emitter.lisp` |
 | Optimization level flag | `-O0`, `-O1`, `-O2`, `-Os`, and `--opt-level <value>` for `build`, `run`, and `test`, parsed by `cli-opt-level-option` | `src/cli.lisp`, `tests/cli-tests.lisp` |
 | Level in the cache key | `cache-key` takes `:opt`, holding the canonical level text, and joins it only when it is not `O0` | `src/cache.lisp`, `tests/cache-tests.lisp` |
-| CFG, dominator, loop, or call graph analysis | The CFG, the dominance analysis, and the domain frontiers of section 3.3 are implemented as `ssa-` scaffolding | `src/opt/optimize.lisp` |
-| Pipeline entry point | `optimize-ir-pipeline` runs the section 4 passes at one level keyword; the driver calls it at every level but `:O0` | `src/opt/optimize.lisp`, `src/cli.lisp` |
+| CFG, dominator, loop, or call graph analysis | The CFG, the dominance analysis, and the dominance frontiers of section 3.3 are implemented as `ssa-` scaffolding | `src/opt/optimize.lisp` |
+| Pipeline entry point | `optimize-ir-pipeline` runs the section 4 passes at one level keyword; the driver calls it at every level but `:O0` | `src/opt/passes.lisp`, `src/cli.lisp` |
+| Value numbering and CSE (P5) | Implemented for pure, non trapping typed opcodes over the dominance relation, at `-O2` and `-Os` | `src/opt/passes.lisp`, `tests/opt-tests.lisp` |
+| Inlining (P4) | Implemented for small, pure, non recursive, single exit callees under the size, depth, and frame caps, at `-O2` and with the stricter `-Os` size guard | `src/opt/passes.lisp`, `tests/opt-tests.lisp` |
+| Loop invariant motion (P6) | Implemented for pure, non trapping bindings whose operands are defined outside the loop, at `-O2` and `-Os` | `src/opt/passes.lisp`, `tests/opt-tests.lisp` |
+| Unreachable function elimination (P7) | Implemented from the exports, address taken, and call graph roots of section 4.8, at `-O2` and `-Os` | `src/opt/passes.lisp`, `tests/opt-tests.lisp` |
+| Benchmark set and report | The four programs of section 8 are checked in under `tests/bench` and the report of section 8 is generated by `scripts/opt-benchmark.lisp` | `tests/bench`, `scripts/opt-benchmark.lisp` |
 
 ## 2. Optimization Levels and CLI Integration
 
@@ -879,6 +893,17 @@ Additional gates:
   group per level, generated by a script in `scripts/`, and it MUST NOT be checked in with
   host paths or timestamps.
 
+State of the benchmark set on `main`: `tests/bench` holds four programs today
+(`int-loop`, `sum-calls`, `cse-chain`, and `trap-div`), which cover the tight integer
+loop, the small function called in a loop, the repeated pure expression, and the program
+that traps on purpose. The remaining categories of the list above are not checked in yet,
+so the set is below the eight program floor of this section, and the compile time metric
+is reported by hand rather than by a checked in harness.
+`scripts/opt-benchmark.lisp` prints the Wasm and C99 byte length of every program at
+`-O0` and `-O2`, the result the program computes, and the milliseconds of one fixed count
+of calls, and it fails its own parity line when the two levels disagree on a result.
+`tests/opt-tests.lisp` pins the size gate over the same fixtures.
+
 ## 9. Conformance Test Plan and Roadmap
 
 ### 9.1 Conformance tests
@@ -922,6 +947,17 @@ reverse post-order, immediate dominators, the dominator tree stamps, and the dom
 frontiers), the block parameter arity check, the effect metadata of section 3.5, and the
 span preservation of section 3.6 are implemented as internal `ssa-` scaffolding in
 `src/opt/optimize.lisp` and pinned by `tests/opt-tests.lisp`.
+
+Status of M4 and M5 on `main`: the value numbering and common subexpression elimination
+of section 4.6, the inlining of section 4.5 with the `-Os` size guard of section 2.2, the
+loop invariant code motion of section 4.7, and the unreachable function elimination of
+section 4.8 are implemented in `src/opt/passes.lisp` and pinned by `tests/opt-tests.lisp`.
+The four passes are AST rewrites over the structured Core IR guided by the SSA analysis,
+like the passes of M3, so the materialized SSA destruction of section 4.9 is still
+planned. Every cap of section 4.5 is a named constant in that file, a refusal is counted
+and never raised, and a pass that cannot prove a transformation safe leaves the module
+unchanged. The `-O2` and `-Os` rows of the schedule are otherwise the `-O1` rows plus
+those four passes, and `-O0` still returns the input node itself.
 
 Status of M3 on `main`: the CLI option group of section 2.1 and the cache key of section
 2.4 are wired, and `optimize-ir-pipeline` runs the copy and constant propagation of
