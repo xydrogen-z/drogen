@@ -521,6 +521,334 @@
                          (and (stringp c99) (> (length c99) 0)))))))))
 
 ;;; -------------------------------------------------------------------------------------
+;;; Deterministic SSA scaffolding: CFG, dominance, effect metadata, and spans
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; These tests pin the internal scaffolding of docs/SSA_OPTIMIZER.md sections 3.2 to 3.6:
+;;; the block numbering, the reachability, reverse post-order, immediate dominator,
+;;; dominator tree, and dominance frontier analyses, the block parameter arity check, the
+;;; effect metadata, and the span of every recorded instruction. They leave every
+;;; optimize-ir-module test above exactly as it is, because the scaffolding changes neither
+;;; the module that function returns nor its statistics plist.
+
+(defun ot-module-fn (module name)
+  "The (ir-fn ...) node of module named name, or nil."
+  (dolist (member (drogen::ir-children module))
+    (when (and (drogen::ir-node-list-p member)
+               (equal "fns" (drogen::ir-head member)))
+      (dolist (fn (rest (drogen::ir-children member)))
+        (let ((fn-name (drogen::ir-symbol-name (second (drogen::ir-children fn)))))
+          (when (and (stringp fn-name) (string= fn-name name))
+            (return-from ot-module-fn fn))))))
+  nil)
+
+(defun ot-ssa (form name)
+  "The ssa-fn of the function named name of one test module form, with the dominance
+   analyses of section 3.3 computed."
+  (drogen::ssa-compute-dominance
+   (drogen::ssa-build-fn-cfg (ot-module-fn (ot-ast form) name))))
+
+(defun ot-ssa-block (sfn index)
+  "The block of sfn at the dense index index."
+  (aref (drogen::ssa-fn-blocks sfn) index))
+
+(defun ot-ssa-vector-list (vector)
+  "The elements of vector as a list, so two vectors compare with equal."
+  (let ((result '()))
+    (dotimes (i (length vector) (nreverse result))
+      (push (aref vector i) result))))
+
+(defun ot-ssa-instrs (sfn)
+  "Every ssa-instr of sfn in block index and instruction order."
+  (let ((result '()))
+    (dotimes (i (length (drogen::ssa-fn-blocks sfn)) (nreverse result))
+      (dolist (instr (drogen::ssa-block-instrs (ot-ssa-block sfn i)))
+        (push instr result)))))
+
+(defparameter *ot-ssa-linear*
+  '(ir-module example/ssa-linear
+    (version "0.1")
+    (imports)
+    (globals)
+    (types)
+    (fns
+     (ir-fn linear (params (x i32)) (ret i32) (effects pure) (locals (%t0 i32))
+       (body
+        (let %t0 i32 (i32.add x (:i32 1)))
+        (return %t0))))
+    (exports)))
+
+(defparameter *ot-ssa-diamond*
+  '(ir-module example/ssa-diamond
+    (version "0.1")
+    (imports)
+    (globals)
+    (types)
+    (fns
+     (ir-fn diamond (params (c bool) (x i32)) (ret i32) (effects pure)
+       (locals (%t0 i32))
+       (body
+        (if c
+            (then (let %t0 i32 (i32.add x (:i32 1))))
+            (else (let %t0 i32 (i32.sub x (:i32 1)))))
+        (return %t0))))
+    (exports)))
+
+(defparameter *ot-ssa-loop*
+  '(ir-module example/ssa-loop
+    (version "0.1")
+    (imports)
+    (globals)
+    (types)
+    (fns
+     (ir-fn sum (params (n i32)) (ret i32) (effects pure)
+       (locals (%t0 i32) (%t1 bool))
+       (body
+        (loop ((i i32 (:i32 0)) (acc i32 (:i32 0)))
+          (let %t0 i32 (i32.add acc i))
+          (let %t1 bool (i32.lt-s i n))
+          (if %t1
+              (then (recur (i32.add i (:i32 1)) %t0))
+              (else (return %t0)))))))
+    (exports)))
+
+(defparameter *ot-ssa-both-return*
+  '(ir-module example/ssa-both-return
+    (version "0.1")
+    (imports)
+    (globals)
+    (types)
+    (fns
+     (ir-fn both-return (params (c bool) (x i32)) (ret i32) (effects pure) (locals)
+       (body
+        (if c (then (return x)) (else (return x))))))
+    (exports)))
+
+(defun ot-check-ssa-linear ()
+  (let* ((sfn (ot-ssa *ot-ssa-linear* "linear"))
+         (blocks (drogen::ssa-fn-blocks sfn)))
+    (expect-equal "opt: ssa linear: one block" 1 (length blocks))
+    (expect-equal "opt: ssa linear: the entry block is reachable"
+                  t (aref (drogen::ssa-fn-reachable sfn) 0))
+    (expect-equal "opt: ssa linear: the reverse post-order is the entry block"
+                  '(0) (drogen::ssa-fn-rpo sfn))
+    (expect-equal "opt: ssa linear: the entry dominates itself"
+                  0 (aref (drogen::ssa-fn-idom sfn) 0))
+    (expect-equal "opt: ssa linear: the block ends with one return terminator"
+                  :return (drogen::ssa-term-kind (drogen::ssa-block-term (ot-ssa-block sfn 0))))
+    (expect-equal "opt: ssa linear: the block records its one instruction"
+                  1 (length (drogen::ssa-block-instrs (ot-ssa-block sfn 0))))
+    (expect-equal "opt: ssa linear: the block has no dominance frontier"
+                  '() (aref (drogen::ssa-fn-dom-frontiers sfn) 0))
+    (expect-true "opt: ssa linear: the entry dominates the entry"
+                 (drogen::ssa-dominates-p sfn 0 0))
+    (multiple-value-bind (ok reason) (drogen::ssa-roundtrip-check sfn)
+      (expect-true "opt: ssa linear: the block parameter form holds" ok)
+      (expect-equal "opt: ssa linear: the block parameter check reports no reason"
+                    nil reason))))
+
+(defun ot-check-ssa-diamond ()
+  (let* ((sfn (ot-ssa *ot-ssa-diamond* "diamond"))
+         (frontiers (drogen::ssa-fn-dom-frontiers sfn))
+         (idom (drogen::ssa-fn-idom sfn)))
+    (expect-equal "opt: ssa diamond: four blocks" 4 (length (drogen::ssa-fn-blocks sfn)))
+    (expect-equal "opt: ssa diamond: the entry branches to the then block first"
+                  '(1 2) (drogen::ssa-block-succs (ot-ssa-block sfn 0)))
+    (expect-equal "opt: ssa diamond: the join block has two predecessors"
+                  '(1 2) (drogen::ssa-block-preds (ot-ssa-block sfn 3)))
+    (expect-equal "opt: ssa diamond: the entry block ends with a branch terminator"
+                  :branch (drogen::ssa-term-kind (drogen::ssa-block-term (ot-ssa-block sfn 0))))
+    (expect-equal "opt: ssa diamond: the entry is the immediate dominator of the join"
+                  0 (aref idom 3))
+    (expect-equal "opt: ssa diamond: the then block is in the frontier of the then arm"
+                  '(3) (aref frontiers 1))
+    (expect-equal "opt: ssa diamond: the else block is in the frontier of the else arm"
+                  '(3) (aref frontiers 2))
+    (expect-equal "opt: ssa diamond: the join has no dominance frontier"
+                  '() (aref frontiers 3))
+    (expect-equal "opt: ssa diamond: the reverse post-order is deterministic"
+                  '(0 2 1 3) (drogen::ssa-fn-rpo sfn))
+    (expect-true "opt: ssa diamond: the entry dominates the join"
+                 (drogen::ssa-dominates-p sfn 0 3))
+    (expect-true "opt: ssa diamond: the entry dominates the then arm"
+                 (drogen::ssa-dominates-p sfn 0 1))
+    (expect-true "opt: ssa diamond: the then arm does not dominate the join"
+                 (not (drogen::ssa-dominates-p sfn 1 3)))
+    (expect-true "opt: ssa diamond: the else arm does not dominate the then arm"
+                 (not (drogen::ssa-dominates-p sfn 2 1)))
+    (multiple-value-bind (ok reason) (drogen::ssa-roundtrip-check sfn)
+      (expect-true "opt: ssa diamond: the block parameter form holds" ok)
+      (expect-equal "opt: ssa diamond: the block parameter check reports no reason"
+                    nil reason))))
+
+(defun ot-check-ssa-loop ()
+  (let* ((sfn (ot-ssa *ot-ssa-loop* "sum"))
+         (frontiers (drogen::ssa-fn-dom-frontiers sfn))
+         (idom (drogen::ssa-fn-idom sfn))
+         (reachable (drogen::ssa-fn-reachable sfn)))
+    (expect-equal "opt: ssa loop: six blocks" 6 (length (drogen::ssa-fn-blocks sfn)))
+    (expect-equal "opt: ssa loop: the header carries one parameter per loop variable"
+                  2 (length (drogen::ssa-block-params (ot-ssa-block sfn 1))))
+    (expect-equal "opt: ssa loop: the preheader enters the header" '(1)
+                  (drogen::ssa-block-succs (ot-ssa-block sfn 0)))
+    (expect-equal "opt: ssa loop: the header has the preheader and the back edge as predecessors"
+                  '(0 2) (drogen::ssa-block-preds (ot-ssa-block sfn 1)))
+    (expect-equal "opt: ssa loop: the preheader dominates the header" 0 (aref idom 1))
+    (expect-equal "opt: ssa loop: the header dominates the loop body" 1 (aref idom 2))
+    (expect-true "opt: ssa loop: the header dominates the body"
+                 (drogen::ssa-dominates-p sfn 1 2))
+    (expect-true "opt: ssa loop: the body does not dominate the header"
+                 (not (drogen::ssa-dominates-p sfn 2 1)))
+    (expect-true "opt: ssa loop: the immediate dominator fixed point iterates at least once"
+                 (>= (drogen::ssa-fn-idom-iters sfn) 1))
+    (expect-equal "opt: ssa loop: the reverse post-order is deterministic"
+                  '(0 1 3 2) (drogen::ssa-fn-rpo sfn))
+    (expect-equal "opt: ssa loop: the back edge block is in the frontier of the header"
+                  '(1) (aref frontiers 2))
+    (expect-equal "opt: ssa loop: the join of the branch is unreachable" nil (aref reachable 4))
+    (expect-equal "opt: ssa loop: the exit of the loop is unreachable" nil (aref reachable 5))
+    (multiple-value-bind (ok reason) (drogen::ssa-roundtrip-check sfn)
+      (expect-true "opt: ssa loop: the block parameter arity holds" ok)
+      (expect-equal "opt: ssa loop: the block parameter check reports no reason" nil reason))))
+
+(defun ot-check-ssa-unreachable ()
+  (let* ((sfn (ot-ssa *ot-ssa-both-return* "both-return"))
+         (reachable (drogen::ssa-fn-reachable sfn))
+         (rpo (drogen::ssa-fn-rpo sfn)))
+    (expect-equal "opt: ssa unreachable: four blocks" 4
+                  (length (drogen::ssa-fn-blocks sfn)))
+    (expect-equal "opt: ssa unreachable: the first three blocks are reachable"
+                  '(t t t nil) (ot-ssa-vector-list reachable))
+    (expect-equal "opt: ssa unreachable: the join block is not in the reverse post-order"
+                  nil (member 3 rpo))
+    (expect-equal "opt: ssa unreachable: the reverse post-order lists the reachable blocks only"
+                  '(0 2 1) rpo)
+    (expect-equal "opt: ssa unreachable: the join block has no immediate dominator"
+                  -1 (aref (drogen::ssa-fn-idom sfn) 3))
+    (expect-true "opt: ssa unreachable: an unreachable block dominates nothing"
+                 (not (drogen::ssa-dominates-p sfn 0 3)))
+    (multiple-value-bind (ok reason) (drogen::ssa-roundtrip-check sfn)
+      (expect-true "opt: ssa unreachable: the block parameter form holds" ok)
+      (expect-equal "opt: ssa unreachable: the block parameter check reports no reason"
+                    nil reason))))
+
+(defun ot-ssa-effect (form)
+  "The effect metadata plist of one Core IR instruction written as a test form."
+  (drogen::ssa-classify-instr (ot-ast form)))
+
+(defun ot-check-ssa-effects ()
+  (let ((pure (ot-ssa-effect '(i32.add x y)))
+        (div (ot-ssa-effect '(i32.div-s x y)))
+        (trunc (ot-ssa-effect '(f64.to-i32-trunc-s x)))
+        (load (ot-ssa-effect '(load p)))
+        (store (ot-ssa-effect '(store p v)))
+        (mem-store (ot-ssa-effect '(mem-store-i32 p v)))
+        (call (ot-ssa-effect '(call f x)))
+        (unsafe (ot-ssa-effect '(unsafe)))
+        (print (ot-ssa-effect '(print-i32 x)))
+        (alloc (ot-ssa-effect '(alloc i32)))
+        (unreachable (ot-ssa-effect '(unreachable)))
+        (unknown (ot-ssa-effect '(frobnicate x))))
+    (expect-equal "opt: ssa effects: an integer add is pure" t (getf pure :pure-p))
+    (expect-equal "opt: ssa effects: an integer add is no barrier" nil (getf pure :barrier-p))
+    (expect-equal "opt: ssa effects: a division traps" t (getf div :trapping-p))
+    (expect-equal "opt: ssa effects: a division is not pure" nil (getf div :pure-p))
+    (expect-equal "opt: ssa effects: a division is no barrier" nil (getf div :barrier-p))
+    (expect-equal "opt: ssa effects: a trapping truncation traps" t (getf trunc :trapping-p))
+    (expect-equal "opt: ssa effects: a load reads memory" t (getf load :reads-memory-p))
+    (expect-equal "opt: ssa effects: a load does not write memory"
+                  nil (getf load :writes-memory-p))
+    (expect-equal "opt: ssa effects: a store writes memory" t (getf store :writes-memory-p))
+    (expect-equal "opt: ssa effects: a memory store writes memory"
+                  t (getf mem-store :writes-memory-p))
+    (expect-equal "opt: ssa effects: a memory store is not pure" nil (getf mem-store :pure-p))
+    (expect-equal "opt: ssa effects: a call is a barrier" t (getf call :barrier-p))
+    (expect-equal "opt: ssa effects: a call is not pure" nil (getf call :pure-p))
+    (expect-equal "opt: ssa effects: an unsafe operation is a barrier" t (getf unsafe :barrier-p))
+    (expect-equal "opt: ssa effects: an io print is a barrier" t (getf print :barrier-p))
+    (expect-equal "opt: ssa effects: an allocation allocates" t (getf alloc :allocating-p))
+    (expect-equal "opt: ssa effects: an unreachable traps" t (getf unreachable :trapping-p))
+    (expect-equal "opt: ssa effects: an unknown head is a barrier, a write, and a trap"
+                  '(t t t)
+                  (list (getf unknown :barrier-p)
+                        (getf unknown :writes-memory-p)
+                        (getf unknown :trapping-p)))
+    (expect-equal "opt: ssa effects: a bare opcode head classifies"
+                  t (getf (drogen::ssa-classify-instr "i32.div-s") :trapping-p))
+    (expect-equal "opt: ssa effects: a bare pure opcode head is pure"
+                  t (getf (drogen::ssa-classify-instr "i32.add") :pure-p))))
+
+(defun ot-ssa-span-source ()
+  "A surface module with one branch, so that its Core IR body lowers into more than one
+   block and every recorded instruction carries the span of the node it came from."
+  (lt-source
+   "(module example/ssa-span"
+   "  (version \"0.1\")"
+   "  (exports pick)"
+   "  (imports)"
+   "  (def-fn pick ((c bool) (a i32) (b i32)) -> i32 ! (pure)"
+   "    (if c (i32.add a 1i32) b)))"))
+
+(defun ot-check-ssa-spans ()
+  (multiple-value-bind (ir diags)
+      (drogen:lower-source (ot-ssa-span-source) :file "ssa-span-test.drg")
+    (expect-equal "opt: ssa spans: lowering reports no diagnostics" 0 (length diags))
+    (let ((fn (ot-module-fn ir "pick")))
+      (expect-true "opt: ssa spans: the lowered module holds the function" (not (null fn)))
+      (let* ((sfn (drogen::ssa-compute-dominance (drogen::ssa-build-fn-cfg fn)))
+             (instrs (ot-ssa-instrs sfn))
+             (with-span 0))
+        (expect-true "opt: ssa spans: the graph holds at least one block"
+                     (> (length (drogen::ssa-fn-blocks sfn)) 0))
+        (expect-true "opt: ssa spans: the graph holds at least one instruction"
+                     (> (length instrs) 0))
+        (dolist (instr instrs)
+          (expect-true "opt: ssa spans: a recorded instruction keeps its node span"
+                       (eq (drogen::ssa-instr-span instr)
+                           (drogen::ir-span (drogen::ssa-instr-node instr))))
+          (when (drogen::ssa-instr-span instr)
+            (incf with-span)))
+        (expect-true "opt: ssa spans: the lowered instructions carry source spans"
+                     (> with-span 0))))))
+
+(defun ot-check-ssa-deterministic ()
+  (dolist (case (list (list *ot-ssa-linear* "linear")
+                      (list *ot-ssa-diamond* "diamond")
+                      (list *ot-ssa-loop* "sum")))
+    (let ((first-run (ot-ssa (first case) (second case)))
+          (second-run (ot-ssa (first case) (second case))))
+      (expect-equal "opt: ssa determinism: identical reverse post-order"
+                    (drogen::ssa-fn-rpo first-run) (drogen::ssa-fn-rpo second-run))
+      (expect-equal "opt: ssa determinism: identical immediate dominators"
+                    (ot-ssa-vector-list (drogen::ssa-fn-idom first-run))
+                    (ot-ssa-vector-list (drogen::ssa-fn-idom second-run)))
+      (expect-equal "opt: ssa determinism: identical dominance frontiers"
+                    (ot-ssa-vector-list (drogen::ssa-fn-dom-frontiers first-run))
+                    (ot-ssa-vector-list (drogen::ssa-fn-dom-frontiers second-run)))
+      (expect-equal "opt: ssa determinism: identical dominator tree entry stamps"
+                    (ot-ssa-vector-list (drogen::ssa-fn-dom-tin first-run))
+                    (ot-ssa-vector-list (drogen::ssa-fn-dom-tin second-run)))
+      (expect-equal "opt: ssa determinism: identical dominator tree exit stamps"
+                    (ot-ssa-vector-list (drogen::ssa-fn-dom-tout first-run))
+                    (ot-ssa-vector-list (drogen::ssa-fn-dom-tout second-run)))
+      (expect-equal "opt: ssa determinism: identical reachability flags"
+                    (ot-ssa-vector-list (drogen::ssa-fn-reachable first-run))
+                    (ot-ssa-vector-list (drogen::ssa-fn-reachable second-run)))
+      (expect-equal "opt: ssa determinism: identical immediate dominator iteration counts"
+                    (drogen::ssa-fn-idom-iters first-run)
+                    (drogen::ssa-fn-idom-iters second-run)))))
+
+(defun ot-check-ssa-cfg-dominance ()
+  "The CFG, dominance, effect metadata, and span checks of the SSA scaffolding."
+  (ot-check-ssa-linear)
+  (ot-check-ssa-diamond)
+  (ot-check-ssa-loop)
+  (ot-check-ssa-unreachable)
+  (ot-check-ssa-effects)
+  (ot-check-ssa-spans)
+  (ot-check-ssa-deterministic))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Suite entry point
 ;;; -------------------------------------------------------------------------------------
 
@@ -535,6 +863,7 @@
     (ot-check-effectful-preserved)
     (ot-check-level-zero)
     (ot-check-deterministic)
+    (ot-check-ssa-cfg-dominance)
     (ot-check-end-to-end)
     (ot-check-example "math_utils")
     (ot-check-example "loops")
