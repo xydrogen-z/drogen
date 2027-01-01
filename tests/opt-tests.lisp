@@ -1032,10 +1032,421 @@
           (o2 (drogen:print-node (ot-pipeline *ot-ssa-const-fixture* :O2)))
           (os (drogen:print-node (ot-pipeline *ot-ssa-const-fixture* :Os)))
           (o0 (drogen:print-node (ot-pipeline *ot-ssa-const-fixture* :O0))))
-      (expect-equal "ssa levels: O1 and O2 emit the same module" o1 o2)
-      (expect-equal "ssa levels: Os emits the same module as O1" o1 os)
+      (expect-true "ssa levels: O1 keeps every function of a module with no exports"
+                   (and (not (null (ot-body "propagate" (ot-pipeline *ot-ssa-const-fixture* :O1))))
+                        (not (null (ot-body "fold-chain" (ot-pipeline *ot-ssa-const-fixture* :O1))))))
+      (expect-equal "ssa levels: Os emits the same module as O2" o2 os)
       (expect-true "ssa levels: an optimizing level differs from O0"
-                   (not (equal o0 o1))))))
+                   (not (equal o0 o1)))
+      (expect-true "ssa levels: O2 removes the functions no export reaches"
+                   (null (ot-body "propagate" (ot-pipeline *ot-ssa-const-fixture* :O2)))))))
+;;; -------------------------------------------------------------------------------------
+;;; Value numbering, inlining, loop motion, and unreachable functions (#189, M4 and M5)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; These checks pin the four passes of docs/SSA_OPTIMIZER.md sections 4.5, 4.6, 4.7, and
+;;; 4.8 that run at -O2 and -Os: the dominance ordered global value numbering and common
+;;; subexpression elimination of section 4.6, the deterministic function inlining of
+;;; section 4.5 with its size and recursion caps, the loop invariant code motion of
+;;; section 4.7, and the unreachable function elimination of section 4.8. Every fixture
+;;; is also checked against the Core IR validator, so a pass that produced an invalid
+;;; module would fail here rather than in a backend.
+
+(defparameter *ot-cse-fixture*
+  '(ir-module example/cse
+    (version "0.1")
+    (imports)
+    (globals)
+    (types)
+    (fns
+     ;; (i32.add x y) is computed twice from the same operands, so the two bindings are
+     ;; one value at section 4.6 and the later one is redirected to the earlier one
+     (ir-fn cse (params (x i32) (y i32)) (ret i32) (effects pure)
+       (locals (%t0 i32) (%t1 i32) (%t2 i32) (%t3 i32))
+       (body
+        (let %t0 i32 (i32.add x y))
+        (let %t1 i32 (i32.mul %t0 %t0))
+        (let %t2 i32 (i32.add x y))
+        (let %t3 i32 (i32.add %t1 %t2))
+        (return %t3))))
+    (exports (cse))))
+
+(defparameter *ot-cse-branch-fixture*
+  '(ir-module example/cse-branch
+    (version "0.1")
+    (imports)
+    (globals)
+    (types)
+    (fns
+     ;; the same expression is computed in both arms of one if: neither arm block
+     ;; dominates the other, so no congruence is available and both stay
+     (ir-fn arms (params (c bool) (x i32)) (ret i32) (effects pure) (locals (%t0 i32))
+       (body
+        (if c
+            (then (let %t0 i32 (i32.mul x x)))
+            (else (let %t0 i32 (i32.mul x x))))
+        (return %t0))))
+    (exports (arms))))
+
+(defparameter *ot-inline-fixture*
+  '(ir-module example/inline
+    (version "0.1")
+    (imports)
+    (globals)
+    (types)
+    (fns
+     ;; helper is two instructions long, pure, single exit, and not recursive, so it is
+     ;; eligible for section 4.5, and nothing but main reaches it once it is inlined
+     (ir-fn helper (params (a i32) (b i32)) (ret i32) (effects pure) (locals (%t0 i32))
+       (body (let %t0 i32 (i32.add a b)) (return %t0)))
+     (ir-fn main (params (x i32)) (ret i32) (effects pure) (locals (%t0 i32))
+       (body (let %t0 i32 (call helper x (:i32 1))) (return %t0))))
+    (exports (main))))
+
+(defparameter *ot-inline-chunky-fixture*
+  '(ir-module example/inline-chunky
+    (version "0.1")
+    (imports)
+    (globals)
+    (types)
+    (fns
+     ;; chunky is seven instructions long: inside the -O2 budget of section 4.5 and past
+     ;; the -Os size guard of section 2.2
+     (ir-fn chunky (params (a i32)) (ret i32) (effects pure)
+       (locals (%t0 i32) (%t1 i32) (%t2 i32) (%t3 i32) (%t4 i32) (%t5 i32))
+       (body
+        (let %t0 i32 (i32.add a (:i32 1)))
+        (let %t1 i32 (i32.add %t0 (:i32 2)))
+        (let %t2 i32 (i32.add %t1 (:i32 3)))
+        (let %t3 i32 (i32.add %t2 (:i32 4)))
+        (let %t4 i32 (i32.add %t3 (:i32 5)))
+        (let %t5 i32 (i32.add %t4 (:i32 6)))
+        (return %t5)))
+     (ir-fn main (params (x i32)) (ret i32) (effects pure) (locals (%t0 i32))
+       (body (let %t0 i32 (call chunky x)) (return %t0))))
+    (exports (main))))
+
+(defparameter *ot-recursive-fixture*
+  '(ir-module example/recursive
+    (version "0.1")
+    (imports)
+    (globals)
+    (types)
+    (fns
+     ;; spin calls itself and ping and pong call each other, so all three lie on a cycle
+     ;; of the call graph and section 4.5 forbids inlining any of them
+     (ir-fn spin (params (n i32)) (ret i32) (effects pure) (locals (%t0 i32))
+       (body (let %t0 i32 (call spin n)) (return %t0)))
+     (ir-fn ping (params (n i32)) (ret i32) (effects pure) (locals (%t0 i32))
+       (body (let %t0 i32 (call pong n)) (return %t0)))
+     (ir-fn pong (params (n i32)) (ret i32) (effects pure) (locals (%t0 i32))
+       (body (let %t0 i32 (call ping n)) (return %t0))))
+    (exports (spin ping))))
+
+(defparameter *ot-licm-fixture*
+  '(ir-module example/licm
+    (version "0.1")
+    (imports)
+    (globals)
+    (types)
+    (fns
+     ;; (i32.mul x 3) reads only x, which the loop never binds, so section 4.7 moves it
+     ;; into the preheader, while (i32.add %t0 i) reads the loop variable i and stays
+     (ir-fn loopy (params (x i32)) (ret i32) (effects pure)
+       (locals (%t0 i32) (%t1 i32) (%t2 bool))
+       (body
+        (loop ((i i32 (:i32 0)))
+          (let %t0 i32 (i32.mul x (:i32 3)))
+          (let %t1 i32 (i32.add %t0 i))
+          (let %t2 bool (i32.lt-u i (:i32 10)))
+          (if %t2
+              (then (recur (i32.add i (:i32 1))))
+              (else (return %t1)))))))
+    (exports (loopy))))
+
+(defparameter *ot-ufe-fixture*
+  '(ir-module example/ufe
+    (version "0.1")
+    (imports)
+    (globals)
+    (types)
+    (fns
+     ;; entry is exported and calls used, so both survive, while orphan is reached from
+     ;; nothing and section 4.8 removes it
+     (ir-fn entry (params (x i32)) (ret i32) (effects pure) (locals (%t0 i32))
+       (body (let %t0 i32 (call used x)) (return %t0)))
+     ;; used is longer than the inline budget of section 4.5, so it is called rather
+     ;; than opened up and stays reachable from the exported entry
+     (ir-fn used (params (x i32)) (ret i32) (effects pure)
+       (locals (%t0 i32) (%t1 i32) (%t2 i32) (%t3 i32) (%t4 i32) (%t5 i32) (%t6 i32) (%t7 i32) (%t8 i32) (%t9 i32) (%t10 i32) (%t11 i32) (%t12 i32))
+       (body
+        (let %t0 i32 (i32.add x (:i32 1)))
+        (let %t1 i32 (i32.add %t0 (:i32 1)))
+        (let %t2 i32 (i32.add %t1 (:i32 1)))
+        (let %t3 i32 (i32.add %t2 (:i32 1)))
+        (let %t4 i32 (i32.add %t3 (:i32 1)))
+        (let %t5 i32 (i32.add %t4 (:i32 1)))
+        (let %t6 i32 (i32.add %t5 (:i32 1)))
+        (let %t7 i32 (i32.add %t6 (:i32 1)))
+        (let %t8 i32 (i32.add %t7 (:i32 1)))
+        (let %t9 i32 (i32.add %t8 (:i32 1)))
+        (let %t10 i32 (i32.add %t9 (:i32 1)))
+        (let %t11 i32 (i32.add %t10 (:i32 1)))
+        (let %t12 i32 (i32.add %t11 (:i32 1)))
+        (return %t12)))
+     (ir-fn orphan (params (x i32)) (ret i32) (effects pure) (locals (%t0 i32))
+       (body (let %t0 i32 (i32.add x (:i32 2))) (return %t0))))
+    (exports (entry))))
+
+(defparameter *ot-ufe-indirect-fixture*
+  '(ir-module example/ufe-indirect
+    (version "0.1")
+    (imports)
+    (globals)
+    (types)
+    (fns
+     ;; the target of a call-indirect is not statically known, so section 4.8 keeps every
+     ;; function of the module, including the one nothing else reaches
+     (ir-fn addressed (params (x i32)) (ret i32) (effects pure) (locals (%t0 i32))
+       (body (let %t0 i32 (i32.add x (:i32 1))) (return %t0)))
+     (ir-fn entry (params (x i32)) (ret i32) (effects pure) (locals (%t0 i32) (%t1 i32))
+       (body
+        (let %t0 i32 (call-indirect (fn-ref addressed) x))
+        (let %t1 i32 (i32.add %t0 (:i32 1)))
+        (return %t1)))
+     (ir-fn spare (params (x i32)) (ret i32) (effects pure) (locals (%t0 i32))
+       (body (let %t0 i32 (i32.add x (:i32 2))) (return %t0))))
+    (exports (entry))))
+
+(defparameter *ot-wide-effects-fixture*
+  '(ir-module example/wide-effects
+    (version "0.1")
+    (imports)
+    (globals)
+    (types)
+    (fns
+     ;; a dead pure binding and a redundant pure expression sit next to a store, an io
+     ;; call, and a trapping division: the two pure ones may be removed or merged at any
+     ;; level, and the three effectful ones never may
+     (ir-fn keep-effects (params (p i32) (v i32)) (ret i32) (effects alloc io panic)
+       (locals (%t0 unit) (%t1 unit) (%t2 i32) (scratch i32) (%t3 i32) (%t4 i32) (%t5 i32))
+       (body
+        (let %t0 unit (mem-store-i32 p v))
+        (let %t1 unit (print-i32 v))
+        (let %t2 i32 (i32.div-s v (:i32 1)))
+        (let scratch i32 (:i32 7))
+        (let %t3 i32 (i32.add v v))
+        (let %t4 i32 (i32.add v v))
+        (let %t5 i32 (i32.add %t3 %t4))
+        (return %t5))))
+    (exports (keep-effects (capability io)))))
+
+(defun ot-bodies-contain-p (label body needles)
+  "True when every printed instruction of needles appears in the printed body list."
+  (every (lambda (needle) (not (null (member needle body :test #'string=)))) needles))
+
+(defun ot-check-gvn-cse ()
+  (multiple-value-bind (o1 stats) (ot-pipeline *ot-cse-fixture* :O1)
+    (ot-check-clean "cse at O1" o1)
+    (ot-expect-body "cse at O1" "cse" o1
+                    '("(let %t0 i32 (i32.add x y))"
+                      "(let %t1 i32 (i32.mul %t0 %t0))"
+                      "(let %t2 i32 (i32.add x y))"
+                      "(let %t3 i32 (i32.add %t1 %t2))"
+                      "(return %t3)"))
+    (expect-equal "cse: the value numbering does not run at O1" 0 (getf stats :gvn)))
+  (multiple-value-bind (o2 stats) (ot-pipeline *ot-cse-fixture* :O2)
+    (ot-check-clean "cse at O2" o2)
+    (ot-expect-body "cse at O2" "cse" o2
+                    '("(let %t0 i32 (i32.add x y))"
+                      "(let %t1 i32 (i32.mul %t0 %t0))"
+                      "(let %t3 i32 (i32.add %t1 %t0))"
+                      "(return %t3)"))
+    (expect-equal "cse: the congruent binding is counted" 1 (getf stats :gvn))))
+
+(defun ot-check-gvn-dominance ()
+  (multiple-value-bind (o2 stats) (ot-pipeline *ot-cse-branch-fixture* :O2)
+    (ot-check-clean "cse dominance" o2)
+    (ot-expect-body "cse dominance" "arms" o2
+                    '("(if c (then (let %t0 i32 (i32.mul x x))) (else (let %t0 i32 (i32.mul x x))))"
+                      "(return %t0)"))
+    (expect-equal "cse dominance: nothing is merged across two arms of one if"
+                  0 (getf stats :gvn))))
+
+(defun ot-check-inlining ()
+  (multiple-value-bind (o1 stats) (ot-pipeline *ot-inline-fixture* :O1)
+    (ot-check-clean "inline at O1" o1)
+    (ot-expect-body "inline at O1" "main" o1
+                    '("(let %t0 i32 (call helper x 1i32))" "(return %t0)"))
+    (expect-true "inline: the call survives at O1"
+                 (not (null (ot-body "helper" o1))))
+    (expect-equal "inline: the inliner does not run at O1" 0 (getf stats :inlined)))
+  (multiple-value-bind (o2 stats) (ot-pipeline *ot-inline-fixture* :O2)
+    (ot-check-clean "inline at O2" o2)
+    (let ((body (ot-body "main" o2)))
+      (expect-true "inline: the call site is opened up at O2"
+                   (ot-bodies-contain-p "inline at O2" body
+                                        '("(let __drg_inl0_%t0 i32 (i32.add x 1i32))"
+                                          "(return %t0)")))
+      (expect-true "inline: no call to the callee survives in the caller"
+                   (null (remove-if-not (lambda (line) (search "(call helper" line))
+                                        body))))
+    (expect-equal "inline: one call site is counted" 1 (getf stats :inlined))
+    (expect-equal "inline: the inlined callee is unreachable and removed"
+                  1 (getf stats :ufe))
+    (expect-true "inline: the inlined callee leaves the fns member"
+                 (null (ot-body "helper" o2)))))
+
+(defun ot-check-inline-caps ()
+  (multiple-value-bind (o2 stats) (ot-pipeline *ot-inline-chunky-fixture* :O2)
+    (ot-check-clean "inline cap at O2" o2)
+    (expect-equal "inline cap: a seven instruction callee is opened up at O2"
+                  1 (getf stats :inlined))
+    (expect-true "inline cap: the caller holds no call to the callee after the inline"
+                 (null (remove-if-not (lambda (line) (search "(call chunky" line))
+                                      (ot-body "main" o2)))))
+  (multiple-value-bind (os stats) (ot-pipeline *ot-inline-chunky-fixture* :Os)
+    (ot-check-clean "inline cap at Os" os)
+    (expect-equal "inline cap: the Os size guard refuses the same callee"
+                  0 (getf stats :inlined))
+    (ot-expect-body "inline cap at Os" "main" os
+                    '("(let %t0 i32 (call chunky x))" "(return %t0)"))))
+
+(defun ot-check-inline-recursion ()
+  (multiple-value-bind (o2 stats) (ot-pipeline *ot-recursive-fixture* :O2)
+    (ot-check-clean "inline recursion" o2)
+    (expect-equal "inline recursion: no recursive function is opened up"
+                  0 (getf stats :inlined))
+    (ot-expect-body "inline recursion" "spin" o2
+                    '("(let %t0 i32 (call spin n))" "(return %t0)"))
+    (ot-expect-body "inline recursion" "ping" o2
+                    '("(let %t0 i32 (call pong n))" "(return %t0)"))))
+
+(defun ot-check-licm ()
+  (multiple-value-bind (o1 stats) (ot-pipeline *ot-licm-fixture* :O1)
+    (ot-check-clean "licm at O1" o1)
+    (expect-equal "licm: no motion happens at O1" 0 (getf stats :licm))
+    (expect-true "licm: the invariant binding stays inside the loop at O1"
+                 (null (find-if-not (lambda (line) (search "(loop" line))
+                                    (ot-body "loopy" o1)))))
+  (multiple-value-bind (o2 stats) (ot-pipeline *ot-licm-fixture* :O2)
+    (ot-check-clean "licm at O2" o2)
+    (let ((body (ot-body "loopy" o2)))
+      (expect-equal "licm: the invariant binding is the first instruction of the preheader"
+                    "(let %t0 i32 (i32.mul x 3i32))" (first body))
+      (expect-true "licm: the loop keeps the loop variant binding"
+                   (not (null (find-if (lambda (line) (search "(i32.add %t0 i)" line))
+                                       body))))
+      (expect-true "licm: the loop form is still the second instruction"
+                   (and (not (null (second body)))
+                        (not (null (search "(loop" (second body)))))))
+    (expect-equal "licm: one binding is moved" 1 (getf stats :licm))))
+
+(defun ot-check-ufe ()
+  (multiple-value-bind (o2 stats) (ot-pipeline *ot-ufe-fixture* :O2)
+    (ot-check-clean "ufe" o2)
+    (expect-true "ufe: the exported function survives" (not (null (ot-body "entry" o2))))
+    (expect-true "ufe: the callee of a surviving function survives"
+                 (not (null (ot-body "used" o2))))
+    (expect-true "ufe: the function nothing reaches is removed" (null (ot-body "orphan" o2)))
+    (expect-equal "ufe: one function is removed" 1 (getf stats :ufe)))
+  (multiple-value-bind (o1 stats) (ot-pipeline *ot-ufe-fixture* :O1)
+    (ot-check-clean "ufe at O1" o1)
+    (expect-true "ufe: the function elimination does not run at O1"
+                 (not (null (ot-body "orphan" o1))))
+    (expect-equal "ufe: no function is counted at O1" 0 (getf stats :ufe)))
+  (multiple-value-bind (o2 stats) (ot-pipeline *ot-ufe-indirect-fixture* :O2)
+    (ot-check-clean "ufe indirect" o2)
+    (expect-true "ufe: an address taken function survives"
+                 (not (null (ot-body "addressed" o2))))
+    (expect-true "ufe: a call-indirect keeps every function of the module"
+                 (not (null (ot-body "spare" o2))))
+    (expect-equal "ufe: nothing is removed next to a call-indirect" 0 (getf stats :ufe))))
+
+(defun ot-check-wide-effects-preserved ()
+  (multiple-value-bind (o2 stats) (ot-pipeline *ot-wide-effects-fixture* :O2)
+    (declare (ignore stats))
+    (ot-check-clean "wide effects at O2" o2)
+    (let ((body (ot-body "keep-effects" o2)))
+      (expect-true "wide effects: the store is kept at O2"
+                   (not (null (member "(let %t0 unit (mem-store-i32 p v))" body
+                                      :test #'string=))))
+      (expect-true "wide effects: the io call is kept at O2"
+                   (not (null (member "(let %t1 unit (print-i32 v))" body
+                                      :test #'string=))))
+      (expect-true "wide effects: the trapping division is kept at O2"
+                   (not (null (find-if (lambda (line) (search "(i32.div-s v" line)) body))))
+      (expect-equal "wide effects: the two congruent pure expressions are merged"
+                    1 (length (remove-if-not (lambda (line) (search "(i32.add v v)" line))
+                                             body)))
+      (expect-true "wide effects: the surviving binding reads the merged value twice"
+                   (not (null (member "(let %t5 i32 (i32.add %t3 %t3))" body
+                                      :test #'string=))))
+      (expect-true "wide effects: the dead pure binding is still removed"
+                   (null (member "(let scratch i32 7i32)" body :test #'string=))))))
+
+(defun ot-check-wide-determinism ()
+  (let ((first (drogen:print-node (ot-pipeline *ot-inline-fixture* :O2)))
+        (second (drogen:print-node (ot-pipeline *ot-inline-fixture* :O2))))
+    (expect-equal "wide determinism: two O2 runs emit identical Core IR" first second))
+  (multiple-value-bind (first first-stats) (ot-pipeline *ot-licm-fixture* :O2)
+    (declare (ignore first))
+    (multiple-value-bind (second second-stats) (ot-pipeline *ot-licm-fixture* :O2)
+      (declare (ignore second))
+      (expect-equal "wide determinism: two O2 runs report identical stats"
+                    first-stats second-stats)))
+  (multiple-value-bind (first first-stats) (ot-pipeline *ot-cse-fixture* :O2)
+    (declare (ignore first))
+    (multiple-value-bind (second second-stats) (ot-pipeline *ot-cse-fixture* :O2)
+      (declare (ignore second))
+      (expect-equal "wide determinism: the value numbering report is stable"
+                    first-stats second-stats))))
+
+(defun ot-bench-path (name)
+  "The path of one benchmark program of tests/bench, resolved through ASDF so the check
+   is independent of the working directory."
+  (merge-pathnames (make-pathname :directory '(:relative "tests" "bench")
+                                  :name name :type "drg")
+                   (asdf:system-source-directory "drogen")))
+
+(defun ot-bench-emit (ir level)
+  "The (values wasm-length c99-length) pair of one module at one level."
+  (multiple-value-bind (optimized stats) (drogen:optimize-ir-pipeline ir :level level)
+    (declare (ignore stats))
+    (multiple-value-bind (wasm wdiags) (drogen:emit-wasm-module optimized)
+      (multiple-value-bind (c cdiags) (drogen:emit-c99-module optimized)
+        (expect-equal (format nil "bench ~A: wasm emission is clean" level)
+                      0 (length wdiags))
+        (expect-equal (format nil "bench ~A: c99 emission is clean" level)
+                      0 (length cdiags))
+        (values (and wasm (length wasm)) (and c (length c)))))))
+
+(defun ot-check-wide-benchmark-sizes ()
+  "The -O0 against -O2 size check of docs/SSA_OPTIMIZER.md section 8 over the programs of
+   tests/bench: every program emits on both backends at both levels, the aggregate
+   WebAssembly size at -O2 is never larger than the aggregate at -O0, and at least one
+   program is strictly smaller."
+  (let ((total-0 0) (total-2 0) (shrunk 0))
+    (dolist (name '("int-loop" "sum-calls" "cse-chain" "trap-div"))
+      (let ((source (uiop:read-file-string (ot-bench-path name) :external-format :utf-8)))
+        (multiple-value-bind (ir diags)
+            (drogen:lower-source source :file (concatenate 'string name ".drg"))
+          (expect-equal (format nil "benchmark ~A: lowering is clean" name)
+                        0 (length diags))
+          (multiple-value-bind (wasm0 c00) (ot-bench-emit ir :O0)
+            (multiple-value-bind (wasm2 c02) (ot-bench-emit ir :O2)
+              (expect-true (format nil "benchmark ~A: both levels emit wasm" name)
+                           (and wasm0 wasm2))
+              (expect-true (format nil "benchmark ~A: both levels emit c99" name)
+                           (and c00 c02))
+              (expect-true (format nil "benchmark ~A: O2 is never larger than O0" name)
+                           (<= (or wasm2 0) (or wasm0 0)))
+              (incf total-0 (or wasm0 0))
+              (incf total-2 (or wasm2 0))
+              (when (< (or wasm2 0) (or wasm0 0))
+                (incf shrunk)))))))
+    (expect-true "benchmark: the aggregate wasm size shrinks at O2"
+                 (and (<= total-2 total-0) (> shrunk 0)))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Suite entry point
@@ -1058,6 +1469,16 @@
     (ot-check-ssa-effect-preserved)
     (ot-check-ssa-pipeline-determinism)
     (ot-check-ssa-opt-levels)
+    (ot-check-gvn-cse)
+    (ot-check-gvn-dominance)
+    (ot-check-inlining)
+    (ot-check-inline-caps)
+    (ot-check-inline-recursion)
+    (ot-check-licm)
+    (ot-check-ufe)
+    (ot-check-wide-effects-preserved)
+    (ot-check-wide-determinism)
+    (ot-check-wide-benchmark-sizes)
     (ot-check-end-to-end)
     (ot-check-example "math_utils")
     (ot-check-example "loops")

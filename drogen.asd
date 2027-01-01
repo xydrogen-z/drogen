@@ -18,6 +18,11 @@
                ;; backends read, so it is loaded before the stages that consult it
                (:file "src/checker/ir-checker")
                (:file "src/opt/optimize")
+               ;; value numbering, inlining, loop motion, and unreachable function
+               ;; elimination reuse the SSA scaffolding and the per function passes of
+               ;; src/opt/optimize, and the driver of the optimization levels lives at
+               ;; the bottom of this file, so it loads right after it
+               (:file "src/opt/passes")
                ;; the fuel meter reads the Core IR shape the checker fixes and the emitters
                ;; honour, and the driver threads its budget into both backends, so it
                ;; loads after the checker and before the backends

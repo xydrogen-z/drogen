@@ -1,0 +1,12 @@
+;; trap-div.drg: a program that traps on purpose.
+;;
+;; i32.div-s traps on a zero divisor and on the signed overflow of i32.min by -1. No pass
+;; of any optimization level may fold, move, or remove it, so div-by(9, 0) traps at every
+;; level with the same message and div-by(9, 3) is 3 at every level.
+
+(module bench-trap
+  (version "0.1")
+  (exports div-by)
+  (imports)
+  (def-fn div-by ((a i32) (b i32)) -> i32 ! (panic)
+    (i32.div-s a b)))
