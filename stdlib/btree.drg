@@ -244,8 +244,8 @@
                   (u2 i32 (split-child nr 0i32))
                   (r i32 (insert-nonfull nr key val))]
               (set-finish t r)))
-          (let [(r i32 (insert-nonfull root key val))]
-            (set-finish t r)))))
+          (let [(r2 i32 (insert-nonfull root key val))]
+            (set-finish t r2)))))
 
   ;; ------------------------------------------------------------------------------------
   ;; lookup
@@ -266,8 +266,8 @@
               1i32
               (if (i32.lt key k)
                   (if (i32.eq (node-is-leaf node) 0i32)
-                      (let [(c i32 (mem-load-i32 (child-addr node i)))]
-                        (find-has c key 0i32 (node-count c)))
+                      (let [(c2 i32 (mem-load-i32 (child-addr node i)))]
+                        (find-has c2 key 0i32 (node-count c2)))
                       0i32)
                   (find-has node key (i32.add i 1i32) count))))))
 
@@ -288,8 +288,8 @@
               (mem-load-i32 (val-addr node i))
               (if (i32.lt key k)
                   (if (i32.eq (node-is-leaf node) 0i32)
-                      (let [(c i32 (mem-load-i32 (child-addr node i)))]
-                        (find-or c key default 0i32 (node-count c)))
+                      (let [(c2 i32 (mem-load-i32 (child-addr node i)))]
+                        (find-or c2 key default 0i32 (node-count c2)))
                       default)
                   (find-or node key default (i32.add i 1i32) count))))))
 
