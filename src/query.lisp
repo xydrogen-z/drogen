@@ -365,13 +365,16 @@ shape (exports (add)) and the surface shape (exports add) both yield one name."
 (defparameter *query-unsafe-kind-table*
   '(("unsafe-cast" . "raw-pointer-cast")
     ("unchecked-get" . "unchecked-index")
-    ("unchecked-set" . "unchecked-index"))
+    ("unchecked-set" . "unchecked-index")
+    ("ptr-add-unchecked" . "unchecked-pointer-arithmetic")
+    ("ptr-sub-unchecked" . "unchecked-pointer-arithmetic"))
   "The surface spellings of the operation kinds of docs/CAPABILITIES.md section 8.2 that
-this stage of issue #181 gives a spelling, and the operation kind each one reports. The
-spellings are the ones the surface lowerer of src/lower/lower.lisp gates with DRG-E3004.")
+this stage gives a spelling, and the operation kind each one reports. The spellings are
+the ones the surface lowerer of src/lower/lower.lisp gates with DRG-E3004.")
 
 (defparameter *query-unsafe-kind-order*
-  '("raw-pointer-cast" "unchecked-index" "bit-pun" "inline-intrinsic")
+  '("raw-pointer-cast" "unchecked-index" "unchecked-pointer-arithmetic" "bit-pun"
+    "inline-intrinsic")
   "The canonical order of the operation kinds of docs/CAPABILITIES.md section 8.5.")
 
 (defun query-unsafe-kinds-in (node acc)
@@ -390,7 +393,8 @@ spellings are the ones the surface lowerer of src/lower/lower.lisp gates with DR
 
 (defun query-unsafe-operation-kinds (node)
   "The operation kinds of docs/CAPABILITIES.md section 8.2 that the unsafe block NODE
-holds, in the canonical order raw-pointer-cast, unchecked-index, bit-pun, inline-intrinsic,
+holds, in the canonical order raw-pointer-cast, unchecked-index,
+unchecked-pointer-arithmetic, bit-pun, inline-intrinsic,
 each listed once. The scan reads the surface forms of the block at any depth, so a nested
 block and a nested closure report the kinds they hold, and the list is ordered by the
 canonical kind order, never by the order the forms appear in."

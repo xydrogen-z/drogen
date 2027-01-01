@@ -1,0 +1,140 @@
+;; pointer_arith_demo.drg: explicit pointer arithmetic and slice sub-ranging (issue #172).
+;;
+;; This is the dogfood example of issue #172. Every primitive of the pointer arithmetic
+;; and slice sub-ranging surface of docs/POINTER_ARITH.md appears here with its checked
+;; signature:
+;;
+;;   (ptr-add p n)     (p (mut-ptr T))(n i32) -> (mut-ptr T)  ! (panic)
+;;   (ptr-offset p n)  the exact spelling of issue #172, one Core IR node with ptr-add
+;;   (ptr-sub p n)     (p (mut-ptr T))(n i32) -> (mut-ptr T)  ! (panic)
+;;   (ptr-diff a b)    (a (ptr T))(b (ptr T))     -> i64      ! (panic)
+;;   (slice-sub s a b) (s (slice T))(a i32)(b i32) -> (slice T) ! (alloc panic)
+;;   (ptr-add-unchecked p n), (ptr-sub-unchecked p n)          ! (unsafe)
+;;
+;; The element step is step(T) = size-of(T) of docs/ABI.md section 4, so a step of an
+;; (mut-ptr i32) moves four bytes and the arithmetic of this module never touches a byte
+;; of the linear memory before its range check has passed.
+;;
+;; Every distance this module returns is measured with ptr-diff against the pointer it
+;; started from, so the result is an element count that does not depend on the address the
+;; arena handed out: the harnesses assert the same small integers on both backends.
+;;
+;; Three properties are pinned by the conformance harnesses:
+;;   - ptr-add and ptr-sub move by whole elements, so a one element step is a distance of
+;;     1, a one element step backwards is -1, and a step and its inverse return the
+;;     original address, which is what lets cross-sum read both elements back;
+;;   - slice-sub is zero copy and half open: it narrows a four element view to two
+;;     elements with the same payload bytes, an empty range is legal, and a reversed or a
+;;     too large range is a deterministic trap on both backends;
+;;   - the unchecked forms of section 2.7 wrap modulo 2^32 instead of trapping, so an
+;;     unchecked step of 536870912 elements lands 2^31 bytes away and its element distance
+;;     back to the base is -536870912 on both backends.
+;;
+;; Compile it straight from the command line:
+;;   drogen check examples/pointer_arith_demo.drg
+;;   drogen build examples/pointer_arith_demo.drg --target wasm -o pointer_arith_demo.wasm
+;;   drogen build examples/pointer_arith_demo.drg --target c -o pointer_arith_demo.c
+;;
+;; tests/conformance/run_pointer_arith_demo_wasm.mjs and
+;; tests/conformance/run_pointer_arith_demo_c99.c execute both emitted artifacts and
+;; assert the same values and the same traps.
+
+(module pointer-arith-demo
+  (version "0.1")
+  (exports step-distance back-distance cross-sum make-slice sub-len sub-first sub-empty
+           unsafe-distance unsafe-wrap walk-high walk-guard sub-reversed sub-high)
+  (imports)
+  ;; The element distance of one ptr-add step of an (mut-ptr i32): one whole element, so
+  ;; the result is 1 whatever the arena address is.
+  (def-fn step-distance ((n i32)) -> i32 ! (alloc panic)
+    (let [(slot i32 n)
+          (base (mut-ptr i32) (addr-of slot))
+          (next (mut-ptr i32) (ptr-add base 1i32))
+          (d i64 (ptr-diff next base))]
+      (i64.to-i32-wrap d)))
+  ;; The same step backwards with ptr-sub: a negative element count of -1.
+  (def-fn back-distance ((n i32)) -> i32 ! (alloc panic)
+    (let [(slot i32 n)
+          (base (mut-ptr i32) (addr-of slot))
+          (prev (mut-ptr i32) (ptr-sub base 1i32))
+          (d i64 (ptr-diff prev base))]
+      (i64.to-i32-wrap d)))
+  ;; A cursor over two separate arena slots: ptr-sub then ptr-add returns the address it
+  ;; started from, so the second read lands on b rather than on a.
+  (def-fn cross-sum ((a i32) (b i32)) -> i32 ! (alloc panic)
+    (let [(va i32 a)
+          (vb i32 b)
+          (pa (mut-ptr i32) (addr-of va))
+          (pb (mut-ptr i32) (addr-of vb))
+          (there (mut-ptr i32) (ptr-sub pb 1i32))
+          (back (mut-ptr i32) (ptr-add there 1i32))]
+      (i32.add (ptr-read pa) (ptr-read back))))
+  ;; Build a four element (slice i32) in the arena holding a, b, c, and d, and return the
+  ;; address of its eight byte fat pointer descriptor. The descriptor is the two words of
+  ;; docs/ABI.md section 5: the payload offset, then the element count.
+  (def-fn make-slice ((a i32) (b i32) (c i32) (d i32)) -> i32 ! (alloc)
+    (let [(data i32 (alloc-bytes 16i32))
+          (desc i32 (alloc-bytes 8i32))
+          (w1 i32 (i32.add data 4i32))
+          (w2 i32 (i32.add data 8i32))
+          (w3 i32 (i32.add data 12i32))
+          (len-word i32 (i32.add desc 4i32))
+          (s0 unit (mem-store-i32 data a))
+          (s1 unit (mem-store-i32 w1 b))
+          (s2 unit (mem-store-i32 w2 c))
+          (s3 unit (mem-store-i32 w3 d))
+          (s4 unit (mem-store-i32 desc data))
+          (s5 unit (mem-store-i32 len-word 4i32))]
+      desc))
+  ;; slice-sub s 1 3 narrows the four element view to two elements without copying a byte.
+  (def-fn sub-len ((s (slice i32))) -> i32 ! (alloc panic)
+    (slice-len (slice-sub s 1i32 3i32)))
+  ;; Element 0 of that narrowed view is element 1 of the source, so the sub-range really
+  ;; shifted the payload offset by one step of step(i32) = 4.
+  (def-fn sub-first ((s (slice i32))) -> i32 ! (alloc panic)
+    (let [(w (slice i32) (slice-sub s 1i32 3i32))]
+      (slice-get w 0i32)))
+  ;; An empty result is legal: the half open range [2, 2) has length 0 and never traps.
+  (def-fn sub-empty ((s (slice i32))) -> i32 ! (alloc panic)
+    (slice-len (slice-sub s 2i32 2i32)))
+  ;; The unchecked form of section 2.7 inside an unsafe block: the same element step with
+  ;; the range check of section 2.3 left out, so the distance is still one element.
+  (def-fn unsafe-distance ((n i32)) -> i32 ! (alloc panic unsafe)
+    (let [(slot i32 n)
+          (base (mut-ptr i32) (addr-of slot))
+          (next (mut-ptr i32) (unsafe (ptr-add-unchecked base 1i32)))
+          (d i64 (ptr-diff next base))]
+      (i64.to-i32-wrap d)))
+  ;; The unchecked wrap of section 3.3: 536870912 elements is 2^31 bytes, so the wrapped
+  ;; carrier is the base address minus 2^31 and the element distance back to the base is
+  ;; -536870912 on both backends.
+  (def-fn unsafe-wrap ((n i32)) -> i32 ! (alloc panic unsafe)
+    (let [(slot i32 n)
+          (base (mut-ptr i32) (addr-of slot))
+          (next (mut-ptr i32) (unsafe (ptr-add-unchecked base 536870912i32)))
+          (d i64 (ptr-diff next base))]
+      (i64.to-i32-wrap d)))
+  ;; The trap path of section 3.2: four hundred million bytes past the base is past the
+  ;; byte size of the linear memory, so the checked arithmetic traps before the result is
+  ;; produced.
+  (def-fn walk-high ((n i32)) -> i32 ! (alloc panic)
+    (let [(slot i32 n)
+          (base (mut-ptr i32) (addr-of slot))
+          (next (mut-ptr i32) (ptr-add base 100000000i32))
+          (d i64 (ptr-diff next base))]
+      (i64.to-i32-wrap d)))
+  ;; The trap path below the guard: -1000i32 elements is -4000 bytes, which lands below
+  ;; DRG_MEM_GUARD 0x0008, so the result is not a usable pointer and the form traps.
+  (def-fn walk-guard ((n i32)) -> i32 ! (alloc panic)
+    (let [(slot i32 n)
+          (base (mut-ptr i32) (addr-of slot))
+          (prev (mut-ptr i32) (ptr-add base -1000i32))
+          (d i64 (ptr-diff prev base))]
+      (i64.to-i32-wrap d)))
+  ;; A reversed half open range is caught by the start > end comparison of section 4.2.
+  (def-fn sub-reversed ((s (slice i32))) -> i32 ! (alloc panic)
+    (slice-len (slice-sub s 3i32 1i32)))
+  ;; An end bound past the element count is caught by the (uint32_t) end > len comparison
+  ;; of section 4.6, so a five element range over a four element view traps.
+  (def-fn sub-high ((s (slice i32))) -> i32 ! (alloc panic)
+    (slice-len (slice-sub s 0i32 5i32))))

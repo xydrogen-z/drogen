@@ -2086,6 +2086,9 @@
                  (list (list "i64.extend_i32_s")
                        (list "i64.sub")
                        (list "local.set" temp)
+                       ;; The remainder is the trap of section 3.2, so the temp is pushed
+                       ;; again as the dividend of the i64.rem_s that tests it.
+                       (list "local.get" temp)
                        (list "i64.const" step)
                        (list "i64.rem_s")
                        (list "i64.eqz")

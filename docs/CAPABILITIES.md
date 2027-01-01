@@ -203,13 +203,16 @@ block inside a function that does not declare `unsafe`, and a declared `unsafe` 
 block and no call to an `unsafe` function needs), and the `unsafe` member of the `drogen
 query` record of section 8.5.
 
-The stage 2 implementation gives two of the four operation kinds of section 8.2 a surface
-spelling and gates them: the raw pointer cast and the unchecked index. The two spellings
-are provided by the language, the way the linear memory and typed pointer primitives are:
+The stage 2 implementation gives three of the five operation kinds of section 8.2 a surface
+spelling and gates them: the raw pointer cast, the unchecked index, and the unchecked
+pointer arithmetic of `docs/POINTER_ARITH.md` section 2.7. The spellings are provided by
+the language, the way the linear memory and typed pointer primitives are:
 
     (unsafe-cast T x)                 the raw pointer cast of section 8.2
     (unchecked-get ptr Name idx)      the unchecked index of section 8.2
     (unchecked-set ptr Name idx val)
+    (ptr-add-unchecked p n)           the unchecked pointer arithmetic of section 8.2
+    (ptr-sub-unchecked p n)
 
 The cast reinterprets one i32 address word between an integer address and a typed pointer,
 so it lowers to the one `raw-cast` instruction, which carries the `unsafe` effect and emits
@@ -255,7 +258,7 @@ row:
 
 ### 8.2 Operations that require `unsafe`
 
-The four operation kinds below are the whole closed set that the `unsafe` capability exists
+The five operation kinds below are the whole closed set that the `unsafe` capability exists
 for. Each one is a static property of the source form, never inferred from a value, and each
 one MUST appear inside a `(unsafe ...)` block of section 8.3.
 
@@ -263,6 +266,7 @@ one MUST appear inside a `(unsafe ...)` block of section 8.3.
 | --- | --- | --- |
 | raw pointer cast | a cast between an integer address and a pointer, or between `(ptr A)` and `(ptr B)` | the checker cannot relate the resulting address to the extent or the alignment of the type it names. |
 | unchecked indexing | an array or slice index that the checker cannot prove inside the extent | the bounds rule of `docs/ABI.md` section 3.4 stops being enforced at the static level, so the program asserts the proof it did not give. |
+| unchecked pointer arithmetic | a pointer offset that skips the range check of `docs/POINTER_ARITH.md` section 2.3 and wraps the carrier modulo 2^32 | the guard and extent check of that section is what keeps the result inside the linear memory, so the program asserts the bound it did not prove. |
 | bit punned memory | reinterpreting the bytes of a region of one type as another type, for example a `f32` word read as an `i32` | the two types of `docs/ABI.md` section 2 have different validity and alignment rules, so the reinterpretation is a claim the checker cannot verify. |
 | inline intrinsic | an inline C or Wasm intrinsic emitted into the body, for example a direct load, store, or byte operation of the target | the operation bypasses the effect and bounds rules of the Core IR and reaches the machine or the instruction set directly. |
 
@@ -319,7 +323,7 @@ Rules:
   is still a deterministic trap on both backends.
 - A `def-extern` needs no `unsafe` for its own declaration; the `ffi` tag of section 1
   covers the call. `unsafe` is required only where the module itself performs one of the
-  four operations.
+  five operations.
 - A function that declares `unsafe` and is called from a function that does not is
   `DRG-E3004`, exactly like a call that is missing any other capability.
 
@@ -351,8 +355,9 @@ extension adds exactly one member, `unsafe`, and moves nothing else.
 
 - `blocks` holds one entry per `(unsafe ...)` form of section 8.3: the name of the enclosing
   function, the source span of the form, and the operation kinds of section 8.2 the block
-  contains, in the canonical order `raw-pointer-cast`, `unchecked-index`, `bit-pun`,
-  `inline-intrinsic`. Kinds are spelled as the table of section 8.2 spells them and are
+  contains, in the canonical order `raw-pointer-cast`, `unchecked-index`,
+  `unchecked-pointer-arithmetic`, `bit-pun`, `inline-intrinsic`. Kinds are spelled as the
+  table of section 8.2 spells them and are
   listed once each, so a block with three raw casts reports one kind.
 - `functions` holds one entry per `def-fn` whose declared effect set contains `unsafe`, with
   the function name and its effect list rendered in the rank order of section 1, so `unsafe`

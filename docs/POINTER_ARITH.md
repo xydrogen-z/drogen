@@ -2,38 +2,36 @@
 
 | Field | Value |
 | --- | --- |
-| Status | **Planned (#172), not yet implemented on `main`** |
+| Status | **Implemented in part (#172): sections 2.7, 2.8, and 4.2 landed; `ptr-align-ok`, `(mut-slice T)`, and `slice-set` are still planned** |
 | Version | 0.1 |
 | License | `AGPL-3.0-or-later` |
 | Provenance | Cleanroom, original work. No third-party source, table, or runtime code. |
 | Issue | #172 (Add explicit pointer arithmetic and slice sub-ranging primitives) |
-| Implementation state | Planned. No `ptr-add`, `ptr-offset`, `ptr-sub`, `ptr-diff`, `ptr-align-ok`, `slice-sub`, or `slice-set` primitive exists in the checker, the lowering, the WebAssembly backend, the C99 backend, or `include/drogen_rt.h` on `main` today. The only implemented view primitives are `str-len`, `bytes-len`, `bytes-get`, `slice-len`, and `slice-get` of issue #67. |
+| Implementation state | `ptr-add`, `ptr-offset`, `ptr-sub`, `ptr-diff`, `slice-sub`, `ptr-add-unchecked`, and `ptr-sub-unchecked` are implemented in the checker, the lowering, the WebAssembly backend, the C99 backend, and `include/drogen_rt.h`. Still planned: `ptr-align-ok`, the `(mut-slice T)` descriptor, and `slice-set`. The view primitives of issue #67 (`str-len`, `bytes-len`, `bytes-get`, `slice-len`, `slice-get`) are unchanged. |
 | Depends on | [SPEC.md](SPEC.md), [ABI.md](ABI.md), [CORE_IR.md](CORE_IR.md), [CAPABILITIES.md](CAPABILITIES.md), [DIAGNOSTICS.md](DIAGNOSTICS.md), [OWNERSHIP.md](OWNERSHIP.md), [ALLOCATORS.md](ALLOCATORS.md), [CLEANROOM.md](CLEANROOM.md) |
 | Blocked by | #169 (typed pointers), #170 (stack aggregates), #181 (`unsafe`) |
 
-> **Status: Planned (#172), not yet implemented on `main`.**
+> **Status: implemented in part (#172).**
 >
-> This document is a specification only. Every form, type, effect row, trap message, and
-> runtime helper named below is a target that an implementation MUST satisfy. On `main`
-> today a program that spells `(ptr-add ...)`, `(ptr-offset ...)`, `(ptr-sub ...)`,
-> `(ptr-diff ...)`, `(ptr-align-ok ...)`, `(slice-sub ...)`, or `(slice-set ...)` is rejected
-> with `DRG-E4001`, because none of these heads is a known primitive. The typed pointers the
-> first five forms take as operands are themselves planned in issue #169, so a conforming
-> compiler refuses the whole surface of this document until issue #169 lands, regardless of
-> how much of this document is implemented first.
+> Every form, type, effect row, trap message, and runtime helper named below is a target
+> that an implementation MUST satisfy. The checked arithmetic of sections 2.3 to 2.5, the
+> unchecked forms of section 2.7, and the `slice-sub` of section 4.2 are implemented on
+> `main` today. A program that spells `(ptr-align-ok ...)`, `(slice-set ...)`, or that
+> names the `(mut-slice T)` descriptor of section 4.4 is still rejected, because those
+> three heads are not known primitives yet.
 
 ## Status at a glance
 
 | Section | Status | Implementation on `main` |
 | --- | --- | --- |
 | 1. Motivation and dependencies | Planned (#172) | Fat pointer views of issue #67 only |
-| 2. Pointer arithmetic primitives | Planned (#172) | None |
-| 3. Alignment, overflow, and trap rules | Planned (#172) | The alignment rule of [ABI.md](ABI.md) section 3.5 exists for the memory primitives |
-| 4. Slice descriptors and sub-ranging | Planned (#172) | `slice-len` and `slice-get` exist (issue #67); `slice-sub` and `slice-set` do not |
-| 5. Unsafe gating | Planned (#172, #181) | The `unsafe` tag is `DRG-E3004` today |
+| 2. Pointer arithmetic primitives | Implemented (#172), except `ptr-align-ok` | `ptr-add`, `ptr-offset`, `ptr-sub`, `ptr-diff`, and the unchecked forms of section 2.7 |
+| 3. Alignment, overflow, and trap rules | Implemented (#172) | The alignment rule of [ABI.md](ABI.md) section 3.5 exists for the memory primitives, and every trap message of section 3.2 is emitted by both backends |
+| 4. Slice descriptors and sub-ranging | Implemented in part (#172) | `slice-len`, `slice-get` (issue #67), and `slice-sub` exist; `(mut-slice T)` and `slice-set` do not |
+| 5. Unsafe gating | Implemented (#172, #181) | The `unsafe` tag is `DRG-E3004`, the unchecked arithmetic forms need an `(unsafe ...)` block, and `drogen query` reports them as the fifth operation kind |
 | 6. Diagnostics | Planned (#172) | Reused codes: `DRG-E3003`, `DRG-E3004`, `DRG-E4001`, `DRG-E4002` |
 | 7. Determinism and provenance rules | Planned (#172) | Partial: the byte offset model of [ABI.md](ABI.md) section 3 exists |
-| 8. Conformance and verification plan | Plan only | No fixtures yet |
+| 8. Conformance and verification plan | Partial (#172) | `pos-pointer-arith.drg`, `neg-pointer-arith-effect.drg`, `examples/pointer_arith_demo.drg`, and the two parity runners of that example; the `ptr-align-ok` and `slice-set` cases of 8.1 and 8.2 wait on those primitives |
 | 9. Provenance | Planned (#172) | Not applicable |
 
 The key words MUST, MUST NOT, SHOULD, and MAY are normative and carry the meaning given in
@@ -644,8 +642,15 @@ C99 text MUST be the message of section 3.2.
 
 ## 8. Conformance and Verification Plan (Planned, #172)
 
-No fixture of this section exists on `main` yet. The plan is three groups, run against both
-backends unless a group says otherwise.
+The plan is three groups, run against both backends unless a group says otherwise. The
+fixtures that exist today are `tests/conformance/fixtures/pos-pointer-arith.drg`, the
+negative fixture `neg-pointer-arith-effect.drg`, and the runtime pair
+`examples/pointer_arith_demo.drg` with its
+`tests/conformance/run_pointer_arith_demo_wasm.mjs` and `run_pointer_arith_demo_c99.c`
+runners, which pin the `walk-array`, `negative-index`, `ptr-diff`, `unchecked-wrap`,
+`slice/sub-range`, `sub-empty`, `oob-high`, `oob-guard`, `sub-range-reversed`, and
+`sub-range-high` cases below. The `align-ok` and `sub-mut-set` cases wait on `ptr-align-ok`,
+`(mut-slice T)`, and `slice-set`, as do the `set-immutable` and `set-index-high` negatives.
 
 ### 8.1 Positive cases
 

@@ -9,7 +9,11 @@
 ;;; emit-wasm-module reached through emit-wasm-source.
 ;;;
 ;;; Positive fixtures, named pos-*.drg, must validate cleanly and emit a well framed
-;;; WebAssembly MVP module whose bytes are identical across two runs.
+;;; WebAssembly MVP module whose bytes are identical across two runs, and the same source
+;;; must also emit a C99 translation unit through emit-c99-source that is identical across
+;;; two runs. The two halves are what the parity obligation of docs/POINTER_ARITH.md
+;;; section 7.4 asks of every conformance fixture: no backend may refuse a program the
+;;; other one accepts.
 ;;;
 ;;; Negative fixtures, named neg-*.drg, must be rejected with the exact diagnostic code
 ;;; stored in the matching neg-*.expected file.
@@ -76,7 +80,22 @@
         (expect-equal (format nil "~A: second run diagnostics" label) 0
                       (length again-diagnostics))
         (expect-true (format nil "~A: byte identical across two runs" label)
-                     (equalp bytes again)))))
+                     (equalp bytes again))))
+    ;; The strict C99 build of the same fixture must accept it as well, so a primitive
+    ;; that only one backend can lower is a conformance failure.
+    (multiple-value-bind (text c99-diagnostics)
+        (drogen:emit-c99-source source :file name)
+      (expect-equal (format nil "~A: no C99 diagnostics~@[ (~{~A~^, ~})~]" label
+                            (mapcar #'drogen:diagnostic-code c99-diagnostics))
+                    0 (length c99-diagnostics))
+      (expect-true (format nil "~A: emits a C99 translation unit" label)
+                   (and (stringp text) (> (length text) 0)))
+      (multiple-value-bind (again again-diagnostics)
+          (drogen:emit-c99-source source :file name)
+        (expect-equal (format nil "~A: second C99 run diagnostics" label) 0
+                      (length again-diagnostics))
+        (expect-true (format nil "~A: the C99 unit is identical across two runs" label)
+                     (and (stringp again) (string= text again))))))
   t)
 
 ;;; -------------------------------------------------------------------------------------

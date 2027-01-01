@@ -1,0 +1,45 @@
+;; Positive conformance fixture: the pointer arithmetic and slice sub-ranging primitives of
+;; issue #172. The module steps a typed pointer with ptr-offset, steps it back with
+;; ptr-sub, measures the element distance of two cursors with ptr-diff, and narrows a
+;; (slice i32) to the half open range [0, 1) with slice-sub. Every primitive carries the
+;; effect set of docs/POINTER_ARITH.md section 2.8, so the module must validate cleanly and
+;; emit a well framed Wasm module and a well formed C99 translation unit.
+(ir-module example/pointer-arith
+  (version "0.1")
+  (imports)
+  (globals)
+  (types)
+  (fns
+    (ir-fn step
+      (params (p (mut-ptr i32)) (n i32))
+      (ret (mut-ptr i32))
+      (effects panic)
+      (locals (q (mut-ptr i32)))
+      (body
+        (let q (mut-ptr i32) (ptr-offset p n))
+        (return q)))
+    (ir-fn back
+      (params (p (mut-ptr i32)) (n i32))
+      (ret (mut-ptr i32))
+      (effects panic)
+      (locals (q (mut-ptr i32)))
+      (body
+        (let q (mut-ptr i32) (ptr-sub p n))
+        (return q)))
+    (ir-fn distance
+      (params (a (ptr i32)) (b (ptr i32)))
+      (ret i64)
+      (effects panic)
+      (locals (d i64))
+      (body
+        (let d i64 (ptr-diff a b))
+        (return d)))
+    (ir-fn head
+      (params (s (slice i32)))
+      (ret (slice i32))
+      (effects alloc panic)
+      (locals (w (slice i32)))
+      (body
+        (let w (slice i32) (slice-sub s 0i32 1i32))
+        (return w))))
+  (exports (step) (back) (distance) (head)))
