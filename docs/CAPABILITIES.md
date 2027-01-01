@@ -189,14 +189,22 @@ missing file, the same argument count, and the same `-1` for an absent variable.
 - [BACKEND_WASM.md](BACKEND_WASM.md) and [BACKEND_NATIVE.md](BACKEND_NATIVE.md) for the
   emitted artifacts.
 
-## 8. Planned Extension: Unsafe Capability and Blocks (Planned, #181)
+## 8. Extension: Unsafe Capability and Blocks (Stage 1, #181)
 
-**Planned (#181), not yet implemented on `main`.** Sections 1 to 7 describe the checks that
-ship today and stay exactly as written. This section is the normative target for the follow
-up work: an explicit `unsafe` capability tag, a `(unsafe ...)` block, a checker diagnostic
-for every operation that leaves the checked region, and a query hook that lists them. Until
-the feature lands, a program that spells `(unsafe ...)` is rejected as an unknown form and
-the tag `unsafe` is still `DRG-E3004`, because it is not yet a row of the table in section 1.
+**Stage 1 of #181 is implemented.** Sections 1 to 7 describe the checks that ship today and
+stay exactly as written. This section is the normative target for the follow up work: an
+explicit `unsafe` capability tag, a `(unsafe ...)` block, a checker diagnostic for every
+operation that leaves the checked region, and a query hook that lists them.
+
+The stage 1 implementation lands the `unsafe` capability tag of section 8.1 at rank 7 in
+the surface and Core IR effect tables, the `(unsafe ...)` block of section 8.3 as a lexical
+expression form of the surface lowerer, the two declaration diagnostics of section 8.4 (a
+block inside a function that does not declare `unsafe`, and a declared `unsafe` that no
+block and no call to an `unsafe` function needs), and the `unsafe` member of the `drogen
+query` record of section 8.5. None of the four operation kinds of section 8.2 has a surface
+spelling yet, so no block reports a kind and no operation kind is gated: a raw cast, an
+unchecked index, a bit punned read, and an inline intrinsic are the work of a later stage
+of #181, and until they land the operation kinds list of a query block is the empty list.
 
 Every rule below is written so that a future implementation can land each part from small to
 large without changing a single byte of the output of a program that uses no unsafe

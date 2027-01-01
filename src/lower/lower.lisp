@@ -100,6 +100,24 @@
   of the global it names. A def-const of Issue #89 is an immutable global and a def-global
   is a mutable one.")
 
+(defvar *lower-unsafe-declared-p* nil
+  "True when the def-fn under construction declares the unsafe effect of issue #181. The
+  declaration is the only way a function acquires the capability, so a (unsafe ...) block
+  lowered while this is nil is DRG-E3004 at the declaration of the enclosing function.")
+
+(defvar *lower-unsafe-used-p* nil
+  "True when the body of the def-fn under construction holds an unsafe block or a call to a
+  function that declares the unsafe effect of issue #181. It records that a declared unsafe
+  effect is used, so a tag that no block and no unsafe call needs is DRG-E3004.")
+
+(defvar *lower-current-fn-name* nil
+  "The surface name of the def-fn under construction, or nil outside one. The unsafe
+  diagnostics of issue #181 name the enclosing symbol.")
+
+(defvar *lower-current-fn-node* nil
+  "The surface (def-fn ...) node of the function under construction, or nil outside one. The
+  declaration level diagnostics of issue #181 are reported on its span.")
+
 (defvar *lower-contracts-mode* :check
   "The contract lowering mode of the current lowering run: :check lowers every pre, post,
   and invariant clause into deterministic trap checks, and :strip removes every contract
@@ -130,9 +148,11 @@
   "The Core IR scalar type names the v0.1 lowering subset understands.")
 
 (defparameter *lower-effect-tags*
-  '("pure" "alloc" "io" "ffi" "panic" "fs" "env")
+  '("pure" "alloc" "io" "ffi" "panic" "fs" "env" "unsafe")
   "The effect tags accepted in a surface effect set, the same set as *ir-effect-tags* of the
-   checker so a surface function can declare every capability of docs/CAPABILITIES.md.")
+   checker so a surface function can declare every capability of docs/CAPABILITIES.md. The
+   unsafe tag of issue #181 is appended at rank 7, so the canonical order of the tags a
+   program already names never changes.")
 
 (defparameter *lower-bool-result-ops*
   '("eq" "ne" "lt" "gt" "le" "ge"
@@ -409,14 +429,14 @@
                              :expected "an effect tag"
                              :found (lower-describe tag-node)
                              :message "An effect set entry must be a bare effect tag."
-                             :repair-hint "write one of pure, alloc, io, ffi, panic, fs, env")
+                             :repair-hint "write one of pure, alloc, io, ffi, panic, fs, env, unsafe")
                  (setf ok nil))
                 ((not (member name *lower-effect-tags* :test #'string=))
                  (lower-diag tag-node
                              :expected *lower-effect-tags*
                              :found name
                              :message (format nil "Unknown effect tag ~A." name)
-                             :repair-hint "write one of pure, alloc, io, ffi, panic, fs, env")
+                             :repair-hint "write one of pure, alloc, io, ffi, panic, fs, env, unsafe")
                  (setf ok nil))
                 (t (push name tags)))))
           (and ok (nreverse tags))))))
@@ -749,6 +769,85 @@
                         :code "DRG-E4001")
             (values '() nil nil))
            (t (values '() (lower-unit node) "unit"))))))))
+
+;;; -------------------------------------------------------------------------------------
+;;; The (unsafe ...) block of issue #181
+;;; -------------------------------------------------------------------------------------
+;;; An unsafe block is the surface form
+;;;
+;;;     (unsafe EXPR ...)
+;;;
+;;; of docs/CAPABILITIES.md section 8.3. Its body is a sequence of expressions in the same
+;;; scope and with the same value and result as a (do ...) block: every expression but the
+;;; last one must have type unit, because its value is never read, and the last one is the
+;;; value of the block. The block is the lexical scope of the capability, so it lowers to
+;;; no Core IR instruction of its own: a module that spells no unsafe block emits exactly
+;;; the bytes it emitted before the extension landed.
+;;;
+;;; The declaration is the only way a function acquires the capability. A block inside a
+;;; function that does not list unsafe in its effect set is DRG-E3004 at the declaration,
+;;; reported before any expression inside the block is lowered, and a declared unsafe tag
+;;; that no block and no call to an unsafe function needs is DRG-E3004 as well.
+
+(defun lower-unsafe-body (expressions env)
+  "Lower the EXPRESSION sequence of one surface (unsafe ...) block in ENV.
+   Returns (values instructions atom type) of the last expression, with the instructions
+   of every earlier expression emitted before it. An earlier expression that does not have
+   type unit is DRG-E3003, because its value is never read."
+  (let ((instructions '())
+        (ok t))
+    (dolist (expression (butlast expressions))
+      (multiple-value-bind (part atom type) (lower-expr expression env)
+        (cond
+          ((null atom) (setf ok nil))
+          ((not (equal type "unit"))
+           (lower-diag expression
+                       :expected "an expression of type unit"
+                       :found (or type "an expression with no type")
+                       :message "Every expression of an unsafe block but the last one ~
+                                 must have type unit."
+                       :repair-hint "drop the value of the earlier expression, or bind it with let"
+                       :code "DRG-E3003")
+           (setf ok nil))
+          (t (setf instructions (append instructions part))))))
+    (if (not ok)
+        (values '() nil nil)
+        (multiple-value-bind (part atom type) (lower-expr (car (last expressions)) env)
+          (if (null atom)
+              (values '() nil nil)
+              (values (append instructions part) atom type))))))
+
+(defun lower-unsafe-expr (node env)
+  "Lower one surface (unsafe EXPR ...) block of issue #181 in ENV.
+   Returns (values instructions atom type). An empty block is DRG-E3003, and a block inside
+   a function whose effect set does not name the unsafe capability is DRG-E3004 at the
+   declaration of that function."
+  (let ((expressions (rest (node-children node))))
+    (cond
+      ((null expressions)
+       (lower-diag node
+                   :expected "(unsafe EXPR ...)"
+                   :found "an empty unsafe block"
+                   :message "An unsafe block requires at least one expression."
+                   :repair-hint "write the expression the block encloses"
+                   :code "DRG-E3003")
+       (values '() nil nil))
+      ((not *lower-unsafe-declared-p*)
+       (lower-diag (or *lower-current-fn-node* node)
+                   :expected '("unsafe")
+                   :found "no unsafe effect declared"
+                   :message (format nil "An unsafe block requires the unsafe effect, ~
+                                         which ~A does not declare."
+                                    (or *lower-current-fn-name* "the enclosing function"))
+                   :repair-hint (format nil "declare the unsafe effect on ~A, or ~
+                                             remove the unsafe block"
+                                        (or *lower-current-fn-name* "the function"))
+                   :code "DRG-E3004")
+       (values '() nil nil))
+      (t
+       (setf *lower-unsafe-used-p* t)
+       (lower-unsafe-body expressions env)))))
+
 (declaim (ftype (function (t t) t) lower-fn-ref-p))
 (declaim (ftype (function (t t) (values t t t)) lower-fn-ref-expr))
 (declaim (ftype (function (t t t) t) lower-fn-type-name))
@@ -831,6 +930,7 @@
          ((lower-opt-res-constructor-p head) (lower-opt-or-res-constructor node env))
          ((string= head "try") (lower-try-expr node env))
          ((string= head "defer") (lower-defer-expr node env))
+         ((string= head "unsafe") (lower-unsafe-expr node env))
          ((lower-operator-name-p head) (lower-operator node env))
          (t (lower-call node env)))))))
 
@@ -2450,6 +2550,8 @@
              (target (fourth signature))
              (target-node (if target (lower-sym target name-node) name-node))
              (call (lower-form (cons (lower-sym "call" node) (cons target-node atoms)) node)))
+        (when (and signature (member "unsafe" (third signature) :test #'string=))
+          (setf *lower-unsafe-used-p* t))
         (cond
           ((null signature)
            (if (lower-implicit-capture-p name)
@@ -3066,14 +3168,14 @@
                              :expected "an effect tag"
                              :found (lower-describe tag-node)
                              :message "An effect set entry must be a bare effect tag."
-                             :repair-hint "write one of pure, alloc, io, ffi, panic, fs, env")
+                             :repair-hint "write one of pure, alloc, io, ffi, panic, fs, env, unsafe")
                  (setf ok nil))
                 ((not (member name *lower-effect-tags* :test #'string=))
                  (lower-diag tag-node
                              :expected *lower-effect-tags*
                              :found name
                              :message (format nil "Unknown effect tag ~A." name)
-                             :repair-hint "write one of pure, alloc, io, ffi, panic, fs, env")
+                             :repair-hint "write one of pure, alloc, io, ffi, panic, fs, env, unsafe")
                  (setf ok nil))
                 (t (push name tags)))))
           (if ok (nreverse tags) nil)))))
@@ -3260,7 +3362,12 @@
         (setf post-env (cons (cons "result" ret) env))
         (multiple-value-setq (post-instructions post-ok)
           (lower-contract-checks post-records post-env node)))
-      (let* ((body-instructions (lower-defer-insert (lower-tail body env)
+      (let* ((unsafe-declared (not (null (member "unsafe" effects :test #'string=))))
+             (*lower-unsafe-declared-p* unsafe-declared)
+             (*lower-unsafe-used-p* nil)
+             (*lower-current-fn-name* name)
+             (*lower-current-fn-node* node)
+             (body-instructions (lower-defer-insert (lower-tail body env)
                                                     defer-frame
                                                     '("return")))
              (final-instructions
@@ -3282,6 +3389,19 @@
                    body-instructions))
              (instructions (append pre-instructions final-instructions)))
         (declare (ignore pre-ok post-ok))
+        ;; A declared unsafe tag that no unsafe block and no call to an unsafe function
+        ;; needs is DRG-E3004, the same way the other capabilities of docs/CAPABILITIES.md
+        ;; are only declared when the body uses them.
+        (when (and unsafe-declared (not *lower-unsafe-used-p*))
+          (lower-diag node
+                      :expected "an unsafe block or a call to an unsafe function"
+                      :found "no unsafe operation"
+                      :message (format nil "Function ~A declares the unsafe effect but ~
+                                            its body holds no unsafe block and no call to ~
+                                            an unsafe function."
+                                       name)
+                      :repair-hint "remove the unsafe tag from the effect set"
+                      :code "DRG-E3004"))
         (lower-form
          (list (lower-sym "ir-fn" node)
                (lower-sym name node)

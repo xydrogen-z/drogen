@@ -209,9 +209,24 @@ surface (x i32) pair and the Core IR pair produce the same string."
           (push text result))))
     (nreverse result)))
 
+(defun query-surface-function-effects (node)
+  "The effect names declared by the ! clause of one surface (def-fn ...) NODE, in
+declaration order, or nil when the function declares none."
+  (let ((remaining (cddr (node-children node))))
+    (loop while remaining
+          do (let ((item (first remaining)))
+               (if (equal "!" (node-symbol-name item))
+                   (return (and (second remaining)
+                                (query-effect-strings
+                                 (node-children (second remaining)))))
+                   (setf remaining (cdr remaining))))
+          finally (return nil))))
+
 (defparameter *query-non-call-heads*
-  '("let" "if" "return" "block" "loop" "br" "br_if" "set" "unreachable" "nop")
-  "Control flow forms whose head is a keyword of the surface, not a callee.")
+  '("let" "if" "return" "block" "loop" "br" "br_if" "set" "unreachable" "nop"
+    "unsafe")
+  "Control flow forms whose head is a keyword of the surface, not a callee. The unsafe
+   block of issue #181 is a keyword too, so it never becomes an edge of the call graph.")
 
 (defun query-walk-calls (node acc)
   "Collect the head symbol names of every call form inside NODE into ACC and return the
@@ -336,30 +351,137 @@ shape (exports (add)) and the surface shape (exports add) both yield one name."
         (query-name-strings (rest (node-children exports-node)))
         '())))
 
+;;; -------------------------------------------------------------------------------------
+;;; The unsafe surface of a module (issue #181)
+;;; -------------------------------------------------------------------------------------
+;;; docs/CAPABILITIES.md section 8.5 adds exactly one member to the metadata record, named
+;;; unsafe, and moves nothing else. The member holds every surface (unsafe ...) block of
+;;; the module and every function whose declared effect set names the unsafe capability, in
+;;; source order, so two runs over the same source produce the same bytes. The member is
+;;; omitted when the module holds neither, so a program that uses no unsafe operation
+;;; queries byte for byte as it did before the extension landed. The hook only reports: it
+;;; rewrites nothing and emits no diagnostic.
+
+(defun query-unsafe-operation-kinds (node)
+  "The operation kinds of docs/CAPABILITIES.md section 8.2 that the unsafe block NODE
+holds, in the canonical order raw-pointer-cast, unchecked-index, bit-pun, inline-intrinsic,
+each listed once. Stage 1 of issue #181 implements the unsafe capability tag and the block;
+none of the four operation kinds has a surface spelling yet, so the list is empty and the
+hook already reports every block a module holds."
+  (declare (ignore node))
+  '())
+
+(defun query-unsafe-block-record (function-name node)
+  "The value tree node of one surface (unsafe ...) form NODE inside FUNCTION-NAME."
+  (json-object (cons "function" (or function-name ""))
+               (cons "span" (span-node (ast-node-span node)))
+               (cons "kinds" (cons :array (query-unsafe-operation-kinds node)))))
+
+(defun query-unsafe-block-nodes (node acc)
+  "Collect every (unsafe ...) form inside NODE into ACC, deepest first.
+A nested block is reported as well, because every (unsafe ...) form of the module has its
+own entry. A form whose head is the symbol unsafe and that holds no other child is the
+effect set of a closure type, not a block, so it is skipped."
+  (if (node-list-p node)
+      (let* ((children (node-children node))
+             (head (query-node-head node))
+             (collected (if (and head (string= head "unsafe") (rest children))
+                            (cons node acc)
+                            acc)))
+        (dolist (child children collected)
+          (when (node-list-p child)
+            (setf collected (query-unsafe-block-nodes child collected)))))
+      acc))
+
+(defun query-unsafe-block-records (module-node)
+  "The block records of every surface (unsafe ...) form inside a def-fn of MODULE-NODE,
+ordered by source span."
+  (let ((records '()))
+    (dolist (child (node-children module-node))
+      (when (equal "def-fn" (query-node-head child))
+        (let ((name (node-symbol-name (second (node-children child)))))
+          (dolist (node (nreverse (query-unsafe-block-nodes child nil)))
+            (push (query-unsafe-block-record name node) records)))))
+    (nreverse records)))
+
+(defun query-unsafe-function-record (name effects)
+  "The value tree node of one function whose declared effect set names unsafe.
+The effects are rendered in the canonical rank order of docs/CAPABILITIES.md section 1, so
+unsafe is last."
+  (json-object (cons "name" (or name ""))
+               (cons "effects" (cons :array
+                                     (ir-fn-type-canonical-effects effects)))))
+
+(defun query-unsafe-node (blocks functions)
+  "The value tree node of the unsafe member, or nil when BLOCKS and FUNCTIONS are empty."
+  (when (or blocks functions)
+    (json-object (cons "blocks" (cons :array blocks))
+                 (cons "functions" (cons :array functions)))))
+
+(defun query-surface-unsafe-member (module-node)
+  "The unsafe member pair of the surface module MODULE-NODE, or nil."
+  (let ((functions '()))
+    (dolist (child (node-children module-node))
+      (when (equal "def-fn" (query-node-head child))
+        (let ((effects (query-surface-function-effects child)))
+          (when (member "unsafe" effects :test #'string=)
+            (push (query-unsafe-function-record
+                   (node-symbol-name (second (node-children child)))
+                   effects)
+                  functions)))))
+    (let ((node (query-unsafe-node (query-unsafe-block-records module-node)
+                                   (nreverse functions))))
+      (when node (cons "unsafe" node)))))
+
+(defun query-ir-unsafe-member (module-node fns)
+  "The unsafe member pair of the Core IR module MODULE-NODE, or nil.
+A Core IR module spells no (unsafe ...) block, so the member reports its functions only."
+  (let ((functions '()))
+    (dolist (fn fns)
+      (let ((effects-node (query-member fn "effects")))
+        (when (and effects-node
+                   (member "unsafe"
+                           (query-effect-strings (rest (node-children effects-node)))
+                           :test #'string=))
+          (push (query-unsafe-function-record
+                 (node-symbol-name (second (node-children fn)))
+                 (query-effect-strings (rest (node-children effects-node))))
+                functions))))
+    (let ((node (query-unsafe-node '() (nreverse functions))))
+      (when node (cons "unsafe" node)))))
+
 (defun query-surface-module-record (module-node nodes)
   "The metadata record of the surface module form MODULE-NODE inside NODES."
-  (let ((fns (remove-if-not (lambda (child)
-                              (equal "def-fn" (query-node-head child)))
-                            (node-children module-node))))
-    (json-object (cons "module" (or (node-symbol-name (second (node-children module-node))) ""))
-                 (cons "kind" (json-bare "surface"))
-                 (cons "module_sha256" (query-sha256-hex (print-program nodes)))
-                 (cons "exports" (cons :array (query-export-strings module-node)))
-                 (cons "functions"
-                       (cons :array (mapcar #'query-surface-function-record fns))))))
+  (let* ((fns (remove-if-not (lambda (child)
+                               (equal "def-fn" (query-node-head child)))
+                             (node-children module-node)))
+         (unsafe (query-surface-unsafe-member module-node)))
+    (apply #'json-object
+           (append
+            (list (cons "module" (or (node-symbol-name (second (node-children module-node))) ""))
+                  (cons "kind" (json-bare "surface"))
+                  (cons "module_sha256" (query-sha256-hex (print-program nodes)))
+                  (cons "exports" (cons :array (query-export-strings module-node)))
+                  (cons "functions"
+                        (cons :array (mapcar #'query-surface-function-record fns))))
+            (if unsafe (list unsafe) '())))))
 
 (defun query-ir-module-record (module-node nodes)
   "The metadata record of the Core IR module form MODULE-NODE inside NODES."
   (let* ((fns-node (query-member module-node "fns"))
          (fns (remove-if-not (lambda (child)
                                (equal "ir-fn" (query-node-head child)))
-                             (node-children fns-node))))
-    (json-object (cons "module" (or (node-symbol-name (second (node-children module-node))) ""))
-                 (cons "kind" (json-bare "core-ir"))
-                 (cons "module_sha256" (query-sha256-hex (print-program nodes)))
-                 (cons "exports" (cons :array (query-export-strings module-node)))
-                 (cons "functions"
-                       (cons :array (mapcar #'query-ir-function-record fns))))))
+                             (node-children fns-node)))
+         (unsafe (query-ir-unsafe-member module-node fns)))
+    (apply #'json-object
+           (append
+            (list (cons "module" (or (node-symbol-name (second (node-children module-node))) ""))
+                  (cons "kind" (json-bare "core-ir"))
+                  (cons "module_sha256" (query-sha256-hex (print-program nodes)))
+                  (cons "exports" (cons :array (query-export-strings module-node)))
+                  (cons "functions"
+                        (cons :array (mapcar #'query-ir-function-record fns))))
+            (if unsafe (list unsafe) '())))))
 
 (defun query-no-module-diagnostic (file)
   "The diagnostic reported when a source unit holds neither a module nor an ir-module."

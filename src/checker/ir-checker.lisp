@@ -113,9 +113,10 @@
   '("unit" "bool" "i32" "i64" "u32" "u64" "f32" "f64" "str" "bytes"))
 
 (defparameter *ir-effect-tags*
-  '("pure" "alloc" "io" "ffi" "panic" "fs" "env")
+  '("pure" "alloc" "io" "ffi" "panic" "fs" "env" "unsafe")
   "The effect tags of docs/CAPABILITIES.md. The table grows by appending, so the canonical
-   order of the tags a program already names never changes.")
+   order of the tags a program already names never changes. The unsafe tag of issue #181 is
+   appended at rank 7, after the tags of issue #75.")
 
 (defparameter *ir-extern-abi-types*
   '("i32" "i64" "u32" "u64" "f32" "f64" "bool" "unit")
@@ -237,8 +238,10 @@
 ;;; text, (fn (T...) R (effects ...)), so two function types are equal exactly when their
 ;;; canonical texts are equal and the diagnostics always print the same form.
 
-(defparameter *ir-fn-effect-order* '("pure" "alloc" "io" "ffi" "panic" "fs" "env")
-  "The canonical effect tag order inside one function type.")
+(defparameter *ir-fn-effect-order* '("pure" "alloc" "io" "ffi" "panic" "fs" "env" "unsafe")
+  "The canonical effect tag order inside one function type. The unsafe tag of issue #181
+   is last, at rank 7, so the rendered type of a set that names no unsafe tag is the same
+   string it was before the extension.")
 
 (defun ir-split-type-tokens (text)
   "Split TEXT at spaces whose parenthesis depth is zero."
@@ -467,13 +470,13 @@
                     :expected "an effect tag"
                     :found (ir-describe tag)
                     :message "An effect set entry must be a bare effect tag."
-                    :repair-hint "write one of pure, alloc, io, ffi, panic, fs, env"))
+                    :repair-hint "write one of pure, alloc, io, ffi, panic, fs, env, unsafe"))
           ((not (member name *ir-effect-tags* :test #'string=))
            (ir-diag "DRG-E3004" (ir-span tag)
                     :expected *ir-effect-tags*
                     :found name
                     :message (format nil "Unknown effect tag ~A." name)
-                    :repair-hint "write one of pure, alloc, io, ffi, panic, fs, env"))
+                    :repair-hint "write one of pure, alloc, io, ffi, panic, fs, env, unsafe"))
           ((member name names :test #'string=)
            (ir-diag "DRG-E3004" (ir-span tag)
                     :expected "a distinct effect tag"

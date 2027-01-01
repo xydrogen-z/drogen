@@ -561,6 +561,73 @@
        (declare (ignore out err))
        (cli-test-expect "query missing file code" 2 code))))
 
+(defun cli-test-query-unsafe-source (effects body)
+  "The surface module source text of one function that declares EFFECTS and lowers BODY."
+  (format nil "(module demo/unsafe~%  (version \"0.1\")~%  (exports raw-word)~%  (imports)~%  (def-fn raw-word ((p i32)) -> i32 ! (~A) ~A))~%"
+          effects body))
+
+(defun cli-test-query-plain-source ()
+  "The surface module source text of one pure function that uses no unsafe operation."
+  (format nil "(module demo/plain~%  (version \"0.1\")~%  (exports id)~%  (imports)~%  (def-fn id ((p i32)) -> i32 ! (pure) p))~%"))
+
+(defun cli-test-query-unsafe-tail (json)
+  "The text of the unsafe member of issue #181 in the JSON record TEXT, or nil."
+  (let ((start (search "\"unsafe\": {" json)))
+    (and start (subseq json start))))
+
+(defun cli-test-query-unsafe ()
+  "The unsafe member of issue #181 in the query record of a module."
+  (let* ((source (cli-test-query-unsafe-source "unsafe" "(unsafe p)"))
+         (plain (cli-test-query-plain-source)))
+    (multiple-value-bind (json diags) (drogen:query-source source :file "unsafe.drg")
+      (multiple-value-bind (again again-diags) (drogen:query-source source :file "unsafe.drg")
+        (multiple-value-bind (sexp sexp-diags)
+            (drogen:query-source source :file "unsafe.drg" :format "sexp")
+          (multiple-value-bind (clean clean-diags)
+              (drogen:query-source plain :file "plain.drg")
+            (let ((tail (cli-test-query-unsafe-tail json)))
+              (+ (cli-test-expect "query unsafe reports no diagnostics" nil diags)
+                 (cli-test-expect "query unsafe reports no diagnostics twice" nil again-diags)
+                 (cli-test-expect "query unsafe sexp reports no diagnostics" nil sexp-diags)
+                 (cli-test-expect "query clean reports no diagnostics" nil clean-diags)
+                 (cli-test-expect-true "query unsafe member is present" tail)
+                 (cli-test-expect-true "query unsafe lists the blocks"
+                                       (and tail (search "\"blocks\"" tail)))
+                 (cli-test-expect-true "query unsafe names the enclosing function"
+                                       (and tail (search "\"function\": \"raw-word\"" tail)))
+                 (cli-test-expect-true "query unsafe lists the function"
+                                       (and tail (search "\"functions\"" tail)))
+                 (cli-test-expect-true "query unsafe names the function in the function list"
+                                       (and tail (search "\"name\": \"raw-word\"" tail)))
+                 (cli-test-expect-true "query unsafe renders the declared effect set"
+                                       (and tail (search "\"effects\"" tail)))
+                 (cli-test-expect-true "query unsafe keeps the block head out of the call graph"
+                                       (search "\"calls\": []" json))
+                 (cli-test-expect "query unsafe is deterministic in json" json again)
+                 (cli-test-expect-true "query unsafe member is present in sexp"
+                                       (search "unsafe (blocks" sexp))
+                 (cli-test-expect-true "query unsafe sexp names the block"
+                                       (search "(function \"raw-word\"" sexp))
+                 (cli-test-expect-true "query clean omits the unsafe member"
+                                       (not (search "\"unsafe\": {" clean)))
+                 ;; Every (unsafe ...) form of the module has its own entry, a nested one
+                 ;; included, and the entries come out in source order.
+                 (multiple-value-bind (nested nested-diags)
+                     (drogen:query-source
+                      (cli-test-query-unsafe-source "unsafe" "(unsafe (unsafe p))")
+                      :file "nested.drg")
+                   (+ (cli-test-expect "query unsafe nested reports no diagnostics"
+                                       nil nested-diags)
+                      (cli-test-expect "query unsafe nested lists both blocks" 2
+                                       (let ((count 0)
+                                             (start 0))
+                                         (loop for found = (search "\"kinds\"" nested
+                                                                   :start2 start)
+                                               while found
+                                               do (incf count)
+                                                  (setf start (+ found 6)))
+                                         count))))))))))))
+
 (defun cli-test-query ()
   "Run the query subcommand tests and return the checks performed."
   (+ (cli-test-query-sha256)
@@ -568,7 +635,8 @@
      (cli-test-query-digest-stability)
      (cli-test-query-sexp)
      (cli-test-query-invalid)
-     (cli-test-query-usage)))
+     (cli-test-query-usage)
+     (cli-test-query-unsafe)))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; run (#81)
