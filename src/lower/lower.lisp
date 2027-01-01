@@ -1871,16 +1871,64 @@
        (not (node-list-p node))
        (not (null (member (ast-node-kind node) '(:int :bool) :test #'eq)))))
 
+(defun lower-struct-arm-head-p (node)
+  "True when NODE is the symbol struct that opens a struct pattern arm (issue #178).
+   A struct pattern arm is written (struct Name ((field pattern) ...) body), so the arm
+   starts with the symbol struct and the pattern it writes is the first three elements of
+   the arm rather than its first element alone."
+  (let ((name (node-symbol-name node)))
+    (and name (string= name "struct"))))
+
+(defun lower-match-arm-parts (arm)
+  "The (values pattern sub guard body-node) of one surface match arm (issue #178).
+   PATTERN is the first element of the arm node, written as a variant name, a struct
+   pattern, a literal, or the wildcard _. SUB is the raw sub-pattern element of the arm as
+   the source wrote it, a binding name, a literal, or a nested pattern list, and is nil
+   when the arm carries none. GUARD is the (when expr) list of the arm and BODY-NODE its
+   body; both are nil when absent. An arm written (Pattern body) carries no sub-pattern, an
+   arm written (Pattern sub body) carries SUB, an arm written (Pattern (when expr) body)
+   guards the arm, and an arm written (Pattern sub (when expr) body) carries both. An arm
+   written (struct Name ((field pattern) ...) body) writes its pattern over the first three
+   elements of the arm itself, so PATTERN is those three elements assembled back into one
+   (struct Name pairs) node, which is the shape lower-struct-pattern-plan reads, and a
+   guard, when the arm writes one, sits between that pattern and the body."
+  (let* ((kids (node-children arm))
+         (count (length kids))
+         (first-node (first kids))
+         (second-node (second kids)))
+    (cond
+      ((and (lower-struct-arm-head-p first-node) (<= 4 count 5))
+       (let ((guard (and (lower-match-guard-form-p (fourth kids)) (fourth kids))))
+         (values (lower-form (list first-node second-node (third kids)) arm)
+                 nil
+                 guard
+                 (if guard (fifth kids) (fourth kids)))))
+      ((= count 4)
+       (if (lower-match-guard-form-p (third kids))
+           (values (first kids) second-node (third kids) (fourth kids))
+           (values (first kids) nil nil nil)))
+      ((= count 3)
+       (if (lower-match-guard-form-p second-node)
+           (values (first kids) nil second-node (third kids))
+           (values (first kids) second-node nil (third kids))))
+      ((= count 2)
+       (if (lower-match-guard-form-p second-node)
+           (values (first kids) nil second-node nil)
+           (values (first kids) nil nil second-node)))
+      (t (values (first kids) nil nil nil)))))
+
 (defun lower-match-arm-nested-p (arm)
   "True when one surface match arm carries a nested sub-pattern (issue #178).
    The sub-pattern is the element between the pattern and the body of an arm, written as
    anything but a plain binding name: a literal, a pattern list, or any other node. A plain
    enum match of that shape cannot use the flat Core IR match instruction, because that
    instruction binds a payload and never tests one, so the arm sends its match to the chain
-   of lower-match-chain, which either tests the sub-pattern or reports it."
-  (and (node-list-p arm)
-       (let ((sub (second (node-children arm))))
-         (and sub (not (node-symbol-name sub))))))
+   of lower-match-chain, which either tests the sub-pattern or reports it. An arm written
+   (Pattern body) carries no sub-pattern, so its body is never read as one, and a struct
+   pattern arm carries its fields inside the pattern, so it is never nested either."
+  (multiple-value-bind (pattern sub guard body-node) (lower-match-arm-parts arm)
+    (declare (ignore pattern guard body-node))
+    (and sub (not (node-symbol-name sub)))))
 
 (defun lower-literal-pattern-test (node type-text value-atom)
   "The (values instructions atom ok-p) of one literal pattern at a position of TYPE-TEXT.
@@ -2192,33 +2240,6 @@
                    (variants :enum)
                    (t :struct))
                  instructions atom type-name variants arms scrut-type))))))
-
-(defun lower-match-arm-parts (arm)
-  "The (values pattern sub guard body-node) of one surface match arm (issue #178).
-   PATTERN is the first element of the arm node, written as a variant name, a struct
-   pattern, a literal, or the wildcard _. SUB is the raw sub-pattern element of the arm as
-   the source wrote it, a binding name, a literal, or a nested pattern list, and is nil
-   when the arm carries none. GUARD is the (when expr) list of the arm and BODY-NODE its
-   body; both are nil when absent. An arm written (Pattern body) carries no sub-pattern, an
-   arm written (Pattern sub body) carries SUB, an arm written (Pattern (when expr) body)
-   guards the arm, and an arm written (Pattern sub (when expr) body) carries both."
-  (let* ((kids (node-children arm))
-         (count (length kids))
-         (second-node (second kids)))
-    (cond
-      ((= count 4)
-       (if (lower-match-guard-form-p (third kids))
-           (values (first kids) second-node (third kids) (fourth kids))
-           (values (first kids) nil nil nil)))
-      ((= count 3)
-       (if (lower-match-guard-form-p second-node)
-           (values (first kids) nil second-node (third kids))
-           (values (first kids) second-node nil (third kids))))
-      ((= count 2)
-       (if (lower-match-guard-form-p second-node)
-           (values (first kids) nil second-node nil)
-           (values (first kids) nil nil second-node)))
-      (t (values (first kids) nil nil nil)))))
 
 (defun lower-match-arm-records (node env variants arms wanted tail-p)
   "Lower every arm of one surface enum match that carries no guard (issue #63).
