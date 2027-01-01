@@ -98,6 +98,34 @@ jobs:
             gcc -std=c99 -Wall -Wextra -Werror -Iinclude -c "/tmp/$name.c" -o "/tmp/$name.o"
             rm -f "/tmp/$name.o"
           done
+      - name: Build a C library and call it from C++ (#183)
+        run: |
+          set -euo pipefail
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "build" "tests/conformance/c_lib/mix_demo.drg" "--target" "c-lib" "-o" "/tmp/mix_demo"))'
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -c /tmp/mix_demo.c -o /tmp/mix_demo.o
+          g++ -std=c++17 -Wall -Wextra -Werror -Iinclude \
+            -DDRG_LIB_HEADER='"/tmp/mix_demo.h"' \
+            tests/conformance/run_c_lib_cpp.cpp /tmp/mix_demo.o -o /tmp/run_c_lib_cpp
+          /tmp/run_c_lib_cpp
+          printf '#include "mix_demo.h"\n' > /tmp/mix_demo_header_c99.c
+          gcc -std=c99 -Wall -Wextra -Werror -I/tmp -c /tmp/mix_demo_header_c99.c -o /tmp/mix_demo_header_c99.o
+          cp /tmp/mix_demo.h /tmp/mix_demo_first.h
+          cp /tmp/mix_demo.c /tmp/mix_demo_first.c
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "build" "tests/conformance/c_lib/mix_demo.drg" "--target" "c-lib" "-o" "/tmp/mix_demo"))'
+          cmp /tmp/mix_demo_first.h /tmp/mix_demo.h
+          cmp /tmp/mix_demo_first.c /tmp/mix_demo.c
+          echo "c-lib artifacts are byte identical across two runs"
+          rm -f /tmp/mix_demo.o /tmp/mix_demo.h /tmp/mix_demo.c
+          rm -f /tmp/mix_demo_first.h /tmp/mix_demo_first.c
+          rm -f /tmp/mix_demo_header_c99.c /tmp/mix_demo_header_c99.o /tmp/run_c_lib_cpp
       - name: Compile the surface math_utils example
         run: |
           set -euo pipefail

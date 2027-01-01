@@ -1,0 +1,21 @@
+;; SPDX-License-Identifier: AGPL-3.0-or-later
+;;
+;; mix_demo.drg: the C library fixture of docs/BINDGEN.md section 6.3.
+;;
+;; The module exports two pure functions. `drogen build tests/conformance/c_lib/mix_demo.drg
+;; --target c-lib -o build/mix_demo` writes the public header build/mix_demo.h and the
+;; companion C99 library unit build/mix_demo.c, and tests/conformance/run_c_lib_cpp.cpp
+;; includes the header from C++ without its own extern "C" wrapper and calls both symbols.
+;;
+;; The results of the two functions are the ones the same module returns under
+;; `drogen run tests/conformance/c_lib/mix_demo.drg --target wasm --fn mix --args 2,3`,
+;; which prints 5.
+
+(module mix-demo
+  (version "0.1")
+  (exports mix bump)
+  (imports)
+  (def-fn mix ((a i32) (b i32)) -> i32 ! (pure)
+    (i32.add a b))
+  (def-fn bump ((x i32)) -> i32 ! (pure)
+    (i32.add x 1i32)))
