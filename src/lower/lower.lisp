@@ -338,6 +338,14 @@
    one scope run in deterministic last-in-first-out order."
   (reduce #'append (and frame (car frame))))
 
+(defun lower-defer-flush-all ()
+  "The Core IR instructions of every active lexical defer frame, innermost scope first.
+   Each frame contributes its own deferred expressions in LIFO order, and an inner scope
+   contributes its cleanup before the scope that encloses it. The frames are the scopes a
+   try propagation leaves, so this is the sequence a try expands before its early return.
+   Returns nil when no active scope holds a deferred expression."
+  (reduce #'append (mapcar #'lower-defer-flush *lower-defer-frames*)))
+
 (defun lower-rewrite-exits (node rewrite heads)
   "Rebuild the instruction tree NODE, replacing every exit instruction whose head symbol is
    in HEADS through REWRITE. REWRITE is a function of one exit node that returns the list of
@@ -1670,13 +1678,17 @@
    Returns (values instructions atom type). The operand is lowered once into an atom, the
    two bindings become function locals, and the value the body produces is bound to one
    fresh temporary by the last instruction of the try body, so the rest of the function
-   reads it through an ordinary atom."
+   reads it through an ordinary atom. A failing tag returns the operand out of the
+   enclosing function, so when any active lexical scope holds a deferred expression the
+   try form carries a leading (flush ...) section of those exits, which both backends emit
+   before that early return (issue #179, docs/CORE_IR.md section 4.8)."
   (let* ((kids (node-children node))
          (expr-node (second kids))
          (ok-clause (third kids))
          (err-clause (fourth kids))
          (body (fifth kids))
-         (extra (cddddr (cdr kids))))
+         (extra (cddddr (cdr kids)))
+         (enclosing-flush (lower-defer-flush-all)))
     (cond
       ((or (null expr-node) (null ok-clause) (null err-clause) (null body) extra)
        (lower-diag node
@@ -1724,6 +1736,10 @@
                                     (lower-form (list (lower-sym err-name node)
                                                       (lower-sym err-type node))
                                                 node))
+                              (when enclosing-flush
+                                (list (lower-form
+                                       (cons (lower-sym "flush" node) enclosing-flush)
+                                       node)))
                               body-instructions
                               (list bound))
                              node)))

@@ -3772,6 +3772,24 @@
        (values nil nil))
         (t (values name type-text)))))
 
+(defun ir-try-flush-node (node)
+  "The (flush ...) section of one Core IR try form, or nil when it carries none.
+   A try returns its operand out of the enclosing function when the tag of the operand is
+   the failing one, so every lexical scope it exits expands its deferred cleanup in this
+   section before that early return (issue #179, docs/CORE_IR.md section 4.8). The section
+   is absent when no lexical scope of the try holds a deferred expression, so a try in a
+   module that uses no defer lowers exactly as it did before issue #179."
+  (let ((head (first (nthcdr 4 (ir-children node)))))
+    (and (ir-node-list-p head)
+         (equal "flush" (ir-head head))
+         head)))
+
+(defun ir-try-body-nodes (node)
+  "The body instruction nodes of one Core IR try form.
+   The body starts after the operand, the two bindings, and the optional flush section."
+  (let ((rest (nthcdr 4 (ir-children node))))
+    (if (ir-try-flush-node node) (rest rest) rest)))
+
 (defun ir-check-try (node scope labels sig)
   "Check (try expr (x T) (er E) body ...) and return the type of its body.
    EXPR must evaluate to an (opt T) or a (res T E) value and the enclosing function must
@@ -3781,7 +3799,8 @@
          (expr (second kids))
          (ok-binding (third kids))
          (err-binding (fourth kids))
-         (body (nthcdr 4 kids)))
+         (flush-node (ir-try-flush-node node))
+         (body (ir-try-body-nodes node)))
     (cond
       ((< (length kids) 5)
        (ir-diag "DRG-E3002" (ir-span node)
@@ -3794,6 +3813,11 @@
        ;; A try reads the discriminant at offset 0 of the value it propagates, so it
        ;; reaches linear memory exactly like a match does and requires the alloc effect.
        (ir-require-effect "alloc" (ir-span node) sig "try")
+       ;; The flush section runs on the early return path, before the two bindings are in
+       ;; scope, so its deferred instructions are checked in the enclosing scope. Their
+       ;; effects join the required set N(f) of the enclosing function like any other.
+       (when flush-node
+         (ir-check-sequence (ir-children flush-node) scope labels sig))
        (let ((expr-type (and expr (ir-expr-type expr scope labels sig))))
          (if (null expr-type)
              nil

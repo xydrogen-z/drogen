@@ -688,11 +688,25 @@ is checked statically:
 
 A try lowers to one tag load, one comparison against `0`, and one early return of the `i32`
 address the caller handed in, so no exception, no unwinding, and no opaque control flow
-exists in either backend. Every rejection is `DRG-E3003` with a repair hint that names the
+exists in either backend.
+
+Every rejection is `DRG-E3003` with a repair hint that names the
 enclosing return type the form needs, and a caller that does not declare `alloc` is
 `DRG-E3004`. The surface language writes the same feature as `(opt T)`, `(res T E)`,
 `(opt/none T)`, `(opt/some T v)`, `(res/ok T E v)`, `(res/err T E v)`, and
 `(try e (x T) (er E) body)`, which lower onto exactly these instructions.
+
+The failing branch of the try leaves every lexical scope the try sits in (section 4.8), so
+the form MAY carry one `flush` section of the deferred cleanup of those scopes, placed after
+the two bindings and before the body:
+
+    (try expr (x T) (er E) (flush instruction ...) body ...)
+
+Both backends emit the instructions of the `flush` section inside the failing branch, in the
+order given, before the early return, and the checker checks them in the scope of the try
+itself, so their effects join `N(f)` of the enclosing function. The section is absent when no
+lexical scope of the try holds a deferred expression, so a module that uses no defer lowers
+exactly as it did before issue #179.
 
 ### 4.6 Structured control flow and terminators
 
@@ -782,9 +796,14 @@ the nesting without building a control flow graph first.
 | `return` | none | union of the effects of the returned expression that produced the atom |
 | `br`, `br-if`, `unreachable` | none | `unreachable` reports `panic`; the others report none |
 
-### 4.8 Defer scope cleanup lowering (Planned, #179)
+### 4.8 Defer scope cleanup lowering (#179)
 
-**Planned (#179), not yet implemented on `main`.** This section is the normative lowering target. No new Core IR instruction and no new runtime machinery are added: `defer` exists only while lowering, and the complete instruction list of section 4.7 is unchanged. A backend that consumes the Core IR never sees a `defer` form.
+This section is the normative lowering rule, and the lowerer of `src/lower/lower.lisp`
+implements it. No new Core IR instruction and no new runtime machinery are added: `defer`
+exists only while lowering, and the complete instruction list of section 4.7 is unchanged. A
+backend that consumes the Core IR never sees a `defer` form; the only refinement of the
+instruction set is the optional `flush` section of the `try` form of section 4.5.4, which
+carries the deferred cleanup of the early return edge.
 
 - **Lexical defer stack.** While lowering a function body, the lowerer maintains an explicit stack of deferred expressions per lexical scope, mirroring the scoping rules of `docs/SPEC.md` section 4.10. Each `(defer expr)` encountered pushes the lowered instruction sequence of `expr` onto the stack of the current scope. The stack is fixed at check time and is not a runtime object.
 - **Expansion at every exit edge.** At every exit edge of a scope, the lowerer emits the accumulated deferred sequences inline in deterministic LIFO order, before the edge transfers control. The exit edges are normal fallthrough, every `return`, and every early return edge produced by `try` propagation (section 4.5.4). Each deferred sequence is emitted as sequential `let` bindings whose result is discarded as a `unit` statement; the deferred expression MUST have type `unit` (`DRG-E3003` otherwise), and lowering MUST NOT repair a rejected program.

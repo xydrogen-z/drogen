@@ -1402,15 +1402,18 @@
   "The C99 statements of one (try expr (x T) (er E) body ...) form.
    The operand is evaluated once into a block scoped temporary, its tag at offset 0 is
    compared with the discriminant of the failing variant of the enclosing return type, and
-   the address itself is returned when the comparison holds. Otherwise the payload of the
-   carrying variant is loaded into the local the binding names and the body runs."
+   the address itself is returned when the comparison holds. The deferred cleanup of every
+   lexical scope the early return exits, the flush section of issue #179, runs inside that
+   branch before the return. Otherwise the payload of the carrying variant is loaded into
+   the local the binding names and the body runs."
   (let* ((indent (c99-indent level))
          (kids (ir-children node))
          (expr (second kids))
          (ok-binding (third kids))
          (bind-kids (ir-children ok-binding))
          (bind (ir-symbol-name (first bind-kids)))
-         (body (nthcdr 4 kids))
+         (flush-node (ir-try-flush-node node))
+         (body (ir-try-body-nodes node))
          (return-type *c99-current-return*))
     (multiple-value-bind (entries offset total align)
         (and return-type (ir-enum-info return-type *c99-enums*))
@@ -1424,11 +1427,13 @@
          (let* ((fail-tag (second (first entries)))
                 (hit (second entries))
                 (temp (c99-fresh-temp))
-                (lines (list (format nil "~Aint32_t ~A = ~A;" indent temp (c99-expression expr))
-                             (format nil "~Aif (drg_mem_load_i32(drg_i32_add(~A, 0)) == ~D) {"
-                                     indent temp fail-tag)
-                             (format nil "~A  return ~A;" indent temp)
-                             (format nil "~A}" indent))))
+                (lines (append
+                   (list (format nil "~Aint32_t ~A = ~A;" indent temp (c99-expression expr))
+                         (format nil "~Aif (drg_mem_load_i32(drg_i32_add(~A, 0)) == ~D) {"
+                                 indent temp fail-tag))
+                   (c99-body-lines (ir-children flush-node) (1+ level))
+                   (list (format nil "~A  return ~A;" indent temp)
+                         (format nil "~A}" indent)))))
            (when (and hit bind (not (string= bind "_")) (not (string= (third hit) "unit")))
              (let ((transfer (c99-enum-transfer (third hit) :load)))
                (when transfer
