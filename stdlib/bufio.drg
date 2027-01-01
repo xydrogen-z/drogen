@@ -59,7 +59,8 @@
   (version "0.1")
   (exports bw-new bw-len bw-cap bw-remaining bw-write-byte bw-write-bytes
            bw-flush-to bw-flushed-total
-           br-new br-remaining br-read-byte br-peek-byte br-read-bytes br-read-line)
+           br-new br-remaining br-read-byte br-peek-byte br-read-bytes br-read-line
+           bufio-byte-write bufio-byte-read bufio-word-read)
   (imports)
 
   ;; ------------------------------------------------------------------------------------
@@ -277,4 +278,15 @@
               (i32.sub 0i32 1i32)
               (let [(buf i32 (br-buf r))]
                 (line-scan r buf dst dst-cap len pos 0i32))))))
+
+  ;; Byte and word accessors for out-of-process harnesses, matching stdlib/str.drg and
+  ;; stdlib/algo.drg since standalone Wasm builds do not export linear memory directly.
+  (def-fn bufio-byte-write ((addr i32) (b u32)) -> unit ! (alloc)
+    (mem-store-u8 addr b))
+
+  (def-fn bufio-byte-read ((addr i32)) -> u32 ! (alloc)
+    (mem-load-u8 addr))
+
+  (def-fn bufio-word-read ((addr i32)) -> i32 ! (alloc)
+    (mem-load-i32 addr))
 )

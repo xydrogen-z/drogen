@@ -83,16 +83,6 @@ try {
   fail("cannot instantiate " + file + ": " + error.message);
 }
 
-let memory = null;
-for (const key of Object.keys(bufio)) {
-  if (bufio[key] instanceof WebAssembly.Memory) {
-    memory = bufio[key];
-  }
-}
-if (memory === null) {
-  fail("bufio.wasm does not export a WebAssembly.Memory");
-}
-
 // The exports keep their surface names, including the hyphens.
 const bwNew = bufio["bw-new"];
 const bwLen = bufio["bw-len"];
@@ -108,6 +98,9 @@ const brReadByte = bufio["br-read-byte"];
 const brPeekByte = bufio["br-peek-byte"];
 const brReadBytes = bufio["br-read-bytes"];
 const brReadLine = bufio["br-read-line"];
+const bufioByteWrite = bufio["bufio-byte-write"];
+const bufioByteRead = bufio["bufio-byte-read"];
+const bufioWordRead = bufio["bufio-word-read"];
 
 for (const [name, fn] of [
   ["bw-new", bwNew],
@@ -124,6 +117,9 @@ for (const [name, fn] of [
   ["br-peek-byte", brPeekByte],
   ["br-read-bytes", brReadBytes],
   ["br-read-line", brReadLine],
+  ["bufio-byte-write", bufioByteWrite],
+  ["bufio-byte-read", bufioByteRead],
+  ["bufio-word-read", bufioWordRead],
 ]) {
   check(typeof fn, "function", "stdlib/bufio export " + name);
 }
@@ -132,21 +128,16 @@ for (const [name, fn] of [
 // linear memory helpers
 // ---------------------------------------------------------------------------------------
 
-function mem() {
-  return new Uint8Array(memory.buffer);
-}
-
 function memGet(addr) {
-  return mem()[addr];
+  return bufioByteRead(addr) >>> 0;
 }
 
 function memSet(addr, value) {
-  mem()[addr] = value & 0xFF;
+  bufioByteWrite(addr, value & 0xFF);
 }
 
 function readI32(addr) {
-  const m = mem();
-  return (m[addr] | (m[addr + 1] << 8) | (m[addr + 2] << 16) | (m[addr + 3] << 24)) >>> 0;
+  return bufioWordRead(addr) >>> 0;
 }
 
 function writeBytes(addr, values) {
