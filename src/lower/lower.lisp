@@ -110,6 +110,16 @@
   function that declares the unsafe effect of issue #181. It records that a declared unsafe
   effect is used, so a tag that no block and no unsafe call needs is DRG-E3004.")
 
+(declaim (ftype (function (t) t) lower-array-decl))
+(declaim (ftype (function (integer t) t) lower-struct-int))
+
+(defvar *lower-unsafe-block-depth* 0
+  "The number of (unsafe ...) blocks lexically enclosing the form being lowered. An
+  operation kind of docs/CAPABILITIES.md section 8.2 is inside the unsafe region exactly
+  when this is greater than zero, so a raw pointer cast or an unchecked index outside a
+  block is DRG-E3004. The count is dynamic, so a closure the block encloses is inside the
+  region too.")
+
 (defvar *lower-current-fn-name* nil
   "The surface name of the def-fn under construction, or nil outside one. The unsafe
   diagnostics of issue #181 name the enclosing symbol.")
@@ -853,7 +863,241 @@
        (values '() nil nil))
       (t
        (setf *lower-unsafe-used-p* t)
-       (lower-unsafe-body expressions env)))))
+       (let ((*lower-unsafe-block-depth* (1+ *lower-unsafe-block-depth*)))
+         (lower-unsafe-body expressions env))))))
+
+;;; -------------------------------------------------------------------------------------
+;;; The unsafe operation kinds of issue #181
+;;; -------------------------------------------------------------------------------------
+;;; docs/CAPABILITIES.md section 8.2 fixes the closed set of operation kinds that need
+;;; unsafe. This stage of #181 gives two of them a surface spelling and gates them:
+;;;
+;;;   (unsafe-cast T x)          the raw pointer cast, lowered to the raw-cast instruction
+;;;   (unchecked-get ptr Name i) the unchecked index, the array access without the trap
+;;;   (unchecked-set ptr Name i v)
+;;;
+;;; Both spellings are provided by the language, so they are recognised by name the way
+;;; the linear memory primitives and the typed pointer primitives are. Outside an
+;;; (unsafe ...) block of section 8.3 each one is DRG-E3004, and the diagnostic names the
+;;; operation kind, the enclosing symbol, and the span of the form. Inside a block they
+;;; lower to instructions the checker and both backends already know, so neither backend
+;;; gains a new opcode and the emitted bytes of a program that uses no unsafe operation
+;;; do not move by one byte.
+
+(defun lower-unsafe-operation-allowed-p (node kind)
+  "True when the operation kind KIND of docs/CAPABILITIES.md section 8.2 at NODE is
+   written inside an (unsafe ...) block. Otherwise records DRG-E3004, naming the operation
+   kind, the enclosing symbol, and the span of the form, and returns nil."
+  (cond
+    ((> *lower-unsafe-block-depth* 0) t)
+    (t
+     (lower-diag node
+                 :expected "an enclosing (unsafe ...) block"
+                 :found (format nil "the ~A outside any unsafe block" kind)
+                 :message (format nil "The ~A operation of ~A is outside any unsafe ~
+                                       block; the unsafe capability of docs/CAPABILITIES.md ~
+                                       section 8.2 requires one."
+                                  kind
+                                  (or *lower-current-fn-name* "the enclosing function"))
+                 :repair-hint (format nil "wrap the ~A in an (unsafe ...) block and ~
+                                           declare the unsafe effect on ~A"
+                                      kind
+                                      (or *lower-current-fn-name* "the function"))
+                 :code "DRG-E3004")
+     nil)))
+
+(defun lower-unsafe-word-type-p (type)
+  "True when TYPE is one i32 word a raw pointer cast may name.
+   An integer address is i32 or u32 and a typed pointer is (ptr T) or (mut-ptr T), so both
+   ends of the cast are one address word of docs/ABI.md section 5.1 and the cast is the
+   same width reinterpretation the raw-cast instruction of the checker accepts."
+  (and (stringp type)
+       (or (member type '("i32" "u32") :test #'string=)
+           (ir-ptr-type-p type))))
+
+(defun lower-unsafe-cast-expr (node env)
+  "Lower one surface (unsafe-cast T x) form of issue #181 into one Core IR raw-cast.
+   Returns (values instructions atom type). The target type T and the type of the operand
+   must both be a word type, and the form is DRG-E3004 outside an (unsafe ...) block."
+  (let* ((kids (node-children node))
+         (args (rest kids)))
+    (cond
+      ((/= (length args) 2)
+       (lower-diag node
+                   :expected "(unsafe-cast TYPE value)"
+                   :found (format nil "~D arguments" (length args))
+                   :message "A raw pointer cast takes a target type and a value."
+                   :repair-hint "write (unsafe-cast i32 p)")
+       (values '() nil nil))
+      (t
+       (let* ((type-node (first args))
+              (target (lower-type-name type-node)))
+         (cond
+           ((null target)
+            (lower-diag type-node
+                        :expected "an i32, u32, (ptr T), or (mut-ptr T) type"
+                        :found (lower-describe type-node)
+                        :message "The target type of unsafe-cast must be an i32 word type."
+                        :repair-hint "cast between an integer address and a typed pointer"
+                        :code "DRG-E3003")
+            (values '() nil nil))
+           ((not (lower-unsafe-word-type-p target))
+            (lower-diag type-node
+                        :expected "an i32, u32, (ptr T), or (mut-ptr T) type"
+                        :found target
+                        :message "A raw pointer cast only reinterprets one i32 address word."
+                        :repair-hint "cast between an integer address and a typed pointer"
+                        :code "DRG-E3003")
+            (values '() nil nil))
+           ((not (lower-unsafe-operation-allowed-p node "raw pointer cast"))
+            (values '() nil nil))
+           (t
+            (multiple-value-bind (instructions atoms) (lower-argument-atoms (rest args) env)
+              (let* ((value (first atoms))
+                     (value-type (and value (lower-atom-type value env))))
+                (cond
+                  ((null value) (values instructions nil nil))
+                  ((not (lower-unsafe-word-type-p value-type))
+                   (lower-diag node
+                               :expected "an i32, u32, (ptr T), or (mut-ptr T) value"
+                               :found (or value-type "an operand with no type")
+                               :message "A raw pointer cast reinterprets one i32 address word ~
+                                         and accepts no other operand."
+                               :repair-hint "cast an integer address or a typed pointer"
+                               :code "DRG-E3003")
+                   (values instructions nil nil))
+                  (t
+                   (let* ((instruction
+                            (lower-form (list (lower-sym "raw-cast" node)
+                                              (lower-sym target node)
+                                              value)
+                                        node))
+                          (temp (lower-fresh-temp target node)))
+                     (values (append instructions
+                                     (list (lower-bind (ast-node-value temp) target
+                                                       instruction node)))
+                             temp
+                             target)))))))))))))
+
+(defun lower-unchecked-access-expr (node env kind)
+  "Lower a surface (unchecked-get ptr Name idx) or (unchecked-set ptr Name idx val) form.
+   KIND is :load or :store. The access is the checked array access of docs/ABI.md section
+   4.2 without the bounds trap, so the address is the element pointer plus the index times
+   the stride and the transfer is the mem-load or mem-store primitive of the element type.
+   Both are instructions the checker and both backends already emit, so the form adds no
+   new opcode to either backend, and an index that leaves the linear memory is still the
+   deterministic trap both backends give every memory access. Outside an (unsafe ...)
+   block the form is DRG-E3004."
+  (let* ((kids (node-children node))
+         (head (node-symbol-name (first kids)))
+         (pointer-node (second kids))
+         (type-node (third kids))
+         (index-node (fourth kids))
+         (value-node (fifth kids))
+         (type-name (node-symbol-name type-node))
+         (decl (and type-name (lower-array-decl type-name)))
+         (wanted (if (eq kind :store) 5 4)))
+    (cond
+      ((/= (length kids) wanted)
+       (lower-diag node
+                   :expected (if (eq kind :store)
+                                 "(unchecked-set ptr Name idx val)"
+                                 "(unchecked-get ptr Name idx)")
+                   :found (lower-describe node)
+                   :message (format nil "An ~A form takes ~D operands." head (- wanted 1))
+                   :repair-hint (if (eq kind :store)
+                                    "write (unchecked-set ptr Vec4 idx val)"
+                                    "write (unchecked-get ptr Vec4 idx)"))
+       (values '() nil nil))
+      ((null type-name)
+       (lower-diag type-node
+                   :expected "an array type name symbol"
+                   :found (lower-describe type-node)
+                   :message (format nil "An ~A form must name the array type." head)
+                   :repair-hint "name a type declared by a def-array member")
+       (values '() nil nil))
+      ((null decl)
+       (lower-diag type-node
+                   :expected "an array declared by def-array in this module"
+                   :found type-name
+                   :message (format nil "The array type ~A is not declared in this module."
+                                    type-name)
+                   :repair-hint "declare it with (def-array name T N)")
+       (values '() nil nil))
+      ((not (lower-unsafe-operation-allowed-p node "unchecked index"))
+       (values '() nil nil))
+      (t
+       (multiple-value-bind (indexed-instructions indexed-atoms)
+           (lower-argument-atoms (list pointer-node index-node) env)
+         (multiple-value-bind (value-instructions value-atoms)
+             (if (eq kind :store)
+                 (lower-argument-atoms (list value-node) env)
+                 (values '() '()))
+           (let* ((pointer (first indexed-atoms))
+                  (index (second indexed-atoms))
+                  (value (first value-atoms))
+                  (element (car decl))
+                  (length (cdr decl)))
+             (multiple-value-bind (stride align total)
+                 (ir-array-layout element length)
+               (declare (ignore align total))
+               (let ((spec (and stride (ir-array-memory-op element kind))))
+                 (cond
+                   ((or (null pointer) (null index)
+                        (and (eq kind :store) (null value)))
+                    (values (append indexed-instructions value-instructions) nil nil))
+                   ((or (null spec) (null stride))
+                    (lower-diag node
+                                :expected "an array whose element type has a memory carrier"
+                                :found (or element "an unknown element type")
+                                :message (format nil "The element type of ~A has no memory ~
+                                                   transfer of its own." type-name)
+                                :repair-hint "use an array of scalar elements"
+                                :code "DRG-E3003")
+                    (values (append indexed-instructions value-instructions) nil nil))
+                   (t
+                    (let* ((instructions
+                             (append indexed-instructions value-instructions))
+                           (offset-temp (lower-fresh-temp "i32" node))
+                           (address-temp (lower-fresh-temp "i32" node)))
+                      (setf instructions
+                            (append instructions
+                                    (list (lower-bind
+                                           (ast-node-value offset-temp) "i32"
+                                           (lower-form
+                                            (list (lower-sym "i32.mul" node)
+                                                  index
+                                                  (lower-struct-int stride node))
+                                            node)
+                                           node))
+                                    (list (lower-bind
+                                           (ast-node-value address-temp) "i32"
+                                           (lower-form
+                                            (list (lower-sym "i32.add" node)
+                                                  pointer
+                                                  offset-temp)
+                                            node)
+                                           node))))
+                      (if (eq kind :store)
+                          (values (append instructions
+                                          (list (lower-form
+                                                 (list (lower-sym (first spec) node)
+                                                       address-temp
+                                                       value)
+                                                 node)))
+                                  (lower-unit node)
+                                  "unit")
+                          (let ((temp (lower-fresh-temp element node)))
+                            (values (append instructions
+                                            (list (lower-bind
+                                                   (ast-node-value temp) element
+                                                   (lower-form
+                                                    (list (lower-sym (first spec) node)
+                                                          address-temp)
+                                                    node)
+                                                   node)))
+                                    temp
+                                    element)))))))))))))))
 
 (declaim (ftype (function (t t) t) lower-fn-ref-p))
 (declaim (ftype (function (t t) (values t t t)) lower-fn-ref-expr))
@@ -939,6 +1183,9 @@
          ((string= head "try") (lower-try-expr node env))
          ((string= head "defer") (lower-defer-expr node env))
          ((string= head "unsafe") (lower-unsafe-expr node env))
+         ((string= head "unsafe-cast") (lower-unsafe-cast-expr node env))
+         ((string= head "unchecked-get") (lower-unchecked-access-expr node env :load))
+         ((string= head "unchecked-set") (lower-unchecked-access-expr node env :store))
          ((lower-operator-name-p head) (lower-operator node env))
          (t (lower-call node env)))))))
 

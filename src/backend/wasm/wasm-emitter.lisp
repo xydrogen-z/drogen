@@ -1203,6 +1203,7 @@
       ((string= head "ptr-sub") (wasm-lower-ptr-offset node :sub))
       ((string= head "ptr-diff") (wasm-lower-ptr-diff node))
       ((string= head "slice-sub") (wasm-lower-slice-sub node))
+      ((string= head "raw-cast") (wasm-lower-raw-cast node))
       ((string= head "const") (wasm-lower-const node))
       ((string= head "global-get") (wasm-lower-global-get node))
       ((string= head "global-set") (wasm-lower-global-set node))
@@ -2181,6 +2182,16 @@
                        (list "i32.store" 2)
                        (list "local.get" slot-temp))))))))
 
+(defun wasm-lower-raw-cast (node)
+  "Lower (raw-cast T x) of issue #181 to the operand itself.
+   A raw pointer cast of docs/CAPABILITIES.md section 8.2 reinterprets one i32 address word
+   between an integer address and a typed pointer, and both ends are carried by the same
+   i32 word on this backend, so the cast emits no byte of its own and no memory is
+   touched: the operand is pushed as one i32 word whichever word type the cast names.
+   The emitted bytes of a program that casts an address therefore depend only on the
+   operand it casts, which keeps the two backends in step."
+  (wasm-lower-atom (third (ir-children node)) "i32"))
+
 (defun wasm-lower-addr-of (node)
   "Lower (addr-of place) to one eight byte aligned arena slot holding a copy of PLACE.
    The alloc-bytes helper of the arena of issue #66 hands back an eight byte aligned non
@@ -2628,6 +2639,8 @@
           (append (wasm-lower-ptr-diff node) (list (list "drop"))))
          ((string= head "slice-sub")
           (append (wasm-lower-slice-sub node) (list (list "drop"))))
+         ((string= head "raw-cast")
+          (append (wasm-lower-raw-cast node) (list (list "drop"))))
          ((string= head "try")
           (wasm-lower-try node))
          ((member head '("alloc" "load" "store" "tag-get"

@@ -362,14 +362,41 @@ shape (exports (add)) and the surface shape (exports add) both yield one name."
 ;;; queries byte for byte as it did before the extension landed. The hook only reports: it
 ;;; rewrites nothing and emits no diagnostic.
 
+(defparameter *query-unsafe-kind-table*
+  '(("unsafe-cast" . "raw-pointer-cast")
+    ("unchecked-get" . "unchecked-index")
+    ("unchecked-set" . "unchecked-index"))
+  "The surface spellings of the operation kinds of docs/CAPABILITIES.md section 8.2 that
+this stage of issue #181 gives a spelling, and the operation kind each one reports. The
+spellings are the ones the surface lowerer of src/lower/lower.lisp gates with DRG-E3004.")
+
+(defparameter *query-unsafe-kind-order*
+  '("raw-pointer-cast" "unchecked-index" "bit-pun" "inline-intrinsic")
+  "The canonical order of the operation kinds of docs/CAPABILITIES.md section 8.5.")
+
+(defun query-unsafe-kinds-in (node acc)
+  "Collect the operation kinds of *query-unsafe-kind-table* inside NODE into ACC."
+  (if (node-list-p node)
+      (let* ((head (query-node-head node))
+             (kind (and head
+                        (cdr (assoc head *query-unsafe-kind-table* :test #'string=))))
+             (found (if (and kind (not (member kind acc :test #'string=)))
+                        (cons kind acc)
+                        acc)))
+        (dolist (child (node-children node) found)
+          (when (node-list-p child)
+            (setf found (query-unsafe-kinds-in child found)))))
+      acc))
+
 (defun query-unsafe-operation-kinds (node)
   "The operation kinds of docs/CAPABILITIES.md section 8.2 that the unsafe block NODE
 holds, in the canonical order raw-pointer-cast, unchecked-index, bit-pun, inline-intrinsic,
-each listed once. Stage 1 of issue #181 implements the unsafe capability tag and the block;
-none of the four operation kinds has a surface spelling yet, so the list is empty and the
-hook already reports every block a module holds."
-  (declare (ignore node))
-  '())
+each listed once. The scan reads the surface forms of the block at any depth, so a nested
+block and a nested closure report the kinds they hold, and the list is ordered by the
+canonical kind order, never by the order the forms appear in."
+  (let ((found (query-unsafe-kinds-in node '())))
+    (remove-if-not (lambda (kind) (member kind found :test #'string=))
+                   *query-unsafe-kind-order*)))
 
 (defun query-unsafe-block-record (function-name node)
   "The value tree node of one surface (unsafe ...) form NODE inside FUNCTION-NAME."

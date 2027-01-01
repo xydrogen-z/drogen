@@ -2069,6 +2069,7 @@
       ((string= head "ptr-sub") (values (ir-check-ptr-sub node scope labels sig) scope))
       ((string= head "ptr-diff") (values (ir-check-ptr-diff node scope labels sig) scope))
       ((string= head "slice-sub") (values (ir-check-slice-sub node scope labels sig) scope))
+      ((string= head "raw-cast") (values (ir-check-raw-cast node scope labels sig) scope))
       ((string= head "enum-size") (values (ir-check-enum-size node) scope))
       ((string= head "enum-tag") (values (ir-check-enum-tag node) scope))
       ((string= head "enum-is")
@@ -3345,6 +3346,67 @@
                    :found end-type
                    :message "The end bound of slice-sub must have type i32."
                    :repair-hint "pass an i32 end bound"))))
+    (or result "unit")))
+
+;;; -------------------------------------------------------------------------------------
+;;; The raw pointer cast (issue #181)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; A raw pointer cast of docs/CAPABILITIES.md section 8.2 is a cast between an integer
+;;; address and a pointer, or between (ptr A) and (ptr B). Both ends of the cast are
+;;; carried by the one i32 word of docs/ABI.md section 5.1, so the instruction is
+;;;
+;;;   (raw-cast T x) -> T ! (unsafe)
+;;;
+;;; and it reinterprets the word without touching memory, so both backends emit the
+;;; operand and nothing else. The instruction carries the unsafe capability of section 8.1
+;;; instead of the alloc or panic effects of a memory access, because the cast itself reads
+;;; and writes nothing: it is the proof the program did not give that the checker refuses
+;;; to invent, which is exactly what the unsafe tag pays for.
+
+(defun ir-raw-cast-word-type-p (type-text)
+  "True when TYPE-TEXT is one i32 word a raw pointer cast may name.
+   The word types are the integer address types i32 and u32 and every typed pointer, so a
+   cast between two of them is always the same width reinterpretation and never a numeric
+   conversion: an i32 to i64 widening belongs to the conversion opcodes of issue #86."
+  (and (stringp type-text)
+       (or (member type-text '("i32" "u32") :test #'string=)
+           (ir-ptr-type-p type-text))))
+
+(defun ir-check-raw-cast (node scope labels sig)
+  "Check (raw-cast T x) and return T.
+   The cast requires the unsafe effect of docs/CAPABILITIES.md section 8.1, both the target
+   type T and the type of the operand must be a word type, and a non word type is
+   DRG-E3003 so a raw cast can never become a numeric conversion."
+  (declare (ignore labels))
+  (ir-require-effect "unsafe" (ir-span node) sig "raw-cast")
+  (let ((result nil))
+    (when (ir-check-view-arg-count node 2 "raw-cast T x")
+      (let* ((kids (ir-children node))
+             (type-node (second kids))
+             (value (third kids))
+             (target (ir-canonical-type type-node))
+             (source (ir-check-view-atom-type value scope sig)))
+        (cond
+          ((null target)
+           (ir-diag "DRG-E3003" (ir-span type-node)
+                    :expected "an i32, u32, (ptr T), or (mut-ptr T) type"
+                    :found (ir-describe type-node)
+                    :message "The target type of raw-cast must be an i32 word type."
+                    :repair-hint "write (raw-cast i32 p) or (raw-cast (ptr u32) n)"))
+          ((null (ir-raw-cast-word-type-p target))
+           (ir-diag "DRG-E3003" (ir-span type-node)
+                    :expected "an i32, u32, (ptr T), or (mut-ptr T) type"
+                    :found target
+                    :message "A raw pointer cast only reinterprets one i32 address word."
+                    :repair-hint "cast between an integer address and a pointer, or between two pointer types"))
+          ((and source (null (ir-raw-cast-word-type-p source)))
+           (ir-diag "DRG-E3003" (ir-span value)
+                    :expected "an i32, u32, (ptr T), or (mut-ptr T) value"
+                    :found source
+                    :message "The operand of raw-cast must be an i32 word value."
+                    :repair-hint "cast an integer address or a typed pointer"))
+          (target (setf result target)))))
     (or result "unit")))
 
 ;;; -------------------------------------------------------------------------------------

@@ -189,9 +189,9 @@ missing file, the same argument count, and the same `-1` for an absent variable.
 - [BACKEND_WASM.md](BACKEND_WASM.md) and [BACKEND_NATIVE.md](BACKEND_NATIVE.md) for the
   emitted artifacts.
 
-## 8. Extension: Unsafe Capability and Blocks (Stage 1, #181)
+## 8. Extension: Unsafe Capability and Blocks (Stage 2, #181)
 
-**Stage 1 of #181 is implemented.** Sections 1 to 7 describe the checks that ship today and
+**Stage 2 of #181 is implemented.** Sections 1 to 7 describe the checks that ship today and
 stay exactly as written. This section is the normative target for the follow up work: an
 explicit `unsafe` capability tag, a `(unsafe ...)` block, a checker diagnostic for every
 operation that leaves the checked region, and a query hook that lists them.
@@ -201,10 +201,25 @@ the surface and Core IR effect tables, the `(unsafe ...)` block of section 8.3 a
 expression form of the surface lowerer, the two declaration diagnostics of section 8.4 (a
 block inside a function that does not declare `unsafe`, and a declared `unsafe` that no
 block and no call to an `unsafe` function needs), and the `unsafe` member of the `drogen
-query` record of section 8.5. None of the four operation kinds of section 8.2 has a surface
-spelling yet, so no block reports a kind and no operation kind is gated: a raw cast, an
-unchecked index, a bit punned read, and an inline intrinsic are the work of a later stage
-of #181, and until they land the operation kinds list of a query block is the empty list.
+query` record of section 8.5.
+
+The stage 2 implementation gives two of the four operation kinds of section 8.2 a surface
+spelling and gates them: the raw pointer cast and the unchecked index. The two spellings
+are provided by the language, the way the linear memory and typed pointer primitives are:
+
+    (unsafe-cast T x)                 the raw pointer cast of section 8.2
+    (unchecked-get ptr Name idx)      the unchecked index of section 8.2
+    (unchecked-set ptr Name idx val)
+
+The cast reinterprets one i32 address word between an integer address and a typed pointer,
+so it lowers to the one `raw-cast` instruction, which carries the `unsafe` effect and emits
+the operand and nothing else on both backends. An unchecked index is the array access of
+`docs/ABI.md` section 4.2 without its bounds trap: it lowers to the element address
+arithmetic and the `mem-load` or `mem-store` transfer of the element type, so no backend
+gains an opcode. Each of the three forms outside a `(unsafe ...)` block is `DRG-E3004`, and
+a query block of section 8.5 now reports the kinds it holds. A bit punned read and an
+inline intrinsic are the work of a later stage of #181, so their two kind spellings of
+section 8.5 are still reported by no block.
 
 Every rule below is written so that a future implementation can land each part from small to
 large without changing a single byte of the output of a program that uses no unsafe
