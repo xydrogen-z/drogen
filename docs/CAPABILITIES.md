@@ -188,3 +188,228 @@ missing file, the same argument count, and the same `-1` for an absent variable.
 - [FFI.md](FFI.md) for the `ffi` boundary and the C ABI declarations of issue #76.
 - [BACKEND_WASM.md](BACKEND_WASM.md) and [BACKEND_NATIVE.md](BACKEND_NATIVE.md) for the
   emitted artifacts.
+
+## 8. Planned Extension: Unsafe Capability and Blocks (Planned, #181)
+
+**Planned (#181), not yet implemented on `main`.** Sections 1 to 7 describe the checks that
+ship today and stay exactly as written. This section is the normative target for the follow
+up work: an explicit `unsafe` capability tag, a `(unsafe ...)` block, a checker diagnostic
+for every operation that leaves the checked region, and a query hook that lists them. Until
+the feature lands, a program that spells `(unsafe ...)` is rejected as an unknown form and
+the tag `unsafe` is still `DRG-E3004`, because it is not yet a row of the table in section 1.
+
+Every rule below is written so that a future implementation can land each part from small to
+large without changing a single byte of the output of a program that uses no unsafe
+operation.
+
+### 8.1 The `unsafe` capability tag
+
+The tag `unsafe` is appended to the effect table of section 1 at rank 7, after `panic` at
+rank 6, so the canonical order of the existing tags and the canonical text of every existing
+function type are unchanged.
+
+| Tag | Rank | Meaning | Satisfied by |
+| --- | --- | --- | --- |
+| `unsafe` | 7 | May perform an operation that the checker cannot prove safe. | the operations of section 8.2 inside a `(unsafe ...)` block of section 8.3. |
+
+The lattice rules of section 1 hold unchanged, and the tag is independent of every other
+row:
+
+- `unsafe` is not implied by `ffi`, by `alloc`, or by `panic`. A module that calls a foreign
+  function, allocates from the arena, or aborts through a checked failure still needs no
+  `unsafe`, and a module that needs `unsafe` gains no `ffi`, `alloc`, or `panic` tag from it.
+  The lattice stays the flat set of independent capabilities that section 1 fixes.
+- `unsafe` does not imply any other tag, and it does not remove a requirement. A raw cast
+  inside a block that still calls an extern MUST declare `ffi`, and one that still writes the
+  linear memory MUST declare `alloc`.
+- `pure` remains exclusive: a declared set that holds both `pure` and `unsafe` is
+  `DRG-E3004`, by rule 1 of section 1.
+- The export token table of section 2 is unchanged. `unsafe` is not one of the four tokens,
+  so a function whose effect set holds only `unsafe` still exports without a token.
+- Existing behavior is unchanged. A function that names no unsafe operation declares no
+  `unsafe`, and its surface text, its Core IR, its diagnostics, and the bytes emitted for it
+  are exactly what v0.3 produces.
+
+### 8.2 Operations that require `unsafe`
+
+The four operation kinds below are the whole closed set that the `unsafe` capability exists
+for. Each one is a static property of the source form, never inferred from a value, and each
+one MUST appear inside a `(unsafe ...)` block of section 8.3.
+
+| Operation kind | Spelling | Why it needs `unsafe` |
+| --- | --- | --- |
+| raw pointer cast | a cast between an integer address and a pointer, or between `(ptr A)` and `(ptr B)` | the checker cannot relate the resulting address to the extent or the alignment of the type it names. |
+| unchecked indexing | an array or slice index that the checker cannot prove inside the extent | the bounds rule of `docs/ABI.md` section 3.4 stops being enforced at the static level, so the program asserts the proof it did not give. |
+| bit punned memory | reinterpreting the bytes of a region of one type as another type, for example a `f32` word read as an `i32` | the two types of `docs/ABI.md` section 2 have different validity and alignment rules, so the reinterpretation is a claim the checker cannot verify. |
+| inline intrinsic | an inline C or Wasm intrinsic emitted into the body, for example a direct load, store, or byte operation of the target | the operation bypasses the effect and bounds rules of the Core IR and reaches the machine or the instruction set directly. |
+
+Each kind names the document that fixes its semantics:
+
+- Raw pointer casts and unchecked indexing are only fully meaningful once typed pointers
+  exist. The planned pointer rule of `docs/ABI.md` section 5.1 (#169) fixes the alignment,
+  extent, and null invariants such a cast claims, and the `unsafe` block is where a program
+  takes responsibility for the claim it could not prove.
+- Bit punned memory follows the scalar types and the alignment rules of `docs/ABI.md`
+  section 2 and section 3.5. A punned read or write is still bound by the alignment and out
+  of bounds rules, so `unsafe` widens what the checker accepts without widening what the
+  runtime tolerates.
+- Inline intrinsics are a private, target specific escape hatch. The boundary types and
+  declaration rules of `docs/FFI.md` section 9 (#182, planned) govern any signature an
+  intrinsic carries, and an intrinsic never becomes a way to spell an extern without the
+  `ffi` tag.
+
+An operation that the checker proves safe needs no `unsafe` and gains nothing from it: an
+in bounds index, a cast that preserves alignment and extent, and a typed pointer dereference
+of `docs/ABI.md` section 5.1 all check as they do today.
+
+### 8.3 The `(unsafe ...)` block and function level declaration
+
+An unsafe block is the surface form
+
+    (unsafe EXPR ...)
+
+Its body is a sequence of expressions in the same scope and with the same value and result
+as a `(do ...)` block of the surface language. The block is the lexical scope of the
+capability: an operation of section 8.2 is inside the unsafe region exactly when it is
+written inside the body of a `(unsafe ...)` form, at any depth, including inside a nested
+closure that the block encloses.
+
+Rules:
+
+- A `def-fn` whose body contains a `(unsafe ...)` form MUST list `unsafe` in its declared
+  effect set, as in
+
+      (def-fn raw-word ((p (ptr f32))) -> i32
+        ! (alloc unsafe)
+        (unsafe (bit-pun i32 p)))
+
+  The declaration is the only way a function acquires the capability; the block never adds
+  the tag on its own, and the `unsafe` tag on a function whose body holds no unsafe
+  operation and no call to an `unsafe` function is `DRG-E3004`, the same way a declared `fs`
+  tag without a file operation is today.
+- Blocks nest. An inner `(unsafe ...)` inside an outer one is accepted and has no effect on
+  the declared set, because one declaration covers the whole body.
+- `unsafe` is a lease on the four checks above and nothing else. It never relaxes the effect
+  rules: a call to an extern, a host shim, or a trapping opcode inside a block still needs
+  its own tag. It never disables the runtime checks that section 5 of this document and
+  `docs/ABI.md` section 3.4 fix, so a punned or indexed access that leaves the linear memory
+  is still a deterministic trap on both backends.
+- A `def-extern` needs no `unsafe` for its own declaration; the `ffi` tag of section 1
+  covers the call. `unsafe` is required only where the module itself performs one of the
+  four operations.
+- A function that declares `unsafe` and is called from a function that does not is
+  `DRG-E3004`, exactly like a call that is missing any other capability.
+
+### 8.4 Checker diagnostics
+
+- An operation of section 8.2 outside any unsafe block is rejected with `DRG-E3004`, and the
+  diagnostic names the operation kind, the enclosing symbol, and the span of the operation.
+  The code is the existing capability code of section 1, so a program never sees a new
+  diagnostic class for this extension.
+- A `(unsafe ...)` block inside a function that does not declare `unsafe` is `DRG-E3004` at
+  the declaration, reported before any operation inside the block is checked.
+- Silent propagation is forbidden. The checker MUST NOT infer `unsafe` from a body, MUST NOT
+  widen the declared set of a caller to admit a callee, and MUST NOT accept an unsafe
+  operation because a sibling function, a module level default, or a build setting declares
+  the tag. Capability always flows through the declared set of the calling function, by rule
+  3 of section 1.
+- The rendered function type lists `unsafe` last, at rank 7, so two equal types still print
+  identically and the canonical text of a type that names no `unsafe` is unchanged.
+
+### 8.5 The `drogen query` auditability hook
+
+`drogen query <file> [--format json|sexp]` of issue #78 prints the deterministic metadata
+record of a module: `module`, `kind`, `module_sha256`, `exports`, and `functions`. The
+extension adds exactly one member, `unsafe`, and moves nothing else.
+
+| Member | Shape | Meaning |
+| --- | --- | --- |
+| `unsafe` | `{"blocks": [...], "functions": [...]}` | every unsafe block and every `unsafe` function of the module, in source order. |
+
+- `blocks` holds one entry per `(unsafe ...)` form of section 8.3: the name of the enclosing
+  function, the source span of the form, and the operation kinds of section 8.2 the block
+  contains, in the canonical order `raw-pointer-cast`, `unchecked-index`, `bit-pun`,
+  `inline-intrinsic`. Kinds are spelled as the table of section 8.2 spells them and are
+  listed once each, so a block with three raw casts reports one kind.
+- `functions` holds one entry per `def-fn` whose declared effect set contains `unsafe`, with
+  the function name and its effect list rendered in the rank order of section 1, so `unsafe`
+  is last.
+- The member is deterministic. Its entries are ordered by source span, never by a hash table
+  or a file system listing, so two runs over the same source produce the same bytes in both
+  `--format json` and `--format sexp`, the way `module_sha256` already does today.
+- The member is omitted when the module holds no unsafe block and no `unsafe` function. A
+  program that uses no unsafe operation therefore queries byte for byte as it does today, and
+  its `module_sha256` is unchanged.
+- The hook is read-only and reports, it never judges: it neither rewrites a file nor emits a
+  diagnostic, and a program that has no unsafe operation queries clean.
+
+The member makes the whole unsafe surface of a program answerable without reading its
+bodies: an auditor calls `drogen query` and receives every place a program leaves the checked
+region, which is the property the `unsafe` tag of section 8.1 exists to make visible.
+
+### 8.6 Interactions with the other planned specifications
+
+The extension is additive, so every planned document composes with it without a rewrite of
+what it already states.
+
+| Specification | Interaction |
+| --- | --- |
+| `docs/FFI.md` section 9 (#76, #182) | A cross boundary call keeps the `ffi` tag of section 1 and needs no `unsafe`; only a body that itself performs an operation of section 8.2 needs it. |
+| `docs/OWNERSHIP.md` (#180) | Ownership, move, and borrow rules stay in force inside an unsafe block: a block never leaks an owner, never makes a use after move legal, and never moves a value twice. |
+| `docs/CORE_IR.md` section 4.8 (#179) | A `(defer expr)` inside a block runs at the same scope exit as it does outside, in last-in-first-out order, and the block adds no scope of its own to defer. |
+| `docs/ABI.md` section 5.1 (#169) | Typed pointers are the type the raw cast of section 8.2 casts from and to; a cast that the alignment and extent rule can still prove safe needs no `unsafe`. |
+| `docs/COMPTIME.md` (#176) | A compile-time form is evaluated before the operation kinds of section 8.2 apply, and a `(unsafe ...)` that survives evaluation is still checked by the rules of section 8.4. |
+| `docs/TRAITS.md` and `docs/DYN_TRAITS.md` (#173) | An `unsafe` capability is an ordinary effect tag in an effect bound; a trait method whose bound names `unsafe` is callable only from a function that declares it, and a dynamic dispatch checks the declared set the same way. |
+
+- The interaction with #182 is the sharpest one. A `(def-extern ...)` declaration of section 1
+  is a claim about a signature, and `ffi` is the tag that pays for the call; `unsafe` pays for
+  the module performing a raw cast or a punned read. A body that both calls an extern and casts
+  its argument declares `ffi unsafe`, and neither tag substitutes for the other.
+- The interaction with #180 is no interaction at all, by design. An unsafe block is not an escape
+  from the move checker, because the two checkers answer different questions: ownership proves
+  the value is used correctly, and `unsafe` only records that the program accepted a proof it
+  did not give.
+- The interaction with #179 keeps the scope of a deferred expression exactly where the surface
+  language puts it. A `(unsafe ...)` block is a lexical scope for the capability of section
+  8.1 and not a scope for `defer`, so a defer written inside a block is registered on the
+  enclosing `def-fn` scope, as it is today.
+- The interaction with #176 keeps compile-time evaluation out of the escape hatch. A form
+  that a `(comptime ...)` evaluates away leaves no unsafe operation behind and therefore
+  needs no `unsafe` tag in the declared set.
+
+### 8.7 Verification plan
+
+The extension is accepted only when all four of the following hold. No Lisp build and no test
+is run for this document, because the change is documentation only; the plan below is the
+acceptance gate of the implementation that #181 will land.
+
+1. Checker diagnostics. Negative fixtures pin the rejections of section 8.4: a raw cast, an
+   unchecked index, a bit punned read, and an inline intrinsic each outside a block are
+   `DRG-E3004` with the operation kind, the enclosing symbol, and the span in the diagnostic;
+   a block inside a function that does not declare `unsafe` is `DRG-E3004` at the declaration.
+   No new diagnostic code is introduced, so the table of `docs/DIAGNOSTICS.md` section 5 keeps
+   its shape.
+2. Query determinism. `drogen query` over a fixture that holds unsafe blocks is run twice and
+   the two outputs are compared byte for byte in both `--format json` and `--format sexp`; the
+   `unsafe` member of section 8.5 lists the same blocks in the same order both times, and it
+   is absent from a fixture that holds no unsafe operation.
+3. Safe program zero-byte-change invariance. Every example of `examples/` is built with
+   `drogen build --target wasm` and `--target c` before and after the extension lands, and the
+   two artifacts of each example are compared byte for byte. Every artifact, every diagnostic,
+   and every query record of a program that uses no unsafe operation is unchanged, which is
+   the promise section 8.1 makes.
+4. Effect canonicalization. The rendered function type of a set that holds `unsafe` lists the
+   tag last, at rank 7, and the rendered type of a set that does not is the same string as
+   before the extension.
+
+### 8.8 Provenance and license
+
+This section is original work of the Drogen project under the `AGPL-3.0-or-later` license of
+the front matter of this document. No third party source, table, wording, or runtime code was
+consulted while writing it. The rules of section 8 are derived only from the documents this
+repository already holds: the effect table and the canonical rank order of section 1, the
+bounds and alignment rules of `docs/ABI.md` sections 2, 3.4, 3.5, and 5.1, and the diagnostic
+table of `docs/DIAGNOSTICS.md`. The vocabulary used here, an `unsafe` capability tag and a
+`(unsafe ...)` block, is generic engineering vocabulary that many languages share, and the
+rules this section fixes were written for the Drogen effect lattice rather than adapted from
+any other implementation.
