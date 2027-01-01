@@ -242,8 +242,8 @@
             (let [(u0 unit (mem-store-i32 (child-addr nr 0i32) root))
                   (u1 unit (mem-store-i32 t nr))
                   (u2 i32 (split-child nr 0i32))
-                  (r i32 (insert-nonfull nr key val))]
-              (set-finish t r)))
+                  (r1 i32 (insert-nonfull nr key val))]
+              (set-finish t r1)))
           (let [(r2 i32 (insert-nonfull root key val))]
             (set-finish t r2)))))
 
@@ -258,8 +258,8 @@
   (def-fn find-has ((node i32) (key i32) (i i32) (count i32)) -> i32 ! (alloc)
     (if (i32.ge i count)
         (if (i32.eq (node-is-leaf node) 0i32)
-            (let [(c i32 (mem-load-i32 (child-addr node count)))]
-              (find-has c key 0i32 (node-count c)))
+            (let [(c1 i32 (mem-load-i32 (child-addr node count)))]
+              (find-has c1 key 0i32 (node-count c1)))
             0i32)
         (let [(k i32 (mem-load-i32 (key-addr node i)))]
           (if (i32.eq key k)
@@ -280,8 +280,8 @@
   (def-fn find-or ((node i32) (key i32) (default i32) (i i32) (count i32)) -> i32 ! (alloc)
     (if (i32.ge i count)
         (if (i32.eq (node-is-leaf node) 0i32)
-            (let [(c i32 (mem-load-i32 (child-addr node count)))]
-              (find-or c key default 0i32 (node-count c)))
+            (let [(c1 i32 (mem-load-i32 (child-addr node count)))]
+              (find-or c1 key default 0i32 (node-count c1)))
             default)
         (let [(k i32 (mem-load-i32 (key-addr node i)))]
           (if (i32.eq key k)
