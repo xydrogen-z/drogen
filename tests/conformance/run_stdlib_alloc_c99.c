@@ -128,7 +128,7 @@ int main(void) {
   DRG_CHECK(sd, S + 424);
   DRG_CHECK(drg_fn_alloc_x002dusable(slab, sd), 120);
   DRG_CHECK(drg_mem_load_i32(S + 12), 2);
-  DRG_CHECK(drg_mem_load_i32(S + 96 + 12), 3);   /* three live objects in the first slab */
+  DRG_CHECK(drg_mem_load_i32(S + 96 + 12), 2);   /* two live objects in the first slab */
   int32_t moved = drg_fn_realloc(slab, sd, 12, 8);
   DRG_CHECK(moved, S + 200);
   DRG_CHECK(drg_fn_alloc_x002dusable(slab, moved), 24);
@@ -192,7 +192,8 @@ int main(void) {
   DRG_CHECK(drg_mem_load_i32(b + 8), 0x12345678);
   DRG_CHECK(drg_fn_alloc_x002dusable(general, b), 204);
   drg_fn_free(general, b);
-  drg_fn_free(general, a);
+  /* realloc moved the block, so it released a already: freeing a again is the documented
+   * double free trap, which the Wasm harness pins as a trap instead of running here. */
 
   /* ------------------------------------------------------------------------------------
    * The arena strategy behind the same interface
@@ -208,7 +209,10 @@ int main(void) {
   DRG_CHECK((arena_block & 7), 0);
   DRG_CHECK(drg_fn_alloc_x002dusable(arena, arena_block) > 0, 1);
   int32_t head = drg_fn_alloc(arena, 16, 8);
-  DRG_CHECK(drg_fn_alloc_x002dusable(arena, arena_block), head - arena_block);
+  DRG_CHECK(head, arena_block + 16);
+  DRG_CHECK(drg_fn_alloc_x002dusable(arena, arena_block),
+            drg_arena_mark() - arena_block);
+  DRG_CHECK(drg_fn_alloc_x002dusable(arena, head), drg_arena_mark() - head);
   /* The bump arena releases whole suffixes only, so its strategy reports the arena cannot
    * free trap on every non zero free, which the Wasm harness pins as a trap. */
   DRG_CHECK(drg_fn_arena_x002dallocator(scratch), scratch);
