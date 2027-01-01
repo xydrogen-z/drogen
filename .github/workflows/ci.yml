@@ -791,7 +791,7 @@ jobs:
       - name: Compile the stdlib collections, codecs, and string modules
         run: |
           set -euo pipefail
-          for module in bitset collections hash json sexp str algo; do
+          for module in bitset collections hash json sexp str algo heap; do
             /tmp/drogen build "stdlib/$module.drg" --target wasm -o "/tmp/$module.wasm"
             /tmp/drogen build "stdlib/$module.drg" --target c -o "/tmp/$module.c"
           done
@@ -840,6 +840,15 @@ jobs:
           set -euo pipefail
           gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_UNIT='"/tmp/algo.c"' tests/conformance/run_stdlib_algo_c99.c -o /tmp/run_stdlib_algo_c99
           /tmp/run_stdlib_algo_c99
+      - name: Execute the stdlib heap Wasm module
+        run: |
+          set -euo pipefail
+          node tests/conformance/run_stdlib_heap_wasm.mjs /tmp
+      - name: Execute the stdlib heap C99 harness
+        run: |
+          set -euo pipefail
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_UNIT='"/tmp/heap.c"' tests/conformance/run_stdlib_heap_c99.c -o /tmp/run_stdlib_heap_c99
+          /tmp/run_stdlib_heap_c99
       - name: Build the differential Wasm-vs-C99 runners
         run: |
           set -euo pipefail
@@ -969,6 +978,7 @@ jobs:
           rm -f /tmp/sexp.wasm /tmp/sexp.c /tmp/run_stdlib_codecs_c99
           rm -f /tmp/str.wasm /tmp/str.c /tmp/run_stdlib_str_c99
           rm -f /tmp/algo.wasm /tmp/algo.c /tmp/run_stdlib_algo_c99
+          rm -f /tmp/heap.wasm /tmp/heap.c /tmp/run_stdlib_heap_c99
           rm -f /tmp/run_differential_1 /tmp/run_differential_2
           rm -f /tmp/run_differential_3 /tmp/run_differential_4
           rm -f /tmp/reader.wasm /tmp/printer.wasm /tmp/reader.c /tmp/printer.c
