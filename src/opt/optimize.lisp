@@ -1094,7 +1094,7 @@
    through carries no value, so it targets only a block with no parameter."
   (ssa-connect-jump from to '() span))
 
-(defun ssa-instr-operands (head node)
+(defun ssa-extract-instr-operands (head node)
   "The operand nodes of one linear instruction, in source order."
   (let* ((kids (ir-children node))
          (rest-kids (rest kids)))
@@ -1172,7 +1172,7 @@
 (defun ssa-lower-linear (b node)
   "Record one linear instruction in the current block of b and return it."
   (let ((head (ir-head node)))
-    (ssa-make-instr b node head (ssa-instr-operands head node) nil)))
+    (ssa-make-instr b node head (ssa-extract-instr-operands head node) nil)))
 
 (defun ssa-lower-binding (b node kids)
   "Lower one binding whose children are (name type rhs) or (name rhs). node is the AST node
@@ -1528,7 +1528,7 @@
               (setf changed t))))))
     (values idom iters)))
 
-(defun ssa-compute-dom-tree (blocks n idom reachable entry)
+(defun ssa-compute-dom-tree (n idom reachable entry)
   "The entry and exit stamps of a pre-order walk over the dominator tree, so that the
    dominates query of section 3.3 is O(1). Returns (values tin tout)."
   (let ((children (make-array n :initial-element nil))
@@ -1582,7 +1582,7 @@
          (reachable (ssa-compute-reachable blocks n entry))
          (rpo (ssa-compute-rpo blocks n entry reachable)))
     (multiple-value-bind (idom iters) (ssa-compute-idom blocks n entry rpo reachable)
-      (multiple-value-bind (tin tout) (ssa-compute-dom-tree blocks n idom reachable entry)
+      (multiple-value-bind (tin tout) (ssa-compute-dom-tree n idom reachable entry)
         (setf (ssa-fn-reachable sfn) reachable
               (ssa-fn-rpo sfn) rpo
               (ssa-fn-idom sfn) idom
@@ -1620,38 +1620,40 @@
    supplies one value per parameter of its target. Never signals: returns
    (values ok-p reason), with reason nil when ok-p is true."
   (handler-case
-      (let* ((blocks (ssa-fn-blocks sfn))
-             (n (length blocks))
-             (ok t)
-             (reason nil))
-        (cond
-          ((null sfn) (values nil "no ssa-fn"))
-          ((zerop n) (values nil "no blocks"))
-          (t
-           (dotimes (i n)
-             (when ok
-               (let ((term (ssa-block-term (aref blocks i))))
-                 (if (null term)
-                     (progn
-                       (setf ok nil)
-                       (setf reason (format nil "block ~D has no terminator" i)))
-                     (dolist (target (ssa-term-targets term))
-                       (when ok
-                         (let ((j (first target))
-                               (args (second target)))
-                           (cond
-                             ((not (and (integerp j) (>= j 0) (< j n)))
+      (if (null sfn)
+          (values nil "no ssa-fn")
+          (let* ((blocks (ssa-fn-blocks sfn))
+                 (n (length blocks))
+                 (ok t)
+                 (reason nil))
+            (if (zerop n)
+                (values nil "no blocks")
+                (progn
+                  (dotimes (i n)
+                    (when ok
+                      (let ((term (ssa-block-term (aref blocks i))))
+                        (if (null term)
+                            (progn
                               (setf ok nil)
-                              (setf reason (format nil "block ~D jumps to missing block ~A"
+                              (setf reason (format nil "block ~D has no terminator" i)))
+                            (dolist (target (ssa-term-targets term))
+                              (when ok
+                                (let ((j (first target))
+                                      (args (second target)))
+                                  (cond
+                                    ((not (and (integerp j) (>= j 0) (< j n)))
+                                     (setf ok nil)
+                                     (setf reason
+                                           (format nil "block ~D jumps to missing block ~A"
                                                    i j)))
-                             ((/= (length args)
-                                  (length (ssa-block-params (aref blocks j))))
-                              (setf ok nil)
-                              (setf reason
-                                    (format nil
-                                            "block ~D supplies ~D values to block ~D with ~D parameters"
-                                            i (length args) j
-                                            (length (ssa-block-params (aref blocks j))))))))))))))
-           (values ok reason))))
+                                    ((/= (length args)
+                                         (length (ssa-block-params (aref blocks j))))
+                                     (setf ok nil)
+                                     (setf reason
+                                           (format nil
+                                                   "block ~D supplies ~D values to block ~D with ~D parameters"
+                                                   i (length args) j
+                                                   (length (ssa-block-params (aref blocks j))))))))))))))
+                  (values ok reason)))))
     (error (condition)
       (values nil (format nil "internal error: ~A" condition)))))
