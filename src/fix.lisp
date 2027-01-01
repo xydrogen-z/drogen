@@ -162,12 +162,13 @@
 ;;; Effect clause edits of DRG-E3004
 ;;; -------------------------------------------------------------------------------------
 
-(defparameter *fix-effect-tag-order* '("alloc" "io" "ffi" "panic" "fs" "env")
+(defparameter *fix-effect-tag-order* '("alloc" "io" "ffi" "panic" "fs" "env" "unsafe")
   "The non pure effect tags a missing effect repair inserts, in canonical order.
    A repair never inserts pure, because pure may not be combined with another tag. The
    order is the canonical order of *ir-fn-effect-order* without pure, so a repaired effect
    set never reorders or drops the tags it already declared, including the fs and env
-   capabilities of docs/CAPABILITIES.md.")
+   capabilities of docs/CAPABILITIES.md and the unsafe capability of issue #181, which is
+   last at rank 7.")
 
 (defun fix-missing-effect-tag (diag)
   "The effect tag DIAG reports as missing and that a repair can insert, or NIL.

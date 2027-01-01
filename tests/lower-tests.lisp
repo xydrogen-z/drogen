@@ -1548,6 +1548,176 @@
     (lt-check-defer-exits)
     (lt-check-defer-parity)
     (lt-check-typed-pointers)
+    (lt-check-unsafe)
     (when (zerop *check-count*)
       (error "lowering checks produced no checks"))
     *check-count*))
+
+;;; -------------------------------------------------------------------------------------
+;;; The (unsafe ...) block and the unsafe capability (issue #181, stage 1)
+;;; -------------------------------------------------------------------------------------
+;;; docs/CAPABILITIES.md section 8 fixes the rules these checks pin: the unsafe tag is
+;;; appended to the effect lattice at rank 7, a (unsafe ...) block requires the tag on the
+;;; enclosing declaration, a declared tag that no block and no call to an unsafe function
+;;; needs is DRG-E3004, and the block itself lowers to no instruction of its own.
+
+(defun lt-unsafe-source (&rest lines)
+  "One surface module that declares the unsafe effect and lowers LINES as its members."
+  (apply #'lt-source (append (list "(module example/unsafe"
+                                   "  (version \"0.1\")"
+                                   "  (exports raw-word)"
+                                   "  (imports)")
+                             lines
+                             (list ")"))))
+
+(defun lt-check-unsafe ()
+  "The unsafe capability tag and the (unsafe ...) block of issue #181."
+  ;; A function that declares unsafe and encloses its body in a block lowers clean, its
+  ;; Core IR function names the tag, the checker accepts it, and both backends emit it.
+  (let ((form '(module example/unsafe
+                 (version "0.1")
+                 (exports raw-word)
+                 (imports)
+                 (def-fn raw-word ((p i32)) -> i32 ! (alloc unsafe)
+                   (unsafe p)))))
+    (multiple-value-bind (ir diags) (lt-lower-ast form)
+      (expect-equal "lower unsafe: a (unsafe ...) block reports no diagnostics"
+                    0 (length diags))
+      (expect-true "lower unsafe: the block produces Core IR" (not (null ir)))
+      (when ir
+        (let ((text (drogen:print-node ir)))
+          (expect-true "lower unsafe: the lowered function declares the unsafe effect"
+                       (and (search "(effects alloc unsafe)" text) t))
+          (expect-true "lower unsafe: the block lowers to no instruction of its own"
+                       (and (search "(locals) (body (return p))" text) t))
+          (expect-true "lower unsafe: the block form never reaches the Core IR"
+                       (null (search "unsafe p" text))))
+        (lt-expect-backends "lower unsafe" ir))))
+  ;; The declaration is the only way a function acquires the capability: a block inside a
+  ;; function that does not declare unsafe is DRG-E3004 at the declaration.
+  (let ((form '(module example/unsafe
+                 (version "0.1")
+                 (exports raw-word)
+                 (imports)
+                 (def-fn raw-word ((p i32)) -> i32 ! (alloc)
+                   (unsafe p)))))
+    (multiple-value-bind (ir diags) (lt-lower-ast form)
+      (expect-true "lower unsafe: a block without the unsafe effect returns no Core IR"
+                   (null ir))
+      (expect-true "lower unsafe: a block without the unsafe effect reports DRG-E3004"
+                   (member "DRG-E3004" (mapcar #'drogen:diagnostic-code diags)
+                           :test #'string=))
+      (expect-true "lower unsafe: the diagnostic names the unsafe effect"
+                   (some (lambda (diag)
+                           (search "unsafe effect" (or (drogen:diagnostic-message diag) "")))
+                         diags))))
+  ;; A declared unsafe tag that no block and no call to an unsafe function needs is
+  ;; DRG-E3004, so a function never claims a capability it does not use.
+  (let ((form '(module example/unsafe
+                 (version "0.1")
+                 (exports raw-word)
+                 (imports)
+                 (def-fn raw-word ((p i32)) -> i32 ! (unsafe)
+                   p))))
+    (multiple-value-bind (ir diags) (lt-lower-ast form)
+      (expect-true "lower unsafe: an unused unsafe effect returns no Core IR" (null ir))
+      (expect-true "lower unsafe: an unused unsafe effect reports DRG-E3004"
+                   (member "DRG-E3004" (mapcar #'drogen:diagnostic-code diags)
+                           :test #'string=))))
+  ;; A function that declares unsafe and calls another unsafe function uses the capability,
+  ;; so the declaration is accepted and the tag flows through the declared set.
+  (let ((source (lt-unsafe-source
+                 "  (def-fn raw-word ((p i32)) -> i32 ! (unsafe) (unsafe p))"
+                 "  (def-fn forward ((p i32)) -> i32 ! (unsafe) (raw-word p))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower unsafe: a call to an unsafe function reports no diagnostics"
+                    0 (length diags))
+      (expect-true "lower unsafe: a call to an unsafe function produces Core IR"
+                   (not (null ir)))
+      (when ir
+        (multiple-value-bind (ok check-diags) (drogen:check-ir-module ir)
+          (expect-true "lower unsafe: the checker accepts the declared unsafe call" ok)
+          (expect-equal "lower unsafe: the checker reports no diagnostics for the call"
+                        0 (length check-diags))))))
+  ;; Capability always flows through the declared set of the caller: a call to an unsafe
+  ;; function from a function that does not declare unsafe is DRG-E3004, the same way a
+  ;; missing fs or io capability is.
+  (let ((source (lt-unsafe-source
+                 "  (def-fn raw-word ((p i32)) -> i32 ! (unsafe) (unsafe p))"
+                 "  (def-fn forward ((p i32)) -> i32 ! (pure) (raw-word p))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower unsafe: an undeclared unsafe call still lowers"
+                    0 (length diags))
+      (expect-true "lower unsafe: an undeclared unsafe call produces Core IR"
+                   (not (null ir)))
+      (when ir
+        (multiple-value-bind (ok check-diags) (drogen:check-ir-module ir)
+          (expect-true "lower unsafe: the checker rejects the missing unsafe effect" (not ok))
+          (expect-true "lower unsafe: the missing unsafe effect is DRG-E3004"
+                       (member "DRG-E3004"
+                               (mapcar #'drogen:diagnostic-code check-diags)
+                               :test #'string=))))))
+  ;; The body of a block is a sequence of expressions in the same scope: every expression
+  ;; before the last one must have type unit, and the value of the block is the last one.
+  (let ((source (lt-unsafe-source
+                 "  (def-fn raw-word ((p i32)) -> i32 ! (alloc unsafe)"
+                 "    (unsafe (arena-reset p) p))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower unsafe: a two expression block reports no diagnostics"
+                    0 (length diags))
+      (expect-true "lower unsafe: a two expression block produces Core IR" (not (null ir)))
+      (when ir (lt-expect-backends "lower unsafe block sequence" ir))))
+  (let ((source (lt-unsafe-source
+                 "  (def-fn raw-word ((p i32)) -> i32 ! (unsafe)"
+                 "    (unsafe (i32.add p 1i32) p))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-true "lower unsafe: a non-unit leading expression returns no Core IR"
+                   (null ir))
+      (expect-true "lower unsafe: a non-unit leading expression reports DRG-E3003"
+                   (member "DRG-E3003" (mapcar #'drogen:diagnostic-code diags)
+                           :test #'string=))))
+  ;; An unsafe block requires at least one expression.
+  (let ((source (lt-unsafe-source
+                 "  (def-fn raw-word ((p i32)) -> i32 ! (unsafe) (unsafe))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-true "lower unsafe: an empty block returns no Core IR" (null ir))
+      (expect-true "lower unsafe: an empty block reports DRG-E3003"
+                   (member "DRG-E3003" (mapcar #'drogen:diagnostic-code diags)
+                           :test #'string=))))
+  ;; Blocks nest: an inner block is accepted and adds nothing to the declared set.
+  (let ((source (lt-unsafe-source
+                 "  (def-fn raw-word ((p i32)) -> i32 ! (unsafe)"
+                 "    (unsafe (unsafe p)))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower unsafe: a nested block reports no diagnostics"
+                    0 (length diags))
+      (expect-true "lower unsafe: a nested block produces Core IR" (not (null ir)))
+      (when ir
+        (expect-true "lower unsafe: a nested block keeps the declared effect set"
+                     (and (search "(effects unsafe)" (drogen:print-node ir)) t)))))
+  ;; The tag is independent of every other row: pure stays exclusive, so a declared set
+  ;; that holds both pure and unsafe is DRG-E3004, the rule of docs/CAPABILITIES.md 8.1.
+  (let ((form '(module example/unsafe
+                 (version "0.1")
+                 (exports raw-word)
+                 (imports)
+                 (def-fn raw-word ((p i32)) -> i32 ! (pure unsafe)
+                   (unsafe p)))))
+    (multiple-value-bind (ir diags) (lt-lower-ast form)
+      (expect-equal "lower unsafe: pure with unsafe still lowers" 0 (length diags))
+      (expect-true "lower unsafe: pure with unsafe produces Core IR" (not (null ir)))
+      (when ir
+        (multiple-value-bind (ok check-diags) (drogen:check-ir-module ir)
+          (expect-true "lower unsafe: the checker rejects pure with unsafe" (not ok))
+          (expect-true "lower unsafe: pure with unsafe reports DRG-E3004"
+                       (member "DRG-E3004"
+                               (mapcar #'drogen:diagnostic-code check-diags)
+                               :test #'string=))))))
+  ;; The canonical rendering lists the new tag last, at rank 7, and leaves the rendered
+  ;; type of a set that names no unsafe tag exactly as it was.
+  (expect-equal "lower unsafe: the canonical type lists unsafe last"
+                "(fn (i32) i32 (effects alloc unsafe))"
+                (drogen::ir-fn-type-text '("i32") "i32" '("unsafe" "alloc")))
+  (expect-equal "lower unsafe: the canonical type of a set without unsafe is unchanged"
+                "(fn (i32) i32 (effects alloc))"
+                (drogen::ir-fn-type-text '("i32") "i32" '("alloc"))))
