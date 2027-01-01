@@ -38,6 +38,10 @@
                "  query <file> [--format json|sexp]" (string #\Newline)
                "  lint <file|dir> [--format json|sexp|text] [--strict]" (string #\Newline)
                "  doc <file|dir> -o <out-dir>" (string #\Newline)
+               "  bindgen <header.h> -o <out.drg>|--stdout [--module <name>]"
+               " [--prefix <string>] [--export-symbols]" (string #\Newline)
+               "        [--allow <name>] [--deny <name>] [--diag-format json|sexp]"
+               " [--stdin-name <path>]" (string #\Newline)
                "  pkg verify [<dir>] [--format json|sexp]" (string #\Newline)
                "  mcp" (string #\Newline)
                "  run <file> [--target wasm|c] [--fn <name>] [--args <v1,v2,...>]"
@@ -1308,6 +1312,7 @@ succeeded, 1 when a stage reported a diagnostic, and 2 on invalid usage."
       ((string= command "query") (cli-query rest out err))
       ((string= command "lint") (cli-lint rest out err))
       ((string= command "doc") (cli-doc rest out err))
+      ((string= command "bindgen") (cli-bindgen rest out err))
       ((string= command "pkg") (cli-pkg rest out err))
       ((string= command "mcp") (cli-mcp rest out err))
       ((string= command "run") (cli-run-command rest out err))

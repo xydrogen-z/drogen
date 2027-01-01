@@ -104,7 +104,7 @@ Each element of `diagnostics` is an object with exactly the following members.
 | --- | --- | --- | --- |
 | `severity` | `"error" \| "warning" \| "info"` | yes | Severity class. |
 | `code` | string | yes | Stable identifier, see section 4. |
-| `stage` | `"reader" \| "expander" \| "generics" \| "ir" \| "checker" \| "backend-wasm" \| "backend-native"` | yes | Emitting stage. |
+| `stage` | `"reader" \| "expander" \| "generics" \| "ir" \| "checker" \| "backend-wasm" \| "backend-native" \| "bindgen"` | yes | Emitting stage. |
 | `span` | object | yes | Source location, see 2.3. |
 | `expected` | string \| array of string \| `null` | yes | What the compiler required, or `null` when not applicable. |
 | `found` | string \| array of string \| `null` | yes | What the compiler observed, or `null` when not applicable. |
@@ -340,7 +340,8 @@ input text is returned unchanged.
             "ir",
             "checker",
             "backend-wasm",
-            "backend-native"
+            "backend-native",
+            "bindgen"
           ]
         },
         "span": {
@@ -464,8 +465,8 @@ image, and the mapping is bijective.
 
 Codes are ASCII strings matching `^DRG-(E|W)[0-9]{4}$`. The thousand digit identifies the
 subsystem: `0` unspecified default, `1` reader, `2` expander, `3` IR and checker,
-`4` backend. `E` codes are errors; `W` codes are reserved for warnings and none are
-registered in v0.1.
+`4` backend, `5` packaging, `6` modules, `7` header bindgen. `E` codes are errors; `W`
+codes are warnings, and `DRG-W7001` of section 4.6.2 is the only one registered.
 
 ### 4.0 Unspecified (`stage`: any)
 
@@ -555,6 +556,23 @@ The monomorphization pass of `src/generics.lisp` emits its diagnostics with the 
 | `DRG-E3002` | A generic instantiation names a number of type arguments other than the number of type parameters of the declaration. |
 | `DRG-E3003` | A generic declaration is malformed, declares a repeated type parameter, or redeclares a name; a type argument list is empty or holds a non symbol; a type argument is not a concrete type name of the module; or an instantiation names a declaration that is not generic. |
 
+### 4.6.2 Header bindgen (`stage`: `bindgen`)
+
+The C header binding generator of `src/bindgen.lisp` emits its records with the stage
+`bindgen` and the codes registered by #183 (docs/BINDGEN.md section 2.4):
+
+| Code | Name | Condition |
+| --- | --- | --- |
+| `DRG-E7001` | `header-unreadable` | The header path is missing or unreadable. |
+| `DRG-E7002` | `malformed-c-declaration` | A C token or declaration is malformed, including an unterminated comment or a mismatched brace. |
+| `DRG-E7003` | `unsupported-c-construct` | A declaration uses a construct that docs/BINDGEN.md section 2.3 does not accept, so it is skipped. |
+| `DRG-E7004` | `unsupported-boundary-type` | A declaration uses a type that no boundary type of docs/FFI.md section 2 can express. |
+| `DRG-E7005` | `bindgen-name-collision` | Two declarations would generate the same Drogen name. |
+| `DRG-W7001` | `narrow-width-widened` | A 16 bit signed C type is widened to `i32` by docs/BINDGEN.md section 3.2, with a note. |
+
+The one warning code, `DRG-W7001`, is a note rather than a refusal: the declaration is
+still emitted, and only a record of severity `error` makes the command exit 1.
+
 ### 4.7 Stability rules
 
 A registered code keeps its meaning forever. Reuse of a retired code for a different
@@ -603,10 +621,18 @@ function of each occurrence. Reserved codes are tracked by issue.
 | `DRG-E6004` | `ambiguous-import` | Implemented | `src/lower/lower.lisp`: `lower-call` | `tests/modules-tests.lisp`: `modules-test-ambiguous-call` |
 | `DRG-E6005` | `malformed-import` | Implemented | `src/modules/loader.lisp`: `module-parse-imports`, `module-read-file` | `tests/modules-tests.lisp`: `modules-test-malformed-import` |
 | `DRG-E6006` | `link-collision` | Implemented | `src/modules/loader.lisp`: `module-link-collision-diagnostic`, `module-load-file` | `tests/modules-tests.lisp`: `modules-test-link-collision` |
+| `DRG-E7001` | `header-unreadable` | Implemented | `src/bindgen.lisp`: `bindgen-file`, `bindgen-source` | `tests/bindgen-tests.lisp`: `bindgen-test-cli-usage` |
+| `DRG-E7002` | `malformed-c-declaration` | Implemented | `src/bindgen.lisp`: `bindgen-lex`, `bindgen-parse`, `bindgen-parse-params`, `bindgen-analyze-enum`, `bindgen-analyze-typedef`, `bindgen-analyze-prototype` | `tests/bindgen-tests.lisp`: `bindgen-test-malformed` |
+| `DRG-E7003` | `unsupported-c-construct` | Implemented | `src/bindgen.lisp`: `bindgen-analyze-declaration`, `bindgen-analyze-typedef`, `bindgen-analyze-prototype`, `bindgen-parse-params`, `bindgen-analyze-enum`, `bindgen-handle-directive` | `tests/bindgen-tests.lisp`: `bindgen-test-unsupported` |
+| `DRG-E7004` | `unsupported-boundary-type` | Implemented | `src/bindgen.lisp`: `bindgen-resolve-type`, `bindgen-analyze-declaration`, `bindgen-analyze-enum`, `bindgen-parse-params` | `tests/bindgen-tests.lisp`: `bindgen-test-scalar-table`, `bindgen-test-enum` |
+| `DRG-E7005` | `bindgen-name-collision` | Implemented | `src/bindgen.lisp`: `bindgen-name-declarations` | `tests/bindgen-tests.lisp`: `bindgen-test-names` |
+| `DRG-W7001` | `narrow-width-widened` | Implemented | `src/bindgen.lisp`: `bindgen-resolve-type` | `tests/bindgen-tests.lisp`: `bindgen-test-scalar-table` |
 
-Thirty three codes are registered: one unspecified default, six reader, three expander, six
-IR and checker, three backend, eight packaging, and six multi-module loader. Thirty one are
-implemented and covered; two (`DRG-E4002` and `DRG-E4003`) are reserved. The coverage audit is checked in both directions: every code literal that
+Thirty nine codes are registered: one unspecified default, six reader, three expander, six
+IR and checker, three backend, eight packaging, six multi-module loader, and six header
+bindgen. Thirty seven are implemented and covered; two (`DRG-E4002` and `DRG-E4003`) are
+reserved. The one registered warning code, `DRG-W7001`, is a note of the header bindgen
+stage and never fails a command on its own. The coverage audit is checked in both directions: every code literal that
 appears in `src/` appears in this matrix, and every row marked `Implemented` names an
 emitter site that exists in `src/` and a test that exists in `tests/`.
 

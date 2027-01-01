@@ -57,6 +57,10 @@
                ;; the documentation generator reuses the reader and the linter directory
                ;; walk, and the driver dispatches its doc command, so it loads before cli
                (:file "src/doc")
+               ;; the C header binding generator reuses the shared diagnostic writers and
+               ;; the canonical printer, and the driver dispatches its bindgen command, so
+               ;; it loads before cli
+               (:file "src/bindgen")
                (:file "src/cli")
                ;; the MCP tool server answers with the driver and its subcommands, so it
                ;; loads after cli and before the test system that drives it
@@ -90,6 +94,7 @@
                (:file "tests/sourcemap-tests")
                (:file "tests/lint-tests")
                (:file "tests/doc-tests")
+               (:file "tests/bindgen-tests")
                (:file "tests/suite"))
   :perform (test-op (o s)
              (uiop:symbol-call :drogen/tests :run)))

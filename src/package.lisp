@@ -116,6 +116,10 @@
            ;; Deterministic Markdown documentation generator (#196)
            #:doc-source-markdown
            #:generate-docs
+           ;; C header binding generator (#183)
+           #:bindgen-source
+           #:bindgen-file
+           #:bindgen-module-name
            ;; Built-in def-test blocks and the test runner (#80)
            #:extract-module-tests
            #:run-module-tests
