@@ -159,7 +159,7 @@ string, so a malformed member still documents without signalling."
 
 (defun doc-module-version (members)
   "The version member text of MEMBERS, or the empty string when there is none.
-The version string of a (version "...") member keeps its quotes, so the Markdown line
+The version string of a (version \"...\") member keeps its quotes, so the Markdown line
 reads exactly like the source form."
   (let* ((version-node (find-if (lambda (member) (equal "version" (doc-head-name member)))
                                 members))
