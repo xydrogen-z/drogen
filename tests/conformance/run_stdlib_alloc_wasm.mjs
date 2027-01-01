@@ -119,10 +119,9 @@ check(alloc(pool, 24, 8), P + 64, "the pool freelist is last in first out");
 free(pool, 0);
 checkTrue(true, "free of the null sentinel is a no-op");
 
-// The pool has 8 blocks; two are live, so six more fit and the seventh traps.
-for (let i = 0; i < 6; i += 1) {
-  alloc(pool, 24, 8);
-  assertions += 1;
+// The pool has 8 blocks and one is live, so seven more fit and the next one traps.
+for (let i = 0; i < 7; i += 1) {
+  checkTrue(alloc(pool, 24, 8) !== 0, "pool block " + i + " of the refill is nonzero");
 }
 expectTrap(() => alloc(pool, 24, 8), "a pool exhausted by one allocation too many traps");
 

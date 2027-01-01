@@ -178,9 +178,8 @@
 
   ;; The bump arena releases whole suffixes only, so a free of a non zero block is the
   ;; arena: cannot free condition of docs/ALLOCATORS.md section 3.5.
-  (def-fn arena-free ((p i32)) -> unit ! (panic)
-    (let [(r i32 (trap-fail 10i32))]
-      #unit))
+  (def-fn arena-free ((p i32)) -> i32 ! (panic)
+    (if (i32.eq p 0i32) 1i32 (trap-fail 10i32)))
 
   ;; The suffix an arena-reset would release: the bytes between p and the bump pointer.
   (def-fn arena-usable ((p i32)) -> i32 ! (alloc panic)
@@ -867,18 +866,24 @@
                                 (realloc-slab state p size)
                                 (realloc-general state p size))))))))))
 
-  (def-fn free ((a i32) (p i32)) -> unit ! (alloc panic)
+  ;; The dispatch of free returns an i32 carrier, so no branch of the interface produces a
+  ;; unit valued if; the exported free wrapper drops the carrier.
+  (def-fn free-impl ((a i32) (p i32)) -> i32 ! (alloc panic)
     (let [(strategy i32 (check-descriptor a))]
       (if (i32.eq p 0i32)
-          #unit
+          1i32
           (let [(state i32 (mem-load-i32 (i32.add a 12i32)))]
             (if (i32.eq strategy 0i32)
                 (arena-free p)
                 (if (i32.eq strategy 1i32)
-                    (let [(r0 i32 (pool-free state p))] #unit)
+                    (pool-free state p)
                     (if (i32.eq strategy 2i32)
-                        (let [(r1 i32 (slab-free state p))] #unit)
-                        (let [(r2 i32 (general-free state p))] #unit))))))))
+                        (slab-free state p)
+                        (general-free state p))))))))
+
+  (def-fn free ((a i32) (p i32)) -> unit ! (alloc panic)
+    (let [(freed i32 (free-impl a p))]
+      #unit))
 
   (def-fn alloc-usable ((a i32) (p i32)) -> i32 ! (alloc panic)
     (let [(strategy i32 (check-descriptor a))]

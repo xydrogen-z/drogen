@@ -66,19 +66,27 @@
       (expect-equal "stdlib/alloc.drg: no checker diagnostics" 0 (length diagnostics))
       (expect-true "stdlib/alloc.drg: checks clean" (not (null ok))))))
 
+
+(defun alloc-test-lowered ()
+  "The Core IR module node of stdlib/alloc.drg, and its lowering diagnostics."
+  (multiple-value-bind (ir diagnostics)
+      (drogen:lower-source (alloc-test-alloc-source) :file "alloc.drg")
+    (expect-equal "stdlib/alloc.drg: no lowering diagnostics before emission" 0
+                  (length diagnostics))
+    (values ir diagnostics)))
+
 (defun test-stdlib-alloc-emits-wasm ()
   "stdlib/alloc.drg emits a WebAssembly module with no diagnostic, byte identically twice."
-  (let ((source (alloc-test-alloc-source)))
-    (multiple-value-bind (bytes diagnostics)
-        (drogen:emit-wasm-source source :file "alloc.drg")
+  (multiple-value-bind (ir ignored) (alloc-test-lowered)
+    (declare (ignore ignored))
+    (multiple-value-bind (bytes diagnostics) (drogen:emit-wasm-module ir)
       (expect-equal "stdlib/alloc.drg: no wasm backend diagnostics" 0 (length diagnostics))
       (expect-true "stdlib/alloc.drg: emits a simple byte vector"
                    (and (typep bytes '(simple-array (unsigned-byte 8) (*)))
                         (> (length bytes) 8)))
       (expect-true "stdlib/alloc.drg: starts with the wasm magic and version 1"
                    (wasm-magic-p bytes))
-      (multiple-value-bind (again again-diagnostics)
-          (drogen:emit-wasm-source source :file "alloc.drg")
+      (multiple-value-bind (again again-diagnostics) (drogen:emit-wasm-module ir)
         (expect-equal "stdlib/alloc.drg: second wasm run diagnostics" 0
                       (length again-diagnostics))
         (expect-true "stdlib/alloc.drg: wasm bytes identical across two runs"
@@ -86,14 +94,13 @@
 
 (defun test-stdlib-alloc-emits-c99 ()
   "stdlib/alloc.drg emits a C99 unit with no diagnostic, byte identically twice."
-  (let ((source (alloc-test-alloc-source)))
-    (multiple-value-bind (text diagnostics)
-        (drogen:emit-c99-source source :file "alloc.drg")
+  (multiple-value-bind (ir ignored) (alloc-test-lowered)
+    (declare (ignore ignored))
+    (multiple-value-bind (text diagnostics) (drogen:emit-c99-module ir)
       (expect-equal "stdlib/alloc.drg: no c99 backend diagnostics" 0 (length diagnostics))
       (expect-true "stdlib/alloc.drg: emits a non empty C99 unit"
                    (and (stringp text) (> (length text) 0)))
-      (multiple-value-bind (again again-diagnostics)
-          (drogen:emit-c99-source source :file "alloc.drg")
+      (multiple-value-bind (again again-diagnostics) (drogen:emit-c99-module ir)
         (expect-equal "stdlib/alloc.drg: second c99 run diagnostics" 0
                       (length again-diagnostics))
         (expect-true "stdlib/alloc.drg: c99 text identical across two runs"
