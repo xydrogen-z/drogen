@@ -99,6 +99,7 @@
                (:file "tests/sourcemap-tests")
                (:file "tests/lint-tests")
                (:file "tests/doc-tests")
+               (:file "tests/stdlib-alloc-tests")
                (:file "tests/bindgen-tests")
                (:file "tests/suite"))
   :perform (test-op (o s)

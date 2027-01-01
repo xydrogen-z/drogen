@@ -31,5 +31,6 @@
                   (run-doc-tests)
                   (run-bindgen-tests))))
     (run-conformance-tests)
+    (run-stdlib-alloc-tests)
     (format t "drogen tests passed: ~D checks, version ~A~%" count (drogen:version))
     t))

@@ -2,30 +2,35 @@
 
 | Field | Value |
 | --- | --- |
-| Status | **Planned (#171), not yet implemented on `main`** |
+| Status | **Partially implemented (#171, stage 1); the rest of this document is planned** |
 | Version | 0.1 |
 | License | `AGPL-3.0-or-later` |
 | Provenance | Cleanroom, original work. No third-party source, table, or runtime code. |
 | Issue | #171 (Add allocator interface (alloc, realloc, free) plus pool and slab allocators) |
-| Implementation state | Planned. No `alloc`, `realloc`, or `free` entry point, no allocator descriptor, no pool, slab, or general-purpose allocator, and no `stdlib/alloc.drg` module exists in the compiler, the runtime, or either backend on `main` today. |
+| Implementation state | Stage 1 is implemented: the allocator descriptor, the four entry points, the fixed-size pool, the slab allocator, and the general-purpose allocator exist as runtime helpers in `include/drogen_rt.h` and as the surface module `stdlib/alloc.drg`, pinned by `tests/stdlib-alloc-tests.lisp` and the two conformance harnesses `tests/conformance/run_stdlib_alloc_wasm.mjs` and `tests/conformance/run_stdlib_alloc_c99.c`. The compiler surface forms, their lowering, the backend emitters, the constant alignment diagnostic, the slab fallback to the general-purpose allocator, and the fixture set of section 7 are still planned. |
 | Depends on | [SPEC.md](SPEC.md), [ABI.md](ABI.md), [CORE_IR.md](CORE_IR.md), [CAPABILITIES.md](CAPABILITIES.md), [OWNERSHIP.md](OWNERSHIP.md), [DIAGNOSTICS.md](DIAGNOSTICS.md), [CLEANROOM.md](CLEANROOM.md) |
 
-> **Status: Planned (#171), not yet implemented on `main`.**
+> **Status: stage 1 of #171 is implemented; the rest of this document is still a target.**
 >
-> This document is a specification only. Every form, entry point, record layout, and trap
-> message named below is a target that an implementation MUST satisfy. On `main` today the
-> only allocator is the bump arena of `include/drogen_rt.h`, and a program that reaches for
-> `(alloc ...)`, `(realloc ...)`, or `(free ...)` as a surface form, or that requires
-> `stdlib/alloc.drg`, is rejected with `DRG-E4001`, because the module and the forms do not
-> exist yet.
+> `stdlib/alloc.drg` and the runtime helpers of `include/drogen_rt.h` now provide the
+> descriptor, the four entry points, and the pool, slab, and general-purpose allocators of
+> sections 2 and 3, so a program can reach them through the module and the C99 helpers the
+> table of section 2.2 names. Every form, record layout, and trap message named below that
+> is not covered by those two files is still a target an implementation MUST satisfy: the
+> compiler still rejects `(alloc ...)`, `(realloc ...)`, `(free ...)`, and
+> `(alloc-usable ...)` as surface forms with `DRG-E4001`, the two backends do not emit a
+> call of them, the checker does not reject a constant bad alignment with `DRG-E4002`, the
+> slab allocator does not yet delegate a request past its ceiling to the general-purpose
+> allocator, and the fixtures of section 7 do not exist. The bump arena of
+> `include/drogen_rt.h` keeps every invariant it has today and is reachable as strategy 0.
 
 ## Status at a glance
 
 | Section | Status | Implementation on `main` |
 | --- | --- | --- |
-| 1. Motivation and the bump arena | Planned (#171) | Bump arena only, issue #66 and #107 |
-| 2. Allocator interface | Planned (#171) | None |
-| 3. Pool, slab, and general-purpose allocators | Planned (#171) | None |
+| 1. Motivation and the bump arena | Planned (#171) | Bump arena, issue #66 and #107, unchanged; reachable as strategy 0 |
+| 2. Allocator interface | Stage 1 (#171) | Runtime helpers and `stdlib/alloc.drg`; no compiler surface form yet |
+| 3. Pool, slab, and general-purpose allocators | Stage 1 (#171) | Pool, slab, and general-purpose allocator in the runtime and the module; slab fallback still planned |
 | 4. Capability and safety rules | Planned (#171) | None |
 | 5. Diagnostic and trap contracts | Planned (#171) | None |
 | 6. Determinism and layout invariants | Planned (#171) | Partial: the bump arena invariants of [ABI.md](ABI.md) section 3.3 hold today |

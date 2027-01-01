@@ -1,0 +1,910 @@
+;; stdlib/alloc.drg: the deterministic allocator interface of issue #171, stage 1.
+;;
+;; One allocator descriptor of sixteen bytes and four entry points, alloc, realloc, free,
+;; and alloc-usable, over three policies: a fixed size pool, a slab allocator with size
+;; classes, and a general purpose allocator with segregated free lists and boundary tags.
+;; The bump arena of issue #66 stays exactly as it is and is reachable behind the same
+;; interface as strategy tag 0.
+;;
+;; The module is laid out explicitly in linear memory through alloc-bytes, mem-load-i32,
+;; and mem-store-i32, so it carries the alloc effect wherever it touches memory and the
+;; panic effect wherever a documented trap needs it. It owns no hidden state and never
+;; touches the host heap. An allocator manages a region the caller already owns: either a
+;; caller owned buffer, as the arena of docs/ABI.md section 3.3 is today, or a suffix of
+;; the bump arena. No entry point grows the memory.
+;;
+;; Descriptor, 16 bytes, four i32 words, addressed by its byte offset in linear memory:
+;;
+;;   [strategy @0, base @4, size @8, state @12]
+;;
+;;   strategy 0 arena, 1 pool, 2 slab, 3 general purpose
+;;   base     the first byte the allocator may hand out, eight byte aligned
+;;   size     the byte length of the region that starts at base
+;;   state    the byte offset of the state record, or 0 when the strategy has none
+;;
+;; A descriptor is a plain record written with mem-store-i32: there is no global list of
+;; allocators, no registration, and no destructor. The four entry points dispatch on the
+;; strategy tag, and a tag outside 0..3 traps.
+;;
+;; Layout of the three policies, with every field a four byte i32 word:
+;;
+;;   pool, state of 32 bytes at base and a block array from base + 32
+;;     state  [block_size @0, stride @4, capacity @8, free_head @12, live @16,
+;;             region_end @20, reserved @24, reserved @28]
+;;     block i at base + 32 + i * stride, [next @0, live @4], payload at block + 8
+;;     stride = align-up(max(block_size, 8), 8), so every block owns its two header words
+;;
+;;   slab, state of 96 bytes at base: 32 state words and a 64 byte class table
+;;     state  [region_base @0, region_end @4, carve @8, slab_count @12, general @16,
+;;             fallback_count @20, reserved @24, reserved @28]
+;;     table  class c holds [class_head @32+8c, class_free @36+8c]
+;;     slab   header of 32 bytes at s: [class_index @0, slab_size @4, free_head @8,
+;;             live @12, prev_slab @16, next_slab @20, object_count @24, reserved @28]
+;;     object j of a slab lives at s + 32 + j * class_size with the two word object
+;;             header [next @0, live @4] a pool block has, and its payload at object + 8
+;;     classes 16, 32, 64, 128, 256, 512, 1024, 2048, ceiling 2048, eight objects a slab
+;;
+;;   general purpose, state of 64 bytes at base
+;;     state  [region_base @0, region_end @4, cursor @8, bin_count @12,
+;;             bin heads @16..@48, free_bytes @52, reserved @56, reserved @60]
+;;     block  [size word @0 with the low bit set while live, link @4], payload at
+;;             block + 8, footer at block + size - 4, so a block of size S has S - 12
+;;             usable bytes, the smallest block is 16 bytes, and a payload is always eight
+;;             byte aligned, which satisfies every align of 1..8 at once
+;;     bins   bin 0 up to 32 bytes, bin 1 up to 64, doubling to bin 7 up to 4096, and
+;;             bin 8 for every larger block; each bin is ordered by address and doubly
+;;             linked through the two link words of a free block
+;;     guard  the first and the last sixteen bytes of the region hold a live block, so a
+;;             coalesce never reads outside the region
+;;
+;; Rules of the interface:
+;;   alloc(a, size, align) returns the byte offset of a block of at least size bytes,
+;;   eight byte aligned, and never the null sentinel 0. A size of zero or less consumes
+;;   one byte or one block, so two requests never share an address.
+;;   realloc(a, p, size, align) keeps the block in place when the new size fits, and
+;;   otherwise allocates, copies min(usable(p), size) bytes through whole i32 words and
+;;   single bytes, and releases p. A size of zero releases p and returns 0.
+;;   free(a, p) releases p, and free(a, 0) is a no-op that traps nothing.
+;;   alloc-usable(a, p) reports the size of the block that holds p, which is at least the
+;;   size it was requested with, and traps when p is not a live block of this allocator.
+;;
+;; Traps:
+;;   Every documented trap reaches trap-fail, which divides a parameter by zero. That is a
+;;   deterministic trap in both backends, the same mechanism the other stdlib modules use:
+;;   WebAssembly raises the integer divide by zero trap and the C99 runtime reaches
+;;   drg_trap through drg_i32_div_s. The trap carrier is a distinct small integer per
+;;   documented condition, so the conditions of docs/ALLOCATORS.md section 5.1 stay
+;;   distinguishable in the source: 1 bad alignment, 2 bad region, 3 descriptor outside
+;;   linear memory, 4 unknown strategy, 5 out of memory, 6 invalid usable, 7 bad
+;;   construction, 8 pool out of memory, 9 pool invalid free, 10 arena cannot free,
+;;   11 alloc invalid free, 12 double free, 13 slab out of memory.
+;;
+;; The general purpose fallback of the slab allocator, docs/ALLOCATORS.md section 3.2, is
+;; not part of this stage: a request whose rounded width passes the 2048 byte ceiling traps
+;; with the out of memory condition instead of delegating to strategy 3, and the general and
+;; fallback_count words of the slab state record stay zero.
+;;
+;; Compile it straight from the command line:
+;;   drogen check stdlib/alloc.drg
+;;   drogen build stdlib/alloc.drg --target wasm -o alloc.wasm
+;;   drogen build stdlib/alloc.drg --target c -o alloc.c
+
+(module stdlib-alloc
+  (version "0.1")
+  (exports alloc realloc free alloc-usable arena-allocator pool-new slab-new general-new)
+  (imports)
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Shared helpers
+  ;; ------------------------------------------------------------------------------------
+
+  ;; The documented trap helper: division by zero traps in both backends. The parameter is
+  ;; unused on purpose so the divisor stays zero for every call site; code is only a
+  ;; carrier that keeps the trap helper total in the type system.
+  (def-fn trap-fail ((code i32)) -> i32 ! (panic)
+    (i32.div-s code 0i32))
+
+  ;; Round n up to a multiple of the power of two a.
+  (def-fn align-up ((n i32) (a i32)) -> i32 ! (pure)
+    (i32.and (i32.add n (i32.sub a 1i32))
+             (i32.xor (i32.sub a 1i32) -1i32)))
+
+  ;; The alignment rule of docs/ALLOCATORS.md section 2.4: zero means one and a power of
+  ;; two in 1..8 is accepted.
+  (def-fn align-ok ((align i32)) -> bool ! (pure)
+    (if (i32.eq align 0i32)
+        #t
+        (bool.and (i32.eq (i32.and align (i32.sub align 1i32)) 0i32)
+                  (bool.and (i32.ge align 1i32) (i32.le align 8i32)))))
+
+  ;; The effective alignment of a request: one for zero, the value itself when valid, and a
+  ;; documented trap otherwise.
+  (def-fn check-align ((align i32)) -> i32 ! (panic)
+    (if (align-ok align)
+        (if (i32.eq align 0i32) 1i32 align)
+        (trap-fail 1i32)))
+
+  ;; A region is valid when it starts at an eight byte aligned offset, has a non negative
+  ;; length, and ends inside the linear memory.
+  (def-fn region-ok ((base i32) (size i32)) -> bool ! (alloc)
+    (if (i32.lt base 0i32)
+        #f
+        (if (i32.lt size 0i32)
+            #f
+            (if (i32.ne (i32.and base 7i32) 0i32)
+                #f
+                (i32.le (i32.add base size) (i32.mul (mem-pages) 65536i32))))))
+
+  (def-fn check-region ((base i32) (size i32)) -> i32 ! (alloc panic)
+    (if (region-ok base size)
+        1i32
+        (trap-fail 2i32)))
+
+  ;; The strategy tag of the descriptor at a, with the descriptor itself, its strategy tag,
+  ;; and its region validated in the order docs/ALLOCATORS.md section 5.4 fixes.
+  (def-fn check-descriptor ((a i32)) -> i32 ! (alloc panic)
+    (if (if (i32.lt a 0i32)
+            #t
+            (i32.gt (i32.add a 16i32) (i32.mul (mem-pages) 65536i32)))
+        (trap-fail 3i32)
+        (let [(strategy i32 (mem-load-i32 a))]
+          (if (if (i32.lt strategy 0i32) #t (i32.gt strategy 3i32))
+              (trap-fail 4i32)
+              (let [(ok i32 (check-region (mem-load-i32 (i32.add a 4i32))
+                                          (mem-load-i32 (i32.add a 8i32))))]
+                strategy)))))
+
+  ;; Copy n bytes from src to dst through the memory primitives, whole words first and
+  ;; single bytes after them, so the copy is bit exact on both backends.
+  (def-fn copy-bytes ((dst i32) (src i32) (n i32)) -> i32 ! (alloc)
+    (if (i32.ge n 4i32)
+        (let [(u0 unit (mem-store-i32 dst (mem-load-i32 src)))]
+          (copy-bytes (i32.add dst 4i32) (i32.add src 4i32) (i32.sub n 4i32)))
+        (if (i32.gt n 0i32)
+            (let [(u1 unit (mem-store-u8 dst (mem-load-u8 src)))]
+              (copy-bytes (i32.add dst 1i32) (i32.add src 1i32) (i32.sub n 1i32)))
+            1i32)))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Strategy 0: the bump arena of issue #66
+  ;; ------------------------------------------------------------------------------------
+
+  ;; The bump arena strategy allocates from the same file scope pointer alloc-bytes bumps.
+  ;; A size of zero or less consumes one byte, so two requests never share an address.
+  (def-fn arena-alloc ((size i32)) -> i32 ! (alloc panic)
+    (if (i32.lt size 0i32)
+        (trap-fail 5i32)
+        (alloc-bytes (if (i32.lt size 1i32) 1i32 size))))
+
+  ;; The bump arena releases whole suffixes only, so a free of a non zero block is the
+  ;; arena: cannot free condition of docs/ALLOCATORS.md section 3.5.
+  (def-fn arena-free ((p i32)) -> i32 ! (panic)
+    (if (i32.eq p 0i32) 1i32 (trap-fail 10i32)))
+
+  ;; The suffix an arena-reset would release: the bytes between p and the bump pointer.
+  (def-fn arena-usable ((p i32)) -> i32 ! (alloc panic)
+    (let [(top i32 (arena-mark))]
+      (if (i32.lt p top)
+          (if (i32.gt p 0i32) (i32.sub top p) (trap-fail 6i32))
+          (trap-fail 6i32))))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Strategy 1: the fixed size pool of docs/ALLOCATORS.md section 3.1
+  ;; ------------------------------------------------------------------------------------
+
+  ;; Thread the block array once in increasing index order, so that a fresh pool hands out
+  ;; block 0 first and every block links to the block of the next higher index.
+  (def-fn pool-thread ((base i32) (stride i32) (capacity i32) (i i32)) -> i32 ! (alloc)
+    (if (i32.lt i capacity)
+        (let [(block i32 (i32.add (i32.add base 32i32) (i32.mul i stride)))
+              (next i32 (if (i32.lt (i32.add i 1i32) capacity)
+                            (i32.add block stride)
+                            0i32))
+              (u0 unit (mem-store-i32 block next))
+              (u1 unit (mem-store-i32 (i32.add block 4i32) 0i32))]
+          (pool-thread base stride capacity (i32.add i 1i32)))
+        1i32))
+
+  ;; The pool constructor writes the state record at base and returns the offset of the
+  ;; descriptor it takes from the bump arena.
+  (def-fn pool-new ((base i32) (block-size i32) (capacity i32)) -> i32 ! (alloc panic)
+    (if (if (i32.lt block-size 0i32) #t (i32.lt capacity 0i32))
+        (trap-fail 7i32)
+        (let [(stride i32 (align-up (if (i32.lt block-size 8i32) 8i32 block-size) 8i32))
+              (total i32 (i32.add 32i32 (i32.mul capacity stride)))]
+          (let [(ok i32 (check-region base total))
+                (u0 unit (mem-store-i32 base block-size))
+                (u1 unit (mem-store-i32 (i32.add base 4i32) stride))
+                (u2 unit (mem-store-i32 (i32.add base 8i32) capacity))
+                (u3 unit (mem-store-i32 (i32.add base 12i32)
+                                        (if (i32.gt capacity 0i32)
+                                            (i32.add base 32i32)
+                                            0i32)))
+                (u4 unit (mem-store-i32 (i32.add base 16i32) 0i32))
+                (u5 unit (mem-store-i32 (i32.add base 20i32) (i32.add base total)))
+                (u6 unit (mem-store-i32 (i32.add base 24i32) 0i32))
+                (u7 unit (mem-store-i32 (i32.add base 28i32) 0i32))]
+            (let [(threaded i32 (pool-thread base stride capacity 0i32))
+                  (d i32 (alloc-bytes 16i32))]
+              (let [(w0 unit (mem-store-i32 d 1i32))
+                    (w1 unit (mem-store-i32 (i32.add d 4i32) base))
+                    (w2 unit (mem-store-i32 (i32.add d 8i32) total))
+                    (w3 unit (mem-store-i32 (i32.add d 12i32) base))]
+                d))))))
+
+  ;; The block offset of a pool payload, or 0 when p is not a payload of this pool. A
+  ;; payload of block i is base + 32 + i * stride + 8.
+  (def-fn pool-block-of ((state i32) (p i32)) -> i32 ! (alloc panic)
+    (let [(stride i32 (mem-load-i32 (i32.add state 4i32)))]
+      (if (if (i32.eq p 0i32) #t (i32.lt stride 16i32))
+          0i32
+          (let [(block i32 (i32.sub p 8i32))
+                (rel i32 (i32.sub block (i32.add state 32i32)))]
+            (if (i32.lt rel 0i32)
+                0i32
+                (if (i32.gt (i32.add block 8i32) (mem-load-i32 (i32.add state 20i32)))
+                    0i32
+                    (if (i32.eq (i32.rem-s rel stride) 0i32)
+                        block
+                        0i32)))))))
+
+  ;; A pool has one size by construction, so the request only takes the head of the
+  ;; freelist: the block it hands out owns stride - 8 usable bytes whatever the caller asks.
+  (def-fn pool-alloc ((state i32) (size i32)) -> i32 ! (alloc panic)
+    (let [(stride i32 (mem-load-i32 (i32.add state 4i32)))
+          (head i32 (mem-load-i32 (i32.add state 12i32)))]
+      (if (i32.lt stride 16i32)
+          (trap-fail 7i32)
+          (if (i32.eq head 0i32)
+              (trap-fail 8i32)
+              (let [(next i32 (mem-load-i32 head))
+                    (u0 unit (mem-store-i32 (i32.add head 4i32) 1i32))
+                    (u1 unit (mem-store-i32 (i32.add state 12i32) next))
+                    (u2 unit (mem-store-i32 (i32.add state 16i32)
+                                            (i32.add (mem-load-i32 (i32.add state 16i32))
+                                                     1i32)))]
+                (i32.add head 8i32))))))
+
+  (def-fn pool-free ((state i32) (p i32)) -> i32 ! (alloc panic)
+    (if (i32.eq p 0i32)
+        1i32
+        (let [(block i32 (pool-block-of state p))]
+          (if (i32.eq block 0i32)
+              (trap-fail 9i32)
+              (if (i32.eq (mem-load-i32 (i32.add block 4i32)) 0i32)
+                  (trap-fail 12i32)
+                  (let [(u0 unit (mem-store-i32 block (mem-load-i32 (i32.add state 12i32))))
+                        (u1 unit (mem-store-i32 (i32.add block 4i32) 0i32))
+                        (u2 unit (mem-store-i32 (i32.add state 12i32) block))
+                        (u3 unit (mem-store-i32 (i32.add state 16i32)
+                                               (i32.sub (mem-load-i32 (i32.add state 16i32))
+                                                        1i32)))]
+                    1i32))))))
+
+  (def-fn pool-usable ((state i32) (p i32)) -> i32 ! (alloc panic)
+    (let [(block i32 (pool-block-of state p))]
+      (if (if (i32.eq block 0i32) #t (i32.eq (mem-load-i32 (i32.add block 4i32)) 0i32))
+          (trap-fail 6i32)
+          (i32.sub (mem-load-i32 (i32.add state 4i32)) 8i32))))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Strategy 2: the slab allocator of docs/ALLOCATORS.md section 3.2
+  ;; ------------------------------------------------------------------------------------
+
+  ;; The class index of a request that needs need bytes, of which eight are the object
+  ;; header, or -1 when the request passes the 2048 byte ceiling. The class sizes are the
+  ;; eight powers of two from 16 to 2048.
+  (def-fn slab-class-of ((need i32)) -> i32 ! (pure)
+    (if (i32.le need 16i32)
+        0i32
+        (if (i32.le need 32i32)
+            1i32
+            (if (i32.le need 64i32)
+                2i32
+                (if (i32.le need 128i32)
+                    3i32
+                    (if (i32.le need 256i32)
+                        4i32
+                        (if (i32.le need 512i32)
+                            5i32
+                            (if (i32.le need 1024i32)
+                                6i32
+                                (if (i32.le need 2048i32) 7i32 -1i32)))))))))
+
+  ;; Walk the slab chain of one class and return the slab that holds the payload address p,
+  ;; or 0. A payload of object j of the slab at s is s + 32 + j * class_size + 8.
+  (def-fn slab-of-walk ((p i32) (class-size i32) (s i32)) -> i32 ! (alloc panic)
+    (if (i32.eq s 0i32)
+        0i32
+        (let [(slab-size i32 (mem-load-i32 (i32.add s 4i32)))]
+          (if (if (i32.ge p (i32.add s 32i32)) (i32.lt p (i32.add s slab-size)) #f)
+              (if (i32.eq (i32.rem-s (i32.sub p (i32.add s 32i32)) class-size) 8i32)
+                  s
+                  0i32)
+              (slab-of-walk p class-size (mem-load-i32 (i32.add s 20i32)))))))
+
+  (def-fn slab-of ((state i32) (p i32) (c i32)) -> i32 ! (alloc panic)
+    (slab-of-walk p
+                  (i32.shl 16i32 c)
+                  (mem-load-i32 (i32.add state (i32.add 32i32 (i32.mul c 8i32))))))
+
+  ;; The class index of the slab that holds p, from class c upward, or -1.
+  (def-fn slab-find-class ((state i32) (p i32) (c i32)) -> i32 ! (alloc panic)
+    (if (i32.ge c 8i32)
+        -1i32
+        (if (i32.ne (slab-of state p c) 0i32)
+            c
+            (slab-find-class state p (i32.add c 1i32)))))
+
+  ;; The byte offset of object j of the slab at s in a class of class-size bytes.
+  (def-fn slab-object-at ((s i32) (j i32) (class-size i32)) -> i32 ! (alloc)
+    (i32.add (i32.add s 32i32) (i32.mul j class-size)))
+
+  ;; Thread the eight objects of a fresh slab in increasing index order.
+  (def-fn slab-thread ((slab i32) (class-size i32) (j i32)) -> i32 ! (alloc)
+    (if (i32.lt j 8i32)
+        (let [(object i32 (slab-object-at slab j class-size))
+              (next i32 (if (i32.lt (i32.add j 1i32) 8i32)
+                            (slab-object-at slab (i32.add j 1i32) class-size)
+                            0i32))
+              (u0 unit (mem-store-i32 object next))
+              (u1 unit (mem-store-i32 (i32.add object 4i32) 0i32))]
+          (slab-thread slab class-size (i32.add j 1i32)))
+        1i32))
+
+  ;; Carve one whole slab of class c at carve when the class has no free object, push it at
+  ;; the head of its class chain, and return the offset of its first free object. A carve
+  ;; that does not fit before region_end is the slab out of memory condition.
+  (def-fn slab-carve ((state i32) (c i32)) -> i32 ! (alloc panic)
+    (let [(class-size i32 (i32.shl 16i32 c))
+          (slab-size i32 (i32.add 32i32 (i32.mul 8i32 class-size)))
+          (carve i32 (mem-load-i32 (i32.add state 8i32)))
+          (region-end i32 (mem-load-i32 (i32.add state 4i32)))]
+      (if (if (i32.le slab-size 0i32)
+              #t
+              (if (i32.lt region-end slab-size)
+                  #t
+                  (i32.gt carve (i32.sub region-end slab-size))))
+          (trap-fail 13i32)
+          (let [(u0 unit (mem-store-i32 carve c))
+                (u1 unit (mem-store-i32 (i32.add carve 4i32) slab-size))
+                (u2 unit (mem-store-i32 (i32.add carve 8i32) (i32.add carve 32i32)))
+                (u3 unit (mem-store-i32 (i32.add carve 12i32) 0i32))
+                (u4 unit (mem-store-i32 (i32.add carve 16i32) 0i32))
+                (u5 unit (mem-store-i32 (i32.add carve 20i32)
+                                        (mem-load-i32 (i32.add state
+                                                               (i32.add 32i32
+                                                                        (i32.mul c 8i32))))))
+                (u6 unit (mem-store-i32 (i32.add carve 24i32) 8i32))
+                (u7 unit (mem-store-i32 (i32.add carve 28i32) 0i32))]
+            (let [(threaded i32 (slab-thread carve class-size 0i32))]
+              (let [(w0 unit (mem-store-i32 (i32.add state
+                                                      (i32.add 32i32 (i32.mul c 8i32)))
+                                             carve))
+                    (w1 unit (mem-store-i32 (i32.add state
+                                                      (i32.add 36i32 (i32.mul c 8i32)))
+                                             (i32.add carve 32i32)))
+                    (w2 unit (mem-store-i32 (i32.add state 8i32) (i32.add carve slab-size)))
+                    (w3 unit (mem-store-i32 (i32.add state 12i32)
+                                            (i32.add (mem-load-i32 (i32.add state 12i32))
+                                                     1i32)))]
+                (i32.add carve 32i32)))))))
+
+  ;; Add delta to the live count of a slab. The result is only a carrier, so the caller can
+  ;; bind it as a side effect.
+  (def-fn slab-add-live ((slab i32) (delta i32)) -> i32 ! (alloc)
+    (let [(u0 unit (mem-store-i32 (i32.add slab 12i32)
+                                  (i32.add (mem-load-i32 (i32.add slab 12i32)) delta)))]
+      1i32))
+
+  ;; Claim the object at object for class c: mark it live, pop it from the class freelist,
+  ;; and count it in its slab. The payload offset is the result.
+  (def-fn slab-pop ((state i32) (c i32) (object i32)) -> i32 ! (alloc panic)
+    (let [(next i32 (mem-load-i32 object))
+          (u0 unit (mem-store-i32 (i32.add object 4i32) 1i32))
+          (u1 unit (mem-store-i32 (i32.add state (i32.add 36i32 (i32.mul c 8i32))) next))]
+      (let [(slab i32 (slab-of state (i32.add object 8i32) c))]
+        (let [(counted i32 (if (i32.ne slab 0i32) (slab-add-live slab 1i32) 1i32))]
+          (i32.add object 8i32)))))
+
+  (def-fn slab-alloc ((state i32) (size i32)) -> i32 ! (alloc panic)
+    (if (i32.lt size 0i32)
+        (trap-fail 5i32)
+        (let [(c i32 (slab-class-of (i32.add (if (i32.lt size 1i32) 1i32 size) 8i32)))]
+          (if (i32.lt c 0i32)
+              (trap-fail 5i32)
+              (let [(head i32 (mem-load-i32 (i32.add state
+                                                      (i32.add 36i32 (i32.mul c 8i32)))))]
+                (slab-pop state c (if (i32.eq head 0i32) (slab-carve state c) head)))))))
+
+  ;; Reclaim the whole slab when its live count reached zero, it is the most recent slab of
+  ;; its class, its class freelist is empty, and its end equals carve.
+  (def-fn slab-reclaim ((state i32) (c i32) (slab i32)) -> i32 ! (alloc panic)
+    (if (if (i32.eq (mem-load-i32 (i32.add slab 12i32)) 0i32)
+            (if (i32.eq (mem-load-i32 (i32.add state (i32.add 32i32 (i32.mul c 8i32))))
+                        slab)
+                (if (i32.eq (mem-load-i32 (i32.add state (i32.add 36i32 (i32.mul c 8i32))))
+                            0i32)
+                    (i32.eq (i32.add slab (mem-load-i32 (i32.add slab 4i32)))
+                            (mem-load-i32 (i32.add state 8i32)))
+                    #f)
+                #f)
+            #f)
+        (let [(u0 unit (mem-store-i32 (i32.add state (i32.add 32i32 (i32.mul c 8i32)))
+                                      (mem-load-i32 (i32.add slab 20i32))))
+              (u1 unit (mem-store-i32 (i32.add state 8i32) slab))
+              (u2 unit (mem-store-i32 (i32.add state 12i32)
+                                      (i32.sub (mem-load-i32 (i32.add state 12i32))
+                                               1i32)))]
+          1i32)
+        1i32))
+
+  (def-fn slab-free ((state i32) (p i32)) -> i32 ! (alloc panic)
+    (if (i32.eq p 0i32)
+        1i32
+        (let [(c i32 (slab-find-class state p 0i32))]
+          (if (i32.lt c 0i32)
+              (trap-fail 11i32)
+              (let [(slab i32 (slab-of state p c))]
+                (if (i32.eq slab 0i32)
+                    (trap-fail 11i32)
+                    (if (i32.eq (mem-load-i32 (i32.sub p 4i32)) 0i32)
+                        (trap-fail 12i32)
+                        (let [(u0 unit (mem-store-i32 (i32.sub p 8i32)
+                                                      (mem-load-i32
+                                                       (i32.add state
+                                                                (i32.add 36i32
+                                                                         (i32.mul c 8i32))))))
+                              (u1 unit (mem-store-i32 (i32.sub p 4i32) 0i32))
+                              (u2 unit (mem-store-i32 (i32.add state
+                                                              (i32.add 36i32 (i32.mul c 8i32)))
+                                                      (i32.sub p 8i32)))
+                              (u3 unit (mem-store-i32
+                                        (i32.add slab 12i32)
+                                        (i32.sub (mem-load-i32 (i32.add slab 12i32)) 1i32)))]
+                          (slab-reclaim state c slab)))))))))
+
+  (def-fn slab-usable ((state i32) (p i32)) -> i32 ! (alloc panic)
+    (if (i32.eq p 0i32)
+        (trap-fail 6i32)
+        (let [(c i32 (slab-find-class state p 0i32))]
+          (if (i32.lt c 0i32)
+              (trap-fail 6i32)
+              (if (i32.eq (mem-load-i32 (i32.sub p 4i32)) 0i32)
+                  (trap-fail 6i32)
+                  (i32.sub (i32.shl 16i32 c) 8i32))))))
+
+  (def-fn slab-new ((base i32) (size i32)) -> i32 ! (alloc panic)
+    (if (if (i32.lt base 0i32) #t (i32.lt size 96i32))
+        (trap-fail 7i32)
+        (let [(ok i32 (check-region base size))]
+          (let [(u0 unit (mem-store-i32 base (i32.add base 96i32)))
+                (u1 unit (mem-store-i32 (i32.add base 4i32) (i32.add base size)))
+                (u2 unit (mem-store-i32 (i32.add base 8i32) (i32.add base 96i32)))
+                (u3 unit (mem-store-i32 (i32.add base 12i32) 0i32))
+                (u4 unit (mem-store-i32 (i32.add base 16i32) 0i32))
+                (u5 unit (mem-store-i32 (i32.add base 20i32) 0i32))
+                (u6 unit (mem-store-i32 (i32.add base 24i32) 0i32))
+                (u7 unit (mem-store-i32 (i32.add base 28i32) 0i32))]
+            (let [(cleared i32 (slab-clear-table base 0i32))
+                  (d i32 (alloc-bytes 16i32))]
+              (let [(w0 unit (mem-store-i32 d 2i32))
+                    (w1 unit (mem-store-i32 (i32.add d 4i32) base))
+                    (w2 unit (mem-store-i32 (i32.add d 8i32) size))
+                    (w3 unit (mem-store-i32 (i32.add d 12i32) base))]
+                d))))))
+
+  ;; Zero the class table: one head word and one freelist word per class.
+  (def-fn slab-clear-table ((base i32) (c i32)) -> i32 ! (alloc)
+    (if (i32.lt c 8i32)
+        (let [(u0 unit (mem-store-i32 (i32.add base (i32.add 32i32 (i32.mul c 8i32))) 0i32))
+              (u1 unit (mem-store-i32 (i32.add base (i32.add 36i32 (i32.mul c 8i32))) 0i32))]
+          (slab-clear-table base (i32.add c 1i32)))
+        1i32))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Strategy 3: the general purpose allocator of docs/ALLOCATORS.md section 3.3
+  ;; ------------------------------------------------------------------------------------
+
+  ;; The bin of a block size: bin 0 holds blocks up to 32 bytes, bin 1 up to 64, doubling
+  ;; to bin 7 up to 4096, and bin 8 holds every larger block.
+  (def-fn bin-of ((size i32)) -> i32 ! (pure)
+    (if (i32.le size 32i32)
+        0i32
+        (if (i32.le size 64i32)
+            1i32
+            (if (i32.le size 128i32)
+                2i32
+                (if (i32.le size 256i32)
+                    3i32
+                    (if (i32.le size 512i32)
+                        4i32
+                        (if (i32.le size 1024i32)
+                            5i32
+                            (if (i32.le size 2048i32)
+                                6i32
+                                (if (i32.le size 4096i32) 7i32 8i32)))))))))
+
+  ;; Write the header and the footer of a block of size bytes. The low bit of both words is
+  ;; the live flag.
+  (def-fn general-tag ((block i32) (size i32) (live i32)) -> i32 ! (alloc)
+    (let [(word i32 (if (i32.ne live 0i32) (i32.or size 1i32) size))
+          (u0 unit (mem-store-i32 block word))
+          (u1 unit (mem-store-i32 (i32.add block (i32.sub size 4i32)) word))]
+      1i32))
+
+  ;; Store value in the link word of node at byte offset offset, four for the previous link
+  ;; and eight for the next link.
+  (def-fn general-set-link ((node i32) (offset i32) (value i32)) -> i32 ! (alloc)
+    (let [(u0 unit (mem-store-i32 (i32.add node offset) value))]
+      1i32))
+
+  ;; Link block between prev and cur, and fix the bin head when prev is 0. The walk is
+  ;; address ordered, so a bin always stays sorted by address.
+  (def-fn general-link ((state i32) (block i32) (bin i32) (prev i32) (cur i32)) -> i32 ! (alloc)
+    (let [(u0 unit (mem-store-i32 (i32.add block 4i32) prev))
+          (u1 unit (mem-store-i32 (i32.add block 8i32) cur))
+          (l0 i32 (if (i32.ne cur 0i32) (general-set-link cur 4i32 block) 1i32))]
+      (if (i32.ne prev 0i32)
+          (general-set-link prev 8i32 block)
+          (let [(u2 unit (mem-store-i32 (i32.add state (i32.add 16i32 (i32.mul bin 4i32)))
+                                        block))]
+            1i32))))
+
+  (def-fn general-insert-walk ((state i32) (block i32) (bin i32) (prev i32) (cur i32))
+      -> i32 ! (alloc)
+    (if (if (i32.ne cur 0i32) (i32.lt cur block) #f)
+        (general-insert-walk state block bin cur (mem-load-i32 (i32.add cur 8i32)))
+        (general-link state block bin prev cur)))
+
+  (def-fn general-insert ((state i32) (block i32) (size i32)) -> i32 ! (alloc)
+    (let [(bin i32 (bin-of size))]
+      (general-insert-walk state block bin 0i32
+                           (mem-load-i32 (i32.add state (i32.add 16i32 (i32.mul bin 4i32)))))))
+
+  (def-fn general-unlink ((state i32) (block i32) (size i32)) -> i32 ! (alloc)
+    (let [(bin i32 (bin-of size))
+          (prev i32 (mem-load-i32 (i32.add block 4i32)))
+          (next i32 (mem-load-i32 (i32.add block 8i32)))]
+      (let [(l0 i32 (if (i32.ne prev 0i32)
+                        (general-set-link prev 8i32 next)
+                        (let [(u0 unit (mem-store-i32
+                                        (i32.add state (i32.add 16i32 (i32.mul bin 4i32)))
+                                        next))]
+                          1i32)))
+            (l1 i32 (if (i32.ne next 0i32) (general-set-link next 4i32 prev) 1i32))
+            (u1 unit (mem-store-i32 (i32.add block 4i32) 0i32))
+            (u2 unit (mem-store-i32 (i32.add block 8i32) 0i32))]
+        1i32)))
+
+  ;; The first free block of at least rsize bytes whose start is no lower than pos.
+  (def-fn general-search-bin ((cur i32) (rsize i32) (pos i32)) -> i32 ! (alloc)
+    (if (i32.eq cur 0i32)
+        0i32
+        (if (if (i32.ge cur pos) (i32.ge (mem-load-i32 cur) rsize) #f)
+            cur
+            (general-search-bin (mem-load-i32 (i32.add cur 8i32)) rsize pos))))
+
+  (def-fn general-search ((state i32) (bin i32) (rsize i32) (pos i32)) -> i32 ! (alloc)
+    (if (i32.ge bin 9i32)
+        0i32
+        (let [(found i32 (general-search-bin
+                          (mem-load-i32 (i32.add state (i32.add 16i32 (i32.mul bin 4i32))))
+                          rsize
+                          pos))]
+          (if (i32.ne found 0i32)
+              found
+              (general-search state (i32.add bin 1i32) rsize pos)))))
+
+  ;; The block start of a live payload p, validated against the region and its own boundary
+  ;; tags, or 0 when p is not a live block of this allocator.
+  (def-fn general-live-block ((state i32) (p i32)) -> i32 ! (alloc)
+    (if (if (i32.eq p 0i32) #t (i32.ne (i32.and p 7i32) 0i32))
+        0i32
+        (let [(region-base i32 (mem-load-i32 state))
+              (region-end i32 (mem-load-i32 (i32.add state 4i32)))
+              (block i32 (i32.sub p 8i32))]
+          (if (i32.lt block (i32.add region-base 16i32))
+              0i32
+              (if (i32.gt block (i32.sub region-end 16i32))
+                  0i32
+                  (let [(word i32 (mem-load-i32 block))
+                        (size i32 (i32.and word -2i32))]
+                    (if (if (i32.lt size 16i32) #t (i32.gt (i32.add block size) region-end))
+                        0i32
+                        (if (i32.eq (mem-load-i32 (i32.add block (i32.sub size 4i32))) word)
+                            block
+                            0i32))))))))
+
+  (def-fn general-new ((base i32) (size i32)) -> i32 ! (alloc panic)
+    (if (if (i32.lt base 0i32) #t (i32.lt size 96i32))
+        (trap-fail 7i32)
+        (let [(ok i32 (check-region base size))
+              (region-base i32 (i32.add base 64i32))
+              (region-end i32 (i32.add base size))]
+          (let [(u0 unit (mem-store-i32 base region-base))
+                (u1 unit (mem-store-i32 (i32.add base 4i32) region-end))
+                (u2 unit (mem-store-i32 (i32.add base 8i32) region-base))
+                (u3 unit (mem-store-i32 (i32.add base 12i32) 9i32))
+                (cleared i32 (general-clear-bins base 0i32))]
+            (let [(u4 unit (mem-store-i32 (i32.add base 52i32) 0i32))
+                  (u5 unit (mem-store-i32 (i32.add base 56i32) 0i32))
+                  (u6 unit (mem-store-i32 (i32.add base 60i32) 0i32))
+                  (g0 i32 (general-tag region-base 16i32 1i32))
+                  (g1 i32 (general-tag (i32.sub region-end 16i32) 16i32 1i32))
+                  (seeded i32 (general-seed base region-base region-end))
+                  (d i32 (alloc-bytes 16i32))]
+              (let [(w0 unit (mem-store-i32 d 3i32))
+                    (w1 unit (mem-store-i32 (i32.add d 4i32) base))
+                    (w2 unit (mem-store-i32 (i32.add d 8i32) size))
+                    (w3 unit (mem-store-i32 (i32.add d 12i32) base))]
+                d))))))
+
+  ;; The whole space between the two guards starts as one free block, which is the block a
+  ;; first allocation takes its bytes from. The seed is also the initial free byte count.
+  (def-fn general-seed ((base i32) (region-base i32) (region-end i32)) -> i32 ! (alloc)
+    (let [(inner-start i32 (i32.add region-base 16i32))
+          (inner-size i32 (i32.sub (i32.sub region-end 16i32) inner-start))]
+      (if (i32.ge inner-size 16i32)
+          (let [(t0 i32 (general-tag inner-start inner-size 0i32))
+                (ins i32 (general-insert base inner-start inner-size))
+                (kept i32 (general-add-free base inner-size))]
+            inner-size)
+          0i32)))
+
+  (def-fn general-clear-bins ((base i32) (bin i32)) -> i32 ! (alloc)
+    (if (i32.lt bin 9i32)
+        (let [(u0 unit (mem-store-i32 (i32.add base (i32.add 16i32 (i32.mul bin 4i32))) 0i32))]
+          (general-clear-bins base (i32.add bin 1i32)))
+        1i32))
+
+  ;; Claim the free block at block for a request of rsize bytes: unlink it, split the tail
+  ;; when the remainder can hold a block of its own, mark the head live, and set the next
+  ;; fit cursor to it.
+  (def-fn general-claim ((state i32) (block i32) (rsize i32)) -> i32 ! (alloc)
+    (let [(blocksize i32 (mem-load-i32 block))
+          (unlinked i32 (general-unlink state block blocksize))
+          (freed i32 (general-drop-free state blocksize))
+          (rest i32 (i32.sub blocksize rsize))]
+      (if (i32.ge rest 16i32)
+          (let [(tail i32 (i32.add block rsize))
+                (t0 i32 (general-tag block rsize 1i32))
+                (t1 i32 (general-tag tail rest 0i32))
+                (ins i32 (general-insert state tail rest))
+                (kept i32 (general-add-free state rest))
+                (c0 unit (mem-store-i32 (i32.add state 8i32) block))]
+            (i32.add block 8i32))
+          (let [(t2 i32 (general-tag block blocksize 1i32))
+                (c1 unit (mem-store-i32 (i32.add state 8i32) block))]
+            (i32.add block 8i32)))))
+
+  (def-fn general-add-free ((state i32) (delta i32)) -> i32 ! (alloc)
+    (let [(u0 unit (mem-store-i32 (i32.add state 52i32)
+                                  (i32.add (mem-load-i32 (i32.add state 52i32)) delta)))]
+      1i32))
+
+  (def-fn general-drop-free ((state i32) (delta i32)) -> i32 ! (alloc)
+    (let [(u0 unit (mem-store-i32 (i32.add state 52i32)
+                                  (i32.sub (mem-load-i32 (i32.add state 52i32)) delta)))]
+      1i32))
+
+  (def-fn general-alloc ((state i32) (size i32)) -> i32 ! (alloc panic)
+    (if (i32.lt size 0i32)
+        (trap-fail 5i32)
+        (let [(n i32 (if (i32.lt size 1i32) 1i32 size))]
+          (let [(need i32 (i32.add n 12i32))
+                (rsize i32 (align-up (if (i32.lt need 16i32) 16i32 need) 8i32))
+                (bin i32 (bin-of rsize))]
+            (let [(near i32 (general-search state bin rsize
+                                            (mem-load-i32 (i32.add state 8i32))))]
+              (let [(block i32 (if (i32.eq near 0i32)
+                                   (general-search state bin rsize (mem-load-i32 state))
+                                   near))]
+                (if (i32.eq block 0i32)
+                    (trap-fail 5i32)
+                    (general-claim state block rsize))))))))
+
+  ;; Coalesce the free block at block, whose header and footer already hold size, with the
+  ;; free block before it. The merged block start is the result.
+  (def-fn general-join-before ((state i32) (block i32) (size i32)) -> i32 ! (alloc)
+    (if (i32.gt block (mem-load-i32 state))
+        (let [(before i32 (mem-load-i32 (i32.sub block 4i32)))]
+          (if (if (i32.eq (i32.and before 1i32) 0i32) (i32.ge before 16i32) #f)
+              (let [(previous i32 (i32.sub block before))
+                    (unlinked i32 (general-unlink state previous before))
+                    (dropped i32 (general-drop-free state before))
+                    (total i32 (i32.add size before))
+                    (t0 i32 (general-tag previous total 0i32))]
+                previous)
+              (let [(t1 i32 (general-tag block size 0i32))]
+                block)))
+        (let [(t2 i32 (general-tag block size 0i32))]
+          block)))
+
+  ;; Coalesce the free block at block with the free block after it.
+  (def-fn general-join-after ((state i32) (block i32)) -> i32 ! (alloc)
+    (let [(size i32 (mem-load-i32 block))
+          (region-end i32 (mem-load-i32 (i32.add state 4i32)))]
+      (if (i32.lt (i32.add block size) region-end)
+          (let [(after i32 (mem-load-i32 (i32.add block size)))]
+            (if (if (i32.eq (i32.and after 1i32) 0i32) (i32.ge after 16i32) #f)
+                (let [(unlinked i32 (general-unlink state (i32.add block size) after))
+                      (dropped i32 (general-drop-free state after))
+                      (total i32 (i32.add size after))
+                      (t0 i32 (general-tag block total 0i32))]
+                  1i32)
+                1i32))
+          1i32)))
+
+  (def-fn general-free ((state i32) (p i32)) -> i32 ! (alloc panic)
+    (if (i32.eq p 0i32)
+        1i32
+        (let [(block i32 (general-live-block state p))]
+          (if (i32.eq block 0i32)
+              (trap-fail 11i32)
+              (let [(word i32 (mem-load-i32 block))]
+                (if (i32.eq (i32.and word 1i32) 0i32)
+                    (trap-fail 12i32)
+                    (general-release state block (i32.and word -2i32))))))))
+
+  (def-fn general-release ((state i32) (block i32) (size i32)) -> i32 ! (alloc)
+    (let [(u0 unit (mem-store-i32 block size))
+          (u1 unit (mem-store-i32 (i32.add block (i32.sub size 4i32)) size))
+          (start i32 (general-join-before state block size))
+          (joined i32 (general-join-after state start))
+          (total i32 (mem-load-i32 start))
+          (ins i32 (general-insert state start total))
+          (kept i32 (general-add-free state total))]
+      1i32))
+
+  (def-fn general-usable ((state i32) (p i32)) -> i32 ! (alloc panic)
+    (let [(block i32 (general-live-block state p))]
+      (if (i32.eq block 0i32)
+          (trap-fail 6i32)
+          (let [(word i32 (mem-load-i32 block))]
+            (if (i32.eq (i32.and word 1i32) 0i32)
+                (trap-fail 6i32)
+                (i32.sub (i32.and word -2i32) 12i32))))))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; realloc for each strategy, docs/ALLOCATORS.md section 3.4
+  ;; ------------------------------------------------------------------------------------
+
+  ;; The bump arena can only release a whole suffix, so a realloc of an arena block
+  ;; allocates a fresh block and copies the smaller of the two lengths into it. The old
+  ;; block stays live until an arena-reset hands the suffix back.
+  (def-fn realloc-arena ((p i32) (size i32)) -> i32 ! (alloc panic)
+    (let [(old-usable i32 (arena-usable p))
+          (fresh i32 (arena-alloc size))
+          (copied i32 (copy-bytes fresh p (if (i32.lt old-usable size) old-usable size)))]
+      fresh))
+
+  ;; A pool has one size by construction, so a live block keeps its address and the block
+  ;; reports the stride it owns through alloc-usable.
+  (def-fn realloc-pool ((state i32) (p i32) (size i32)) -> i32 ! (alloc panic)
+    (let [(usable i32 (pool-usable state p))]
+      p))
+
+  ;; A slab keeps its object when the new size maps to the same class, and otherwise
+  ;; allocates in the new class, copies the prefix, and releases the old object.
+  (def-fn realloc-slab ((state i32) (p i32) (size i32)) -> i32 ! (alloc panic)
+    (let [(old-usable i32 (slab-usable state p))
+          (c i32 (slab-class-of (i32.add size 8i32)))]
+      (if (if (i32.ge c 0i32)
+              (i32.eq (i32.sub (i32.shl 16i32 c) 8i32) old-usable)
+              #f)
+          p
+          (let [(fresh i32 (slab-alloc state size))
+                (copied i32 (copy-bytes fresh p (if (i32.lt old-usable size) old-usable size)))
+                (freed i32 (slab-free state p))]
+            fresh))))
+
+  ;; The general purpose allocator keeps a block whose size already covers the request,
+  ;; splitting the remainder free when the remainder can hold a block of its own, and
+  ;; otherwise allocates, copies the prefix, and releases the old block.
+  (def-fn realloc-general ((state i32) (p i32) (size i32)) -> i32 ! (alloc panic)
+    (let [(old-usable i32 (general-usable state p))
+          (blocksize i32 (i32.and (mem-load-i32 (i32.sub p 8i32)) -2i32))
+          (need i32 (i32.add size 12i32))
+          (want i32 (align-up (if (i32.lt need 16i32) 16i32 need) 8i32))]
+      (if (i32.le want blocksize)
+          (general-shrink state p want blocksize)
+          (let [(fresh i32 (general-alloc state size))
+                (copied i32 (copy-bytes fresh p (if (i32.lt old-usable size) old-usable size)))
+                (freed i32 (general-free state p))]
+            fresh))))
+
+  ;; Split the tail of the free remainder of a shrinking block, coalesce it with the free
+  ;; block after it when there is one, and insert it into its bin.
+  (def-fn general-shrink ((state i32) (p i32) (want i32) (blocksize i32)) -> i32 ! (alloc)
+    (let [(block i32 (i32.sub p 8i32))
+          (rest i32 (i32.sub blocksize want))]
+      (if (i32.ge rest 16i32)
+          (let [(tail i32 (i32.add block want))
+                (t0 i32 (general-tag block want 1i32))
+                (t1 i32 (general-tag tail rest 0i32))
+                (joined i32 (general-join-after state tail))
+                (total i32 (mem-load-i32 tail))
+                (ins i32 (general-insert state tail total))
+                (kept i32 (general-add-free state total))]
+            p)
+          p)))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; The four entry points of docs/ALLOCATORS.md section 2.2
+  ;; ------------------------------------------------------------------------------------
+
+  (def-fn alloc ((a i32) (size i32) (align i32)) -> i32 ! (alloc panic)
+    (let [(strategy i32 (check-descriptor a))
+          (aligned i32 (check-align align))]
+      (if (i32.lt size 0i32)
+          (trap-fail 5i32)
+          (let [(state i32 (mem-load-i32 (i32.add a 12i32)))]
+            (if (i32.eq strategy 0i32)
+                (arena-alloc size)
+                (if (i32.eq strategy 1i32)
+                    (pool-alloc state size)
+                    (if (i32.eq strategy 2i32)
+                        (slab-alloc state size)
+                        (general-alloc state size))))))))
+
+  (def-fn realloc ((a i32) (p i32) (size i32) (align i32)) -> i32 ! (alloc panic)
+    (let [(strategy i32 (check-descriptor a))
+          (aligned i32 (check-align align))]
+      (if (i32.lt size 0i32)
+          (trap-fail 5i32)
+          (if (i32.eq size 0i32)
+              (let [(freed unit (free a p))] 0i32)
+              (if (i32.eq p 0i32)
+                  (alloc a size align)
+                  (let [(state i32 (mem-load-i32 (i32.add a 12i32)))]
+                    (if (i32.eq strategy 0i32)
+                        (realloc-arena p size)
+                        (if (i32.eq strategy 1i32)
+                            (realloc-pool state p size)
+                            (if (i32.eq strategy 2i32)
+                                (realloc-slab state p size)
+                                (realloc-general state p size))))))))))
+
+  ;; The dispatch of free returns an i32 carrier, so no branch of the interface produces a
+  ;; unit valued if; the exported free wrapper drops the carrier.
+  (def-fn free-impl ((a i32) (p i32)) -> i32 ! (alloc panic)
+    (let [(strategy i32 (check-descriptor a))]
+      (if (i32.eq p 0i32)
+          1i32
+          (let [(state i32 (mem-load-i32 (i32.add a 12i32)))]
+            (if (i32.eq strategy 0i32)
+                (arena-free p)
+                (if (i32.eq strategy 1i32)
+                    (pool-free state p)
+                    (if (i32.eq strategy 2i32)
+                        (slab-free state p)
+                        (general-free state p))))))))
+
+  (def-fn free ((a i32) (p i32)) -> unit ! (alloc panic)
+    (let [(freed i32 (free-impl a p))]
+      #unit))
+
+  (def-fn alloc-usable ((a i32) (p i32)) -> i32 ! (alloc panic)
+    (let [(strategy i32 (check-descriptor a))]
+      (let [(state i32 (mem-load-i32 (i32.add a 12i32)))]
+        (if (i32.eq strategy 0i32)
+            (arena-usable p)
+            (if (i32.eq strategy 1i32)
+                (pool-usable state p)
+                (if (i32.eq strategy 2i32)
+                    (slab-usable state p)
+                    (general-usable state p)))))))
+
+  ;; The arena constructor of docs/ALLOCATORS.md section 3.5: the descriptor already carries
+  ;; the region of the bump arena, so the constructor only stamps the strategy tag and the
+  ;; empty state word.
+  (def-fn arena-allocator ((a i32)) -> i32 ! (alloc panic)
+    (let [(ok i32 (if (i32.lt a 0i32)
+                      (trap-fail 3i32)
+                      (if (i32.gt (i32.add a 16i32) (i32.mul (mem-pages) 65536i32))
+                          (trap-fail 3i32)
+                          1i32)))]
+      (let [(u0 unit (mem-store-i32 a 0i32))
+            (u1 unit (mem-store-i32 (i32.add a 12i32) 0i32))]
+        a))))
