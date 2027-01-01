@@ -275,6 +275,34 @@ The following MUST NOT exist and MUST each produce a lexical or parse error:
   `(capability ...)` token an export of such a function carries, and the host import each
   backend emits for it.
 
+### 3.4 Typed Pointers (Planned, #169)
+
+**Planned (#169), not implemented on `main` yet.** A conforming compiler refuses these
+forms with `DRG-E4001` until the lowering and conformance tests of issue #169 land.
+
+The pointer type constructors are added to the compound types of section 3.2:
+
+    compound  = ... | "ptr" type | "mut-ptr" type ;
+
+- `(ptr T)` is an immutable typed pointer to a value of type `T`. `(ptr T)` is not assignable
+  to `(mut-ptr T)` and `(mut-ptr T)` is not assignable to `(ptr T)` without an explicit
+  conversion; no implicit coercion exists between them.
+- `(mut-ptr T)` is a mutable typed pointer to a value of type `T`.
+- Both pointer types are non-null by default. A nullable pointer MUST be spelled
+  `(opt (ptr T))` or `(opt (mut-ptr T))`. No other spelling of a nullable pointer is legal.
+- `(addr-of place)` produces a pointer to the storage of `place`, typed `(ptr T)` or
+  `(mut-ptr T)` according to the mutability of `place`, where `T` is the type of `place`.
+- `(ptr-read p)` reads the value of type `T` through the pointer `p`.
+- `(ptr-write p val)` writes `val` of type `T` through the pointer `p`. It requires `p` to have
+  type `(mut-ptr T)`; writing through `(ptr T)` is `DRG-E3003`.
+- Dereferencing an `(opt (ptr T))` or `(opt (mut-ptr T))` directly without first eliminating
+  the `opt` through `match` or `try` is `DRG-E3003`. The elimination form binds a non-null
+  pointer of the payload type, and that binding may be passed to `ptr-read` or `ptr-write`.
+- `ptr-read` and `ptr-write` carry the `alloc` effect. They also carry `panic` whenever the
+  operation may trap on a misaligned address or an out-of-bounds extent, which the default
+  checked form does, so the surface effect set is `! (alloc panic)`. A `pure` function MUST NOT
+  call either primitive and a function MUST declare every tag its pointer operations require.
+
 ## 4. Module Structure and Core Special Forms
 
 ### 4.1 Reserved symbols

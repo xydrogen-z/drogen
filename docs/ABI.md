@@ -52,6 +52,7 @@ of both backends and covered by the test suite, or it is planned and refused.
 | Arena and region allocation beyond the implemented bump arena, and the `region-push` and `region-pop` instructions | Planned (sections 3.3 and 4) | `DRG-E4001` |
 | Capability namespaces beyond `io`, `fs`, and `env` | Planned (section 7.2) | `DRG-E4001` |
 | `i8` and `u8` byte lanes | Planned (section 2) | `DRG-E4001` |
+| Typed pointers `(ptr T)` and `(mut-ptr T)`, and the `addr-of`, `ptr-read`, and `ptr-write` primitives (issue #169) | Planned (section 5.1) | `DRG-E4001` |
 
 ### 0.3 Normative rule
 
@@ -381,6 +382,55 @@ Passing rules:
 | --- | --- |
 | WebAssembly | the eight byte fat pointer lives in the static data region (for a literal) or in the bump arena (for a value a program builds with `alloc-bytes` and `mem-store-i32`), and a view value is the `i32` byte offset of that descriptor. Because the v0.1 carrier is one `i32`, a view is passed and returned like any other `i32` pointer, and multi-value returns are not needed. `str-len`, `bytes-len`, and `slice-len` load the `len` word at offset 4, and `bytes-get` and `slice-get` load the `ptr` word at offset 0 and bounds check the index against `len`. |
 | C99 | a view value is the `int32_t` byte offset of the same descriptor. The helpers `drg_fat_len`, `drg_bytes_get`, and `drg_slice_addr` of `include/drogen_rt.h` read the two words through `drg_mem_load_*` and trap through `drg_trap` on an out of range index, so the addresses and bytes agree with the WebAssembly backend. The `typedef struct { uint32_t ptr; uint32_t len; } drg_fat_ptr;` layout is exactly the table above and is only ever transferred with `memcpy`. |
+
+### 5.1 Typed Pointers: `(ptr T)` and `(mut-ptr T)` (Planned, #169)
+
+**Planned (#169), not implemented on `main` yet.** Both backends refuse `(ptr T)` and
+`(mut-ptr T)` with `DRG-E4001` until issue #169 lands. This section is the normative target
+the implementation MUST satisfy.
+
+Representation:
+
+| Backend | Carrier | Meaning |
+| --- | --- | --- |
+| WebAssembly (MVP) | `i32` | byte offset into linear memory of a value of type `T` |
+| C99 runtime | `i32` | byte offset into linear memory, or the validated typed pointer mapping the C99 runtime uses for the same address |
+
+The carrier is one 32-bit word on both backends, so a typed pointer crosses a function
+boundary exactly like an `i32` scalar of section 2 and never as an aggregate. The carrier
+itself has size 4 and alignment 4. `(mut-ptr T)` has the same representation as `(ptr T)`;
+mutability is a static property only and has no runtime tag or layout difference.
+
+Alignment invariants:
+
+- A pointer to `T` MUST hold an address aligned to the natural alignment of `T`, which is the
+  `align-of(T)` fixed by the layout algorithm of section 3.3 and 4, capped at `MAX_ALIGN = 8`.
+  For scalars that is `4` for `bool`, `i32`, `u32`, `f32`, and pointer carriers, `8` for
+  `i64`, `u64`, and `f64`, and `1` for the planned `i8` and `u8` byte lanes of section 2. For
+  aggregates it is the `struct` alignment of section 4.1 or the alignment fixed for the
+  corresponding type in section 4, and for `str`, `bytes`, and `slice<T>` it is the alignment
+  of the element or descriptor type they address.
+- Both backends MUST trap deterministically when a `ptr-read` or `ptr-write` address is not
+  aligned to `align-of(T)`, before any byte of the access is performed. WebAssembly traps
+  through `unreachable` or the aligned load/store fault reported as a trap; C99 calls
+  `drg_trap` before the transfer. The trap is the same on both backends for the same address.
+- Both backends MUST trap deterministically when the byte extent `[addr, addr + size-of(T))`
+  does not lie wholly inside the linear memory page range, following the out-of-bounds rule
+  of section 3.4. The check precedes the access, and the width of the access is the
+  `size-of(T)` fixed by section 3 and 4.
+
+Null invariant and nullable representation:
+
+- A value of `(ptr T)` or `(mut-ptr T)` MUST be non-null: its carrier MUST NOT be the null
+  sentinel `0` and MUST NOT address the reserved guard bytes of section 3.2. A non-null
+  pointer whose address is misaligned or out of bounds is a trap at the access, never a
+  silently accepted value.
+- `(opt (ptr T))` and `(opt (mut-ptr T))` use the existing `opt` ABI rules of section 4.4
+  with no special case: tag `0` is `none` and carries no pointer, tag `1` is `some` and
+  carries the non-null pointer in the payload slot. The payload is the 4-byte, 4-aligned
+  pointer carrier; the tag occupies bytes `0..3` and the payload begins at byte `4`, giving
+  size 8 and alignment 4, identical to `(opt i32)` in section 4.4. Zero-initialized storage
+  reads as `none`, and the null sentinel never appears as a valid payload.
 
 ## 6. Function Calling Convention and Name Mangling
 
