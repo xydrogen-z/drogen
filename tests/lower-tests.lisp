@@ -672,6 +672,7 @@
     (lt-check-closures)
     (lt-check-externs)
     (lt-check-host-shim-primitives)
+    (lt-check-defer)
     (when (zerop *check-count*)
       (error "lowering checks produced no checks"))
     *check-count*))
@@ -1117,3 +1118,171 @@
       (expect-equal "lower shims: the fs env alloc effect set is accepted" 0 (length diags))
       (expect-true "lower shims: the mixed effect function produces Core IR" (not (null ir)))
       (lt-expect-backends "lower shims mixed effects" ir))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Defer scope cleanup (issue #179)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; The surface (defer expr) form registers one unit expression on the innermost lexical
+;;; scope. Lowering adds no Core IR instruction: the deferred instruction sequence is
+;;; emitted inline at every exit edge of that scope, most recent first, so both backends run
+;;; the cleanup with the instructions they already emit. These checks pin the LIFO order,
+;;; the scope nesting, the value preservation of the return edge, the diagnostic of a
+;;; non-unit deferred expression, and the effect soundness the checker keeps over the
+;;; expanded body.
+
+(defun lt-function-text (ir name)
+  "The printed Core IR of the module IR from the (ir-fn NAME ...) member that defines NAME
+   to the end of the module text, or nil when the module declares no such function."
+  (let* ((text (drogen:print-node ir))
+         (marker (format nil "(ir-fn ~A " name))
+         (start (search marker text)))
+    (and start (subseq text start))))
+
+(defun lt-cleanup-source (name params &rest body-lines)
+  "One surface module of issue #179 whose last function is NAME with parameter list PARAMS.
+   The two cleanup functions read-int, release, and close are declared first, so a check can
+   search the printed Core IR of the function under test for its cleanup calls."
+  (apply #'lt-source
+         (append
+          (list "(module example/defer"
+                "  (version \"0.1\")"
+                (format nil "  (exports ~A)" name)
+                "  (imports)"
+                "  (def-fn read-int ((h i32)) -> i32 ! (io) h)"
+                "  (def-fn release ((h i32)) -> unit ! (io) (print-str \"release\"))"
+                "  (def-fn close ((h i32)) -> unit ! (io) (print-str \"close\"))"
+                (format nil "  (def-fn ~A (~A) -> i32 ! (io)" name params))
+          body-lines)))
+
+(defun lt-check-defer ()
+  ;; One deferred expression runs after the body has computed its value, and that value is
+  ;; the one the function returns.
+  (let ((source (lt-cleanup-source "load" "(h i32)"
+                 "    (let [(u unit (defer (release h)))"
+                 "          (v i32 (i32.add h 1i32))]"
+                 "      v)))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower defer: one defer reports no diagnostics" 0 (length diags))
+      (expect-true "lower defer: one defer produces Core IR" (not (null ir)))
+      (lt-expect-backends "lower defer: one defer" ir)
+      (when ir
+        (let ((text (lt-function-text ir "load")))
+          (expect-true "lower defer: the defer form runs nothing at its source position"
+                       (and (search "(let u unit #unit)" text) t))
+          (expect-true "lower defer: the deferred call runs before the return edge"
+                       (let ((call (search "(call release h)" text))
+                             (ret (search "(return v)" text)))
+                         (and call ret (< call ret))))
+          (expect-true "lower defer: the body value is returned unchanged"
+                       (and (search "(return v)" text) t))))))
+  ;; Two deferred expressions of one scope run in strict LIFO order, after the body value.
+  (let ((source (lt-cleanup-source "load" "(h i32)"
+                 "    (let [(u1 unit (defer (close h)))"
+                 "          (u2 unit (defer (release h)))]"
+                 "      (read-int h))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower defer: two defers report no diagnostics" 0 (length diags))
+      (expect-true "lower defer: two defers produce Core IR" (not (null ir)))
+      (lt-expect-backends "lower defer: two defers" ir)
+      (when ir
+        (let ((text (lt-function-text ir "load")))
+          (expect-true "lower defer: two defers run in strict LIFO order"
+                       (and (search (concatenate 'string
+                                                 "(body (let u1 unit #unit) (let u2 unit #unit)"
+                                                 " (let %t0 i32 (call read-int h))"
+                                                 " (call release h) (call close h) (return %t0))")
+                                    text)
+                            t))))))
+  ;; Nested lexical scopes flush the inner deferred expression before the outer one.
+  (let ((source (lt-cleanup-source "nested" "(h i32)"
+                 "    (let [(u1 unit (defer (close h)))]"
+                 "      (let [(u2 unit (defer (release h)))]"
+                 "        (read-int h)))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower defer: nested scopes report no diagnostics" 0 (length diags))
+      (expect-true "lower defer: nested scopes produce Core IR" (not (null ir)))
+      (lt-expect-backends "lower defer: nested scopes" ir)
+      (when ir
+        (let* ((text (lt-function-text ir "nested"))
+               (value (search "(call read-int h)" text))
+               (inner (search "(call release h)" text))
+               (outer (search "(call close h)" text)))
+          (expect-true "lower defer: the inner scope flushes before the enclosing scope"
+                       (and value inner outer (< value inner) (< inner outer)))))))
+  ;; A deferred expression of an if arm belongs to the arm scope, so it is expanded inside
+  ;; that arm, and the defer frame of the function body is expanded before the return edge.
+  (let ((source (lt-cleanup-source "pick" "(c bool) (h i32)"
+                 "    (let [(u unit (defer (close h)))]"
+                 "      (if c"
+                 "        (let [(v unit (defer (release h)))] (read-int h))"
+                 "        (read-int h)))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower defer: a deferred branch reports no diagnostics" 0 (length diags))
+      (expect-true "lower defer: a deferred branch produces Core IR" (not (null ir)))
+      (lt-expect-backends "lower defer: a deferred branch" ir)
+      (when ir
+        (let* ((text (lt-function-text ir "pick"))
+               (inner (search "(call release h)" text))
+               (outer (search "(call close h)" text))
+               (ret (search "(return " text :from-end t)))
+          (expect-true "lower defer: the arm scope flushes before the function scope flushes"
+                       (and inner outer (< inner outer)))
+          (expect-true "lower defer: the function scope flushes before the return edge"
+                       (and outer ret (< outer ret)))))))
+  ;; A module that uses no defer lowers exactly as it did before issue #179: the function
+  ;; declares no cleanup local and its body is the plain return of the body atom.
+  (let ((form '(module example/plain
+                 (version "0.1")
+                 (exports id)
+                 (imports)
+                 (def-fn id ((x i32)) -> i32 ! (pure) x))))
+    (multiple-value-bind (ir diags) (lt-lower-ast form)
+      (expect-equal "lower defer: a module without defer reports no diagnostics"
+                    0 (length diags))
+      (expect-true "lower defer: a module without defer produces Core IR" (not (null ir)))
+      (when ir
+        (let ((text (drogen:print-node ir)))
+          (expect-true "lower defer: a function without defer declares no cleanup local"
+                       (and (search "(locals) (body (return x))" text) t))
+          (expect-true "lower defer: a function without defer never mentions a defer frame"
+                       (null (search "defer" text)))))))
+  ;; A deferred expression MUST have type unit, so a deferred value is never discarded.
+  (let ((source (lt-cleanup-source "bad" "(h i32)"
+                 "    (let [(u i32 (defer (i32.add h 1i32)))] h)))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-true "lower defer: a non-unit deferred expression returns no Core IR"
+                   (null ir))
+      (expect-true "lower defer: a non-unit deferred expression reports DRG-E3003"
+                   (member "DRG-E3003" (mapcar #'drogen:diagnostic-code diags)
+                           :test #'string=))))
+  ;; A defer form takes exactly one expression.
+  (let ((source (lt-cleanup-source "bad" "(h i32)"
+                 "    (let [(u unit (defer))] #unit)))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-true "lower defer: an empty defer form returns no Core IR" (null ir))
+      (expect-true "lower defer: an empty defer form reports DRG-E3002"
+                   (member "DRG-E3002" (mapcar #'drogen:diagnostic-code diags)
+                           :test #'string=))))
+  ;; The effects of a deferred expression are the effects of its own instructions, so the
+  ;; checker rejects a pure function whose deferred call needs io with DRG-E3004.
+  (let ((source (lt-source
+                 "(module example/defer-effect"
+                 "  (version \"0.1\")"
+                 "  (exports bad-effect)"
+                 "  (imports)"
+                 "  (def-fn bad-effect ((s str)) -> unit ! (pure)"
+                 "    (let [(u unit (defer (print-str s)))]"
+                 "      #unit)))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower defer: a pure function that defers io still lowers"
+                    0 (length diags))
+      (expect-true "lower defer: a pure function that defers io produces Core IR"
+                   (not (null ir)))
+      (when ir
+        (multiple-value-bind (ok check-diags) (drogen:check-ir-module ir)
+          (expect-true "lower defer: the checker rejects the missing io effect" (not ok))
+          (expect-true "lower defer: the missing io effect of a defer is DRG-E3004"
+                       (member "DRG-E3004"
+                               (mapcar #'drogen:diagnostic-code check-diags)
+                               :test #'string=)))))))

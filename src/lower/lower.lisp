@@ -32,6 +32,8 @@
 ;;;   (loop [(var T init) ...] body) with (recur e1 ...) inside body (issue #46)
 ;;;   the (opt T) and (res T E) types, the opt/none, opt/some, res/ok, and res/err
 ;;;   constructors, and the explicit (try e (x T) (er E) body) propagation (issue #64)
+;;;   (defer expr) lexical scope cleanup, desugared into the ordinary Core IR instructions
+;;;   of its scope exit edges in LIFO order (issue #179, docs/SPEC.md section 4.10)
 ;;;
 ;;; Every other surface construct is rejected with the structured diagnostic DRG-E4001 at
 ;;; stage "lower". The pass never repairs a declaration silently, never infers a type that
@@ -50,6 +52,13 @@
 
 (defvar *lower-temp-index* 0
   "The monotonic temporary counter of the function under construction.")
+
+(defvar *lower-defer-frames* nil
+  "The lexical defer frames of the function under construction, innermost scope first.
+  Each frame is a cons whose car holds the Core IR instruction sequences registered by the
+  (defer expr) forms of that lexical scope, most recent first, so the scope runs them in
+  last-in-first-out order. The stack lives only while lowering and is no runtime object.
+  It is nil for a module that uses no defer, which leaves every other lowering unchanged.")
 
 (defvar *lower-fn-table* nil
   "An alist of surface function name to its (params ret effects) signature record.
@@ -292,6 +301,78 @@
 (defun lower-return-form (atom source)
   "The Core IR terminator (return ATOM)."
   (lower-form (list (lower-sym "return" source) atom) source))
+
+;;; -------------------------------------------------------------------------------------
+;;; Defer scope cleanup (issue #179)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; A surface (defer expr) form registers the Core IR instruction sequence of expr on the
+;;; defer frame of the innermost lexical scope that contains it. Lowering adds no Core IR
+;;; instruction and no runtime machinery: at every exit edge of that scope the registered
+;;; sequences are emitted inline in deterministic last-in-first-out order, so both backends
+;;; run the cleanup with the ordinary instructions they already emit. The deferred
+;;; expression has type unit, and its effects are the effects of its own instructions, so
+;;; the required set N(f) of the checker is computed over the expanded body and covers
+;;; every deferred expression with no extra bookkeeping.
+
+(defun lower-defer-frame-new ()
+  "A fresh lexical defer frame. Its car holds the registered deferred instruction sequences
+   in reverse registration order, so the head is the most recently registered one."
+  (list nil))
+
+(defun lower-defer-current-frame ()
+  "The innermost lexical defer frame, or nil when no lexical scope is active."
+  (car *lower-defer-frames*))
+
+(defun lower-defer-register (instructions)
+  "Register the instruction sequence INSTRUCTIONS as a deferred expression of the innermost
+   lexical scope. Returns the frame it was registered on, or nil when there is none."
+  (let ((frame (lower-defer-current-frame)))
+    (when frame
+      (push instructions (car frame)))
+    frame))
+
+(defun lower-defer-flush (frame)
+  "The Core IR instructions of FRAME in execution order.
+   The registered sequences are emitted most recent first, so the deferred expressions of
+   one scope run in deterministic last-in-first-out order."
+  (reduce #'append (and frame (car frame))))
+
+(defun lower-rewrite-exits (node rewrite heads)
+  "Rebuild the instruction tree NODE, replacing every exit instruction whose head symbol is
+   in HEADS through REWRITE. REWRITE is a function of one exit node that returns the list of
+   instructions to emit in its place."
+  (cond
+    ((null node) '())
+    ((not (node-list-p node)) (list node))
+    (t
+     (let ((kids (node-children node)))
+       (if (member (node-symbol-name (first kids)) heads :test #'string=)
+           (funcall rewrite node)
+           (list
+            (lower-form
+             (cons (first kids)
+                   (mapcan (lambda (child)
+                             (if (node-list-p child)
+                                 (lower-rewrite-exits child rewrite heads)
+                                 (list child)))
+                           (rest kids)))
+             node)))))))
+
+(defun lower-defer-insert (instructions frame heads)
+  "The INSTRUCTIONS of one tail lowered scope with the deferred sequences of FRAME expanded
+   before every exit edge whose head symbol is in HEADS.
+   Returns INSTRUCTIONS unchanged when FRAME holds no deferred expression, so a function
+   without defer lowers exactly as it did before issue #179."
+  (let ((flush (lower-defer-flush frame)))
+    (if (null flush)
+        instructions
+        (mapcan (lambda (instruction)
+                  (lower-rewrite-exits instruction
+                                       (lambda (exit-node)
+                                         (append flush (list exit-node)))
+                                       heads))
+                instructions))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Types and typed opcodes
@@ -595,6 +676,65 @@
 
 (declaim (ftype (function (t t &optional t) (values t t t)) lower-expr))
 (declaim (ftype (function (t t) t) lower-tail))
+
+(defun lower-scoped-expr (node env &optional wanted)
+  "Lower one value expression as the body of its own lexical scope of issue #179.
+   A fresh defer frame is pushed for NODE, and the deferred expressions registered while
+   lowering it are emitted in LIFO order after the instructions that compute its value, so
+   the value survives the cleanup. Returns (values instructions atom type)."
+  (let* ((frame (lower-defer-frame-new))
+         (*lower-defer-frames* (cons frame *lower-defer-frames*)))
+    (multiple-value-bind (instructions atom type) (lower-expr node env wanted)
+      (values (append instructions (lower-defer-flush frame)) atom type))))
+
+(defun lower-scoped-tail (node env)
+  "Lower one tail expression as the body of its own lexical scope of issue #179.
+   A fresh defer frame is pushed for NODE, and the deferred sequences registered while
+   lowering it are emitted before every return and every recur of the tail, because both
+   edges leave the scope. Returns the terminating Core IR instruction list."
+  (let* ((frame (lower-defer-frame-new))
+         (*lower-defer-frames* (cons frame *lower-defer-frames*)))
+    (lower-defer-insert (lower-tail node env) frame '("return" "recur"))))
+
+(defun lower-defer-expr (node env)
+  "Lower one surface (defer expr) form of issue #179 into no instructions of its own.
+   The instruction sequence of EXPR is registered on the defer frame of the innermost
+   lexical scope and emitted there at every exit edge of that scope in LIFO order. EXPR
+   MUST have type unit, so a deferred expression never discards a value silently; any other
+   type is DRG-E3003. Returns (values instructions atom type) with no instructions and the
+   unit literal atom, because the form itself evaluates to unit."
+  (let* ((kids (node-children node))
+         (expr (second kids)))
+    (cond
+      ((or (null expr) (not (null (cddr kids))))
+       (lower-diag node
+                   :expected "(defer expr)"
+                   :found (lower-describe node)
+                   :message "A defer form takes exactly one expression."
+                   :repair-hint "write (defer (release h))"
+                   :code "DRG-E3002")
+       (values '() nil nil))
+      (t
+       (multiple-value-bind (instructions atom type) (lower-expr expr env)
+         (cond
+           ((null atom) (values '() nil nil))
+           ((not (equal type "unit"))
+            (lower-diag node
+                        :expected "a deferred expression of type unit"
+                        :found (or type "an expression with no type")
+                        :message "A deferred expression must have type unit, because its value is never read."
+                        :repair-hint "defer a unit expression such as a call to a cleanup function"
+                        :code "DRG-E3003")
+            (values '() nil nil))
+           ((null (lower-defer-register instructions))
+            (lower-diag node
+                        :expected "a defer inside the body of a function"
+                        :found "no active lexical scope"
+                        :message "A defer form must sit inside the body of a function."
+                        :repair-hint "move the defer into the body of a def-fn"
+                        :code "DRG-E4001")
+            (values '() nil nil))
+           (t (values '() (lower-unit node) "unit"))))))))
 (declaim (ftype (function (t t) t) lower-fn-ref-p))
 (declaim (ftype (function (t t) (values t t t)) lower-fn-ref-expr))
 (declaim (ftype (function (t t t) t) lower-fn-type-name))
@@ -671,6 +811,7 @@
          ((string= head "closure-call") (lower-closure-call-expr node env))
          ((lower-opt-res-constructor-p head) (lower-opt-or-res-constructor node env))
          ((string= head "try") (lower-try-expr node env))
+         ((string= head "defer") (lower-defer-expr node env))
          ((lower-operator-name-p head) (lower-operator node env))
          (t (lower-call node env)))))))
 
@@ -1320,10 +1461,10 @@
                  (push (cons bind payload) *lower-locals*)
                  (setf arm-env (cons (cons bind payload) env)))
                (if tail-p
-                   (let ((instructions (lower-tail body-node arm-env)))
+                   (let ((instructions (lower-scoped-tail body-node arm-env)))
                      (push (list variant (or bind "_") instructions nil "unit") records))
                    (multiple-value-bind (body-instructions body-atom body-type)
-                       (lower-expr body-node arm-env wanted)
+                       (lower-scoped-expr body-node arm-env wanted)
                      (if (null body-atom)
                          (setf ok nil)
                          (push (list variant (or bind "_") body-instructions body-atom body-type)
@@ -1559,7 +1700,7 @@
                 (let ((inner-env (cons (cons ok-name ok-type)
                                        (cons (cons err-name err-type) env))))
                   (multiple-value-bind (body-instructions body-atom body-type)
-                      (lower-expr body inner-env)
+                      (lower-scoped-expr body inner-env)
                     (cond
                       ((or (null body-atom) (null body-type))
                        (values '() nil nil))
@@ -1819,6 +1960,10 @@
          (effects (lower-closure-trampoline-effects effects))
          (*lower-temp-index* 0)
          (*lower-loop-bindings* nil)
+         ;; a trampoline is its own function boundary, so it owns one defer frame and
+         ;; never registers a defer of the enclosing function (issue #179)
+         (defer-frame (lower-defer-frame-new))
+         (*lower-defer-frames* (list defer-frame))
          (env (append (mapcar (lambda (param) (cons (first param) (second param))) params)
                       captures))
          (*lower-closure-outer-names* outer-names)
@@ -1833,7 +1978,10 @@
                                     node)
                         node)
             loads))
-    (let* ((instructions (append (nreverse loads) (lower-tail body env))))
+    (let* ((instructions (append (nreverse loads)
+                                 (lower-defer-insert (lower-tail body env)
+                                                     defer-frame
+                                                     '("return")))))
       (lower-form
        (list (lower-sym "ir-fn" node)
              (lower-sym fn-name node)
@@ -2227,8 +2375,10 @@
                          :repair-hint "write (let [(x i32 1i32)] x)")
              (values instructions nil nil))
             (t
+             ;; the body of a let is its own lexical scope, so the deferred expressions its
+             ;; bindings registered in the enclosing scope are not part of it (issue #179)
              (multiple-value-bind (body-instructions atom type)
-                 (lower-expr (first body) current wanted)
+                 (lower-scoped-expr (first body) current wanted)
                (values (append instructions body-instructions) atom type))))))))
 
 (defun lower-if (node env wanted)
@@ -2245,9 +2395,9 @@
         (multiple-value-bind (condition-instructions condition-atom)
             (lower-expr (second kids) env)
           (multiple-value-bind (then-instructions then-atom then-type)
-              (lower-expr (third kids) env wanted)
+              (lower-scoped-expr (third kids) env wanted)
             (multiple-value-bind (else-instructions else-atom else-type)
-                (lower-expr (fourth kids) env wanted)
+                (lower-scoped-expr (fourth kids) env wanted)
               (let ((type (or then-type else-type wanted)))
                 (if (or (null type) (null condition-atom)
                         (null then-atom) (null else-atom))
@@ -2413,7 +2563,9 @@
                                                   loop-bindings)
                                           env))
                         (*lower-loop-bindings* (mapcar #'second loop-bindings))
-                        (body-instructions (lower-tail (first body) body-env)))
+                        ;; the loop body is its own lexical scope, so a (defer expr) in it
+                        ;; is expanded before every return and every recur of the body
+                        (body-instructions (lower-scoped-tail (first body) body-env)))
                    (when (and (eq *lower-contracts-mode* :check) invariants)
                      (multiple-value-bind (inv-instructions inv-ok)
                          (lower-contract-checks invariants body-env node)
@@ -2489,8 +2641,8 @@
           '())
         (multiple-value-bind (condition-instructions condition-atom)
             (lower-expr (second kids) env)
-          (let ((then-instructions (lower-tail (third kids) env))
-                (else-instructions (lower-tail (fourth kids) env)))
+          (let ((then-instructions (lower-scoped-tail (third kids) env))
+                (else-instructions (lower-scoped-tail (fourth kids) env)))
             (append condition-instructions
                     (list (lower-form
                            (list (lower-sym "if" node)
@@ -2885,6 +3037,10 @@
     (let* ((*lower-locals* nil)
           (*lower-temp-index* 0)
           (*lower-loop-bindings* nil)
+          ;; the body of a function is its own lexical scope for defer, and a defer of it
+          ;; runs before every return of the lowered body (issue #179)
+          (defer-frame (lower-defer-frame-new))
+          (*lower-defer-frames* (list defer-frame))
           (env (mapcar (lambda (param) (cons (first param) (second param))) params))
           (check-p (eq *lower-contracts-mode* :check))
           (pre-records (and check-p
@@ -2910,7 +3066,9 @@
         (setf post-env (cons (cons "result" ret) env))
         (multiple-value-setq (post-instructions post-ok)
           (lower-contract-checks post-records post-env node)))
-      (let* ((body-instructions (lower-tail body env))
+      (let* ((body-instructions (lower-defer-insert (lower-tail body env)
+                                                    defer-frame
+                                                    '("return")))
              (final-instructions
                (if post-records
                    (mapcan (lambda (instruction)
@@ -3839,6 +3997,7 @@
         (*lower-enum-table* nil)
         (*lower-const-table* nil)
         (*lower-loop-bindings* nil)
+        (*lower-defer-frames* nil)
         (*lower-closure-types* nil)
         (*lower-closure-fns* nil)
         (*lower-closure-index* 0)
