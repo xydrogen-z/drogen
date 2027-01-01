@@ -60,7 +60,11 @@
                (:file "src/cli")
                ;; the MCP tool server answers with the driver and its subcommands, so it
                ;; loads after cli and before the test system that drives it
-               (:file "src/mcp/server"))
+               (:file "src/mcp/server")
+               ;; the LSP server reuses the JSON parser and compact writer of the MCP
+               ;; server plus the compiler modules, and the driver dispatches its lsp
+               ;; command, so it loads after both and before the test system that drives it
+               (:file "src/lsp/server"))
   :in-order-to ((test-op (test-op "drogen/tests"))))
 
 (asdf:defsystem "drogen/tests"
@@ -81,6 +85,7 @@
                (:file "tests/pkg-tests")
                (:file "tests/modules-tests")
                (:file "tests/mcp-tests")
+               (:file "tests/lsp-tests")
                (:file "tests/cache-tests")
                (:file "tests/fix-tests")
                (:file "tests/test-runner-tests")
