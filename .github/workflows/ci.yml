@@ -791,7 +791,7 @@ jobs:
       - name: Compile the stdlib collections, codecs, and string modules
         run: |
           set -euo pipefail
-          for module in bitset collections hash json sexp str algo heap; do
+          for module in bitset collections hash json sexp str algo heap btree; do
             /tmp/drogen build "stdlib/$module.drg" --target wasm -o "/tmp/$module.wasm"
             /tmp/drogen build "stdlib/$module.drg" --target c -o "/tmp/$module.c"
           done
@@ -849,6 +849,15 @@ jobs:
           set -euo pipefail
           gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_UNIT='"/tmp/heap.c"' tests/conformance/run_stdlib_heap_c99.c -o /tmp/run_stdlib_heap_c99
           /tmp/run_stdlib_heap_c99
+      - name: Execute the stdlib btree Wasm module
+        run: |
+          set -euo pipefail
+          node tests/conformance/run_stdlib_btree_wasm.mjs /tmp
+      - name: Execute the stdlib btree C99 harness
+        run: |
+          set -euo pipefail
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_UNIT='"/tmp/btree.c"' tests/conformance/run_stdlib_btree_c99.c -o /tmp/run_stdlib_btree_c99
+          /tmp/run_stdlib_btree_c99
       - name: Build the differential Wasm-vs-C99 runners
         run: |
           set -euo pipefail
@@ -973,6 +982,7 @@ jobs:
           rm -f /tmp/mini_vm.wasm /tmp/mini_vm.c /tmp/mini_vm.o
           rm -f /tmp/run_stdlib_core_c99 /tmp/run_stdlib_math_c99 /tmp/run_benchmarks_c99
           rm -f /tmp/bitset.wasm /tmp/bitset.c /tmp/run_stdlib_bitset_c99
+          rm -f /tmp/btree.wasm /tmp/btree.c /tmp/run_stdlib_btree_c99
           rm -f /tmp/collections.wasm /tmp/collections.c /tmp/run_stdlib_collections_c99
           rm -f /tmp/hash.wasm /tmp/hash.c /tmp/json.wasm /tmp/json.c
           rm -f /tmp/sexp.wasm /tmp/sexp.c /tmp/run_stdlib_codecs_c99
