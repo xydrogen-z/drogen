@@ -1723,6 +1723,256 @@
                                (string= "DRG-E3003" (drogen:diagnostic-code diag)))
                              check-diags)))))))
 
+(defun lt-check-match-nested ()
+  ;; A nested literal pattern on an enum payload: the variant tag is tested first and the
+  ;; payload equality test runs only on the path that tag test admitted.
+  (let ((source (lt-source
+                 "(module example/nested-payload"
+                 "  (version \"0.1\")"
+                 "  (exports classify)"
+                 "  (imports)"
+                 "  (def-enum shape (empty) (square i32) (rectwide i64))"
+                 "  (def-fn classify ((p i32)) -> i32 ! (alloc)"
+                 "    (match p shape"
+                 "      (square 0i32 10i32)"
+                 "      (square v (i32.add v 1i32))"
+                 "      (empty 0i32)"
+                 "      (rectwide _ 3i32)"
+                 "      (_ 4i32))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower nested payload: no diagnostics" 0 (length diags))
+      (expect-true "lower nested payload: the module lowers to Core IR" (not (null ir)))
+      (when ir
+        (lt-expect-backends "lower nested payload" ir)
+        (let ((text (drogen:print-node ir)))
+          (expect-true "lower nested payload: the arm tests the variant tag"
+                       (not (null (search "(enum-is p shape square)" text))))
+          (expect-true "lower nested payload: the payload is read with enum-payload"
+                       (not (null (search "(enum-payload p shape square)" text))))
+          (expect-true "lower nested payload: the tag test precedes the payload test"
+                       (let ((tag (search "(enum-is p shape square)" text))
+                             (payload (search "(enum-payload p shape square)" text)))
+                         (and tag payload (< tag payload))))
+          (expect-true "lower nested payload: the nested literal becomes one equality test"
+                       (not (null (search "(i32.eq " text))))
+          (expect-true "lower nested payload: the arm chain is an if chain, not a match"
+                       (null (search "(match " text)))
+          (expect-true "lower nested payload: the wildcard payload reads no payload"
+                       (null (search "(enum-payload p shape rectwide)" text)))))))
+  ;; The same nested literal on an i64 payload, whose equality operator is i64.eq.
+  (let ((source (lt-source
+                 "(module example/nested-payload-i64"
+                 "  (version \"0.1\")"
+                 "  (exports classify)"
+                 "  (imports)"
+                 "  (def-enum shape (empty) (square i32) (rectwide i64))"
+                 "  (def-fn classify ((p i32)) -> i32 ! (alloc)"
+                 "    (match p shape"
+                 "      (rectwide 1i64 9i32)"
+                 "      (_ 0i32))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower nested i64 payload: no diagnostics" 0 (length diags))
+      (expect-true "lower nested i64 payload: the module lowers to Core IR" (not (null ir)))
+      (when ir
+        (expect-true "lower nested i64 payload: the literal tests the i64 payload"
+                     (not (null (search "(i64.eq " (drogen:print-node ir)))))
+        (lt-expect-backends "lower nested i64 payload" ir))))
+  ;; A nested literal of another type than the payload it tests is DRG-E3003.
+  (let ((source (lt-source
+                 "(module example/nested-payload-type"
+                 "  (version \"0.1\")"
+                 "  (exports classify)"
+                 "  (imports)"
+                 "  (def-enum shape (empty) (square i32))"
+                 "  (def-fn classify ((p i32)) -> i32 ! (alloc)"
+                 "    (match p shape"
+                 "      (square 0i64 1i32)"
+                 "      (_ 0i32))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-true "lower nested payload type: returns no Core IR" (null ir))
+      (expect-true "lower nested payload type: reports DRG-E3003"
+                   (has-code-p diags "DRG-E3003"))))
+  ;; A pattern list in a payload position needs an aggregate payload, which no v0.1
+  ;; payload type is, so it is DRG-E3003 rather than a silently ignored sub-pattern.
+  (let ((source (lt-source
+                 "(module example/nested-payload-deep"
+                 "  (version \"0.1\")"
+                 "  (exports classify)"
+                 "  (imports)"
+                 "  (def-enum shape (empty) (square i32))"
+                 "  (def-fn classify ((p i32)) -> i32 ! (alloc)"
+                 "    (match p shape"
+                 "      (square (square v) 1i32)"
+                 "      (_ 0i32))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-true "lower nested payload deep: returns no Core IR" (null ir))
+      (expect-true "lower nested payload deep: reports DRG-E3003"
+                   (has-code-p diags "DRG-E3003"))))
+  ;; A nested literal arm covers part of its variant only, so a match that names every
+  ;; variant but tests one of them with a literal is DRG-E3005.
+  (let ((source (lt-source
+                 "(module example/nested-partial"
+                 "  (version \"0.1\")"
+                 "  (exports classify)"
+                 "  (imports)"
+                 "  (def-enum shape (empty) (square i32))"
+                 "  (def-fn classify ((p i32)) -> i32 ! (alloc)"
+                 "    (match p shape"
+                 "      (square 0i32 1i32)"
+                 "      (empty 0i32))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-true "lower nested partial: returns no Core IR" (null ir))
+      (expect-true "lower nested partial: reports DRG-E3005"
+                   (has-code-p diags "DRG-E3005"))))
+  ;; A guarded arm covers nothing, so the match still needs its trailing wildcard arm even
+  ;; when the same variant is named by an unguarded arm just below the guarded one.
+  (let ((source (lt-source
+                 "(module example/guarded-then-plain"
+                 "  (version \"0.1\")"
+                 "  (exports area)"
+                 "  (imports)"
+                 "  (def-enum shape (empty) (square i32))"
+                 "  (def-fn area ((p i32)) -> i32 ! (alloc)"
+                 "    (match p shape"
+                 "      (square v (when (i32.gt v 0i32)) 1i32)"
+                 "      (square w 2i32)"
+                 "      (empty 0i32)"
+                 "      (_ 3i32))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower guarded then plain: no diagnostics" 0 (length diags))
+      (expect-true "lower guarded then plain: the module lowers to Core IR" (not (null ir)))
+      (when ir
+        (expect-true "lower guarded then plain: the guarded arm keeps its guard test"
+                     (not (null (search "(i32.gt " (drogen:print-node ir)))))
+        (lt-expect-backends "lower guarded then plain" ir))))
+  ;; The same match without the wildcard arm is DRG-E3005: the guarded arm covers nothing
+  ;; and the chain of if instructions has no fallthrough branch after its last test.
+  (let ((source (lt-source
+                 "(module example/guarded-no-fallback"
+                 "  (version \"0.1\")"
+                 "  (exports area)"
+                 "  (imports)"
+                 "  (def-enum shape (empty) (square i32))"
+                 "  (def-fn area ((p i32)) -> i32 ! (alloc)"
+                 "    (match p shape"
+                 "      (square v (when (i32.gt v 0i32)) 1i32)"
+                 "      (square w 2i32)"
+                 "      (empty 0i32))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-true "lower guarded no fallback: returns no Core IR" (null ir))
+      (expect-true "lower guarded no fallback: reports DRG-E3005"
+                   (has-code-p diags "DRG-E3005")))))
+
+(defun lt-check-match-struct ()
+  ;; A struct pattern reads the fields its pattern names, tests the literal fields in
+  ;; declaration order, binds the named ones, and leaves both the unnamed and the wildcard
+  ;; fields unread.
+  (let ((source (lt-source
+                 "(module example/struct-match"
+                 "  (version \"0.1\")"
+                 "  (exports score)"
+                 "  (imports)"
+                 "  (def-struct point (x i32) (y i32))"
+                 "  (def-fn score ((p i32)) -> i32 ! (alloc)"
+                 "    (match p point"
+                 "      (struct point ((y 1i32) (x 0i32)) 100i32)"
+                 "      (struct point ((x xv) (y yv)) (i32.add xv yv))"
+                 "      (_ 0i32))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower struct pattern: no diagnostics" 0 (length diags))
+      (expect-true "lower struct pattern: the module lowers to Core IR" (not (null ir)))
+      (when ir
+        (lt-expect-backends "lower struct pattern" ir)
+        (let ((text (drogen:print-node ir)))
+          (expect-true "lower struct pattern: the field is read with field-get"
+                       (not (null (search "(field-get p point x)" text))))
+          (expect-true "lower struct pattern: the fields are tested in declaration order"
+                       (let ((xpos (search "(field-get p point x)" text))
+                             (ypos (search "(field-get p point y)" text)))
+                         (and xpos ypos (< xpos ypos))))
+          (expect-true "lower struct pattern: the arm chain is an if chain, not a match"
+                       (null (search "(match " text)))))))
+  ;; A field the pattern writes as _ is never read, so an arm that tests one field reads
+  ;; the other one not at all.
+  (let ((source (lt-source
+                 "(module example/struct-wildcard-field"
+                 "  (version \"0.1\")"
+                 "  (exports score)"
+                 "  (imports)"
+                 "  (def-struct point (x i32) (y i32))"
+                 "  (def-fn score ((p i32)) -> i32 ! (alloc)"
+                 "    (match p point"
+                 "      (struct point ((x 0i32) (y _)) 1i32)"
+                 "      (_ 0i32))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower struct wildcard field: no diagnostics" 0 (length diags))
+      (expect-true "lower struct wildcard field: the module lowers to Core IR" (not (null ir)))
+      (when ir
+        (expect-true "lower struct wildcard field: the wildcard field is never read"
+                     (null (search "(field-get p point y)" (drogen:print-node ir))))
+        (lt-expect-backends "lower struct wildcard field" ir))))
+  ;; A struct match whose only arms test literals leaves the other values without an arm,
+  ;; so it is DRG-E3005 until a wildcard arm makes it total.
+  (let ((source (lt-source
+                 "(module example/struct-partial"
+                 "  (version \"0.1\")"
+                 "  (exports score)"
+                 "  (imports)"
+                 "  (def-struct point (x i32) (y i32))"
+                 "  (def-fn score ((p i32)) -> i32 ! (alloc)"
+                 "    (match p point"
+                 "      (struct point ((x 0i32) (y 1i32)) 1i32))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-true "lower struct partial: returns no Core IR" (null ir))
+      (expect-true "lower struct partial: reports DRG-E3005"
+                   (has-code-p diags "DRG-E3005"))))
+  ;; A struct pattern that names a field the struct does not declare is DRG-E4001.
+  (let ((source (lt-source
+                 "(module example/struct-bad-field"
+                 "  (version \"0.1\")"
+                 "  (exports score)"
+                 "  (imports)"
+                 "  (def-struct point (x i32) (y i32))"
+                 "  (def-fn score ((p i32)) -> i32 ! (alloc)"
+                 "    (match p point"
+                 "      (struct point ((z 0i32)) 1i32)"
+                 "      (_ 0i32))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-true "lower struct bad field: returns no Core IR" (null ir))
+      (expect-true "lower struct bad field: reports DRG-E4001"
+                   (has-code-p diags "DRG-E4001"))))
+  ;; A struct pattern naming another struct than the scrutinee declares is DRG-E4001.
+  (let ((source (lt-source
+                 "(module example/struct-wrong-name"
+                 "  (version \"0.1\")"
+                 "  (exports score)"
+                 "  (imports)"
+                 "  (def-struct point (x i32) (y i32))"
+                 "  (def-struct other (x i32) (y i32))"
+                 "  (def-fn score ((p i32)) -> i32 ! (alloc)"
+                 "    (match p point"
+                 "      (struct other ((x 0i32)) 1i32)"
+                 "      (_ 0i32))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-true "lower struct wrong name: returns no Core IR" (null ir))
+      (expect-true "lower struct wrong name: reports DRG-E4001"
+                   (has-code-p diags "DRG-E4001"))))
+  ;; A struct match in tail position, where every arm ends with its own terminator.
+  (let ((source (lt-source
+                 "(module example/struct-tail"
+                 "  (version \"0.1\")"
+                 "  (exports score)"
+                 "  (imports)"
+                 "  (def-struct point (x i32) (y i32))"
+                 "  (def-fn score ((p i32)) -> i32 ! (alloc)"
+                 "    (match p point"
+                 "      (struct point ((x xv) (y yv)) (i32.add xv yv))"
+                 "      (_ 0i32))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower struct tail: no diagnostics" 0 (length diags))
+      (expect-true "lower struct tail: the module lowers to Core IR" (not (null ir)))
+      (when ir (lt-expect-backends "lower struct tail" ir)))))
+
 (defun run-lower-tests ()
   "Run every lowering check and return the number of checks that passed."
   (let ((*check-count* 0))
@@ -1755,6 +2005,8 @@
     (lt-check-match-wildcard)
     (lt-check-match-literals)
     (lt-check-match-guards)
+    (lt-check-match-nested)
+    (lt-check-match-struct)
     (when (zerop *check-count*)
       (error "lowering checks produced no checks"))
     *check-count*))

@@ -1784,10 +1784,14 @@
   "The scrutinee types a surface literal match accepts (issue #178).")
 
 (defstruct lower-arm
-  "One arm of a surface match lowered into a chain of Core IR tests (issue #178)."
+  "One arm of a surface match lowered into a chain of Core IR tests (issue #178).
+   STEPS holds the structural tests of the arm in the order they run, each one a
+   (instructions atom) pair, and is empty for the arm that tests nothing. COVERS names the
+   constructor the arm fully covers, or nil when its pattern tests a literal inside that
+   constructor and therefore matches only part of it."
   (name nil)
-  (test-instructions '())
-  (test-atom nil)
+  (covers nil)
+  (steps '())
   (setup-instructions '())
   (guard-instructions '())
   (guard-atom nil)
@@ -1804,16 +1808,36 @@
          (lower-form (cons (lower-sym "else" source) else-instructions) source))
    source))
 
+(defun lower-chain-steps (steps then-instructions else-instructions source)
+  "The Core IR instructions of the structural steps of one match arm (issue #178).
+   Each STEP is an (INSTRUCTIONS ATOM) pair, where INSTRUCTIONS compute the bool ATOM the
+   step tests, and the steps are emitted in order as nested if instructions whose else
+   branch is ELSE-INSTRUCTIONS, the rest of the match chain. The instructions of a step
+   therefore run only on the path where every earlier step of the same arm passed, so a
+   payload or field read never runs for a variant its tag test already rejected and a
+   failed step falls through to the next arm. An empty STEP list yields THEN-INSTRUCTIONS
+   unchanged, which is the arm that tests nothing."
+  (let ((step (first steps)))
+    (if (null step)
+        then-instructions
+        (append (first step)
+                (list (lower-chain-if (second step)
+                                      (lower-chain-steps (rest steps) then-instructions
+                                                         else-instructions source)
+                                      else-instructions
+                                      source))))))
+
 (defun lower-chain-instructions (arms result-name result-type source)
   "The Core IR instructions of the if chain over ARMS, in source order (issue #178).
    RESULT-NAME and RESULT-TYPE name the temporary every arm binds its value to in value
    position, and are nil in tail position. The result is nil when ARMS is empty, which the
-   callers have already reported as a non-exhaustive match. An arm with no test atom is a
-   wildcard arm, and the chain ends there."
+   callers have already reported as a non-exhaustive match. An arm with no structural step
+   is a wildcard arm, and the chain ends there."
   (let ((arm (first arms)))
     (if (null arm)
         '()
-        (let* ((rest (lower-chain-instructions (rest arms) result-name result-type source))
+        (let* ((rest-of-chain (lower-chain-instructions (rest arms) result-name result-type
+                                                        source))
                (body (if result-name
                          (append (lower-arm-body-instructions arm)
                                  (list (lower-bind result-name result-type
@@ -1823,12 +1847,11 @@
                                (if (lower-arm-guard-atom arm)
                                    (append (lower-arm-guard-instructions arm)
                                            (list (lower-chain-if (lower-arm-guard-atom arm)
-                                                                 body rest source)))
+                                                                 body rest-of-chain source)))
                                    body))))
-          (if (null (lower-arm-test-atom arm))
+          (if (null (lower-arm-steps arm))
               branch
-              (append (lower-arm-test-instructions arm)
-                      (list (lower-chain-if (lower-arm-test-atom arm) branch rest source))))))))
+              (lower-chain-steps (lower-arm-steps arm) branch rest-of-chain source))))))
 
 (defun lower-literal-test (pattern scrut-type scrut-atom)
   "The (values instructions atom) of one literal pattern test (issue #178).
@@ -1847,6 +1870,276 @@
   (and node
        (not (node-list-p node))
        (not (null (member (ast-node-kind node) '(:int :bool) :test #'eq)))))
+
+(defun lower-struct-arm-head-p (node)
+  "True when NODE is the symbol struct that opens a struct pattern arm (issue #178).
+   A struct pattern arm is written (struct Name ((field pattern) ...) body), so the arm
+   starts with the symbol struct and the pattern it writes is the first three elements of
+   the arm rather than its first element alone."
+  (let ((name (node-symbol-name node)))
+    (and name (string= name "struct"))))
+
+(defun lower-match-arm-parts (arm)
+  "The (values pattern sub guard body-node) of one surface match arm (issue #178).
+   PATTERN is the first element of the arm node, written as a variant name, a struct
+   pattern, a literal, or the wildcard _. SUB is the raw sub-pattern element of the arm as
+   the source wrote it, a binding name, a literal, or a nested pattern list, and is nil
+   when the arm carries none. GUARD is the (when expr) list of the arm and BODY-NODE its
+   body; both are nil when absent. An arm written (Pattern body) carries no sub-pattern, an
+   arm written (Pattern sub body) carries SUB, an arm written (Pattern (when expr) body)
+   guards the arm, and an arm written (Pattern sub (when expr) body) carries both. An arm
+   written (struct Name ((field pattern) ...) body) writes its pattern over the first three
+   elements of the arm itself, so PATTERN is those three elements assembled back into one
+   (struct Name pairs) node, which is the shape lower-struct-pattern-plan reads, and a
+   guard, when the arm writes one, sits between that pattern and the body."
+  (let* ((kids (node-children arm))
+         (count (length kids))
+         (first-node (first kids))
+         (second-node (second kids)))
+    (cond
+      ((and (lower-struct-arm-head-p first-node) (<= 4 count 5))
+       (let ((guard (and (lower-match-guard-form-p (fourth kids)) (fourth kids))))
+         (values (lower-form (list first-node second-node (third kids)) arm)
+                 nil
+                 guard
+                 (if guard (fifth kids) (fourth kids)))))
+      ((= count 4)
+       (if (lower-match-guard-form-p (third kids))
+           (values (first kids) second-node (third kids) (fourth kids))
+           (values (first kids) nil nil nil)))
+      ((= count 3)
+       (if (lower-match-guard-form-p second-node)
+           (values (first kids) nil second-node (third kids))
+           (values (first kids) second-node nil (third kids))))
+      ((= count 2)
+       (if (lower-match-guard-form-p second-node)
+           (values (first kids) nil second-node nil)
+           (values (first kids) nil nil second-node)))
+      (t (values (first kids) nil nil nil)))))
+
+(defun lower-match-arm-nested-p (arm)
+  "True when one surface match arm carries a nested sub-pattern (issue #178).
+   The sub-pattern is the element between the pattern and the body of an arm, written as
+   anything but a plain binding name: a literal, a pattern list, or any other node. A plain
+   enum match of that shape cannot use the flat Core IR match instruction, because that
+   instruction binds a payload and never tests one, so the arm sends its match to the chain
+   of lower-match-chain, which either tests the sub-pattern or reports it. An arm written
+   (Pattern body) carries no sub-pattern, so its body is never read as one, and a struct
+   pattern arm carries its fields inside the pattern, so it is never nested either."
+  (multiple-value-bind (pattern sub guard body-node) (lower-match-arm-parts arm)
+    (declare (ignore pattern guard body-node))
+    (and sub (not (node-symbol-name sub)))))
+
+(defun lower-literal-pattern-test (node type-text value-atom)
+  "The (values instructions atom ok-p) of one literal pattern at a position of TYPE-TEXT.
+   NODE is the literal sub-pattern and VALUE-ATOM the Core IR atom of the position it
+   tests. The literal must have the type of its own position, so a 0i32 literal never
+   tests an i64 payload; a disagreement is DRG-E3003 at stage lower. The test is the typed
+   equality operator of the position type applied to the position atom and the literal,
+   which is the operator every literal pattern of issue #178 already lowers onto."
+  (let ((literal-type (lower-atom-type node '())))
+    (cond
+      ((null literal-type)
+       (lower-diag node
+                   :code "DRG-E3003"
+                   :expected (format nil "a literal pattern of type ~A" type-text)
+                   :found (lower-describe node)
+                   :message (format nil "A literal pattern must be a literal of the position type ~A." type-text)
+                   :repair-hint (format nil "write a ~A literal, a binding name, or _" type-text))
+       (values '() nil nil))
+      ((not (string= literal-type type-text))
+       (lower-diag node
+                   :code "DRG-E3003"
+                   :expected (format nil "a literal pattern of type ~A" type-text)
+                   :found literal-type
+                   :message (format nil "The literal pattern has type ~A where the position it tests has type ~A."
+                                    literal-type type-text)
+                   :repair-hint (format nil "write a ~A literal, a binding name, or _" type-text))
+       (values '() nil nil))
+      (t
+       (multiple-value-bind (instructions atom)
+           (lower-literal-test node type-text value-atom)
+         (values instructions atom t))))))
+
+(defun lower-enum-payload-atom (pattern variant-name type-name payload pointer-atom)
+  "The (values instructions atom) that read one enum payload into a fresh temporary.
+   The read is the enum-payload instruction of issue #63, which traps when the tag
+   disagrees, so the caller emits it as the first instruction of the step that follows the
+   tag test of its own arm and never before it."
+  (let* ((temp (lower-fresh-temp payload pattern))
+         (instruction (lower-form (list (lower-sym "enum-payload" pattern)
+                                        pointer-atom
+                                        (lower-sym type-name pattern)
+                                        (lower-sym variant-name pattern))
+                                  pattern)))
+    (values (list (lower-bind (ast-node-value temp) payload instruction pattern))
+            temp)))
+
+(defun lower-field-atom (pattern struct-name field-name field-type pointer-atom)
+  "The (values instructions atom) that read one struct field into a fresh temporary.
+   The read is the field-get instruction of issue #61, which both backends already emit,
+   so a struct pattern adds no instruction and no runtime helper to either of them."
+  (let* ((temp (lower-fresh-temp field-type pattern))
+         (instruction (lower-form (list (lower-sym "field-get" pattern)
+                                        pointer-atom
+                                        (lower-sym struct-name pattern)
+                                        (lower-sym field-name pattern))
+                                  pattern)))
+    (values (list (lower-bind (ast-node-value temp) field-type instruction pattern))
+            temp)))
+
+(defun lower-struct-pattern-pairs (pairs fields struct-name)
+  "The (values named ok-p) of the (field pattern) pairs of one struct pattern (#178).
+   NAMED is the ((field . pattern-node) ...) alist in the order the pattern writes the
+   pairs, or nil after a diagnostic was reported: a pair that is not a (field pattern)
+   list pair, a field the struct does not declare, and a field named twice are each
+   DRG-E4001 at stage lower, which is the code an unknown field or a duplicate name has
+   in the table of docs/PATTERNS.md section 4.3."
+  (let ((named '())
+        (ok t))
+    (dolist (pair (node-children pairs))
+      (let* ((kids (node-children pair))
+             (field (and (node-list-p pair) (node-symbol-name (first kids))))
+             (sub (second kids)))
+        (cond
+          ((or (not (node-list-p pair)) (/= (length kids) 2))
+           (lower-diag (or pair pairs)
+                       :expected "a (field pattern) pair"
+                       :found (lower-describe pair)
+                       :message "A struct pattern lists its fields as (field pattern) pairs."
+                       :repair-hint (format nil "write (struct ~A ((x 0i32) (y y)))" struct-name))
+           (setf ok nil))
+          ((null field)
+           (lower-diag pair
+                       :expected "a field label symbol"
+                       :found (lower-describe (first kids))
+                       :message "A struct pattern field must be named by a symbol."
+                       :repair-hint "write (x 0i32)")
+           (setf ok nil))
+          ((null (assoc field fields :test #'string=))
+           (lower-diag pair
+                       :expected (mapcar #'first fields)
+                       :found field
+                       :message (format nil "The struct ~A declares no field named ~A." struct-name field)
+                       :repair-hint "name a field the def-struct member declares")
+           (setf ok nil))
+          ((assoc field named :test #'string=)
+           (lower-diag pair
+                       :expected "a distinct field name"
+                       :found field
+                       :message (format nil "The field ~A is named twice in one struct pattern." field)
+                       :repair-hint "remove the duplicate (field pattern) pair")
+           (setf ok nil))
+          ((null sub)
+           (lower-diag pair
+                       :expected "a (field pattern) pair"
+                       :found (lower-describe pair)
+                       :message "A struct pattern field takes a sub-pattern."
+                       :repair-hint "write (x 0i32), (x v), or (x _)")
+           (setf ok nil))
+          (t (push (cons field sub) named)))))
+    (values (nreverse named) ok)))
+
+(defun lower-struct-pattern-plan (node struct-name pointer-atom)
+  "The (values steps setup bindings covers ok-p) of one surface struct pattern (#178).
+   NODE is the (struct Name ((field pattern) ...)) pattern, STRUCT-NAME the struct type the
+   match scrutinee names, and POINTER-ATOM the atom that holds the pointer to the value.
+   Every named field of the pattern is read with one field-get instruction, in the order
+   the struct declares its fields, so two patterns that name the same fields in a
+   different order emit the same instructions, and a field the pattern does not name, or
+   names with the wildcard _, is never read at all. STEPS holds the literal field tests of
+   the pattern in that order, each with the field read it needs inside the same step so
+   that the read runs only after the earlier tests of the arm passed. SETUP holds the
+   bindings of the fields written as a name, BINDINGS the (name . type) alist they add to
+   the arm environment, and each of those names is recorded in *lower-locals* so both
+   backends give it a slot, COVERS is STRUCT-NAME when the pattern tests no literal at all,
+   because that pattern matches every value of the struct, and OK-P is nil after a
+   diagnostic was reported."
+  (let* ((kids (node-children node))
+         (type-node (second kids))
+         (type (node-symbol-name type-node))
+         (pairs (third kids))
+         (fields (lower-struct-fields struct-name))
+         (steps '())
+         (setup '())
+         (bindings '())
+         (covers struct-name)
+         (ok t))
+    (cond
+      ((/= (length kids) 3)
+       (lower-diag node
+                   :expected (format nil "(struct ~A ((field pattern) ...))" struct-name)
+                   :found (lower-describe node)
+                   :message "A struct pattern takes its struct type name and its field pairs."
+                   :repair-hint (format nil "write (struct ~A ((x 0i32) (y y)))" struct-name))
+       (values '() '() '() nil nil))
+      ((null type)
+       (lower-diag (or type-node node)
+                   :expected "a struct type name symbol"
+                   :found (lower-describe type-node)
+                   :message "A struct pattern must name its struct type."
+                   :repair-hint (format nil "write (struct ~A ((x 0i32) (y y)))" struct-name))
+       (values '() '() '() nil nil))
+      ((not (string= type struct-name))
+       (lower-diag type-node
+                   :expected (format nil "the struct type ~A the scrutinee names" struct-name)
+                   :found type
+                   :message (format nil "The struct pattern names ~A where the scrutinee has type ~A."
+                                    type struct-name)
+                   :repair-hint (format nil "write (struct ~A ((x 0i32) (y y)))" struct-name))
+       (values '() '() '() nil nil))
+      ((not (node-list-p pairs))
+       (lower-diag node
+                   :expected (format nil "(struct ~A ((field pattern) ...))" struct-name)
+                   :found (lower-describe pairs)
+                   :message "A struct pattern lists its fields as (field pattern) pairs."
+                   :repair-hint (format nil "write (struct ~A ((x 0i32) (y y)))" struct-name))
+       (values '() '() '() nil nil))
+      (t
+       (multiple-value-bind (named named-ok) (lower-struct-pattern-pairs pairs fields struct-name)
+         (if (not named-ok)
+             (values '() '() '() nil nil)
+             (progn
+               (dolist (field fields)
+                 (let* ((field-name (first field))
+                        (field-type (rest field))
+                        (entry (assoc field-name named :test #'string=))
+                        (sub (cdr entry)))
+                   (cond
+                     ((or (null entry) (lower-wildcard-name-p (node-symbol-name sub)))
+                      nil)
+                     ((node-symbol-name sub)
+                      (multiple-value-bind (instructions atom)
+                          (lower-field-atom node struct-name field-name field-type pointer-atom)
+                        (push (cons (node-symbol-name sub) field-type) *lower-locals*)
+                        (setf setup (append setup
+                                            instructions
+                                            (list (lower-bind (node-symbol-name sub)
+                                                              field-type atom node))))
+                        (push (cons (node-symbol-name sub) field-type) bindings)))
+                     ((lower-literal-pattern-p sub)
+                      (multiple-value-bind (instructions atom)
+                          (lower-field-atom node struct-name field-name field-type pointer-atom)
+                        (multiple-value-bind (test-instructions test-atom test-ok)
+                            (lower-literal-pattern-test sub field-type atom)
+                          (if (not test-ok)
+                              (setf ok nil)
+                              (setf steps (append steps
+                                                  (list (list (append instructions
+                                                                      test-instructions)
+                                                              test-atom)))
+                                    covers nil)))))
+                     (t
+                      (lower-diag sub
+                                  :code "DRG-E3003"
+                                  :expected (format nil "a _ wildcard, a binding name, or a ~A literal" field-type)
+                                  :found (lower-describe sub)
+                                  :message (format nil "A nested pattern sits in a field of the scalar type ~A, which has no inner pattern position." field-type)
+                                  :repair-hint "write a binding name, a literal of the field type, or _")
+                      (setf ok nil)))))
+               (if (not ok)
+                   (values '() '() '() nil nil)
+                   (values steps setup (nreverse bindings) covers t)))))))))
 
 (defun lower-enum-test (pattern name type-name pointer-atom)
   "The (values instructions atom) of one enum pattern test of a match chain (issue #178).
@@ -1912,62 +2205,43 @@
 (defun lower-match-head (node env)
   "The (values mode instructions atom type-name variants arms scrut-type) of one surface
    match form. MODE is :enum for the (match ptr Name arm ...) form of issue #63, where the
-   atom is the pointer to the enum, and :literal for the (match value arm ...) form of
-   issue #178, which is recognized by an arm list in the type position and where the atom
-   is the matched value and SCRUT-TYPE its type."
+   atom is the pointer to the enum; :struct for the same form when Name is a struct the
+   module declares with def-struct, where the atom is the pointer to the struct; and
+   :literal for the (match value arm ...) form of issue #178, which is recognized by an
+   arm list in the type position and where the atom is the matched value and SCRUT-TYPE
+   its type."
   (let* ((kids (node-children node))
          (scrutinee-node (second kids))
          (type-node (third kids))
          (literal-p (node-list-p type-node))
          (arms (if literal-p (cddr kids) (cdddr kids)))
          (type-name (and (not literal-p) (node-symbol-name type-node)))
-         (variants (and type-name (lower-enum-variants type-name))))
+         (variants (and type-name (lower-enum-variants type-name)))
+         (struct-fields (and type-name (lower-struct-fields type-name))))
     (cond
       ((< (length kids) 3)
        (lower-diag node
                    :expected "(match ptr Name (Variant [bind] body) ...)"
                    :found (lower-describe node)
-                   :message "A surface match takes a pointer, an enum type name, and its arms."
+                   :message "A surface match takes a pointer, an enum or struct type name, and its arms."
                    :repair-hint "write (match ptr Shape (Square v v))")
        (values nil '() nil nil nil nil nil))
-      ((and (not literal-p) (null variants))
+      ((and (not literal-p) (null variants) (null struct-fields))
        (lower-diag (or type-node node)
-                   :expected "an enum declared by def-enum in this module"
+                   :expected "an enum declared by def-enum or a struct declared by def-struct"
                    :found (or type-name (lower-describe type-node))
-                   :message (format nil "The enum type ~A is not declared in this module."
+                   :message (format nil "The type ~A is not declared by an enum or a struct member in this module."
                                     (or type-name (lower-describe type-node)))
-                   :repair-hint "declare it with (def-enum Name (Variant) ...)")
+                   :repair-hint "declare it with (def-enum Name (Variant) ...) or (def-struct Name (field T) ...)")
        (values nil '() nil nil nil nil nil))
       (t
        (multiple-value-bind (instructions atom scrut-type)
            (lower-expr scrutinee-node env)
-         (values (if literal-p :literal :enum)
+         (values (cond
+                   (literal-p :literal)
+                   (variants :enum)
+                   (t :struct))
                  instructions atom type-name variants arms scrut-type))))))
-
-(defun lower-match-arm-parts (arm)
-  "The (values pattern bind guard body-node) of one surface match arm (issue #178).
-   PATTERN is the first element of the arm node, written as a variant name, a literal, or
-   the wildcard _. An arm written (Pattern body) binds nothing and carries no guard, an arm
-   written (Pattern bind body) binds the payload of an enum variant, an arm written
-   (Pattern (when expr) body) guards the arm, and an arm written (Pattern bind (when expr)
-   body) binds the payload and guards the arm. BIND and GUARD are nil when absent."
-  (let* ((kids (node-children arm))
-         (count (length kids))
-         (second-node (second kids)))
-    (cond
-      ((= count 4)
-       (if (lower-match-guard-form-p (third kids))
-           (values (first kids) (node-symbol-name second-node) (third kids) (fourth kids))
-           (values (first kids) nil nil nil)))
-      ((= count 3)
-       (if (lower-match-guard-form-p second-node)
-           (values (first kids) nil second-node (third kids))
-           (values (first kids) (node-symbol-name second-node) nil (third kids))))
-      ((= count 2)
-       (if (lower-match-guard-form-p second-node)
-           (values (first kids) nil second-node nil)
-           (values (first kids) nil nil second-node)))
-      (t (values (first kids) nil nil nil)))))
 
 (defun lower-match-arm-records (node env variants arms wanted tail-p)
   "Lower every arm of one surface enum match that carries no guard (issue #63).
@@ -1979,9 +2253,10 @@
   (let ((records '())
         (ok t))
     (dolist (arm arms)
-      (multiple-value-bind (pattern bind guard body-node) (lower-match-arm-parts arm)
+      (multiple-value-bind (pattern sub guard body-node) (lower-match-arm-parts arm)
         (declare (ignore guard))
         (let* ((variant (node-symbol-name pattern))
+               (bind (and sub (node-symbol-name sub)))
                (payload (and variant (lower-enum-payload-type variants variant)))
                (wildcard (lower-wildcard-name-p variant)))
           (cond
@@ -2013,7 +2288,8 @@
                          :message "A match arm requires a body expression."
                          :repair-hint "write (Variant body) or (Variant bind body)")
              (setf ok nil))
-            ((and (not wildcard) bind (string= payload "unit"))
+            ((and (not wildcard) bind (not (lower-wildcard-name-p bind))
+                  (string= payload "unit"))
              (lower-diag arm
                          :expected "a variant that carries a payload"
                          :found variant
@@ -2038,40 +2314,89 @@
                                records))))))))))
     (values (nreverse records) ok)))
 
+(defun lower-chain-arm-payload-steps (pattern sub payload name type-name pointer-atom)
+  "The (values steps setup covers ok-p) of the payload pattern of one enum arm (#178).
+   The arm the caller is lowering already passed its variant tag test, which is the first
+   step. SUB is the payload sub-pattern of the arm, written as the wildcard _, a binding
+   name, a literal of the payload type, or nothing at all, and PAYLOAD is the payload type
+   the enum declares for the variant NAME. A binding reads the payload with one
+   enum-payload instruction that runs after the tag test passed, and the wildcard reads
+   nothing at all. A literal turns into one more step: the read of the payload and the
+   typed equality test on it, in that order, so neither runs on a path the tag test
+   rejected. STEPS holds those extra steps, SETUP the payload binding, COVERS is NAME when
+   the payload pattern matches every payload of the variant, and OK-P is nil after a
+   diagnostic was reported."
+  (let ((sub-name (node-symbol-name sub)))
+    (cond
+      ((null sub)
+       (values '() '() name t))
+      ((lower-wildcard-name-p sub-name)
+       (values '() '() name t))
+      (sub-name
+       (push (cons sub-name payload) *lower-locals*)
+       (values '()
+               (lower-enum-bind pattern sub-name payload type-name pointer-atom)
+               name
+               t))
+      ((lower-literal-pattern-p sub)
+       (multiple-value-bind (payload-instructions payload-atom)
+           (lower-enum-payload-atom pattern name type-name payload pointer-atom)
+         (multiple-value-bind (test-instructions test-atom test-ok)
+             (lower-literal-pattern-test sub payload payload-atom)
+           (if (not test-ok)
+               (values '() '() nil nil)
+               (values (list (list (append payload-instructions test-instructions)
+                                   test-atom))
+                       '()
+                       nil
+                       t)))))
+      (t
+       (lower-diag sub
+                   :code "DRG-E3003"
+                   :expected (format nil "a _ wildcard, a binding name, or a ~A literal" payload)
+                   :found (lower-describe sub)
+                   :message (format nil "The payload of the variant ~A has the scalar type ~A, which has no inner pattern position." name payload)
+                   :repair-hint "write the payload pattern as a binding name, a literal of the payload type, or _")
+       (values '() '() nil nil)))))
+
 (defun lower-chain-arm (arm env mode variants type-name pointer-atom scrut-type wanted tail-p)
   "The (values record ok-p) of one arm of a match chain (issue #178).
    MODE is :literal for a match on a scalar value, where POINTER-ATOM is the scrutinee atom
-   and SCRUT-TYPE its type, and :enum for a guarded enum match, where TYPE-NAME and
-   VARIANTS describe the enum and POINTER-ATOM is the pointer to the value."
-  (multiple-value-bind (pattern bind guard body-node) (lower-match-arm-parts arm)
+   and SCRUT-TYPE its type, :enum for an enum match, where TYPE-NAME and VARIANTS describe
+   the enum and POINTER-ATOM is the pointer to the value, and :struct for a struct match,
+   where TYPE-NAME is the struct the module declares and POINTER-ATOM the pointer to the
+   value. The structural tests of the arm are collected as STEPS in the order they run,
+   the reads the pattern binds are collected as SETUP, and COVERS names the constructor
+   the arm fully covers for the exhaustiveness check of lower-chain-coverage-diag."
+  (multiple-value-bind (pattern sub guard body-node) (lower-match-arm-parts arm)
     (let ((name (node-symbol-name pattern))
-          (test-instructions '())
-          (test-atom nil)
+          (steps '())
+          (covers nil)
           (setup-instructions '())
           (arm-env env)
           (ok t))
       (cond
         ((null pattern)
          (lower-diag arm
-                     :expected "a match arm (Pattern [bind] [(when guard)] body)"
+                     :expected "a match arm (Pattern [sub] [(when guard)] body)"
                      :found (lower-describe arm)
                      :message "A match arm must name a pattern."
                      :repair-hint "write (Variant body), (0i32 body), or (_ body)")
          (setf ok nil))
         ((lower-wildcard-name-p name)
-         (when bind
+         (when sub
            (lower-diag arm
                        :expected "(_ body)"
-                       :found (format nil "the extra element ~A" bind)
+                       :found (format nil "the extra element ~A" (lower-describe sub))
                        :message "The wildcard arm matches every remaining value and binds nothing."
                        :repair-hint "write the wildcard arm as (_ body)")
            (setf ok nil)))
         ((eq mode :literal)
          (cond
-           (bind
+           (sub
             (lower-diag arm
                         :expected "a literal pattern arm (literal body)"
-                        :found (format nil "the extra element ~A" bind)
+                        :found (format nil "the extra element ~A" (lower-describe sub))
                         :message "A literal pattern binds nothing, so its arm takes no binding."
                         :repair-hint "write the arm as (0i32 body)")
             (setf ok nil))
@@ -2085,7 +2410,31 @@
            (t
             (multiple-value-bind (instructions atom)
                 (lower-literal-test pattern scrut-type pointer-atom)
-              (setf test-instructions instructions test-atom atom)))))
+              (setf steps (list (list instructions atom)))))))
+        ((eq mode :struct)
+         (cond
+           ((not (node-list-p pattern))
+            (lower-diag arm
+                        :expected (format nil "(struct ~A ((field pattern) ...)) or _" type-name)
+                        :found (lower-describe pattern)
+                        :message "A struct match arm writes a struct pattern or the wildcard _."
+                        :repair-hint (format nil "write (struct ~A ((x 0i32) (y y)) body) or (_ body)" type-name))
+            (setf ok nil))
+           ((and sub (not (lower-wildcard-name-p (node-symbol-name sub))))
+            (lower-diag arm
+                        :expected "(_ body)"
+                        :found (lower-describe sub)
+                        :message "A struct pattern carries its fields inside the pattern, so the arm takes no sub-pattern of its own."
+                        :repair-hint (format nil "write (struct ~A ((x 0i32) (y y)) body)" type-name))
+            (setf ok nil))
+           (t
+            (multiple-value-bind (arm-steps arm-setup arm-bindings arm-covers arm-ok)
+                (lower-struct-pattern-plan pattern type-name pointer-atom)
+              (setf steps arm-steps
+                    setup-instructions arm-setup
+                    arm-env (append arm-bindings env)
+                    covers arm-covers
+                    ok arm-ok)))))
         (t
          (let ((payload (lower-enum-payload-type variants name)))
            (cond
@@ -2097,22 +2446,29 @@
                                            (or name (lower-describe pattern)))
                           :repair-hint "name a variant declared by the def-enum member, or (_ body)")
               (setf ok nil))
-             ((and bind (string= payload "unit"))
+             ((and (node-symbol-name sub)
+                   (not (lower-wildcard-name-p (node-symbol-name sub)))
+                   (string= payload "unit"))
               (lower-diag arm
                           :expected "a variant that carries a payload"
                           :found name
-                          :message (format nil "The variant ~A carries no payload, so ~A cannot bind one." name bind)
+                          :message (format nil "The variant ~A carries no payload, so ~A cannot bind one."
+                                           name (node-symbol-name sub))
                           :repair-hint "write the arm as (Variant body) when the variant carries no payload")
               (setf ok nil))
              (t
               (multiple-value-bind (instructions atom)
                   (lower-enum-test pattern name type-name pointer-atom)
-                (setf test-instructions instructions test-atom atom))
-              (when (and bind (not (lower-wildcard-name-p bind)))
-                (push (cons bind payload) *lower-locals*)
-                (setf arm-env (cons (cons bind payload) env))
-                (setf setup-instructions
-                      (lower-enum-bind pattern bind payload type-name pointer-atom))))))))
+                (setf steps (list (list instructions atom))))
+              (multiple-value-bind (extra-steps extra-setup extra-covers extra-ok)
+                  (lower-chain-arm-payload-steps pattern sub payload name type-name pointer-atom)
+                (setf steps (append steps extra-steps)
+                      setup-instructions extra-setup
+                      covers extra-covers
+                      ok extra-ok)
+                (when (and extra-ok (node-symbol-name sub)
+                           (not (lower-wildcard-name-p (node-symbol-name sub))))
+                  (setf arm-env (cons (cons (node-symbol-name sub) payload) env)))))))))
       (if (not ok)
           (values nil nil)
           (multiple-value-bind (body-instructions body-atom body-type body-ok)
@@ -2122,8 +2478,8 @@
               (if (not (and body-ok guard-ok))
                   (values nil nil)
                   (values (make-lower-arm :name name
-                                          :test-instructions test-instructions
-                                          :test-atom test-atom
+                                          :covers covers
+                                          :steps steps
                                           :setup-instructions setup-instructions
                                           :guard-instructions guard-instructions
                                           :guard-atom guard-atom
@@ -2133,39 +2489,58 @@
                           t))))))))
 
 (defun lower-chain-covered-names (records)
-  "The pattern names the unguarded arms of a match chain cover (issue #178).
-   A guarded arm covers nothing, because its guard can fail at runtime, so it is left out."
+  "The constructor names the unguarded arms of a match chain fully cover (issue #178).
+   A guarded arm covers nothing, because its guard can fail at runtime, so it is left out.
+   An arm whose nested pattern tests a literal covers part of its constructor only, so the
+   arm compiler leaves its COVERS slot empty and the arm covers nothing here."
   (let ((names '()))
     (dolist (record records)
-      (when (and (null (lower-arm-guard-atom record)) (lower-arm-name record))
-        (push (lower-arm-name record) names)))
+      (when (and (null (lower-arm-guard-atom record)) (lower-arm-covers record))
+        (push (lower-arm-covers record) names)))
     (nreverse names)))
 
 (defun lower-chain-fallback-p (records)
   "True when the last arm of a match chain is an unguarded wildcard arm (issue #178).
-   A chain is complete only when every value it does not test reaches that arm, because a
-   guarded arm cannot discharge a case and a chain has no other fallthrough."
+   The chain is then total: every value it does not test reaches that arm, because a
+   guarded arm cannot discharge a case and a chain has no other fallthrough. The trailing
+   arm is also the only arm that leaves the last structural test without an else branch,
+   which is the shape both backends lower without a placeholder value."
   (let ((last-record (car (last records))))
     (and last-record
-         (null (lower-arm-test-atom last-record))
+         (null (lower-arm-steps last-record))
          (null (lower-arm-guard-atom last-record)))))
+
+(defun lower-chain-missing-names (mode variants label covered)
+  "The constructors of the scrutinee that COVERED does not hold (#178).
+   An enum names the variants of VARIANTS in declaration order, a struct names itself when
+   no unguarded arm matches every value of it, and a literal match is listed empty because
+   the literals of an integer or bool type never enumerate the values of the type; a
+   literal match is complete only through the trailing wildcard arm."
+  (cond
+    ((eq mode :enum)
+     (let ((names '()))
+       (dolist (variant variants)
+         (unless (member (first variant) covered :test #'string=)
+           (push (first variant) names)))
+       (nreverse names)))
+    ((eq mode :struct)
+     (if (member label covered :test #'string=) '() (list label)))
+    (t '())))
 
 (defun lower-chain-coverage-diag (node mode variants label records)
   "Report DRG-E3005 when a chain match has no unguarded wildcard arm to fall back on.
    A guarded arm covers nothing, so a match whose only arm for a value is guarded is
-   reported like a match with no arm for it. The guard is lowered away before the checker
-   sees the arms, so this check runs at stage lower with the code the checker reports for
-   the flat enum match of issue #63. Returns t when one diagnostic was reported."
+   reported like a match with no arm for it. An unguarded arm whose nested pattern tests a
+   literal covers part of its constructor only, so it does not discharge that constructor
+   either and the diagnostic names it as missing. The guard is lowered away before the
+   checker sees the arms, so this check runs at stage lower with the code the checker
+   reports for the flat enum match of issue #63. Returns t when one diagnostic was
+   reported."
   (cond
     ((lower-chain-fallback-p records) nil)
     (t
-     (let ((covered (lower-chain-covered-names records))
-           (missing '()))
-       (when (eq mode :enum)
-         (dolist (variant variants)
-           (unless (member (first variant) covered :test #'string=)
-             (push (first variant) missing)))
-         (setf missing (nreverse missing)))
+     (let* ((covered (lower-chain-covered-names records))
+            (missing (lower-chain-missing-names mode variants label covered)))
        (cond
          ((null missing)
           (lower-diag node
@@ -2175,7 +2550,7 @@
                       :message (format nil "The match on ~A has no unguarded arm to fall back on; add a final wildcard arm (_ body)."
                                        label)
                       :repair-hint "add a final arm (_ body)"))
-         (t
+         ((eq mode :enum)
           (lower-diag node
                       :code "DRG-E3005"
                       :expected (mapcar #'first variants)
@@ -2183,17 +2558,28 @@
                       :message (format nil "The match on ~A does not cover every variant; missing variant~P ~{~A~^, ~}."
                                        label (length missing) missing)
                       :repair-hint (format nil "add an unguarded arm for ~{~A~^, ~}, or add a wildcard (_ body)"
+                                           missing)))
+         (t
+          (lower-diag node
+                      :code "DRG-E3005"
+                      :expected (list label)
+                      :found covered
+                      :message (format nil "The match on ~A does not cover every value; missing ~{~A~^, ~}."
+                                       label missing)
+                      :repair-hint (format nil "add an unguarded arm for ~{~A~^, ~}, or add a wildcard (_ body)"
                                            missing))))
        t))))
 
 (defun lower-match-chain (node env wanted tail-p mode scrut-instructions scrut-atom
                           type-name variants arms label)
-  "Lower a surface match that uses a wildcard arm, a literal pattern, or a guard into one
-   chain of Core IR tests (issue #178). Returns (values instructions atom type), with a nil
-   atom in tail position. Every structural test is the typed equality operator of the
-   scrutinee type or one enum-is instruction, and every guard is an if taken only after the
-   structural tests of its own arm passed, so neither backend changes. The chain requires a
-   final unguarded wildcard arm, which is the arm every value it does not test reaches."
+  "Lower a surface match that uses a wildcard arm, a literal pattern, a nested sub-pattern,
+   a guard, or a struct scrutinee into one chain of Core IR tests (issue #178). Returns
+   (values instructions atom type), with a nil atom in tail position. Every structural
+   test is the typed equality operator of the position type, one enum-is instruction, or
+   one enum-is instruction followed by the payload test of its own arm, and every guard is
+   an if taken only after the structural tests of its own arm passed, so neither backend
+   changes. The chain needs an unguarded wildcard arm or unguarded arms that cover every
+   constructor of the scrutinee, which lower-chain-coverage-diag enforces."
   (cond
     ((and (eq mode :literal)
           (null (member label *lower-literal-match-types* :test #'string=)))
@@ -2238,11 +2624,11 @@
 
 (defun lower-match-expr (node env wanted)
   "Lower a surface match in value position. A match that names one enum and uses no guard
-   lowers to one Core IR match instruction, exactly as it did before issue #178; a match
-   that uses a wildcard arm, a literal pattern, or a guard lowers to the chain of if
-   instructions of lower-match-chain instead. Every arm assigns its value to one fresh
-   temporary, exactly like the value position if of lower-if, so the match itself stays a
-   statement form."
+   and no nested sub-pattern lowers to one Core IR match instruction, exactly as it did
+   before issue #178; a match that uses a wildcard arm, a literal pattern, a nested
+   sub-pattern, a guard, or a struct scrutinee lowers to the chain of if instructions of
+   lower-match-chain instead. Every arm assigns its value to one fresh temporary, exactly
+   like the value position if of lower-if, so the match itself stays a statement form."
   (multiple-value-bind (mode pointer-instructions pointer-atom type-name variants arms
                         scrut-type)
       (lower-match-head node env)
@@ -2255,7 +2641,9 @@
                    :message "A surface match requires at least one arm."
                    :repair-hint "add an arm for every variant of the enum")
        (values pointer-instructions nil nil))
-      ((or (eq mode :literal) (some #'lower-match-arm-guarded-p arms))
+      ((or (not (eq mode :enum))
+           (some #'lower-match-arm-guarded-p arms)
+           (some #'lower-match-arm-nested-p arms))
        (lower-match-chain node env wanted nil mode pointer-instructions pointer-atom
                           type-name variants arms (or type-name scrut-type)))
       (t
@@ -2303,7 +2691,9 @@
                    :message "A surface match requires at least one arm."
                    :repair-hint "add an arm for every variant of the enum")
        pointer-instructions)
-      ((or (eq mode :literal) (some #'lower-match-arm-guarded-p arms))
+      ((or (not (eq mode :enum))
+           (some #'lower-match-arm-guarded-p arms)
+           (some #'lower-match-arm-nested-p arms))
        (nth-value 0 (lower-match-chain node env nil t mode pointer-instructions pointer-atom
                                        type-name variants arms (or type-name scrut-type))))
       (t

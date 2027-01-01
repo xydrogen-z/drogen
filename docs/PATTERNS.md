@@ -1,46 +1,49 @@
-# Pattern Matching Guards, Nested Patterns, and Wildcard Destructuring (Planned, #178)
+# Pattern Matching Guards, Nested Patterns, and Wildcard Destructuring (Partly Shipped, #178)
 
 | Field | Value |
 | --- | --- |
-| Status | Planned (#178), not yet implemented on `main` |
+| Status | Partly shipped (#178): wildcards, literal patterns, guards, nested payload literal patterns, and struct patterns |
 | Version | 0.1 |
 | License | `AGPL-3.0-or-later` |
 | Provenance | Cleanroom, original work. No third-party source, compiler tables, or emitter tables. |
 | Issue | #178 (Add pattern matching guards, nested patterns, and wildcard destructuring) |
 | Depends on | `docs/SPEC.md`, `docs/CORE_IR.md`, `docs/DIAGNOSTICS.md`, `docs/OWNERSHIP.md`, `docs/BACKEND_WASM.md`, `docs/BACKEND_NATIVE.md` |
 
-**Status: Planned (#178).** This document is a specification of a design, not a
-description of the tree. Nothing in it adds a construct to the compiler today: no guard,
-no nested pattern, no literal pattern, no tuple or struct destructuring, and no surface
-wildcard arm exists on `main`. A program that writes one of them is rejected today, with
-`DRG-E4001` at stage `lower` from `lower-match-arm-parts` or
-`lower-match-arm-records` in `src/lower/lower.lisp`, or as an unknown enum type name. The
-single exception is the wildcard variant `_` of a Core IR `match` arm, which
-`src/checker/ir-checker.lisp` already accepts through `ir-check-match-arm` and
-`ir-check-match-coverage`; the surface language does not expose it.
+**Status: Partly shipped (#178).** The wildcard arm `(_ body)`, the literal pattern
+`(0i32 body)` on a `bool` or integer scrutinee, and the guard `(Pattern bind (when g)
+body)` shipped with #241. The nested literal pattern on a variant payload, such as
+`(square 0i32 body)`, and the struct pattern `(struct point ((x 0i32) (y y)) body)` on a
+`def-struct` scrutinee ship with the follow-up of #178, together with the nested aware
+exhaustiveness check of section 4. A program that writes one of those forms no longer
+reaches `DRG-E4001`: the lowerer lowers it, and the checks below apply to it.
+
+What is still not implemented, and is rejected with `DRG-E4001` at stage `lower` or
+`DRG-E3003` at stage `lower`, is the rest of the pattern grammar of section 2.2: the
+`opt` and `res` patterns, the array pattern, the tuple pattern, and any nested pattern
+whose position has a scalar type, which is every payload and every field of the v0.1
+subset. Section 4.3 keeps track of that row by row.
 
 The normative words MUST, MUST NOT, SHOULD, and MAY carry the meaning given in
-`docs/CORE_IR.md`. A MUST states a requirement on the compiler that lands with #178, not
-a claim about the compiler of today.
+`docs/CORE_IR.md`. A MUST states a requirement on the compiler.
 
 ## Status at a glance
 
 | Section | Status | Implementation on `main` |
 | --- | --- | --- |
-| 1. Motivation and current gap | Planned (#178) | None |
-| 2. Surface syntax and grammar | Planned (#178) | None |
-| 3. Dynamic semantics and evaluation order | Planned (#178) | None |
-| 4. Exhaustiveness and reachability | Partly shipped for the flat case | `ir-check-match-coverage` reports `DRG-E3005` for a missing variant |
-| 5. Core IR lowering | Planned (#178) | Only the flat tag chain of `docs/CORE_IR.md` section 4.5.3 exists |
-| 6. Conformance test plan | Plan only | No fixtures yet |
+| 1. Motivation and current gap | Partly shipped (#178) | Wildcards, literal patterns, guards, and one level of nesting |
+| 2. Surface syntax and grammar | Partly shipped (#178) | Section 0 lists the row by row status |
+| 3. Dynamic semantics and evaluation order | Shipped for the forms above | `lower-match-chain` in `src/lower/lower.lisp` |
+| 4. Exhaustiveness and reachability | Shipped for enums and structs | `ir-check-match-coverage` for the flat case and `lower-chain-coverage-diag` for the chain |
+| 5. Core IR lowering | Shipped for the forms above | No new Core IR instruction; the chain of `if` instructions |
+| 6. Conformance test plan | Partly shipped | `tests/lower-tests.lisp` checks both backends per program |
 | 7. Non-goals | Informative | Not applicable |
 
-## 0. What `main` supports today and what it rejects
+## 0. What the compiler supports today and what it rejects
 
 The status column below is the only part of this document that describes the current
 tree. Every other table in this document is normative for the planned feature.
 
-| Construct | Status on `main` | Where the decision is made |
+| Construct | Status | Where the decision is made |
 | --- | --- | --- |
 | Surface `(match ptr Name (Variant body) ...)` | Supported, one arm per declared variant | `lower-match-head`, `lower-match-arm-parts` |
 | Surface `(match ptr Name (Variant bind body) ...)` with a scalar payload bind | Supported | `lower-match-arm-records` |
@@ -51,12 +54,18 @@ tree. Every other table in this document is normative for the planned feature.
 | Arms that disagree on their type | Rejected `DRG-E3003` | `ir-check-match` |
 | Caller without the `alloc` effect | Rejected `DRG-E3004` | `ir-check-match` |
 | Core IR arm with the wildcard variant `_` | Supported | `ir-check-match-arm`, `ir-check-match-coverage` |
-| Surface wildcard arm `(_ body)` or `(_ bind body)` | Rejected `DRG-E4001`, because no declared variant is named `_` | `lower-enum-payload-type` returns nil |
-| Surface guard `(Variant bind (when g) body)` | Rejected `DRG-E4001`, no body expression is found | `lower-match-arm-parts` |
-| Nested pattern as a variant bind, such as `(Some (Some v))` | Rejected `DRG-E4001`, the bind is not a symbol | `lower-match-arm-parts` |
-| Literal pattern, tuple pattern, struct pattern, array pattern | Rejected `DRG-E4001` | `lower-match-arm-parts` |
-| Scrutinee that is a `bool` or an integer type | Rejected `DRG-E4001`, the surface form requires a declared enum type name | `lower-match-head` |
-| Surface pattern grammar of `docs/SPEC.md` section 4.4 beyond a bare name | Documented but not implemented | `src/lower/lower.lisp` |
+| Surface wildcard arm `(_ body)` | Supported | `lower-chain-arm`; `lower-match-arm-records` |
+| Surface guard `(Variant bind (when g) body)` | Supported | `lower-chain-arm`, `lower-chain-guard` |
+| Nested literal pattern on a variant payload, such as `(square 0i32 body)` | Supported, the payload is read after the tag test and compared with the typed equality operator | `lower-chain-arm-payload-steps`, `lower-literal-pattern-test` |
+| Nested pattern whose position has a scalar type, such as `(square (square v) body)` | Rejected `DRG-E3003` at stage `lower`, because no v0.1 payload type has an inner position | `lower-chain-arm-payload-steps` |
+| Nested pattern whose position has an aggregate type | Not implemented, because no v0.1 payload or field type is an aggregate | `lower-chain-arm-payload-steps`, `lower-struct-pattern-plan` |
+| Struct pattern `(struct TypeName ((field pattern) ...))` on a `def-struct` scrutinee | Supported, one `field-get` per named field in declaration order | `lower-struct-pattern-plan`, `lower-struct-pattern-pairs` |
+| Struct pattern naming an undeclared field, the wrong struct, or one field twice | Rejected `DRG-E4001` at stage `lower` | `lower-struct-pattern-pairs` |
+| Literal pattern on a `bool` or integer scrutinee | Supported | `lower-literal-test`, `lower-match-chain` |
+| Scrutinee that is a `bool` or an integer type | Supported | `lower-match-head` |
+| Tuple pattern, array pattern, `opt` and `res` patterns | Rejected `DRG-E4001` | `lower-chain-arm` |
+| Unreachable arm, `DRG-E3010` | Not implemented | `lower-chain-coverage-diag` reports coverage only |
+| Surface pattern grammar of `docs/SPEC.md` section 4.4 beyond these rows | Documented but not implemented | `src/lower/lower.lisp` |
 
 Two consequences follow and both MUST be resolved by #178 rather than silently left
 inconsistent:
@@ -195,8 +204,12 @@ any other type, including a closure type, is `DRG-E3003`.
 
 ### 2.4 Examples
 
-The following programs are written against the planned feature and do NOT compile on
-`main` today.
+The programs below are written in the planned spelling of the feature, with the arm list
+of `docs/SPEC.md` section 2 in square brackets. The shipped surface writes the enum and
+struct scrutinee as `(match p shape arm ...)` and `(match p point arm ...)` with round
+bracket arms, as `examples/pattern_match_demo.drg` does. The `classify` program also needs
+the `opt` patterns, which are not shipped, and the `pair-sum` program needs the tuple
+type, which no part of the tree declares yet.
 
 ```
 (def-enum shape (empty) (square i32) (rectwide i64))
@@ -511,7 +524,12 @@ refused construct lists.
 
 ## 6. Conformance Test Plan
 
-Every fixture below is written against the planned feature. None exists today.
+These fixtures are surface programs. A fixture of `tests/conformance/fixtures` is Core IR
+text, so the surface forms of #178 are checked where they are lowered: `tests/lower-tests.lisp`
+runs every such program through the lowerer, the checker, and both emitters. The `pos-*`
+and `neg-*` names below are therefore the planned surface fixtures, and the checks they
+name exist today as the assertions of `lt-check-match-literals`, `lt-check-match-guards`,
+`lt-check-match-wildcard`, `lt-check-match-nested`, and `lt-check-match-struct`.
 
 ### 6.1 Positive fixtures
 
