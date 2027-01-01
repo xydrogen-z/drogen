@@ -72,53 +72,58 @@
   (def-fn trap-fail ((code i32)) -> i32 ! (panic)
     (i32.div-s code 0i32))
 
-  ;; Zero n bytes starting at base. Returns unit because the walk is a pure side effect.
-  (def-fn zero-bytes-at ((base i32) (i i32) (n i32)) -> i32 ! (alloc)
-    (if (i32.lt i n)
-        (let [(u0 unit (mem-store-u8 (i32.add base i) 0u32))]
-          (zero-bytes-at base (i32.add i 1i32) n))
-        1i32))
+  ;; Zero the byte at base + i and return the next index, so the loop body stays a plain
+  ;; tail call.
+  (def-fn zero-byte-at ((base i32) (i i32)) -> i32 ! (alloc)
+    (let [(u0 unit (mem-store-u8 (i32.add base i) 0u32))]
+      (i32.add i 1i32)))
 
+  ;; Zero n bytes starting at base. Returns unit because the walk is a pure side effect.
   (def-fn zero-bytes ((base i32) (n i32)) -> unit ! (alloc)
-    (let [(r i32 (zero-bytes-at base 0i32 n))]
-      #unit))
+    (loop [(i i32 0i32)]
+      (if (i32.lt i n)
+          (recur (zero-byte-at base i))
+          #unit)))
+
+  ;; Zero the four byte header word at word index i and return the next word index.
+  (def-fn zero-word-at ((base i32) (i i32)) -> i32 ! (alloc)
+    (let [(u0 unit (mem-store-i32 (i32.add base (i32.mul i 4i32)) 0i32))]
+      (i32.add i 1i32)))
 
   ;; Zero n four byte header words starting at base. Arena memory is never assumed zero.
-  (def-fn zero-words-at ((base i32) (i i32) (n i32)) -> i32 ! (alloc)
-    (if (i32.lt i n)
-        (let [(u0 unit (mem-store-i32 (i32.add base (i32.mul i 4i32)) 0i32))]
-          (zero-words-at base (i32.add i 1i32) n))
-        1i32))
-
   (def-fn zero-words ((base i32) (n i32)) -> unit ! (alloc)
-    (let [(r i32 (zero-words-at base 0i32 n))]
-      #unit))
+    (loop [(i i32 0i32)]
+      (if (i32.lt i n)
+          (recur (zero-word-at base i))
+          #unit)))
+
+  ;; Copy the byte at src + i to dst + i and return the next index.
+  (def-fn copy-byte-at ((src i32) (dst i32) (i i32)) -> i32 ! (alloc)
+    (let [(u0 unit (mem-store-u8 (i32.add dst i)
+                                 (mem-load-u8 (i32.add src i))))]
+      (i32.add i 1i32)))
 
   ;; Copy n bytes forward from src to dst. The ranges must not overlap in the direction of
   ;; the copy, which every call site in this module guarantees.
-  (def-fn copy-bytes-at ((src i32) (dst i32) (i i32) (n i32)) -> i32 ! (alloc)
-    (if (i32.lt i n)
-        (let [(u0 unit (mem-store-u8 (i32.add dst i)
-                                     (mem-load-u8 (i32.add src i))))]
-          (copy-bytes-at src dst (i32.add i 1i32) n))
-        1i32))
-
   (def-fn copy-bytes ((src i32) (dst i32) (n i32)) -> unit ! (alloc)
-    (let [(r i32 (copy-bytes-at src dst 0i32 n))]
-      #unit))
+    (loop [(i i32 0i32)]
+      (if (i32.lt i n)
+          (recur (copy-byte-at src dst i))
+          #unit)))
+
+  ;; Shift the byte at buf[i + shift] down to buf[i] and return the next index.
+  (def-fn shift-byte-at ((buf i32) (shift i32) (i i32)) -> i32 ! (alloc)
+    (let [(u0 unit (mem-store-u8 (i32.add buf i)
+                                 (mem-load-u8 (i32.add buf (i32.add i shift)))))]
+      (i32.add i 1i32)))
 
   ;; Shift n bytes at buf[shift..shift+n] down to buf[0..n] in place. A forward walk is
   ;; safe because every destination sits below every unread source byte.
-  (def-fn shift-down-at ((buf i32) (shift i32) (i i32) (n i32)) -> i32 ! (alloc)
-    (if (i32.lt i n)
-        (let [(u0 unit (mem-store-u8 (i32.add buf i)
-                                     (mem-load-u8 (i32.add buf (i32.add i shift)))))]
-          (shift-down-at buf shift (i32.add i 1i32) n))
-        1i32))
-
   (def-fn shift-down ((buf i32) (shift i32) (n i32)) -> unit ! (alloc)
-    (let [(r i32 (shift-down-at buf shift 0i32 n))]
-      #unit))
+    (loop [(i i32 0i32)]
+      (if (i32.lt i n)
+          (recur (shift-byte-at buf shift i))
+          #unit)))
 
   ;; Load an unsigned byte and widen it to a non-negative i32 through the casts defined by
   ;; stdlib/str.drg, so 128..255 stay positive on both backends.
@@ -253,13 +258,13 @@
         (let [(u0 unit (mem-store-i32 (i32.add r 8i32) i))]
           n)
         (if (i32.ge n dst-cap)
-            (let [(u0 unit (mem-store-i32 (i32.add r 8i32) i))]
+            (let [(u1 unit (mem-store-i32 (i32.add r 8i32) i))]
               n)
             (let [(b i32 (u8-to-i32 (i32.add buf i)))]
               (if (i32.eq b 10i32)
-                  (let [(u0 unit (mem-store-i32 (i32.add r 8i32) (i32.add i 1i32)))]
+                  (let [(u2 unit (mem-store-i32 (i32.add r 8i32) (i32.add i 1i32)))]
                     n)
-                  (let [(u1 unit (mem-store-u8 (i32.add dst n) (i32.to-u32 b)))]
+                  (let [(u3 unit (mem-store-u8 (i32.add dst n) (i32.to-u32 b)))]
                     (line-scan r buf dst dst-cap len
                                (i32.add i 1i32) (i32.add n 1i32))))))))
 
