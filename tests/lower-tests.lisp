@@ -1545,9 +1545,9 @@
         (lt-expect-backends "lower wildcard" ir)
         (let ((text (drogen:print-node ir)))
           (expect-true "lower wildcard: the arm carries the wildcard variant"
-                       (not (null (search "(_ _" text)))))
+                       (not (null (search "(_ _" text))))
           (expect-true "lower wildcard: the other arm keeps its own variant"
-                       (not (null (search "(empty _" text)))))))
+                       (not (null (search "(empty _" text))))))))
   ;; The same wildcard arm in tail position, where every arm ends with a terminator.
   (let ((source (lt-source
                  "(module example/wildcard-tail"

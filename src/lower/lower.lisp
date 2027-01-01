@@ -1882,6 +1882,7 @@
    in source order and BIND is `_` when the arm binds nothing. An arm written (_ body)
    matches every remaining variant at once, which the wildcard variant `_` of the Core IR
    match instruction of issue #178 already expresses."
+  (declare (ignore node))
   (let ((records '())
         (ok t))
     (dolist (arm arms)
