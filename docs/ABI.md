@@ -432,6 +432,41 @@ Null invariant and nullable representation:
   size 8 and alignment 4, identical to `(opt i32)` in section 4.4. Zero-initialized storage
   reads as `none`, and the null sentinel never appears as a valid payload.
 
+## 5.2 Stack-Allocated Aggregates: Structs and Fixed-Size Arrays (Planned, #170)
+
+**Planned (#170), not implemented on `main` yet.** Both backends refuse stack-allocated
+aggregates with `DRG-E4001` until issue #170 lands. This section is the normative target
+the implementation MUST satisfy.
+
+Scope:
+
+- Zero-heap value structs and fixed-size arrays. These aggregates do not require the arena
+  bump allocator and do not carry the `alloc` effect.
+- Layout reuses the `struct` rules of section 4.1 and the fixed-size array rules of section 4.2:
+  the same `size` and `align` values apply, including alignment padding and zero-filled
+  padding bytes.
+- Value semantics: assignment copies the full byte range, including padding, and two equal
+  values have identical byte ranges.
+
+WebAssembly (MVP) shadow stack:
+
+- Each function frame reserves a region aligned down from the stack top by `align` of the
+  aggregate, sized to `size` of the aggregate. The frame is restored on every function exit,
+  including trap paths, so no aggregate storage escapes the call.
+- Caller-allocated return slot (`sret`): an aggregate larger than one scalar word is returned
+  through a caller-provided slot whose address is passed as a hidden leading parameter. The
+  callee writes the full byte range into the slot before returning.
+- Single-scalar packing is optional and only when documented deterministically: an aggregate
+  whose size and alignment are both at most one scalar word MAY be returned in a single
+  scalar register, and the choice MUST be recorded in this document before use.
+
+C99 backend:
+
+- Automatic C99 struct and array local variables are passed and returned by value under
+  strict `-std=c99 -Wall -Wextra -Werror`.
+- No aliasing or undefined-behavior assumptions are made; equality with the WebAssembly
+  shadow-stack semantics is deterministic.
+
 ## 6. Function Calling Convention and Name Mangling
 
 ### 6.1 C99 identifier escaping (implemented)

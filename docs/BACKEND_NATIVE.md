@@ -697,6 +697,16 @@ items below.
 | Reproducibility test | Compile every test module twice and assert byte-identical generated source and object output per platform. | host compiler driver | `DRG-E4003` |
 | Stage C decision record | A written record that either accepts or rejects LLVM IR emission based on measured numbers from Stage B, with no code. | differential conformance harness | none |
 
+## 7. Stack-Allocated Aggregates (Planned, #170)
+
+**Planned (#170), not implemented on `main` yet.** The C99 backend refuses stack-allocated
+aggregates with `DRG-E4001` until issue #170 lands.
+
+- Automatic C99 struct and array local variables are passed and returned by value.
+- Compilation is strict: `-std=c99 -Wall -Wextra -Werror`.
+- Zero aliasing and undefined-behavior assumptions are made; equality with the WebAssembly
+  shadow-stack semantics of ABI section 5.2 is deterministic.
+
 ## References
 
 - [CORE_IR.md](CORE_IR.md)
