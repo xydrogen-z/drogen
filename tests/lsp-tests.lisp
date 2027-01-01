@@ -222,6 +222,13 @@ Returns (values exit-code frames err-text)."
                " (def-fn add ((x i32) (y i32)) -> i32 ! (pure) (i32.add x y)))")
   "A valid surface module whose whitespace is not the canonical form.")
 
+(defun lsp-test-position-params (uri line character)
+  "The params object of one position request for URI at LINE and CHARACTER."
+  (concatenate 'string
+               "{\"textDocument\":{\"uri\":" (lsp-test-json-string uri)
+               "},\"position\":{\"line\":" (format nil "~D" line)
+               ",\"character\":" (format nil "~D" character) "}}"))
+
 (defun lsp-test-code-action-params (uri range)
   "The params object of one textDocument/codeAction request for URI and RANGE."
   (concatenate 'string
@@ -253,6 +260,12 @@ Returns (values exit-code frames err-text)."
                              (search "\"formattingProvider\":true" initialize))
        (lsp-test-expect-true "lifecycle code action"
                              (search "\"codeActionProvider\":true" initialize))
+       (lsp-test-expect-true "lifecycle hover"
+                             (search "\"hoverProvider\":true" initialize))
+       (lsp-test-expect-true "lifecycle definition"
+                             (search "\"definitionProvider\":true" initialize))
+       (lsp-test-expect-true "lifecycle document symbol"
+                             (search "\"documentSymbolProvider\":true" initialize))
        (lsp-test-expect-true "lifecycle server name"
                              (search "\"serverInfo\":{\"name\":\"drogen-lsp\"" initialize))
        (lsp-test-expect-true "lifecycle server version"
@@ -458,6 +471,94 @@ Returns (values exit-code frames err-text)."
                           narrow-response))))))
 
 ;;; -------------------------------------------------------------------------------------
+;;; Document symbol tests
+;;; -------------------------------------------------------------------------------------
+
+(defun lsp-test-document-symbols ()
+  (let ((uri (lsp-test-uri "symbols.drg"))
+        (absent (lsp-test-uri "absent.drg")))
+    (multiple-value-bind (code frames)
+        (lsp-test-run-messages
+         (append (lsp-test-initialized)
+                 (list (lsp-test-open uri *lsp-test-clean-source*)
+                       (lsp-test-request 2 "textDocument/documentSymbol"
+                                         (lsp-test-document-params uri))
+                       (lsp-test-request 3 "textDocument/documentSymbol"
+                                         (lsp-test-document-params absent)))))
+      (declare (ignore code))
+      (let ((response (lsp-test-find-frame "\"id\":2," frames)))
+        (list
+         (lsp-test-expect-true "document symbol name"
+                               (search "\"name\":\"add\"" response))
+         (lsp-test-expect-true "document symbol kind"
+                               (search "\"kind\":12" response))
+         (lsp-test-expect-true "document symbol detail"
+                               (search "\"detail\":\"def-fn\"" response))
+         (lsp-test-expect-true "document symbol range"
+                               (search "\"range\":{\"start\":{\"line\":0," response))
+         (lsp-test-expect-true "document symbol selection range"
+                               (search "\"selectionRange\":{" response))
+         (lsp-test-expect-true "document symbol children"
+                               (search "\"children\":[]" response))
+         (lsp-test-expect-true "document symbol unknown document"
+                               (search "documentNotOpen"
+                                       (lsp-test-find-frame "\"id\":3," frames))))))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Hover and definition tests
+;;; -------------------------------------------------------------------------------------
+
+(defparameter *lsp-test-declaration-column* 66
+  "The 0-based column of the add name of the def-fn of *lsp-test-clean-source*.")
+
+(defparameter *lsp-test-reference-column* 43
+  "The 0-based column of the add name of the exports member of the clean source.")
+
+(defun lsp-test-hover-and-definition ()
+  (let ((uri (lsp-test-uri "symbols.drg")))
+    (multiple-value-bind (code frames)
+        (lsp-test-run-messages
+         (append (lsp-test-initialized)
+                 (list (lsp-test-open uri *lsp-test-clean-source*)
+                       (lsp-test-request 2 "textDocument/hover"
+                                         (lsp-test-position-params
+                                          uri 0 *lsp-test-declaration-column*))
+                       (lsp-test-request 3 "textDocument/hover"
+                                         (lsp-test-position-params
+                                          uri 0 *lsp-test-reference-column*))
+                       (lsp-test-request 4 "textDocument/hover"
+                                         (lsp-test-position-params uri 0 5))
+                       (lsp-test-request 5 "textDocument/definition"
+                                         (lsp-test-position-params
+                                          uri 0 *lsp-test-reference-column*))
+                       (lsp-test-request 6 "textDocument/definition"
+                                         (lsp-test-position-params uri 0 5)))))
+      (declare (ignore code))
+      (let ((hover (lsp-test-find-frame "\"id\":2," frames))
+            (hover-reference (lsp-test-find-frame "\"id\":3," frames))
+            (definition (lsp-test-find-frame "\"id\":5," frames)))
+        (list
+         (lsp-test-expect-true "hover kind"
+                               (search "\"kind\":\"markdown\"" hover))
+         (lsp-test-expect-true "hover signature"
+                               (search "(def-fn add ((x i32) (y i32)) -> i32 ! (pure))" hover))
+         (lsp-test-expect-true "hover resolves a reference too"
+                               (search "(def-fn add ((x i32) (y i32)) -> i32 ! (pure))"
+                                       hover-reference))
+         (lsp-test-expect "hover without a declaration is null"
+                          "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":null}"
+                          (lsp-test-find-frame "\"id\":4," frames))
+         (lsp-test-expect-true "definition uri"
+                               (search (concatenate 'string
+                                                    "\"uri\":\"" uri "\"")
+                                       definition))
+         (lsp-test-expect-true "definition range"
+                               (search "\"range\":{\"start\":{\"line\":0," definition))
+         (lsp-test-expect "definition without a declaration is null"
+                          "{\"jsonrpc\":\"2.0\",\"id\":6,\"result\":null}"
+                          (lsp-test-find-frame "\"id\":6," frames)))))))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Error tests
 ;;; -------------------------------------------------------------------------------------
 
@@ -543,6 +644,8 @@ Returns (values exit-code frames err-text)."
                           (lsp-test-sync-guards)
                           (lsp-test-formatting)
                           (lsp-test-code-actions)
+                          (lsp-test-document-symbols)
+                          (lsp-test-hover-and-definition)
                           (lsp-test-errors)
                           (lsp-test-framing-errors)))
       (setf count (+ count (if (listp result) (reduce #'+ result) result))))
