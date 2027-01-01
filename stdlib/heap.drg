@@ -1,0 +1,187 @@
+;; stdlib/heap.drg: deterministic, arena-backed binary min-heap over i32 for Drogen.
+;;
+;; The heap is laid out explicitly in linear memory through alloc-bytes,
+;; mem-load-i32, and mem-store-i32, so it carries the alloc effect wherever it touches
+;; memory and the panic effect wherever a documented trap needs it. The module owns no
+;; hidden state and never touches the host heap: the caller decides where a heap lives by
+;; taking and restoring an arena mark around its own allocation, and the lifetime of a
+;; heap is exactly the arena region it was allocated in.
+;;
+;; Layout (all fields are four byte i32 words, byte offsets from the base pointer):
+;;
+;;   heap  [len @0, cap @4, data_ptr @8]   12 bytes, then cap i32 slots
+;;
+;; Index arithmetic is zero based:
+;;   parent(idx) = (idx - 1) / 2 = (i32.shr-u (i32.sub idx 1i32) 1i32)
+;;   left(idx)   = 2 * idx + 1
+;;   right(idx)  = 2 * idx + 2
+;;
+;; heap-new(initial-cap) -> ptr. A capacity of zero or less is a documented trap, so a
+;; heap always owns a buffer of at least one slot. The header fields len, cap, and
+;; data_ptr are written explicitly, because arena memory is never assumed to be zero.
+;; heap-len(h) -> i32 and heap-cap(h) -> i32 report the live element count and the
+;; current buffer capacity.
+;; heap-push(h, val) -> unit stores val at len, increments len, and sifts up until the
+;; parent of every node is less than or equal to the node. When len equals cap the
+;; capacity is doubled by allocating a fresh buffer in the arena and copying the live
+;; elements into it; the old buffer stays behind in the arena, because the arena frees
+;; only whole suffixes through arena-reset.
+;; heap-peek(h) -> i32 returns the minimum (data[0]) without removing it and traps when
+;; len is zero.
+;; heap-pop(h) -> i32 saves the minimum, decrements len, moves the last live element to
+;; data[0] when the new length is positive, sifts down until the min-heap invariant is
+;; restored, and returns the saved minimum. It traps when len is zero.
+;;
+;; Traps:
+;;   Every documented trap reaches trap-fail, which divides a parameter by zero. That is
+;;   a deterministic trap in both backends: WebAssembly raises the integer divide by zero
+;;   trap (a WebAssembly.RuntimeError in the host) and the C99 runtime reaches drg_trap
+;;   through drg_i32_div_s. The trap helper returns i32 so it can sit inside any i32 typed
+;;   branch, and the unit returning push wrapper reaches it through its i32 helper.
+;;
+;; Compile it straight from the command line:
+;;   drogen check stdlib/heap.drg
+;;   drogen build stdlib/heap.drg --target wasm -o heap.wasm
+;;   drogen build stdlib/heap.drg --target c -o heap.c
+;;
+;; tests/conformance/run_stdlib_heap_wasm.mjs and tests/conformance/run_stdlib_heap_c99.c
+;; execute both emitted artifacts and assert the same results; the Wasm harness also pins
+;; every documented trap, along with growth past the initial capacity, duplicates,
+;; negative values, peek without removal, and reuse after draining to empty.
+
+(module stdlib-heap
+  (version "0.1")
+  (exports heap-new heap-len heap-cap heap-push heap-peek heap-pop)
+  (imports)
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Shared helpers
+  ;; ------------------------------------------------------------------------------------
+
+  ;; The documented trap helper: division by zero traps in both backends. The parameter is
+  ;; unused on purpose so the divisor stays zero for every call site; code is only a
+  ;; carrier that keeps the trap helper total in the type system.
+  (def-fn trap-fail ((code i32)) -> i32 ! (panic)
+    (i32.div-s code 0i32))
+
+  ;; Byte address of element idx of an array of i32 words starting at base.
+  (def-fn addr-of ((base i32) (idx i32)) -> i32 ! (pure)
+    (i32.add base (i32.mul idx 4i32)))
+
+  ;; Copy n elements from src to dst in the arena. The recursion stops after n steps and
+  ;; returns 1, so the caller binds the result as a unit side effect.
+  (def-fn heap-copy ((dst i32) (src i32) (i i32) (n i32)) -> i32 ! (alloc)
+    (if (i32.lt i n)
+        (let [(u0 unit (mem-store-i32 (addr-of dst i)
+                                      (mem-load-i32 (addr-of src i))))]
+          (heap-copy dst src (i32.add i 1i32) n))
+        1i32))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; heap: growable binary min-heap, header [len @0, cap @4, data_ptr @8]
+  ;; ------------------------------------------------------------------------------------
+
+  (def-fn heap-len ((h i32)) -> i32 ! (alloc)
+    (mem-load-i32 h))
+
+  (def-fn heap-cap ((h i32)) -> i32 ! (alloc)
+    (mem-load-i32 (i32.add h 4i32)))
+
+  ;; The pointer to the element buffer of h.
+  (def-fn heap-data ((h i32)) -> i32 ! (alloc)
+    (mem-load-i32 (i32.add h 8i32)))
+
+  (def-fn heap-new ((initial-cap i32)) -> i32 ! (alloc panic)
+    (if (i32.le initial-cap 0i32)
+        (trap-fail 1i32)
+        (let [(h i32 (alloc-bytes 12i32))
+              (data i32 (alloc-bytes (i32.mul initial-cap 4i32)))]
+          (let [(u0 unit (mem-store-i32 h 0i32))
+                (u1 unit (mem-store-i32 (i32.add h 4i32) initial-cap))
+                (u2 unit (mem-store-i32 (i32.add h 8i32) data))]
+            h))))
+
+  ;; Sift val up from idx: while the parent holds a strictly larger value, move the
+  ;; parent down into the hole and continue from the parent slot; finally store val in
+  ;; the hole. Returns 1 after the store.
+  (def-fn heap-sift-up ((data i32) (idx i32) (val i32)) -> i32 ! (alloc)
+    (if (i32.le idx 0i32)
+        (let [(u0 unit (mem-store-i32 (addr-of data idx) val))]
+          1i32)
+        (let [(parent i32 (i32.shr-u (i32.sub idx 1i32) 1i32))
+              (pval i32 (mem-load-i32 (addr-of data parent)))]
+          (if (i32.le pval val)
+              (let [(u1 unit (mem-store-i32 (addr-of data idx) val))]
+                1i32)
+              (let [(u2 unit (mem-store-i32 (addr-of data idx) pval))]
+                (heap-sift-up data parent val))))))
+
+  ;; Store val in slot len of data, record the new length in the header, and sift up so
+  ;; the min-heap invariant holds. Returns 1 on success.
+  (def-fn heap-push-at ((h i32) (data i32) (len i32) (val i32)) -> i32 ! (alloc)
+    (let [(u0 unit (mem-store-i32 (addr-of data len) val))
+          (u1 unit (mem-store-i32 h (i32.add len 1i32)))]
+      (heap-sift-up data len val)))
+
+  ;; Append val, doubling the capacity through a fresh arena buffer when len equals cap.
+  ;; The copied elements keep their heap order, the header points at the new buffer, and
+  ;; the old buffer is left behind in the arena. Returns 1 on success.
+  (def-fn heap-push-impl ((h i32) (val i32)) -> i32 ! (alloc)
+    (let [(len i32 (heap-len h))
+          (cap i32 (heap-cap h))
+          (data i32 (heap-data h))]
+      (if (i32.lt len cap)
+          (heap-push-at h data len val)
+          (let [(new-cap i32 (i32.mul cap 2i32))
+                (new-data i32 (alloc-bytes (i32.mul new-cap 4i32)))]
+            (let [(copied i32 (heap-copy new-data data 0i32 cap))]
+              (let [(w0 unit (mem-store-i32 (i32.add h 4i32) new-cap))
+                    (w1 unit (mem-store-i32 (i32.add h 8i32) new-data))]
+                (heap-push-at h new-data len val)))))))
+
+  (def-fn heap-push ((h i32) (val i32)) -> unit ! (alloc panic)
+    (let [(r i32 (heap-push-impl h val))]
+      #unit))
+
+  (def-fn heap-peek ((h i32)) -> i32 ! (alloc panic)
+    (if (i32.le (heap-len h) 0i32)
+        (trap-fail 2i32)
+        (mem-load-i32 (heap-data h))))
+
+  ;; Sift val down from idx in a buffer of len live elements: compare the two children,
+  ;; pick the smaller one, and while it is strictly smaller than val move it up into the
+  ;; hole and continue from the child slot; finally store val in the hole. Returns 1
+  ;; after the store.
+  (def-fn heap-sift-down ((data i32) (idx i32) (len i32) (val i32)) -> i32 ! (alloc)
+    (let [(left i32 (i32.add (i32.mul idx 2i32) 1i32))]
+      (if (i32.ge left len)
+          (let [(u0 unit (mem-store-i32 (addr-of data idx) val))]
+            1i32)
+          (let [(right i32 (i32.add left 1i32))
+                (smallest i32 (if (i32.lt right len)
+                                  (if (i32.lt (mem-load-i32 (addr-of data right))
+                                              (mem-load-i32 (addr-of data left)))
+                                      right
+                                      left)
+                                  left))]
+            (let [(sval i32 (mem-load-i32 (addr-of data smallest)))]
+              (if (i32.ge sval val)
+                  (let [(u1 unit (mem-store-i32 (addr-of data idx) val))]
+                    1i32)
+                  (let [(u2 unit (mem-store-i32 (addr-of data idx) sval))]
+                    (heap-sift-down data smallest len val))))))))
+
+  (def-fn heap-pop ((h i32)) -> i32 ! (alloc panic)
+    (let [(len i32 (heap-len h))]
+      (if (i32.le len 0i32)
+          (trap-fail 3i32)
+          (let [(new-len i32 (i32.sub len 1i32))
+                (data i32 (heap-data h))
+                (min i32 (mem-load-i32 data))]
+            (let [(u0 unit (mem-store-i32 h new-len))]
+              (if (i32.gt new-len 0i32)
+                  (let [(last i32 (mem-load-i32 (addr-of data new-len)))
+                        (u1 unit (mem-store-i32 data last))
+                        (done i32 (heap-sift-down data 0i32 new-len last))]
+                    min)
+                  min)))))))
