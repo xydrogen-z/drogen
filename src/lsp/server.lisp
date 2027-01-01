@@ -6,9 +6,9 @@
 ;;;
 ;;; This is the protocol shell of docs/LSP.md: Content-Length framed JSON-RPC 2.0 over a
 ;;; pair of character streams, the initialize, initialized, shutdown, and exit lifecycle,
-;;; one in-memory overlay per open document, publishDiagnostics, formatting, and code
-;;; actions built from the structured repair hints of the compiler. Hover, definition, and
-;;; document symbols are not implemented in this first cut and are not advertised.
+;;; one in-memory overlay per open document, publishDiagnostics, formatting, code actions
+;;; built from the structured repair hints of the compiler, and the read only hover,
+;;; definition, and document symbol requests of stage 2.
 ;;;
 ;;; The JSON value tree, parser, and compact writer are the ones of src/mcp/server.lisp,
 ;;; and the diagnostics, repair hints, linter, and canonical printer are the ones of the
@@ -444,6 +444,9 @@ stable reason documentClosed or documentNotOpen in data."
                       (cons "textDocumentSync"
                             (json-object (cons "openClose" :true)
                                          (cons "change" 1)))
+                      (cons "hoverProvider" :true)
+                      (cons "definitionProvider" :true)
+                      (cons "documentSymbolProvider" :true)
                       (cons "formattingProvider" :true)
                       (cons "codeActionProvider" :true)))
    (cons "serverInfo" (json-object (cons "name" "drogen-lsp")
@@ -562,6 +565,186 @@ or that is already canonical, has no edit."
                                                      (lsp-document-end-position
                                                       document encoding)))
                                (cons "newText" canonical)))))))))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Document symbols, hover, and definitions
+;;; -------------------------------------------------------------------------------------
+
+(defun lsp-declaration-kind (head)
+  "The LSP SymbolKind number of a declaration keyword HEAD, or NIL when HEAD declares nothing."
+  (cond
+    ((cl:string= head "def-fn") 12)
+    ((cl:string= head "def-test") 12)
+    ((cl:string= head "def-const") 14)
+    ((cl:string= head "def-global") 13)
+    ((cl:string= head "def-type") 5)
+    ((cl:string= head "def-struct") 23)
+    ((cl:string= head "def-enum") 10)
+    ((cl:string= head "def-array") 18)
+    (t nil)))
+
+(defun lsp-declaration-head-p (head)
+  "True when HEAD is the keyword of a top level declaration."
+  (and head (not (null (lsp-declaration-kind head)))))
+
+(defun lsp-declaration-nodes (nodes)
+  "The declaration nodes of the program NODES, in source order.
+A module form contributes the declarations of its body and every declaration form
+contributes itself, so a document and its single module yield the same list."
+  (let ((result '()))
+    (dolist (node nodes)
+      (let ((head (query-node-head node)))
+        (cond
+          ((null head) nil)
+          ((cl:string= head "module")
+           (dolist (child (node-children node))
+             (when (lsp-declaration-head-p (query-node-head child))
+               (push child result))))
+          ((lsp-declaration-head-p head)
+           (push node result)))))
+    (nreverse result)))
+
+(defun lsp-declaration-name (node)
+  "The declared name of the declaration NODE, or NIL when it carries none."
+  (node-symbol-name (second (node-children node))))
+
+(defun lsp-declaration-signature (node)
+  "A one line signature of the declaration NODE."
+  (let ((head (query-node-head node)))
+    (cond
+      ((cl:string= head "def-fn")
+       (let* ((children (node-children node))
+              (name (or (lsp-declaration-name node) ""))
+              (params-node (third children))
+              (params (if (node-list-p params-node)
+                          (mapcar (lambda (param)
+                                    (concatenate 'string "(" param ")"))
+                                  (query-param-strings (node-children params-node)))
+                          '()))
+              (ret "")
+              (effects '())
+              (remaining (cdddr children)))
+         (loop while remaining
+               do (let ((item (first remaining)))
+                    (cond
+                      ((cl:equal (node-symbol-name item) "->")
+                       (setf ret (query-node-string (second remaining))
+                             remaining (cddr remaining)))
+                      ((cl:equal (node-symbol-name item) "!")
+                       (setf effects (query-effect-strings
+                                      (node-children (second remaining)))
+                             remaining (cddr remaining)))
+                      (t (setf remaining nil)))))
+         (with-output-to-string (out)
+           (format out "(def-fn ~A (~{~A~^ ~})" name params)
+           (unless (cl:string= ret "")
+             (format out " -> ~A" ret))
+           (when effects
+             (format out " ! (~{~A~^ ~})" effects))
+           (write-char #\) out))))
+      (t (query-node-string node)))))
+
+(defun lsp-declaration-range (document node encoding)
+  "The JSON range node of the span of the declaration NODE."
+  (lsp-span-range document (ast-node-span node) encoding))
+
+(defun lsp-declaration-symbol-node (document node encoding)
+  "The LSP DocumentSymbol node of the declaration NODE."
+  (let* ((head (query-node-head node))
+         (range (lsp-declaration-range document node encoding)))
+    (json-object (cons "name" (or (lsp-declaration-name node) ""))
+                 (cons "kind" (lsp-declaration-kind head))
+                 (cons "detail" (or head ""))
+                 (cons "range" range)
+                 (cons "selectionRange" range)
+                 (cons "children" (cons :array '())))))
+
+(defun lsp-document-symbol-result (state params)
+  "The textDocument/documentSymbol result of PARAMS: one DocumentSymbol per declaration.
+The order is the source order of the document, so the array is stable across requests."
+  (multiple-value-bind (document uri) (lsp-document-or-fail state params)
+    (declare (ignore uri))
+    (let ((encoding (lsp-state-encoding state))
+          (nodes (read-source (lsp-document-text document)
+                              :file (lsp-document-file state (lsp-document-uri document)))))
+      (cons :array
+            (mapcar (lambda (node)
+                      (lsp-declaration-symbol-node document node encoding))
+                    (lsp-declaration-nodes nodes))))))
+
+(defun lsp-symbol-character-p (character)
+  "True when CHARACTER may appear inside one Drogen symbol name."
+  (or (alphanumericp character)
+      (cl:find character "-_!?:./*+<>=$%&")))
+
+(defun lsp-character-offset (document index column encoding)
+  "The character offset of the 0-based line INDEX and character COLUMN of DOCUMENT.
+A column past the end of its line clamps to the length of the line."
+  (multiple-value-bind (start end) (lsp-line-bounds document index)
+    (let ((text (lsp-document-text document))
+          (units 0)
+          (offset start))
+      (loop while (and (< offset end) (< units column))
+            do (incf units (lsp-char-units (char text offset) encoding))
+               (incf offset))
+      offset)))
+
+(defun lsp-symbol-at-offset (text offset)
+  "The symbol name spelled in TEXT around the character OFFSET, or NIL when there is none."
+  (let* ((length (length text))
+         (start (min (max 0 offset) length))
+         (end start))
+    (loop while (and (> start 0) (lsp-symbol-character-p (char text (1- start))))
+          do (decf start))
+    (loop while (and (< end length) (lsp-symbol-character-p (char text end)))
+          do (incf end))
+    (when (< start end)
+      (subseq text start end))))
+
+(defun lsp-declaration-at (state document params)
+  "The declaration the request PARAMS point at in DOCUMENT, or NIL.
+The name under the requested position is looked up among the declarations of the
+document, so both a declaration and any reference to it resolve to the same node."
+  (let* ((position (lsp-parse-position (mcp-object-get params "position")))
+         (encoding (lsp-state-encoding state))
+         (text (lsp-document-text document))
+         (offset (lsp-character-offset document (car position) (cdr position) encoding))
+         (name (lsp-symbol-at-offset text offset)))
+    (when name
+      (let ((nodes (read-source text
+                                :file (lsp-document-file state (lsp-document-uri document)))))
+        (find name (lsp-declaration-nodes nodes)
+              :key #'lsp-declaration-name :test #'cl:equal)))))
+
+(defun lsp-hover-result (state params)
+  "The textDocument/hover result of PARAMS: the signature of the declaration at the
+requested position as a markdown code block, or null when there is none."
+  (multiple-value-bind (document uri) (lsp-document-or-fail state params)
+    (declare (ignore uri))
+    (let ((declaration (lsp-declaration-at state document params)))
+      (if (null declaration)
+          :null
+          (json-object
+           (cons "contents"
+                 (json-object
+                  (cons "kind" "markdown")
+                  (cons "value"
+                        (concatenate 'string
+                                     "```drogen" (string #\Newline)
+                                     (lsp-declaration-signature declaration)
+                                     (string #\Newline) "```")))))))))
+
+(defun lsp-definition-result (state params)
+  "The textDocument/definition result of PARAMS: one Location of the declaration the
+requested position names, or null when there is none."
+  (multiple-value-bind (document uri) (lsp-document-or-fail state params)
+    (let ((declaration (lsp-declaration-at state document params)))
+      (if (null declaration)
+          :null
+          (json-object
+           (cons "uri" uri)
+           (cons "range" (lsp-declaration-range
+                           document declaration (lsp-state-encoding state))))))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Code actions
@@ -693,6 +876,12 @@ range becomes one quickfix action, in the deterministic order of code and byte o
      (lsp-formatting-result state params))
     ((string= method "textDocument/codeAction")
      (lsp-code-action-result state params))
+    ((string= method "textDocument/documentSymbol")
+     (lsp-document-symbol-result state params))
+    ((string= method "textDocument/hover")
+     (lsp-hover-result state params))
+    ((string= method "textDocument/definition")
+     (lsp-definition-result state params))
     (t (lsp-fail -32601 (concatenate 'string "Method not found: " method)))))
 
 (defun lsp-answer-request (state id method params output err)

@@ -40,7 +40,8 @@ Document handling:
   diagnostic array for the URI.
 
 The server also answers `shutdown` and `exit`, and implements
-`textDocument/formatting` and `textDocument/codeAction`.
+`textDocument/formatting`, `textDocument/codeAction`, `textDocument/hover`,
+`textDocument/definition`, and `textDocument/documentSymbol`.
 
 ## Status
 
@@ -51,15 +52,16 @@ The server also answers `shutdown` and `exit`, and implements
 | `textDocument/publishDiagnostics` | Implemented as a server notification |
 | `textDocument/formatting` | Implemented |
 | `textDocument/codeAction` | Implemented |
-| `textDocument/hover` | Specified but not implemented |
-| `textDocument/definition` | Specified but not implemented |
-| `textDocument/documentSymbol` | Specified but not implemented |
+| `textDocument/hover` | Implemented |
+| `textDocument/definition` | Implemented |
+| `textDocument/documentSymbol` | Implemented |
 
 The initialize result advertises `positionEncoding: "utf-8"`,
-`textDocumentSync` with `openClose: true` and `change: 1`,
-`formattingProvider`, and `codeActionProvider`. It does not advertise the
-hover, definition, or document symbol providers. A request for one of those
-methods is answered with `MethodNotFound`.
+`textDocumentSync` with `openClose: true` and `change: 1`, `hoverProvider`,
+`definitionProvider`, `documentSymbolProvider`, `formattingProvider`, and
+`codeActionProvider`. Hover answers with the signature of the declaration the
+requested position names, and definition answers with the location of that
+declaration; a position that names no declaration gets `null`.
 
 ## Prerequisites
 
