@@ -3,18 +3,18 @@
 This document states which versions of Drogen receive security fixes, how to report a
 vulnerability, what the supply chain looks like, and what the execution threat model of the
 compiler and of its generated code actually is. Every claim below is limited to the
-behavior that exists in the `v0.1.x` line. Planned behavior is marked as planned.
+behavior that exists in the `v0.3.x` line. Planned behavior is marked as planned.
 
 ## Supported versions
 
 | Version | Supported |
 | --- | --- |
-| `0.1.x` | Yes |
-| `< 0.1.0` | No |
+| `0.3.x` | Yes |
+| `< 0.3.0` | No |
 
-Only the latest published `0.1.x` release receives fixes. There is no maintenance branch for
-older `0.1.x` releases and no backport policy, because every `0.1.x` release of the compiler
-is a bootstrap image built from `main`.
+Only the latest published `0.3.x` release (latest published release `v0.3.0`) receives fixes.
+There is no maintenance branch for older `0.3.x` releases and no backport policy, because every
+`0.3.x` release of the compiler is a bootstrap image built from `main`.
 
 ## Reporting a vulnerability
 
@@ -109,22 +109,29 @@ properties, and the difference is the most important security fact in this docum
 
 The `wasm` target is the isolated backend and the recommended one for untrusted code.
 
-- **Linear memory sandbox.** Generated modules use one 64 KiB page of linear memory with no
-  `memory.grow` in `v0.1.x`. Every load and store is confined to that page by the host Wasm
-  runtime, and an out-of-bounds address traps in the host, which reports for example
-  `RuntimeError: memory access out of bounds`. Addresses are unsigned, so a negative `i32`
-  becomes a large offset and also traps.
-- **Explicit, enumerable imports.** The only import a `v0.1.x` module can declare is module
-  `env`, field `print_i32`, signature `(i32) -> ()`, and it is emitted only when the module
-  declares the `io` effect and the export carries the matching `(capability io)` token. A
-  module that does not use the hook writes no Import section at all, so the permission
-  surface of a compiled artifact can be enumerated by scanning its Import section. A module
-  that declares no `io` capability cannot reach the host at all.
+- **Linear memory sandbox.** Generated modules use one 64 KiB page of linear memory and can
+  grow it with `memory.grow` through `mem-grow` and `alloc-bytes` up to a deterministic
+  ceiling: sixteen pages (1 MiB) by default, settable with `--max-mem <pages>`. Every load
+  and store is confined to the linear memory by the host Wasm runtime, and an out-of-bounds
+  address traps in the host, which reports for example `RuntimeError: memory access out of
+  bounds`. Addresses are unsigned, so a negative `i32` becomes a large offset and also traps.
+- **Explicit, enumerable imports.** A `v0.3.x` module imports only the host hooks its
+  capabilities name, all from module `env`: the five `io` hooks `print_i32`, `print_str`,
+  `print_i64`, `print_f64`, and `proc_exit`; the `fs` shims `fs_read_file` and
+  `fs_write_file`; the `env` shims `env_argc`, `env_get_arg`, and `env_get_var`; and one
+  function import per referenced `def-extern` C symbol under the `ffi` capability. Each
+  import is emitted only when the module uses it, and an export that reaches a host
+  capability must carry the matching `(capability io)`, `(capability fs)`, `(capability env)`,
+  or `(capability ffi)` token. A module that uses no hook writes no Import section at all, so
+  the permission surface of a compiled artifact can be enumerated by scanning its Import
+  section. A module that declares no capability cannot reach the host.
 - **Traps through `unreachable`.** Guards such as division by zero, the most negative value
   divided by minus one, and out-of-bounds access end in the `unreachable` instruction. The
   trap is observable by the host and never continues past the failing instruction.
-- **No ambient authority.** Generated Wasm performs no file, network, environment, or clock
-  access.
+- **No ambient authority.** Generated Wasm performs no network or clock access. File and
+  environment access happen only through the explicit `fs` and `env` host imports gated by
+  the matching capability tokens and effect tags, and foreign calls only through explicit
+  `def-extern` imports gated by `ffi`.
 
 ### Portable C99 output
 
@@ -155,39 +162,47 @@ against `include/drogen_rt.h`. It is **not** sandboxed.
 ### Capability boundaries
 
 Effects are written in the source and checked statically in Core IR. The effect tags are
-`pure`, `alloc`, `io`, `ffi`, and `panic`, and the checker in `src/checker/ir-checker.lisp`
-accepts a call only when the caller's declared effect set covers the callee's.
+`pure`, `alloc`, `io`, `ffi`, `fs`, `env`, and `panic`, and the checker in
+`src/checker/ir-checker.lisp` accepts a call only when the caller's declared effect set covers
+the callee's.
 
 - `pure` functions reach neither linear memory nor the host.
-- `alloc` gates the linear memory primitives `mem-load-i32` and `mem-store-i32`. `alloc` is
-  not a host boundary: it is satisfied by the linear memory of the artifact and reaches no
-  host callback.
-- `io` gates `print-i32`, the only implemented host hook in `v0.1.x`, and only when the
-  export also carries the `(capability io)` token.
+- `alloc` gates linear memory and arena operations including `mem-load-i32`, `mem-store-i32`,
+  `mem-pages`, `mem-grow`, and `alloc-bytes`. `alloc` is not a host boundary: it is satisfied
+  by the linear memory of the artifact and reaches no host callback.
+- `io` gates the five host hooks `print-i32`, `print-str`, `print-i64`, `print-f64`, and
+  `proc-exit` when the export carries the `(capability io)` token.
+- `fs` gates `fs-read-file` and `fs-write-file` when the export carries the `(capability fs)`
+  token.
+- `env` gates `env-argc`, `env-get-arg`, and `env-get-var` when the export carries the
+  `(capability env)` token. The buffer shims also require `alloc`.
+- `ffi` gates every `def-extern` call when the export carries the `(capability ffi)` token.
+  In the Wasm target each referenced extern becomes one `env` function import named by its C
+  symbol; in the C99 target the call is a direct C call and remains unsandboxed.
 
-Be aware of the current limit of this claim: the `ffi`, `fs`, and `env` capability namespaces
-listed in [docs/ABI.md](docs/ABI.md) section 7.2 are planned and are **not implemented** in
-`v0.1.x`. There is no `ffi` call, no file access hook, and no environment hook in the shipped
-compiler. A module that tries to use one is refused by the checker rather than lowered, so no
-host boundary crossing exists for them today. The permission surface of the current compiler
-is therefore exactly one hook: `env.print_i32` under `io`.
+The permission surface of a `v0.3.x` artifact is therefore its Import section: the referenced
+`io`, `fs`, `env`, and `ffi` host entries, each enabled only when the source declares the
+matching effect and capability token. A module that declares none reaches no host hook.
 
 ## Out of scope and known limitations
 
-- **Fixed linear memory.** `v0.1.x` always uses a single 64 KiB page and never emits
-  `memory.grow`. Dynamic growth is tracked in issue #107. Size your working set accordingly;
-  exceeding the page is a trap, not a silent corruption.
-- **No run time fuel or gas metering.** There is no instruction budget, no loop bound, and no
-  memory budget enforcement in the generated code. A hostile module can loop forever or
-  allocate the whole page. Any host that runs untrusted generated artifacts must impose its
-  own wall-clock timeout and resource limits. Metering is tracked in issue #96.
+- **Bounded linear memory growth.** `v0.3.x` grows linear memory through `memory.grow` up to a
+  deterministic ceiling of sixteen pages (1 MiB) by default, settable with `--max-mem <pages>`.
+  An allocation or growth past the ceiling traps deterministically instead of corrupting
+  memory; size the working set within the ceiling.
+- **Deterministic fuel metering, not a wall-clock limit.** `drogen build --max-fuel <ticks>`
+  and `drogen run --max-fuel <ticks>` meter function entries and loop heads and trap
+  deterministically when the budget runs out. Metering is opt-in per build or run, there is
+  no host wall-clock timeout, and there are no OS-level CPU or memory limits on a native
+  binary. Any host that runs untrusted generated artifacts must still impose its own
+  wall-clock timeout and process resource limits.
 - **No cryptographic guarantees on generated code.** Drogen makes no claim about
   constant-time execution, secret-independent control flow, absence of speculation side
   channels, or cache-timing robustness of emitted code, and it ships no cryptographic
   primitives. Do not build a cryptographic implementation on the assumption that a particular
   sequence of Drogen operations compiles to a constant-time sequence of machine instructions.
-- **Crash resistance hardening is in progress.** Compiler fuzzing and property-based crash
-  resistance testing are tracked in issue #97. A malformed `.drg` file that crashes or hangs
+- **Crash resistance hardening is ongoing.** A deterministic seeded compiler fuzz suite
+  (`tests/fuzz-tests.lisp`, `#97`) runs in CI. A malformed `.drg` file that crashes or hangs
   the compiler is worth reporting, but it is treated as a denial-of-service defect rather than
   a code execution vulnerability unless it violates the reader contract stated above.
 - **Third-party components are out of scope.** Vulnerabilities in SBCL, in the host Wasm

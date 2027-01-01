@@ -191,15 +191,16 @@ component map and the current status of every stage.
 | --- | --- | --- |
 | #84 | Self-hosting bootstrap specification | Done |
 | #108 | Self-hosted stage-1 canonical reader and printer | Done (milestone M1) |
-| #88 | Closures and first-class lambdas | In progress (branch open, not merged) |
-| #109 | Self-hosted stage-1 checker and WebAssembly emitter | In progress (branch open, not merged) |
+| #88 | Closures and first-class lambdas | Done (PR #166) |
+| #109 | Self-hosted stage-1 checker and WebAssembly emitter | Done (stage-1 scalar subset, PR #168) |
 
 The stage-0 copy of the compiler under `src/`, loaded as the ASDF system `drogen`, remains the
-only compiler that can build a Drogen program today. Milestone M1 of
+only complete compiler. Milestone M1 of
 [SELF_HOSTING.md](SELF_HOSTING.md) is done: `selfhost/reader.drg` and `selfhost/printer.drg`
 read and print the v0.1 surface language and match the stage-0 `format` output byte for byte
-(`#108`). The remaining milestones are gated on closures (`#88`) and on the self-hosted checker
-and Wasm emitter (`#109`), neither of which is merged.
+(`#108`). Closures (`#88`, PR #166) and the stage-1 scalar Core IR checker and WebAssembly
+emitter (`#109`, PR #168) are merged on `main`. Full `selfhost/` coverage and the Stage-2 ==
+Stage-3 fixed point remain open and are tracked in `#193`.
 
 ## Wave 10 - Release Engineering and Documentation
 
@@ -231,7 +232,7 @@ pass, the checker, or either backend.
 ## v1.0.0 Readiness Checklist
 
 The release gate for `v1.0.0` is the list below. Every checked line has been verified against the
-source tree on `main` (`31da960`).
+source tree on `main` (`e6cdc78`).
 
 ### Verified complete
 
@@ -257,16 +258,19 @@ source tree on `main` (`31da960`).
 - [x] Standard library: `stdlib/core.drg`, `stdlib/str.drg`, `stdlib/math.drg`,
       `stdlib/collections.drg`, `stdlib/hash.drg`, `stdlib/json.drg`, `stdlib/sexp.drg`, each
       pinned by a live Wasm and C99 conformance harness.
+- [x] Closures and first-class lambdas (`#88`, PR #166).
+- [x] Self-hosted stage-1 scalar checker and WebAssembly emitter (`#109`, PR #168, v0.1 scalar
+      subset; full coverage remains gated by `#193`).
 - [x] Distribution: prebuilt `linux-x64`, `macos-arm64`, and `windows-x64` binaries, one-line
       installers with SHA-256 verification (`#137`), and the tagged release workflow (`#56`).
 - [x] Test suite: 4,366 checks passing across the SBCL test suite, with zero SBCL warnings.
 
 ### Remaining gates
 
-- [ ] `#88` closures and first-class lambdas: not merged. Self-hosted milestones beyond M1
-      depend on it.
-- [ ] `#109` self-hosted stage-1 checker and WebAssembly emitter: not merged. The stage-0 SBCL
-      compiler remains the only complete compiler until it lands.
+- [ ] `#193` full `selfhost/` coverage and the Stage-2 == Stage-3 fixed point. `selfhost/`
+      currently covers the reader and printer (M1) and the stage-1 scalar checker and Wasm
+      emitter subset (PR #168); the stage-0 SBCL compiler remains the complete reference
+      compiler.
 - [ ] macOS release runner: the `macos-arm64` asset is published, but the release job is not
       pinned to a self-hosted runner, so a hosted runner outage still blocks a release.
 - [ ] Structured concurrency (`#95`) is specified but unimplemented. It is not a v1.0.0 gate;
