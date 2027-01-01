@@ -72,41 +72,53 @@
   (def-fn trap-fail ((code i32)) -> i32 ! (panic)
     (i32.div-s code 0i32))
 
-  ;; Zero n bytes starting at base. Returns unit because the loop is a pure side effect.
+  ;; Zero n bytes starting at base. Returns unit because the walk is a pure side effect.
+  (def-fn zero-bytes-at ((base i32) (i i32) (n i32)) -> i32 ! (alloc)
+    (if (i32.lt i n)
+        (let [(u0 unit (mem-store-u8 (i32.add base i) 0u32))]
+          (zero-bytes-at base (i32.add i 1i32) n))
+        1i32))
+
   (def-fn zero-bytes ((base i32) (n i32)) -> unit ! (alloc)
-    (loop [(i i32 0i32)]
-      (if (i32.lt i n)
-          (let [(u0 unit (mem-store-u8 (i32.add base i) 0u32))]
-            (recur (i32.add i 1i32)))
-          #unit)))
+    (let [(r i32 (zero-bytes-at base 0i32 n))]
+      #unit))
 
   ;; Zero n four byte header words starting at base. Arena memory is never assumed zero.
+  (def-fn zero-words-at ((base i32) (i i32) (n i32)) -> i32 ! (alloc)
+    (if (i32.lt i n)
+        (let [(u0 unit (mem-store-i32 (i32.add base (i32.mul i 4i32)) 0i32))]
+          (zero-words-at base (i32.add i 1i32) n))
+        1i32))
+
   (def-fn zero-words ((base i32) (n i32)) -> unit ! (alloc)
-    (loop [(i i32 0i32)]
-      (if (i32.lt i n)
-          (let [(u0 unit (mem-store-i32 (i32.add base (i32.mul i 4i32)) 0i32))]
-            (recur (i32.add i 1i32)))
-          #unit)))
+    (let [(r i32 (zero-words-at base 0i32 n))]
+      #unit))
 
   ;; Copy n bytes forward from src to dst. The ranges must not overlap in the direction of
   ;; the copy, which every call site in this module guarantees.
+  (def-fn copy-bytes-at ((src i32) (dst i32) (i i32) (n i32)) -> i32 ! (alloc)
+    (if (i32.lt i n)
+        (let [(u0 unit (mem-store-u8 (i32.add dst i)
+                                     (mem-load-u8 (i32.add src i))))]
+          (copy-bytes-at src dst (i32.add i 1i32) n))
+        1i32))
+
   (def-fn copy-bytes ((src i32) (dst i32) (n i32)) -> unit ! (alloc)
-    (loop [(i i32 0i32)]
-      (if (i32.lt i n)
-          (let [(u0 unit (mem-store-u8 (i32.add dst i)
-                                       (mem-load-u8 (i32.add src i))))]
-            (recur (i32.add i 1i32)))
-          #unit)))
+    (let [(r i32 (copy-bytes-at src dst 0i32 n))]
+      #unit))
 
   ;; Shift n bytes at buf[shift..shift+n] down to buf[0..n] in place. A forward walk is
   ;; safe because every destination sits below every unread source byte.
+  (def-fn shift-down-at ((buf i32) (shift i32) (i i32) (n i32)) -> i32 ! (alloc)
+    (if (i32.lt i n)
+        (let [(u0 unit (mem-store-u8 (i32.add buf i)
+                                     (mem-load-u8 (i32.add buf (i32.add i shift)))))]
+          (shift-down-at buf shift (i32.add i 1i32) n))
+        1i32))
+
   (def-fn shift-down ((buf i32) (shift i32) (n i32)) -> unit ! (alloc)
-    (loop [(i i32 0i32)]
-      (if (i32.lt i n)
-          (let [(u0 unit (mem-store-u8 (i32.add buf i)
-                                       (mem-load-u8 (i32.add buf (i32.add i shift)))))]
-            (recur (i32.add i 1i32)))
-          #unit)))
+    (let [(r i32 (shift-down-at buf shift 0i32 n))]
+      #unit))
 
   ;; Load an unsigned byte and widen it to a non-negative i32 through the casts defined by
   ;; stdlib/str.drg, so 128..255 stay positive on both backends.
