@@ -23,6 +23,11 @@
 ;;;
 ;;; Diagnostics of this stage carry stage "test" and DRG-E3003, the code the lowerer
 ;;; already uses for a malformed form and for a name that is declared twice.
+;;;
+;;; The coverage report of issue #196 is the deterministic JSON document that --coverage
+;;; requests. It measures the unit the runner just executed: every (def-test ...) block is
+;;; a root, every top level (def-fn ...) the roots reach is covered, and the report names
+;;; nothing that depends on the host.
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Records
@@ -341,6 +346,252 @@ line. DETAILS holds one message string per entry."
     ((string= format "json") (test-report-json entries error-p))
     ((string= format "sexp") (test-report-sexp entries error-p))
     (t (test-report-text entries details error-p))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Coverage (#196, stage 3)
+;;; -------------------------------------------------------------------------------------
+;;; Coverage is the static reachability measure of the unit that drogen test ran. Every
+;;; (def-test ...) block is a root, because the runner executes each one of them, and a
+;;; top level (def-fn ...) definition is covered when a root reaches it through the name
+;;; references of the module. A definition covers every source line that its form spans,
+;;; and a branch is one arm of an (if ...) form or one arm of a (match ...) form inside a
+;;; definition: a covered definition covers every branch it holds.
+;;;
+;;; The report is a pure function of the canonical AST. Files sort byte-wise by their
+;;; normalized path, functions sort byte-wise by name, uncovered lines sort ascending, and
+;;; no timestamp, host path, or hash table iteration order reaches the output, so two runs
+;;; over the same source produce byte-identical JSON.
+
+(defparameter *test-coverage-schema* "drogen-coverage/v1"
+  "The schema name of the deterministic coverage report of drogen test --coverage.")
+
+(defun test-coverage-path (file)
+  "The normalized report path of FILE.
+A relative path keeps every directory it names, with forward slashes, so the report reads
+naming nothing about the host. An absolute path, which names the directories of the host
+that ran the tool, is reduced to its final component."
+  (let* ((text (if (and (stringp file) (> (length file) 0)) file "<input>"))
+         (slashed (map 'string (lambda (ch) (if (char= ch #\\) #\/ ch)) text))
+         (absolute (or (char= (char slashed 0) #\/)
+                       (and (> (length slashed) 1)
+                            (char= (char slashed 1) #\:))))
+         (cut (and absolute
+                   (reduce #'max
+                           (list (or (position #\/ slashed :from-end t) -1)
+                                 (or (position #\: slashed :from-end t) -1)))))
+         (trimmed (if cut (subseq slashed (1+ cut)) slashed)))
+    (if (> (length trimmed) 0) trimmed "<input>")))
+
+(defun test-coverage-fn-members (module)
+  "The (name . member) pairs of the (def-fn ...) members of MODULE, in source order."
+  (let ((found '()))
+    (dolist (member (cddr (node-children module)) (nreverse found))
+      (when (and (node-list-p member) (equal "def-fn" (test-node-head member)))
+        (let ((name (node-symbol-name (second (node-children member)))))
+          (when name (push (cons name member) found)))))))
+
+(defun test-coverage-walk-names (node names)
+  "NAMES plus every symbol name that the subtree of NODE references.
+The binding names and the type annotations of a surface let are skipped, because a
+binding introduces a name instead of using one; its init expressions and its body are
+still walked."
+  (cond
+    ((null node) names)
+    ((not (node-list-p node))
+     (let ((name (node-symbol-name node)))
+       (if name (adjoin name names :test #'string=) names)))
+    ((equal "let" (test-node-head node))
+     (let* ((kids (node-children node))
+            (clauses-node (second kids))
+            (clauses (if (node-list-p clauses-node) (node-children clauses-node) '()))
+            (result names))
+       (dolist (clause clauses)
+         (when (node-list-p clause)
+           (let ((parts (node-children clause)))
+             (dolist (expr (if (= (length parts) 2) (cdr parts) (cddr parts)))
+               (setf result (test-coverage-walk-names expr result))))))
+       (dolist (body (cddr kids) result)
+         (setf result (test-coverage-walk-names body result)))))
+    (t
+     (let ((result names))
+       (dolist (kid (node-children node) result)
+         (setf result (test-coverage-walk-names kid result)))))))
+
+(defun test-coverage-member-names (member)
+  "Every symbol name that the body of MEMBER references.
+The head and the declared name of MEMBER are skipped, so a definition never covers
+itself."
+  (if (not (node-list-p member))
+      '()
+      (let ((result '()))
+        (dolist (kid (cddr (node-children member)) result)
+          (setf result (test-coverage-walk-names kid result))))))
+
+(defun test-coverage-reachable (tests fns)
+  "The sorted names of the functions of FNS that the test bodies of TESTS reach.
+TESTS holds the (name body member) records of extract-module-tests and FNS the
+(name . member) pairs of test-coverage-fn-members. The frontier walk terminates on the
+first visit of a name, so a recursive definition costs nothing and the result never
+depends on the walk order."
+  (let ((queue '())
+        (reached '()))
+    (dolist (test tests)
+      (dolist (name (test-coverage-member-names (third test)))
+        (push name queue)))
+    (loop while queue
+          do (let* ((name (pop queue))
+                    (member (cdr (assoc name fns :test #'string=))))
+               (when (and member (not (member name reached :test #'string=)))
+                 (push name reached)
+                 (dolist (ref (test-coverage-member-names member))
+                   (unless (member ref reached :test #'string=)
+                     (push ref queue))))))
+    (sort (remove-duplicates reached :test #'string=) #'string<)))
+
+(defun test-coverage-member-lines (member)
+  "The ascending source lines that the form MEMBER spans, or NIL when it has no span."
+  (let ((span (and (ast-node-p member) (ast-node-span member))))
+    (when span
+      (let ((first (or (source-span-line-start span) 1))
+            (last (or (source-span-line-end span) (source-span-line-start span) 1)))
+        (loop for line from first to (max first last) collect line)))))
+
+(defun test-coverage-branch-total (node)
+  "The number of branches in the subtree of NODE.
+An (if ...) form contributes its two arms and a (match ...) form one arm per arm form, so
+the count depends on the source shape alone and never on evaluation."
+  (if (not (node-list-p node))
+      0
+      (let ((own (cond
+                   ((equal "if" (test-node-head node)) 2)
+                   ((equal "match" (test-node-head node))
+                    (max 0 (- (length (node-children node)) 3)))
+                   (t 0))))
+        (+ own
+           (loop for kid in (node-children node)
+                 sum (test-coverage-branch-total kid))))))
+
+(defun test-coverage-entry-less-p (a b)
+  "True when the function entry A sorts before the function entry B by name."
+  (string< (getf a :name) (getf b :name)))
+
+(defun test-coverage-measure (module tests file)
+  "The measurement record of the surface MODULE with the extracted TESTS.
+The record is a plist with the keys :path, :lines-total, :lines-covered,
+:branches-total, :branches-covered, :functions-total, :functions-covered,
+:uncovered-lines, and :functions. The :functions value holds one plist per (def-fn ...)
+member with the keys :name, :line, :lines, and :covered, sorted byte-wise by name."
+  (let* ((fns (test-coverage-fn-members module))
+         (reached (test-coverage-reachable tests fns))
+         (all-lines '())
+         (covered-lines '())
+         (entries '())
+         (branches-total 0)
+         (branches-covered 0)
+         (functions-covered 0))
+    (dolist (entry fns)
+      (let* ((name (car entry))
+             (member (cdr entry))
+             (lines (test-coverage-member-lines member))
+             (covered (not (null (member name reached :test #'string=))))
+             (branches (test-coverage-branch-total member)))
+        (setf all-lines (append all-lines lines))
+        (incf branches-total branches)
+        (when covered
+          (incf functions-covered)
+          (incf branches-covered branches)
+          (setf covered-lines (append covered-lines lines)))
+        (push (list :name name
+                    :line (or (first lines) 0)
+                    :lines (length lines)
+                    :covered covered)
+              entries)))
+    (dolist (test tests)
+      (let* ((member (third test))
+             (lines (test-coverage-member-lines member))
+             (branches (test-coverage-branch-total member)))
+        (setf all-lines (append all-lines lines))
+        (setf covered-lines (append covered-lines lines))
+        (incf branches-total branches)
+        (incf branches-covered branches)))
+    (let* ((every-line (sort (remove-duplicates all-lines) #'<))
+           (covered (remove-duplicates covered-lines))
+           (uncovered (remove-if (lambda (line) (member line covered)) every-line)))
+      (list :path (test-coverage-path file)
+            :lines-total (length every-line)
+            :lines-covered (- (length every-line) (length uncovered))
+            :branches-total branches-total
+            :branches-covered branches-covered
+            :functions-total (length fns)
+            :functions-covered functions-covered
+            :uncovered-lines uncovered
+            :functions (sort entries #'test-coverage-entry-less-p)))))
+
+(defun test-coverage-fn-node (entry)
+  "The JSON object node of one function entry of a coverage measurement."
+  (json-object (cons "name" (getf entry :name))
+               (cons "line" (getf entry :line))
+               (cons "lines" (getf entry :lines))
+               (cons "covered" (json-boolean (getf entry :covered)))))
+
+(defun test-coverage-file-node (measurement)
+  "The JSON object node of one measured file."
+  (json-object (cons "path" (getf measurement :path))
+               (cons "lines_total" (getf measurement :lines-total))
+               (cons "lines_covered" (getf measurement :lines-covered))
+               (cons "branches_total" (getf measurement :branches-total))
+               (cons "branches_covered" (getf measurement :branches-covered))
+               (cons "functions_total" (getf measurement :functions-total))
+               (cons "functions_covered" (getf measurement :functions-covered))
+               (cons "uncovered_lines"
+                     (cons :array (getf measurement :uncovered-lines)))
+               (cons "functions"
+                     (cons :array (mapcar #'test-coverage-fn-node
+                                          (getf measurement :functions))))))
+
+(defun test-coverage-sum (measurements key)
+  "The sum of KEY over MEASUREMENTS."
+  (loop for measurement in measurements sum (getf measurement key)))
+
+(defun test-coverage-totals-node (measurements)
+  "The JSON object node of the sums over MEASUREMENTS."
+  (json-object (cons "files" (length measurements))
+               (cons "lines_total" (test-coverage-sum measurements :lines-total))
+               (cons "lines_covered" (test-coverage-sum measurements :lines-covered))
+               (cons "branches_total" (test-coverage-sum measurements :branches-total))
+               (cons "branches_covered"
+                     (test-coverage-sum measurements :branches-covered))
+               (cons "functions_total" (test-coverage-sum measurements :functions-total))
+               (cons "functions_covered"
+                     (test-coverage-sum measurements :functions-covered))))
+
+(defun test-coverage-record (source file)
+  "The coverage value tree of the Drogen SOURCE read as FILE.
+A unit that the reader rejects, and a unit that carries no surface module, contributes no
+file record: the report still carries its schema and a totals object of zeros."
+  (multiple-value-bind (nodes read-diagnostics) (read-source source :file file)
+    (let* ((module (and (null read-diagnostics) (test-module-node nodes)))
+           (tests (if module
+                      (multiple-value-bind (extracted diagnostics)
+                          (extract-module-tests nodes)
+                        (if diagnostics '() extracted))
+                      '()))
+           (measurements (if module
+                             (list (test-coverage-measure module tests file))
+                             '())))
+      (json-object
+       (cons "schema" *test-coverage-schema*)
+       (cons "files" (cons :array (mapcar #'test-coverage-file-node measurements)))
+       (cons "totals" (test-coverage-totals-node measurements))))))
+
+(defun test-coverage-json (source &key (file "<input>"))
+  "The deterministic coverage JSON report of the Drogen SOURCE with one trailing newline.
+The report carries the schema drogen-coverage/v1, one record per tested unit, and one
+totals object. FILE names the unit with forward slashes and never with an absolute host
+path."
+  (with-output-to-string (out)
+    (write-json-value (test-coverage-record source file) 0 out)
+    (terpri out)))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Runner

@@ -104,6 +104,7 @@ The default is error when DIAGNOSTICS holds a record of severity error."
 ;;;   (:object (key . value) ...)   a JSON object, members in canonical order
 ;;;   (:array value ...)            a JSON array
 ;;;   (:bare . name)                a string in JSON, a bare symbol in S-expressions
+;;;   (:bool . t) or (:bool)        the JSON boolean true or false
 ;;;   a string                      a JSON string
 ;;;   an integer                    a JSON number
 ;;;   :null                         JSON null, the symbol nil in S-expressions
@@ -116,6 +117,10 @@ The default is error when DIAGNOSTICS holds a record of severity error."
 (defun json-bare (name)
   "A node that is a string in JSON and a bare symbol in S-expressions."
   (cons :bare name))
+
+(defun json-boolean (value)
+  "A node that is the JSON boolean of VALUE: true when VALUE is true, false otherwise."
+  (cons :bool (and value t)))
 
 (defun span-node (span)
   "The object node for one source span, or :null when SPAN is nil."
@@ -200,6 +205,8 @@ the text and which has no mechanical edits."
         ((integerp value) (format stream "~D" value))
         ((and (consp value) (eq (car value) :bare))
          (write-string (json-quoted (cdr value)) stream))
+        ((and (consp value) (eq (car value) :bool))
+         (write-string (if (cdr value) "true" "false") stream))
         ((and (consp value) (eq (car value) :array))
          (let ((items (cdr value)))
            (if (null items)

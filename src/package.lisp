@@ -119,6 +119,8 @@
            ;; Built-in def-test blocks and the test runner (#80)
            #:extract-module-tests
            #:run-module-tests
+           ;; Deterministic JSON coverage report of drogen test (#196)
+           #:test-coverage-json
            ;; Model Context Protocol tool server
            #:mcp-serve
            #:mcp-handle-line
