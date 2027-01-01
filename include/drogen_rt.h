@@ -861,4 +861,920 @@ DRG_MAYBE_UNUSED static inline void *drg_arena_alloc(drg_arena *arena, size_t si
   return (void *)(arena->buf + aligned);
 }
 
+/* ---------------------------------------------------------------------------------------
+ * Allocator interface (issue #171, stage 1)
+ *
+ * docs/ALLOCATORS.md sections 2 and 3 specify one allocator descriptor of sixteen bytes
+ * and four entry points, alloc, realloc, free, and alloc-usable, over three policies: a
+ * fixed size pool, a slab allocator with size classes, and a segregated free list
+ * general purpose allocator. The bump arena of issue #66 is reachable through the same
+ * interface as strategy tag 0 and keeps every invariant it has today; nothing in this
+ * section changes a byte of it.
+ *
+ * Every helper below reaches the linear memory through drg_mem_load_i32, drg_mem_store_i32,
+ * drg_mem_load_u8, and drg_mem_store_u8 only, so an allocator keeps its whole state inside
+ * the region it was constructed over, never calls the host heap, and never grows the
+ * memory. Every failure is a deterministic drg_trap with one of the messages of
+ * docs/ALLOCATORS.md section 5.1 and every check runs before any byte of the state is
+ * written. The three constructors allocate only the sixteen byte descriptor itself from
+ * the bump arena, which is what docs/ALLOCATORS.md section 2.7 allows.
+ *
+ * The layout this runtime fixes, shared byte for byte with stdlib/alloc.drg, is:
+ *
+ *   allocator descriptor, 16 bytes, four i32 words
+ *     +0  strategy  0 arena, 1 pool, 2 slab, 3 general purpose
+ *     +4  base      first byte the allocator may hand out, eight byte aligned
+ *     +8  size      byte length of the region that starts at base
+ *     +12 state     byte offset of the state record, or 0 when the strategy has none
+ *
+ *   arena (strategy 0), the file scope bump arena of issue #66
+ *     no state record; alloc is drg_arena_alloc_bytes, and a free of a non zero block
+ *     traps with arena: cannot free, because the bump arena releases whole suffixes only.
+ *     alloc-usable of a live block reports the suffix that arena-reset would release.
+ *
+ *   pool (strategy 1), state record of 32 bytes at base, blocks from base + 32
+ *     state  +0 block_size, +4 stride, +8 capacity, +12 free_head, +16 live,
+ *            +20 region_end, +24 and +28 reserved and explicitly zero
+ *     block  i at base + 32 + i * stride, +0 next, +4 live, payload at block + 8
+ *     stride align-up(max(block_size, 8), 8), so a block is at least eight bytes
+ *
+ *   slab (strategy 2), state record of 96 bytes at base: 32 state words and a 64 byte
+ *     class table, because each of the eight classes holds two words
+ *     state  +0 region_base, +4 region_end, +8 carve, +12 slab_count, +16 general,
+ *            +20 fallback_count, +24 and +28 reserved and zero
+ *     table  +32 + 8 * class class_head, +36 + 8 * class class_free
+ *     slab   header of 32 bytes at s: +0 class_index, +4 slab_size, +8 free_head,
+ *            +12 live, +16 prev_slab, +20 next_slab, +24 object_count, +28 reserved
+ *     object j of a slab lives at s + 32 + j * class_size with the same two word object
+ *            header as a pool block, next at +0 and live at +4, payload at object + 8
+ *     classes 16, 32, 64, 128, 256, 512, 1024, 2048, ceiling 2048, eight objects a slab
+ *
+ *   general purpose (strategy 3), state record of 64 bytes at base
+ *     state  +0 region_base, +4 region_end, +8 cursor, +12 bin_count,
+ *            +16 .. +48 the nine bin heads, +52 free_bytes, +56 and +60 reserved and zero
+ *     block  +0 size word with the low bit set while live, +4 the first link word,
+ *            payload at block + 8, footer at block + size - 4, so the usable size of a
+ *            block is size - 12, the smallest block is 16 bytes, and a payload is always
+ *            eight byte aligned, which satisfies every align of 1..8 at once
+ *     bins   bin 0 up to 32 bytes, bin 1 up to 64, doubling to bin 7 up to 4096, and
+ *            bin 8 for every larger block, each ordered by address and doubly linked
+ *            through the two link words of a free block
+ *     guard  the first and the last sixteen bytes of the region hold a live block, so a
+ *            coalesce never reads outside the region
+ *
+ * Section 2.4 of docs/ALLOCATORS.md asks for an alignment of 1..8 on every returned
+ * address. Every strategy of this runtime returns a base or block offset that is eight byte
+ * aligned, which satisfies each of those alignments and is the strictly more aligned
+ * address section 2.4 permits.
+ * ------------------------------------------------------------------------------------- */
+
+#define DRG_ALLOC_STRATEGY_ARENA 0
+#define DRG_ALLOC_STRATEGY_POOL 1
+#define DRG_ALLOC_STRATEGY_SLAB 2
+#define DRG_ALLOC_STRATEGY_GENERAL 3
+
+#define DRG_ALLOC_MAX_ALIGN 8
+#define DRG_ALLOC_DESCRIPTOR_BYTES 16
+#define DRG_ALLOC_WORD_BYTES 4
+#define DRG_ALLOC_MIN_BLOCK 16
+#define DRG_ALLOC_MIN_ALIGN 8
+
+/* docs/ALLOCATORS.md section 2.1: the C99 spelling of the sixteen byte descriptor. A
+ * runtime helper never dereferences the record directly, because every read and write of
+ * the linear memory goes through the memory primitives, so the struct is the documented
+ * shape of the record and the address the four entry points take. */
+
+typedef struct drg_allocator {
+  int32_t strategy;
+  int32_t base;
+  int32_t size;
+  int32_t state;
+} drg_allocator;
+
+#define DRG_POOL_HEADER_BYTES 32
+#define DRG_SLAB_STATE_BYTES 32
+#define DRG_SLAB_CLASS_COUNT 8
+#define DRG_SLAB_TABLE_BYTES 64
+#define DRG_SLAB_HEADER_BYTES 96
+#define DRG_SLAB_SLAB_HEADER_BYTES 32
+#define DRG_SLAB_OBJECTS_PER_SLAB 8
+#define DRG_SLAB_CEILING 2048
+#define DRG_GENERAL_HEADER_BYTES 64
+#define DRG_GENERAL_BIN_COUNT 9
+#define DRG_GENERAL_GUARD_BYTES 16
+
+/* Round n up to a multiple of the power of two a. */
+DRG_MAYBE_UNUSED static inline int32_t drg_alloc_align_up(int32_t n, int32_t a) {
+  uint32_t ua = (uint32_t)a;
+  return (int32_t)(((uint32_t)n + (ua - 1u)) & ~(ua - 1u));
+}
+
+/* The alignment rule of docs/ALLOCATORS.md section 2.4: zero means one, a power of two in
+ * 1..8 is accepted, and anything else is the deterministic trap alloc: bad alignment. */
+DRG_MAYBE_UNUSED static inline int32_t drg_alloc_check_align(int32_t align) {
+  if (align == 0) {
+    return 1;
+  }
+  if (align < 1 || align > DRG_ALLOC_MAX_ALIGN) {
+    drg_trap("alloc: bad alignment");
+  }
+  if ((align & (align - 1)) != 0) {
+    drg_trap("alloc: bad alignment");
+  }
+  return align;
+}
+
+/* A region is valid when it starts at an eight byte aligned offset, has a non negative
+ * length, and ends inside the linear memory. A descriptor or a state record outside the
+ * memory is the alloc: bad region trap of docs/ALLOCATORS.md section 5.1. */
+DRG_MAYBE_UNUSED static inline void drg_alloc_check_region(int32_t base, int32_t size) {
+  if (base < 0 || size < 0 || (base & (DRG_ALLOC_MIN_ALIGN - 1)) != 0) {
+    drg_trap("alloc: bad region");
+  }
+  if ((size_t)base + (size_t)size > drg_mem_bytes()) {
+    drg_trap("alloc: bad region");
+  }
+}
+
+/* The byte offset of a descriptor the caller addresses with a host pointer. The pointer is
+ * turned into an integer before it is compared, so a pointer outside the linear memory
+ * never takes part in a subtraction of unrelated pointers. */
+DRG_MAYBE_UNUSED static inline int32_t drg_allocator_offset(const void *p) {
+  uintptr_t origin = (uintptr_t)(const void *)drg_mem;
+  uintptr_t here = (uintptr_t)p;
+  if (p == NULL || here < origin || here > origin + drg_mem_bytes()) {
+    drg_trap("alloc: bad region");
+  }
+  if (here - origin + (uintptr_t)DRG_ALLOC_DESCRIPTOR_BYTES > drg_mem_bytes()) {
+    drg_trap("alloc: bad region");
+  }
+  return (int32_t)(here - origin);
+}
+
+/* The strategy tag of the descriptor at a, with the descriptor itself and its region
+ * validated. docs/ALLOCATORS.md section 5.4 fixes this order of the checks. */
+DRG_MAYBE_UNUSED static inline int32_t drg_alloc_strategy(int32_t a) {
+  int32_t strategy;
+  if (a < 0 || (size_t)a + (size_t)DRG_ALLOC_DESCRIPTOR_BYTES > drg_mem_bytes()) {
+    drg_trap("alloc: bad region");
+  }
+  strategy = drg_mem_load_i32(a);
+  if (strategy < DRG_ALLOC_STRATEGY_ARENA || strategy > DRG_ALLOC_STRATEGY_GENERAL) {
+    drg_trap("alloc: unknown strategy");
+  }
+  drg_alloc_check_region(drg_mem_load_i32(a + 4), drg_mem_load_i32(a + 8));
+  return strategy;
+}
+
+/* Copy n bytes from src to dst through the memory primitives, whole words first and single
+ * bytes after them, so the copy is bit exact on both backends. */
+DRG_MAYBE_UNUSED static inline void drg_alloc_copy_bytes(int32_t dst, int32_t src, int32_t n) {
+  int32_t remaining = n;
+  int32_t to = dst;
+  int32_t from = src;
+  while (remaining >= DRG_ALLOC_WORD_BYTES) {
+    drg_mem_store_i32(to, drg_mem_load_i32(from));
+    to += DRG_ALLOC_WORD_BYTES;
+    from += DRG_ALLOC_WORD_BYTES;
+    remaining -= DRG_ALLOC_WORD_BYTES;
+  }
+  while (remaining > 0) {
+    drg_mem_store_u8(to, drg_mem_load_u8(from));
+    to += 1;
+    from += 1;
+    remaining -= 1;
+  }
+}
+
+/* ---------------------------------------------------------------------------------------
+ * Strategy 0: the bump arena, and the zero byte rule of docs/ALLOCATORS.md section 2.5
+ * ------------------------------------------------------------------------------------- */
+
+/* A zero byte request consumes one byte, so two requests never share an address. */
+DRG_MAYBE_UNUSED static inline int32_t drg_alloc_arena_alloc(int32_t size) {
+  if (size < 0) {
+    drg_trap("alloc: out of memory");
+  }
+  return drg_arena_alloc_bytes(size < 1 ? 1 : size);
+}
+
+/* The bump arena releases whole suffixes only, so a free of a non zero block is the
+ * arena: cannot free trap of docs/ALLOCATORS.md section 3.5. */
+DRG_MAYBE_UNUSED static inline void drg_alloc_arena_free(int32_t p) {
+  if (p == 0) {
+    return;
+  }
+  drg_trap("arena: cannot free");
+}
+
+/* The suffix a reset would release: the bytes between p and the bump pointer. */
+DRG_MAYBE_UNUSED static inline int32_t drg_alloc_arena_usable(int32_t p) {
+  if (p < (int32_t)drg_heap_base || (uint32_t)p >= drg_heap_ptr) {
+    drg_trap("alloc: invalid usable");
+  }
+  return (int32_t)(drg_heap_ptr - (uint32_t)p);
+}
+
+/* ---------------------------------------------------------------------------------------
+ * Strategy 1: the fixed size pool of docs/ALLOCATORS.md section 3.1
+ * ------------------------------------------------------------------------------------- */
+
+/* The constructor writes the 32 byte state record at base, threads the whole block array
+ * once in increasing index order, and returns the descriptor offset it took from the bump
+ * arena. The block array of a fresh pool therefore hands out block 0 first. */
+DRG_MAYBE_UNUSED static inline int32_t drg_pool_new(int32_t base, int32_t block_size,
+                                                    int32_t capacity) {
+  int32_t stride;
+  int32_t total;
+  int32_t i;
+  int32_t descriptor;
+  if (block_size < 0 || capacity < 0) {
+    drg_trap("alloc: bad region");
+  }
+  stride = drg_alloc_align_up(block_size < 8 ? 8 : block_size, DRG_ALLOC_MIN_ALIGN);
+  if (capacity > 0 &&
+      stride > (INT32_MAX - DRG_POOL_HEADER_BYTES - DRG_ALLOC_MIN_ALIGN) / capacity) {
+    drg_trap("alloc: bad region");
+  }
+  total = DRG_POOL_HEADER_BYTES + capacity * stride;
+  drg_alloc_check_region(base, total);
+  drg_mem_store_i32(base + 0, block_size);
+  drg_mem_store_i32(base + 4, stride);
+  drg_mem_store_i32(base + 8, capacity);
+  drg_mem_store_i32(base + 12, capacity > 0 ? base + DRG_POOL_HEADER_BYTES : 0);
+  drg_mem_store_i32(base + 16, 0);
+  drg_mem_store_i32(base + 20, base + total);
+  drg_mem_store_i32(base + 24, 0);
+  drg_mem_store_i32(base + 28, 0);
+  for (i = 0; i < capacity; i += 1) {
+    int32_t block = base + DRG_POOL_HEADER_BYTES + i * stride;
+    drg_mem_store_i32(block, i + 1 < capacity ? block + stride : 0);
+    drg_mem_store_i32(block + 4, 0);
+  }
+  descriptor = drg_arena_alloc_bytes(DRG_ALLOC_DESCRIPTOR_BYTES);
+  drg_mem_store_i32(descriptor + 0, DRG_ALLOC_STRATEGY_POOL);
+  drg_mem_store_i32(descriptor + 4, base);
+  drg_mem_store_i32(descriptor + 8, total);
+  drg_mem_store_i32(descriptor + 12, base);
+  return descriptor;
+}
+
+/* The block offset of a pool payload, or 0 when p is not a payload of this pool. The check
+ * is the arithmetic of docs/ALLOCATORS.md section 3.1: a payload of block i is
+ * base + 32 + i * stride + 8. */
+DRG_MAYBE_UNUSED static inline int32_t drg_pool_block_of(int32_t state, int32_t p) {
+  int32_t stride = drg_mem_load_i32(state + 4);
+  int32_t region_end = drg_mem_load_i32(state + 20);
+  int32_t block;
+  int32_t rel;
+  if (p == 0 || stride < DRG_ALLOC_MIN_BLOCK) {
+    return 0;
+  }
+  block = p - 8;
+  rel = block - (state + DRG_POOL_HEADER_BYTES);
+  if (rel < 0 || block + 8 > region_end) {
+    return 0;
+  }
+  if ((rel % stride) != 0) {
+    return 0;
+  }
+  return block;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_pool_alloc(int32_t state, int32_t size,
+                                                      int32_t align) {
+  int32_t stride = drg_mem_load_i32(state + 4);
+  int32_t head = drg_mem_load_i32(state + 12);
+  int32_t next;
+  (void)align;
+  (void)size;
+  if (stride < DRG_ALLOC_MIN_BLOCK) {
+    drg_trap("alloc: bad region");
+  }
+  if (head == 0) {
+    drg_trap("pool: out of memory");
+  }
+  next = drg_mem_load_i32(head);
+  drg_mem_store_i32(head + 4, 1);
+  drg_mem_store_i32(state + 12, next);
+  drg_mem_store_i32(state + 16, drg_mem_load_i32(state + 16) + 1);
+  return head + 8;
+}
+
+DRG_MAYBE_UNUSED static inline void drg_pool_free(int32_t state, int32_t p) {
+  int32_t block;
+  if (p == 0) {
+    return;
+  }
+  block = drg_pool_block_of(state, p);
+  if (block == 0) {
+    drg_trap("pool: invalid free");
+  }
+  if (drg_mem_load_i32(block + 4) == 0) {
+    drg_trap("alloc: double free");
+  }
+  drg_mem_store_i32(block + 0, drg_mem_load_i32(state + 12));
+  drg_mem_store_i32(block + 4, 0);
+  drg_mem_store_i32(state + 12, block);
+  drg_mem_store_i32(state + 16, drg_mem_load_i32(state + 16) - 1);
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_pool_usable(int32_t state, int32_t p) {
+  int32_t block = drg_pool_block_of(state, p);
+  if (block == 0 || drg_mem_load_i32(block + 4) == 0) {
+    drg_trap("alloc: invalid usable");
+  }
+  return drg_mem_load_i32(state + 4) - 8;
+}
+
+/* ---------------------------------------------------------------------------------------
+ * Strategy 2: the slab allocator of docs/ALLOCATORS.md section 3.2
+ * ------------------------------------------------------------------------------------- */
+
+/* The class index of a request that needs need bytes, of which eight are the object
+ * header, or -1 when the request passes the 2048 byte ceiling. The class sizes are the
+ * eight powers of two from 16 to 2048. */
+DRG_MAYBE_UNUSED static inline int32_t drg_slab_class_of(int32_t need) {
+  int32_t index = 0;
+  int32_t size = 16;
+  while (index < DRG_SLAB_CLASS_COUNT) {
+    if (need <= size) {
+      return index;
+    }
+    index += 1;
+    size *= 2;
+  }
+  return -1;
+}
+
+/* The byte offset of object j of the slab at s in class c. */
+DRG_MAYBE_UNUSED static inline int32_t drg_slab_object_at(int32_t s, int32_t j, int32_t c) {
+  return s + DRG_SLAB_SLAB_HEADER_BYTES + j * (16 << c);
+}
+
+/* The slab of class c that holds the payload address p, or 0 when no slab of that class
+ * holds a payload there. A slab chain is walked only when a free or a usable check needs
+ * it, so an alloc of a class that has a free object stays O(1). */
+DRG_MAYBE_UNUSED static inline int32_t drg_slab_slab_of(int32_t state, int32_t p, int32_t c) {
+  int32_t class_size = 16 << c;
+  int32_t s = drg_mem_load_i32(state + 32 + c * 8);
+  while (s != 0) {
+    int32_t slab_size = drg_mem_load_i32(s + 4);
+    if (p >= s + DRG_SLAB_SLAB_HEADER_BYTES && p < s + slab_size) {
+      int32_t rel = p - (s + DRG_SLAB_SLAB_HEADER_BYTES);
+      if (class_size > 8 && (rel % class_size) == 8) {
+        return s;
+      }
+      return 0;
+    }
+    s = drg_mem_load_i32(s + 20);
+  }
+  return 0;
+}
+
+/* The slab that holds the payload address p, across the eight class chains, or 0. The
+ * class that matched is written to class_out when the caller asks for it. */
+DRG_MAYBE_UNUSED static inline int32_t drg_slab_find(int32_t state, int32_t p,
+                                                     int32_t *class_out) {
+  int32_t c;
+  for (c = 0; c < DRG_SLAB_CLASS_COUNT; c += 1) {
+    int32_t s = drg_slab_slab_of(state, p, c);
+    if (s != 0) {
+      if (class_out != NULL) {
+        *class_out = c;
+      }
+      return s;
+    }
+  }
+  return 0;
+}
+
+/* Carve one whole slab of class c at carve when the class has no free object, thread its
+ * eight objects in increasing index order, push it at the head of its class chain, and
+ * return the offset of its first free object. A carve that does not fit before region_end
+ * traps with slab: out of memory. */
+DRG_MAYBE_UNUSED static inline int32_t drg_slab_carve(int32_t state, int32_t c) {
+  int32_t slab_size = DRG_SLAB_SLAB_HEADER_BYTES +
+                      DRG_SLAB_OBJECTS_PER_SLAB * (16 << c);
+  int32_t carve = drg_mem_load_i32(state + 8);
+  int32_t region_end = drg_mem_load_i32(state + 4);
+  int32_t j;
+  if (slab_size <= 0 || region_end < slab_size || carve > region_end - slab_size) {
+    drg_trap("slab: out of memory");
+  }
+  drg_mem_store_i32(carve + 0, c);
+  drg_mem_store_i32(carve + 4, slab_size);
+  drg_mem_store_i32(carve + 8, carve + DRG_SLAB_SLAB_HEADER_BYTES);
+  drg_mem_store_i32(carve + 12, 0);
+  drg_mem_store_i32(carve + 16, 0);
+  drg_mem_store_i32(carve + 20, drg_mem_load_i32(state + 32 + c * 8));
+  drg_mem_store_i32(carve + 24, DRG_SLAB_OBJECTS_PER_SLAB);
+  drg_mem_store_i32(carve + 28, 0);
+  for (j = 0; j < DRG_SLAB_OBJECTS_PER_SLAB; j += 1) {
+    int32_t object = drg_slab_object_at(carve, j, c);
+    drg_mem_store_i32(object + 0, j + 1 < DRG_SLAB_OBJECTS_PER_SLAB
+                                     ? drg_slab_object_at(carve, j + 1, c)
+                                     : 0);
+    drg_mem_store_i32(object + 4, 0);
+  }
+  drg_mem_store_i32(state + 32 + c * 8, carve);
+  drg_mem_store_i32(state + 36 + c * 8, carve + DRG_SLAB_SLAB_HEADER_BYTES);
+  drg_mem_store_i32(state + 8, carve + slab_size);
+  drg_mem_store_i32(state + 12, drg_mem_load_i32(state + 12) + 1);
+  return carve + DRG_SLAB_SLAB_HEADER_BYTES;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_slab_alloc(int32_t state, int32_t size,
+                                                      int32_t align) {
+  int32_t c;
+  int32_t object;
+  int32_t next;
+  int32_t slab;
+  (void)align;
+  if (size < 0) {
+    drg_trap("alloc: out of memory");
+  }
+  c = drg_slab_class_of((size < 1 ? 1 : size) + 8);
+  if (c < 0) {
+    drg_trap("alloc: out of memory");
+  }
+  object = drg_mem_load_i32(state + 36 + c * 8);
+  if (object == 0) {
+    object = drg_slab_carve(state, c);
+  }
+  next = drg_mem_load_i32(object + 0);
+  drg_mem_store_i32(object + 4, 1);
+  drg_mem_store_i32(state + 36 + c * 8, next);
+  slab = drg_slab_slab_of(state, object + 8, c);
+  if (slab != 0) {
+    drg_mem_store_i32(slab + 12, drg_mem_load_i32(slab + 12) + 1);
+  }
+  return object + 8;
+}
+
+/* Push the object at p back at the head of the free list of its class, and reclaim the
+ * whole slab when it is the most recent slab of its class and its end equals carve. */
+DRG_MAYBE_UNUSED static inline void drg_slab_free(int32_t state, int32_t p) {
+  int32_t c = 0;
+  int32_t slab;
+  if (p == 0) {
+    return;
+  }
+  slab = drg_slab_find(state, p, &c);
+  if (slab == 0) {
+    drg_trap("alloc: invalid free");
+  }
+  if (drg_mem_load_i32(p - 4) == 0) {
+    drg_trap("alloc: double free");
+  }
+  drg_mem_store_i32(p - 8, drg_mem_load_i32(state + 36 + c * 8));
+  drg_mem_store_i32(p - 4, 0);
+  drg_mem_store_i32(state + 36 + c * 8, p - 8);
+  drg_mem_store_i32(slab + 12, drg_mem_load_i32(slab + 12) - 1);
+  if (drg_mem_load_i32(slab + 12) == 0 &&
+      drg_mem_load_i32(state + 32 + c * 8) == slab &&
+      drg_mem_load_i32(state + 36 + c * 8) == 0 &&
+      slab + drg_mem_load_i32(slab + 4) == drg_mem_load_i32(state + 8)) {
+    drg_mem_store_i32(state + 32 + c * 8, drg_mem_load_i32(slab + 20));
+    drg_mem_store_i32(state + 8, slab);
+    drg_mem_store_i32(state + 12, drg_mem_load_i32(state + 12) - 1);
+  }
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_slab_usable(int32_t state, int32_t p) {
+  int32_t c = 0;
+  int32_t slab;
+  if (p == 0) {
+    drg_trap("alloc: invalid usable");
+  }
+  slab = drg_slab_find(state, p, &c);
+  if (slab == 0 || drg_mem_load_i32(p - 4) == 0) {
+    drg_trap("alloc: invalid usable");
+  }
+  return (16 << c) - 8;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_slab_new(int32_t base, int32_t size) {
+  int32_t c;
+  int32_t descriptor;
+  if (base < 0 || size < DRG_SLAB_HEADER_BYTES) {
+    drg_trap("alloc: bad region");
+  }
+  drg_alloc_check_region(base, size);
+  drg_mem_store_i32(base + 0, base + DRG_SLAB_HEADER_BYTES);
+  drg_mem_store_i32(base + 4, base + size);
+  drg_mem_store_i32(base + 8, base + DRG_SLAB_HEADER_BYTES);
+  drg_mem_store_i32(base + 12, 0);
+  drg_mem_store_i32(base + 16, 0);
+  drg_mem_store_i32(base + 20, 0);
+  drg_mem_store_i32(base + 24, 0);
+  drg_mem_store_i32(base + 28, 0);
+  for (c = 0; c < DRG_SLAB_CLASS_COUNT; c += 1) {
+    drg_mem_store_i32(base + 32 + c * 8, 0);
+    drg_mem_store_i32(base + 36 + c * 8, 0);
+  }
+  descriptor = drg_arena_alloc_bytes(DRG_ALLOC_DESCRIPTOR_BYTES);
+  drg_mem_store_i32(descriptor + 0, DRG_ALLOC_STRATEGY_SLAB);
+  drg_mem_store_i32(descriptor + 4, base);
+  drg_mem_store_i32(descriptor + 8, size);
+  drg_mem_store_i32(descriptor + 12, base);
+  return descriptor;
+}
+
+/* ---------------------------------------------------------------------------------------
+ * Strategy 3: the general purpose segregated free list allocator of section 3.3
+ * ------------------------------------------------------------------------------------- */
+
+/* The bin of a block size: bin 0 holds blocks up to 32 bytes, bin 1 up to 64, doubling to
+ * bin 7 up to 4096, and bin 8 holds every larger block. */
+DRG_MAYBE_UNUSED static inline int32_t drg_general_bin_of(int32_t size) {
+  int32_t bin = 0;
+  int32_t limit = 32;
+  while (bin < DRG_GENERAL_BIN_COUNT - 1) {
+    if (size <= limit) {
+      return bin;
+    }
+    bin += 1;
+    limit *= 2;
+  }
+  return DRG_GENERAL_BIN_COUNT - 1;
+}
+
+/* Write the block header and footer of a block of size bytes at block. The low bit of
+ * both words is the live flag. */
+DRG_MAYBE_UNUSED static inline void drg_general_tag(int32_t block, int32_t size,
+                                                    int32_t live) {
+  int32_t word = live != 0 ? (size | 1) : size;
+  drg_mem_store_i32(block, word);
+  drg_mem_store_i32(block + size - DRG_ALLOC_WORD_BYTES, word);
+}
+
+/* Insert a free block of size bytes into its bin, in address order. The two link words of
+ * the block are the two words after its header. */
+DRG_MAYBE_UNUSED static inline void drg_general_insert(int32_t state, int32_t block,
+                                                        int32_t size) {
+  int32_t bin = drg_general_bin_of(size);
+  int32_t head = drg_mem_load_i32(state + 16 + bin * 4);
+  int32_t prev = 0;
+  int32_t cur = head;
+  while (cur != 0 && cur < block) {
+    prev = cur;
+    cur = drg_mem_load_i32(cur + 8);
+  }
+  drg_mem_store_i32(block + 4, prev);
+  drg_mem_store_i32(block + 8, cur);
+  if (cur != 0) {
+    drg_mem_store_i32(cur + 4, block);
+  }
+  if (prev != 0) {
+    drg_mem_store_i32(prev + 8, block);
+  } else {
+    drg_mem_store_i32(state + 16 + bin * 4, block);
+  }
+}
+
+/* Unlink a free block of size bytes from its bin. */
+DRG_MAYBE_UNUSED static inline void drg_general_unlink(int32_t state, int32_t block,
+                                                       int32_t size) {
+  int32_t bin = drg_general_bin_of(size);
+  int32_t prev = drg_mem_load_i32(block + 4);
+  int32_t next = drg_mem_load_i32(block + 8);
+  if (prev != 0) {
+    drg_mem_store_i32(prev + 8, next);
+  } else {
+    drg_mem_store_i32(state + 16 + bin * 4, next);
+  }
+  if (next != 0) {
+    drg_mem_store_i32(next + 4, prev);
+  }
+  drg_mem_store_i32(block + 4, 0);
+  drg_mem_store_i32(block + 8, 0);
+}
+
+/* The first free block of at least rsize bytes whose start is no lower than pos, from bin
+ * bin upward, or 0 when no bin holds one. */
+DRG_MAYBE_UNUSED static inline int32_t drg_general_search(int32_t state, int32_t bin,
+                                                           int32_t rsize, int32_t pos) {
+  int32_t bi;
+  for (bi = bin; bi < DRG_GENERAL_BIN_COUNT; bi += 1) {
+    int32_t cur = drg_mem_load_i32(state + 16 + bi * 4);
+    while (cur != 0) {
+      if (cur >= pos && drg_mem_load_i32(cur) >= rsize) {
+        return cur;
+      }
+      cur = drg_mem_load_i32(cur + 8);
+    }
+  }
+  return 0;
+}
+
+/* The block start of a live payload p, validated against the region and its own boundary
+ * tags, or 0 when p is not a live block of this allocator. The header word the validation
+ * read is reported through header_out so the caller does not read it twice. */
+DRG_MAYBE_UNUSED static inline int32_t drg_general_live_block(int32_t state, int32_t p,
+                                                             int32_t *header_out) {
+  int32_t region_base = drg_mem_load_i32(state + 0);
+  int32_t region_end = drg_mem_load_i32(state + 4);
+  int32_t block;
+  int32_t word;
+  int32_t size;
+  if (p == 0 || (p & (DRG_ALLOC_MIN_ALIGN - 1)) != 0) {
+    return 0;
+  }
+  block = p - 8;
+  if (block < region_base + DRG_GENERAL_GUARD_BYTES) {
+    return 0;
+  }
+  if (block > region_end - DRG_ALLOC_MIN_BLOCK) {
+    return 0;
+  }
+  word = drg_mem_load_i32(block);
+  size = word & ~(int32_t)1;
+  if (size < DRG_ALLOC_MIN_BLOCK || block + size > region_end) {
+    return 0;
+  }
+  if (drg_mem_load_i32(block + size - DRG_ALLOC_WORD_BYTES) != word) {
+    return 0;
+  }
+  if (header_out != NULL) {
+    *header_out = word;
+  }
+  return block;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_general_new(int32_t base, int32_t size) {
+  int32_t region_base;
+  int32_t region_end;
+  int32_t inner_start;
+  int32_t inner_size;
+  int32_t bin;
+  int32_t descriptor;
+  if (base < 0 || size < DRG_GENERAL_HEADER_BYTES + 2 * DRG_GENERAL_GUARD_BYTES) {
+    drg_trap("alloc: bad region");
+  }
+  drg_alloc_check_region(base, size);
+  region_base = base + DRG_GENERAL_HEADER_BYTES;
+  region_end = base + size;
+  drg_mem_store_i32(base + 0, region_base);
+  drg_mem_store_i32(base + 4, region_end);
+  drg_mem_store_i32(base + 8, region_base);
+  drg_mem_store_i32(base + 12, DRG_GENERAL_BIN_COUNT);
+  for (bin = 0; bin < DRG_GENERAL_BIN_COUNT; bin += 1) {
+    drg_mem_store_i32(base + 16 + bin * 4, 0);
+  }
+  drg_mem_store_i32(base + 52, 0);
+  drg_mem_store_i32(base + 56, 0);
+  drg_mem_store_i32(base + 60, 0);
+  drg_general_tag(region_base, DRG_GENERAL_GUARD_BYTES, 1);
+  drg_general_tag(region_end - DRG_GENERAL_GUARD_BYTES, DRG_GENERAL_GUARD_BYTES, 1);
+  /* The whole space between the two guards starts as one free block, which is the block a
+   * first allocation takes its bytes from. */
+  inner_start = region_base + DRG_GENERAL_GUARD_BYTES;
+  inner_size = region_end - DRG_GENERAL_GUARD_BYTES - inner_start;
+  if (inner_size >= DRG_ALLOC_MIN_BLOCK) {
+    drg_general_tag(inner_start, inner_size, 0);
+    drg_general_insert(base, inner_start, inner_size);
+    drg_mem_store_i32(base + 52, inner_size);
+  }
+  descriptor = drg_arena_alloc_bytes(DRG_ALLOC_DESCRIPTOR_BYTES);
+  drg_mem_store_i32(descriptor + 0, DRG_ALLOC_STRATEGY_GENERAL);
+  drg_mem_store_i32(descriptor + 4, base);
+  drg_mem_store_i32(descriptor + 8, size);
+  drg_mem_store_i32(descriptor + 12, base);
+  return descriptor;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_general_alloc(int32_t state, int32_t size,
+                                                         int32_t align) {
+  int32_t n = size < 1 ? 1 : size;
+  int32_t rsize;
+  int32_t block;
+  int32_t blocksize;
+  (void)align;
+  if (size < 0) {
+    drg_trap("alloc: out of memory");
+  }
+  rsize = drg_alloc_align_up(n + 12 < DRG_ALLOC_MIN_BLOCK ? DRG_ALLOC_MIN_BLOCK : n + 12,
+                             DRG_ALLOC_MIN_ALIGN);
+  block = drg_general_search(state, drg_general_bin_of(rsize), rsize,
+                             drg_mem_load_i32(state + 8));
+  if (block == 0) {
+    block = drg_general_search(state, drg_general_bin_of(rsize), rsize,
+                               drg_mem_load_i32(state + 0));
+  }
+  if (block == 0) {
+    drg_trap("alloc: out of memory");
+  }
+  blocksize = drg_mem_load_i32(block);
+  drg_general_unlink(state, block, blocksize);
+  drg_mem_store_i32(state + 52, drg_mem_load_i32(state + 52) - blocksize);
+  if (blocksize - rsize >= DRG_ALLOC_MIN_BLOCK) {
+    drg_general_tag(block, rsize, 1);
+    drg_general_tag(block + rsize, blocksize - rsize, 0);
+    drg_general_insert(state, block + rsize, blocksize - rsize);
+    drg_mem_store_i32(state + 52, drg_mem_load_i32(state + 52) + (blocksize - rsize));
+  } else {
+    drg_general_tag(block, blocksize, 1);
+  }
+  drg_mem_store_i32(state + 8, block);
+  return block + 8;
+}
+
+DRG_MAYBE_UNUSED static inline void drg_general_free(int32_t state, int32_t p) {
+  int32_t region_end = drg_mem_load_i32(state + 4);
+  int32_t header = 0;
+  int32_t block;
+  int32_t size;
+  if (p == 0) {
+    return;
+  }
+  block = drg_general_live_block(state, p, &header);
+  if (block == 0) {
+    drg_trap("alloc: invalid free");
+  }
+  if ((header & 1) == 0) {
+    drg_trap("alloc: double free");
+  }
+  size = header & ~(int32_t)1;
+  drg_mem_store_i32(block, size);
+  drg_mem_store_i32(block + size - DRG_ALLOC_WORD_BYTES, size);
+  if (block > drg_mem_load_i32(state + 0)) {
+    int32_t before = drg_mem_load_i32(block - DRG_ALLOC_WORD_BYTES);
+    if ((before & 1) == 0 && before >= DRG_ALLOC_MIN_BLOCK) {
+      int32_t previous = block - before;
+      drg_general_unlink(state, previous, before);
+      drg_mem_store_i32(state + 52, drg_mem_load_i32(state + 52) - before);
+      size += before;
+      block = previous;
+    }
+  }
+  if (block + size < region_end) {
+    int32_t after = drg_mem_load_i32(block + size);
+    if ((after & 1) == 0 && after >= DRG_ALLOC_MIN_BLOCK) {
+      drg_general_unlink(state, block + size, after);
+      drg_mem_store_i32(state + 52, drg_mem_load_i32(state + 52) - after);
+      size += after;
+    }
+  }
+  drg_general_tag(block, size, 0);
+  drg_general_insert(state, block, size);
+  drg_mem_store_i32(state + 52, drg_mem_load_i32(state + 52) + size);
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_general_usable(int32_t state, int32_t p) {
+  int32_t header = 0;
+  int32_t block = drg_general_live_block(state, p, &header);
+  if (block == 0 || (header & 1) == 0) {
+    drg_trap("alloc: invalid usable");
+  }
+  return (header & ~(int32_t)1) - 12;
+}
+
+/* ---------------------------------------------------------------------------------------
+ * The four entry points of docs/ALLOCATORS.md section 2.2
+ * ------------------------------------------------------------------------------------- */
+
+DRG_MAYBE_UNUSED static inline int32_t drg_alloc_alloc(drg_allocator *a, int32_t size,
+                                                        int32_t align) {
+  int32_t offset = drg_allocator_offset(a);
+  int32_t strategy = drg_alloc_strategy(offset);
+  int32_t state;
+  drg_alloc_check_align(align);
+  if (size < 0) {
+    drg_trap("alloc: out of memory");
+  }
+  state = drg_mem_load_i32(offset + 12);
+  if (strategy == DRG_ALLOC_STRATEGY_ARENA) {
+    return drg_alloc_arena_alloc(size);
+  }
+  if (strategy == DRG_ALLOC_STRATEGY_POOL) {
+    return drg_pool_alloc(state, size, align);
+  }
+  if (strategy == DRG_ALLOC_STRATEGY_SLAB) {
+    return drg_slab_alloc(state, size, align);
+  }
+  return drg_general_alloc(state, size, align);
+}
+
+DRG_MAYBE_UNUSED static inline void drg_alloc_free(drg_allocator *a, int32_t p) {
+  int32_t offset = drg_allocator_offset(a);
+  int32_t strategy = drg_alloc_strategy(offset);
+  int32_t state = drg_mem_load_i32(offset + 12);
+  if (p == 0) {
+    return;
+  }
+  if (strategy == DRG_ALLOC_STRATEGY_ARENA) {
+    drg_alloc_arena_free(p);
+    return;
+  }
+  if (strategy == DRG_ALLOC_STRATEGY_POOL) {
+    drg_pool_free(state, p);
+    return;
+  }
+  if (strategy == DRG_ALLOC_STRATEGY_SLAB) {
+    drg_slab_free(state, p);
+    return;
+  }
+  drg_general_free(state, p);
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_alloc_usable(drg_allocator *a, int32_t p) {
+  int32_t offset = drg_allocator_offset(a);
+  int32_t strategy = drg_alloc_strategy(offset);
+  int32_t state = drg_mem_load_i32(offset + 12);
+  if (strategy == DRG_ALLOC_STRATEGY_ARENA) {
+    return drg_alloc_arena_usable(p);
+  }
+  if (strategy == DRG_ALLOC_STRATEGY_POOL) {
+    return drg_pool_usable(state, p);
+  }
+  if (strategy == DRG_ALLOC_STRATEGY_SLAB) {
+    return drg_slab_usable(state, p);
+  }
+  return drg_general_usable(state, p);
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_alloc_realloc(drg_allocator *a, int32_t p,
+                                                         int32_t size, int32_t align) {
+  int32_t offset = drg_allocator_offset(a);
+  int32_t strategy = drg_alloc_strategy(offset);
+  int32_t state = drg_mem_load_i32(offset + 12);
+  int32_t old_usable;
+  int32_t fresh;
+  int32_t copy;
+  drg_alloc_check_align(align);
+  if (size < 0) {
+    drg_trap("alloc: out of memory");
+  }
+  if (size == 0) {
+    drg_alloc_free(a, p);
+    return 0;
+  }
+  if (p == 0) {
+    return drg_alloc_alloc(a, size, align);
+  }
+  if (strategy == DRG_ALLOC_STRATEGY_ARENA) {
+    old_usable = drg_alloc_arena_usable(p);
+    fresh = drg_alloc_arena_alloc(size);
+    copy = old_usable < size ? old_usable : size;
+    drg_alloc_copy_bytes(fresh, p, copy);
+    return fresh;
+  }
+  if (strategy == DRG_ALLOC_STRATEGY_POOL) {
+    /* A pool has one size by construction, so a live block keeps its address and reports
+     * the stride it owns through drg_alloc_usable. The check rejects a dead block. */
+    (void)drg_pool_usable(state, p);
+    return p;
+  }
+  if (strategy == DRG_ALLOC_STRATEGY_SLAB) {
+    /* The class of the request decides: a request of the same class keeps the object. */
+    int32_t new_class;
+    old_usable = drg_slab_usable(state, p);
+    new_class = drg_slab_class_of(size + 8);
+    if (new_class >= 0 && (16 << new_class) - 8 == old_usable) {
+      return p;
+    }
+    fresh = drg_slab_alloc(state, size, align);
+    copy = old_usable < size ? old_usable : size;
+    drg_alloc_copy_bytes(fresh, p, copy);
+    drg_slab_free(state, p);
+    return fresh;
+  }
+  old_usable = drg_general_usable(state, p);
+  {
+    int32_t block = p - 8;
+    int32_t blocksize = drg_mem_load_i32(block) & ~(int32_t)1;
+    int32_t want = drg_alloc_align_up(size + 12 < DRG_ALLOC_MIN_BLOCK
+                                          ? DRG_ALLOC_MIN_BLOCK
+                                          : size + 12,
+                                      DRG_ALLOC_MIN_ALIGN);
+    if (want <= blocksize) {
+      if (blocksize - want >= DRG_ALLOC_MIN_BLOCK) {
+        drg_general_tag(block, want, 1);
+        drg_general_tag(block + want, blocksize - want, 0);
+        drg_general_insert(state, block + want, blocksize - want);
+        drg_mem_store_i32(state + 52, drg_mem_load_i32(state + 52) + (blocksize - want));
+      }
+      return p;
+    }
+  }
+  fresh = drg_general_alloc(state, size, align);
+  copy = old_usable < size ? old_usable : size;
+  drg_alloc_copy_bytes(fresh, p, copy);
+  drg_general_free(state, p);
+  return fresh;
+}
+
+/* The arena constructor of docs/ALLOCATORS.md section 3.5. The descriptor already carries
+ * the region of the bump arena; the constructor only stamps the strategy tag and the empty
+ * state word, so the arena and the three other policies sit behind one interface. */
+DRG_MAYBE_UNUSED static inline int32_t drg_arena_allocator(int32_t a) {
+  if (a < 0 || (size_t)a + (size_t)DRG_ALLOC_DESCRIPTOR_BYTES > drg_mem_bytes()) {
+    drg_trap("alloc: bad region");
+  }
+  drg_mem_store_i32(a + 0, DRG_ALLOC_STRATEGY_ARENA);
+  drg_mem_store_i32(a + 12, 0);
+  return a;
+}
+
 #endif /* DROGEN_RT_H */
