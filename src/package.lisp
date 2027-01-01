@@ -113,6 +113,9 @@
            #:lint-source
            #:lint-file
            #:lint-path
+           ;; Deterministic Markdown documentation generator (#196)
+           #:doc-source-markdown
+           #:generate-docs
            ;; Built-in def-test blocks and the test runner (#80)
            #:extract-module-tests
            #:run-module-tests
