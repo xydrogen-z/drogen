@@ -87,7 +87,7 @@
 (defun doc-test-source ()
   "A surface module with two exported functions, a struct, and one constant."
   (concatenate 'string
-               "(module doc-demo (version \"0.1\") (exports sum point-total limit)"
+               "(module doc-demo (version \"0.1\") (exports sum point-total limit point)"
                " (imports)" (string #\Newline)
                "  (def-struct point (x i32) (y i32))" (string #\Newline)
                "  (def-const limit i32 42i32)" (string #\Newline)
