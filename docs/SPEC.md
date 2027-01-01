@@ -275,10 +275,12 @@ The following MUST NOT exist and MUST each produce a lexical or parse error:
   `(capability ...)` token an export of such a function carries, and the host import each
   backend emits for it.
 
-### 3.4 Typed Pointers (Planned, #169)
+### 3.4 Typed Pointers (#169)
 
-**Planned (#169), not implemented on `main` yet.** A conforming compiler refuses these
-forms with `DRG-E4001` until the lowering and conformance tests of issue #169 land.
+**Implemented (issue #169, MVP).** The type constructors below are checked by the Core IR
+checker of `src/checker/ir-checker.lisp`, lowered by the surface lowerer of
+`src/lower/lower.lisp`, and emitted by both the Wasm and the C99 backend. Raw pointer
+arithmetic over a typed pointer is still planned (issue #172) and stays `DRG-E4001`.
 
 The pointer type constructors are added to the compound types of section 3.2:
 

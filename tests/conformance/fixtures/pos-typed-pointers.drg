@@ -1,0 +1,23 @@
+;; Positive conformance fixture: the typed pointers of issue #169. The module takes the
+;; address of one i32 local, writes through the mutable pointer of docs/SPEC.md section
+;; 3.4, and reads the slot back. The three primitives addr-of, ptr-read, and ptr-write
+;; carry the alloc and panic effects of docs/ABI.md section 5.1, so the function declares
+;; both, and the module must validate cleanly and emit a well framed Wasm module.
+(ir-module example/typed-pointers
+  (version "0.1")
+  (imports)
+  (globals)
+  (types)
+  (fns
+    (ir-fn round-trip
+      (params (n i32))
+      (ret i32)
+      (effects alloc panic)
+      (locals (slot i32) (p (mut-ptr i32)) (written unit) (got i32))
+      (body
+        (let slot i32 n)
+        (let p (mut-ptr i32) (addr-of slot))
+        (let written unit (ptr-write p 7i32))
+        (let got i32 (ptr-read p))
+        (return got))))
+  (exports (round-trip)))

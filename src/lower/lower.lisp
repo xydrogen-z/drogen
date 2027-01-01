@@ -526,6 +526,12 @@
             (equal "slice" (node-symbol-name (first (node-children node)))))
        (let ((element (lower-type-name (second (node-children node)))))
          (and element (format nil "(slice ~A)" element))))
+      ((and (node-list-p node)
+            (member (node-symbol-name (first (node-children node)))
+                    '("ptr" "mut-ptr") :test #'string=))
+       (let ((pointee (lower-type-name (second (node-children node)))))
+         (and pointee (format nil "(~A ~A)"
+                              (node-symbol-name (first (node-children node))) pointee))))
       (t nil))))
 
 (defun lower-operator-parts (opcode)
@@ -802,6 +808,11 @@
          ((lower-memory-primitive-p head) (lower-memory-primitive node env))
          ((string= head "global-set") (lower-global-set-expr node env))
          ((string= head "slice-get") (lower-slice-get-expr node env))
+         ((lower-pointer-primitive-p head env)
+          (cond
+            ((string= head "addr-of") (lower-addr-of-expr node env))
+            ((string= head "ptr-read") (lower-ptr-read-expr node env))
+            (t (lower-ptr-write-expr node env))))
          ((string= head "struct-size") (lower-struct-size-expr node env))
          ((string= head "field-get") (lower-field-access-expr node env :load))
          ((string= head "field-set") (lower-field-access-expr node env :store))
@@ -905,6 +916,173 @@
                                                   instruction node)))
                         temp
                         element))))))))))
+
+(defun lower-pointer-primitive-p (head env)
+  "True when HEAD names one of the typed pointer primitives of issue #169.
+   The three names addr-of, ptr-read, and ptr-write are provided by the language, but a
+   module is free to declare a def-fn of the same name: stdlib/algo.drg, stdlib/bitset.drg,
+   stdlib/btree.drg, and stdlib/collections.drg each declare a two argument addr-of over a
+   flat i32 element offset. A name that the module declares as a function, or that a
+   parameter or let binding of the enclosing scope shadows, stays an ordinary call, so the
+   pointer primitive only applies to a name the module left alone."
+  (and (stringp head)
+       (member head '("addr-of" "ptr-read" "ptr-write") :test #'string=)
+       (null (assoc head *lower-fn-table* :test #'string=))
+       (null (assoc head env :test #'string=))))
+
+(defun lower-addr-of-expr (node env)
+  "Lower a surface (addr-of place) into one Core IR addr-of instruction.
+   PLACE must be an atom whose type has a memory carrier, and the pointer type the
+   instruction produces is the (mut-ptr T) of docs/SPEC.md section 3.4 for the type T of
+   the place, so the temporary the instruction binds carries that pointer type and the
+   checker can verify the binding."
+  (let* ((kids (node-children node))
+         (args (rest kids)))
+    (cond
+      ((/= (length args) 1)
+       (lower-diag node
+                   :expected "1 argument"
+                   :found (format nil "~D arguments" (length args))
+                   :message "The primitive addr-of requires one argument."
+                   :repair-hint "write (addr-of x)")
+       (values '() nil nil))
+      (t
+       (multiple-value-bind (instructions atoms) (lower-argument-atoms args env)
+         (let* ((place-atom (first atoms))
+                (place-type (and place-atom (lower-atom-type place-atom env))))
+           (cond
+             ((some #'null atoms) (values instructions nil nil))
+             ((null place-type)
+              (lower-diag place-atom
+                          :expected "a place that names a bound local"
+                          :found (lower-describe place-atom)
+                          :message "The place of addr-of must be a bound local."
+                          :repair-hint "address a local bound by let or a parameter"
+                          :code "DRG-E3003")
+              (values instructions nil nil))
+             ((null (ir-field-carrier-type place-type))
+              (lower-diag place-atom
+                          :expected "a place whose type has a memory carrier"
+                          :found place-type
+                          :message "The place of addr-of must have a type with a storage carrier."
+                          :repair-hint "address a scalar place such as an i32 local"
+                          :code "DRG-E3003")
+              (values instructions nil nil))
+             (t
+              (let* ((pointer-type (format nil "(mut-ptr ~A)" place-type))
+                     (instruction (lower-form (list (lower-sym "addr-of" node) place-atom)
+                                              node))
+                     (temp (lower-fresh-temp pointer-type node)))
+                (values (append instructions
+                                (list (lower-bind (ast-node-value temp) pointer-type
+                                                  instruction node)))
+                        temp
+                        pointer-type))))))))))
+
+(defun lower-ptr-read-expr (node env)
+  "Lower a surface (ptr-read p) into one Core IR ptr-read instruction.
+   The result type is the type the pointer operand points at, so the temporary the
+   instruction binds carries that type. A nullable (opt (ptr T)) operand is rejected with
+   DRG-E3003 here as well as in the checker, because the opt has to be eliminated through
+   match or try before it is dereferenced."
+  (let* ((kids (node-children node))
+         (args (rest kids)))
+    (cond
+      ((/= (length args) 1)
+       (lower-diag node
+                   :expected "1 argument"
+                   :found (format nil "~D arguments" (length args))
+                   :message "The primitive ptr-read requires one argument."
+                   :repair-hint "write (ptr-read p)")
+       (values '() nil nil))
+      (t
+       (multiple-value-bind (instructions atoms) (lower-argument-atoms args env)
+         (let* ((pointer-atom (first atoms))
+                (pointer-type (and pointer-atom (lower-atom-type pointer-atom env)))
+                (pointee (and pointer-type (ir-ptr-pointee-type pointer-type))))
+           (cond
+             ((some #'null atoms) (values instructions nil nil))
+             ((null pointee)
+              (lower-diag node
+                          :expected "a (ptr T) or (mut-ptr T) operand"
+                          :found (or pointer-type "an unknown type")
+                          :message "The operand of ptr-read must be a typed pointer."
+                          :repair-hint "declare the operand as (ptr T) or (mut-ptr T), or eliminate the opt first"
+                          :code "DRG-E3003")
+              (values instructions nil nil))
+             (t
+              (let* ((instruction (lower-form (list (lower-sym "ptr-read" node) pointer-atom)
+                                              node))
+                     (temp (lower-fresh-temp pointee node)))
+                (values (append instructions
+                                (list (lower-bind (ast-node-value temp) pointee
+                                                  instruction node)))
+                        temp
+                        pointee))))))))))
+
+(defun lower-ptr-write-constraints (node pointer-type value-type)
+  "Report the type errors of one surface (ptr-write p value) form and return true when
+   the form is well typed. Writing through an immutable (ptr T) is DRG-E3003 and so is a
+   value whose type disagrees with the pointee type."
+  (let ((pointee (and pointer-type (ir-ptr-pointee-type pointer-type))))
+    (cond
+      ((null pointee)
+       (lower-diag node
+                   :expected "a (mut-ptr T) operand"
+                   :found (or pointer-type "an unknown type")
+                   :message "The pointer operand of ptr-write must be a typed pointer."
+                   :repair-hint "declare the pointer as (mut-ptr T), or eliminate the opt first"
+                   :code "DRG-E3003")
+       nil)
+      ((not (ir-ptr-mutable-p pointer-type))
+       (lower-diag node
+                   :expected "(mut-ptr T)"
+                   :found pointer-type
+                   :message "Writing through an immutable (ptr T) is not allowed."
+                   :repair-hint "declare the pointer as (mut-ptr T) or take the address with addr-of"
+                   :code "DRG-E3003")
+       nil)
+      ((and value-type (not (string= value-type pointee)))
+       (lower-diag node
+                   :expected pointee
+                   :found value-type
+                   :message (format nil "ptr-write requires a ~A value." pointee)
+                   :repair-hint (format nil "pass a ~A value" pointee)
+                   :code "DRG-E3003")
+       nil)
+      (t t))))
+
+(defun lower-ptr-write-expr (node env)
+  "Lower a surface (ptr-write p value) into one Core IR ptr-write instruction.
+   A store has type unit, so it becomes a bare instruction like a memory store and the
+   form itself yields the unit literal."
+  (let* ((kids (node-children node))
+         (args (rest kids)))
+    (cond
+      ((/= (length args) 2)
+       (lower-diag node
+                   :expected "2 arguments"
+                   :found (format nil "~D arguments" (length args))
+                   :message "The primitive ptr-write requires two arguments."
+                   :repair-hint "write (ptr-write p value)")
+       (values '() nil nil))
+      (t
+       (multiple-value-bind (instructions atoms) (lower-argument-atoms args env)
+         (let* ((pointer-atom (first atoms))
+                (value-atom (second atoms))
+                (pointer-type (and pointer-atom (lower-atom-type pointer-atom env)))
+                (value-type (and value-atom (lower-atom-type value-atom env))))
+           (cond
+             ((some #'null atoms) (values instructions nil nil))
+             ((null (lower-ptr-write-constraints node pointer-type value-type))
+              (values instructions nil nil))
+             (t
+              (let ((instruction (lower-form (list (lower-sym "ptr-write" node)
+                                                  pointer-atom value-atom)
+                                             node)))
+                (values (append instructions (list instruction))
+                        (lower-unit node)
+                        "unit"))))))))))
 
 (defun lower-memory-primitive (node env)
   "Lower a nested (mem-load-i32 addr) or (mem-store-i32 addr value) into ANF, and every
