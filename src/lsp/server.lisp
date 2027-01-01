@@ -561,7 +561,7 @@ or that is already canonical, has no edit."
                                      (lsp-range-node (cons 0 0)
                                                      (lsp-document-end-position
                                                       document encoding)))
-                               (cons "newText" canonical))))))))))
+                               (cons "newText" canonical)))))))))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Code actions
@@ -772,7 +772,7 @@ except exit."
            (lsp-answer-request state id method (mcp-object-get message "params") output err))
           (t
            (lsp-handle-notification state method
-                                    (mcp-object-get message "params") output err)))))))
+                                    (mcp-object-get message "params") output err))))))
 
 (defun lsp-handle-message (state text output err)
   "Parse one JSON message TEXT and dispatch it, reporting a parse error to OUTPUT."
