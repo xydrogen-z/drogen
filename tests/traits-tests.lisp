@@ -535,7 +535,10 @@
       (multiple-value-bind (prep ctx pdiags) (drogen:traits-elaborate-pre-monomorph nodes)
         (expect-equal "tr-struct: pre-monomorph ok" 0 (length pdiags))
         (expect-true "tr-struct: returns traits context" (not (null ctx)))
-        (multiple-value-bind (mono mdiags) (drogen:monomorphize-module prep)
+        (multiple-value-bind (mono mdiags)
+            (drogen:monomorphize-module
+             prep
+             :exempt-decl-names (drogen:traits-emitted-fn-names ctx))
           (expect-equal "tr-struct: monomorph ok" 0 (length mdiags))
           (multiple-value-bind (post odiags) (drogen:traits-rewrite-post-monomorph mono ctx)
             (expect-equal "tr-struct: post-monomorph ok" 0 (length odiags))

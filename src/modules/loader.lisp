@@ -64,7 +64,8 @@
   (fn-records nil)
   (traits nil)
   (raw-impls nil)
-  (owned-types nil))
+  (owned-types nil)
+  (generics nil))
 
 (defstruct (loaded-program (:constructor make-loaded-program (entry order)))
   entry
@@ -268,7 +269,10 @@
                                         form name (loaded-module-exports record))
                                      (setf (loaded-module-traits record) trait-entries)
                                      (setf (loaded-module-raw-impls record) raw-impls)
-                                     (setf (loaded-module-owned-types record) owned-types)))
+                                     (setf (loaded-module-owned-types record) owned-types))
+                                   (setf (loaded-module-generics record)
+                                         (generics-collect-module-decls
+                                          form (loaded-module-exports record))))
                                  (values record nil))))))))))))))
 
 (defun module-cycle-diagnostic (stack position target key)
@@ -445,7 +449,41 @@
   "The deterministic internal symbol of NAME declared by module MODULE-NAME."
   (format nil "~A__~A" (substitute #\_ #\/ module-name) name))
 
-(defun link-import-fn-table (module)
+(defun link-ir-extract-fn-records (ir)
+  "Extract concrete (name params ret effects) function records from lowered Core IR node IR.
+   PARAMS is a list of (param-name type-string) pairs matching lower-parse-def-fn."
+  (let ((records '()))
+    (dolist (fn-node (module-ir-member-entries ir "fns"))
+      (when (and (node-list-p fn-node)
+                 (equal "ir-fn" (node-symbol-name (first (node-children fn-node)))))
+        (let* ((kids (node-children fn-node))
+               (fn-name (node-symbol-name (second kids)))
+               (params-node (third kids))
+               (ret-node (fourth kids))
+               (effects-node (fifth kids))
+               (params (when (node-list-p params-node)
+                         (loop for p in (rest (node-children params-node))
+                               when (and (node-list-p p) (= (length (node-children p)) 2))
+                                 collect (list (node-symbol-name (first (node-children p)))
+                                               (node-symbol-name (second (node-children p)))))))
+               (ret (and (node-list-p ret-node)
+                         (node-symbol-name (second (node-children ret-node)))))
+               (effects (when (node-list-p effects-node)
+                          (remove nil (mapcar #'node-symbol-name
+                                              (rest (node-children effects-node)))))))
+          (when (and fn-name ret)
+            (push (list fn-name params ret effects) records)))))
+    (nreverse records)))
+
+(defun link-ir-extract-exports (ir)
+  "Extract exported function names from lowered Core IR node IR."
+  (let ((names '()))
+    (dolist (entry (module-ir-member-entries ir "exports"))
+      (let ((name (and (node-list-p entry) (node-symbol-name (first (node-children entry))))))
+        (when name (push name names))))
+    (nreverse names)))
+
+(defun link-import-fn-table (module &optional resolved-fns resolved-exports)
   "The lowering function table entries for the imports of MODULE.
    Returns (values entries import-aliases). Each entry has the shape
    (key params ret effects target status module-name) where status is :ok, :unexported,
@@ -458,9 +496,12 @@
       (let* ((alias (car binding))
              (dep (cdr binding))
              (dep-name (loaded-module-name dep))
-             (exports (loaded-module-exports dep)))
+             (exports (or (and resolved-exports (gethash dep-name resolved-exports))
+                          (loaded-module-exports dep)))
+             (fn-records (or (and resolved-fns (gethash dep-name resolved-fns))
+                             (loaded-module-fn-records dep))))
         (push alias aliases)
-        (dolist (record (loaded-module-fn-records dep))
+        (dolist (record fn-records)
           (let* ((fn-name (first record))
                  (params (second record))
                  (ret (third record))
@@ -592,53 +633,516 @@
              (traits-context-impls ctx))
     (nreverse diags)))
 
+;;; -------------------------------------------------------------------------------------
+;;; Cross-module generic instantiation (issue #177, docs/GENERICS.md section 4.6)
+;;; -------------------------------------------------------------------------------------
+
+(defun link-program-has-generics-p (program)
+  "True when any module in PROGRAM declares at least one generic declaration."
+  (some (lambda (m) (not (null (loaded-module-generics m))))
+        (loaded-program-order program)))
+
+(defun link-module-generic-decl (module name)
+  "Find the generic declaration plist named NAME in MODULE, or nil."
+  (find-if (lambda (d) (string= name (getf d :name)))
+           (loaded-module-generics module)))
+
+(defun link-module-local-decl-p (module name)
+  "True when MODULE declares any top-level declaration named NAME."
+  (let ((form (loaded-module-form module)))
+    (and form
+         (some (lambda (member)
+                 (and (node-list-p member)
+                      (member (node-symbol-name (first (node-children member)))
+                              '("def-fn" "def-struct" "def-enum" "def-array"
+                                "def-const" "def-global" "def-extern")
+                              :test #'string=)
+                      (equal name (node-symbol-name (second (node-children member))))))
+               (cddr (node-children form))))))
+
+(defun link-module-dep-by-alias (module alias)
+  "Find the loaded-module bound to ALIAS in MODULE's imports, or nil."
+  (cdr (assoc alias (loaded-module-deps module) :test #'string=)))
+
+(defun link-module-generic-domain (module)
+  "List of concrete type names visible inside MODULE (scalars + local non-generic types)."
+  (let ((types (copy-list *generics-scalar-types*)))
+    (dolist (member (cddr (node-children (loaded-module-form module))))
+      (when (and (node-list-p member)
+                 (member (node-symbol-name (first (node-children member)))
+                         '("def-struct" "def-enum" "def-array")
+                         :test #'string=)
+                 (not (generics-template-member-p member)))
+        (let ((tname (node-symbol-name (second (node-children member)))))
+          (when tname (push tname types)))))
+    types))
+
+(defun link-generic-request-key (owner-name decl-name type-names)
+  "Canonical deduplication key for a cross-module generic instantiation."
+  (format nil "~A::~A::~{~A~^_~}" owner-name decl-name type-names))
+
+(defun link-resolve-generic-arg-nodes (arg-nodes module extra-map seen-requests
+                                       pending-ref diags-ref depth chain
+                                       rewrites-type-map)
+  "Validate and resolve type argument nodes ARG-NODES in MODULE.
+   Returns (values resolved-nodes ok)."
+  (let ((domain (link-module-generic-domain module))
+        (resolved '())
+        (ok t))
+    (dolist (arg arg-nodes)
+      (cond
+        ((and (ast-node-p arg) (node-symbol-name arg))
+         (let ((sym (node-symbol-name arg)))
+           (if (member sym domain :test #'string=)
+               (push arg resolved)
+               (progn
+                 (push (module-diagnostic
+                        arg "DRG-E3003"
+                        (format nil "Type argument ~A is not a concrete type visible to module ~A."
+                                sym (loaded-module-name module))
+                        :expected "a scalar or declared concrete type name"
+                        :found sym
+                        :repair-hint "use a scalar type or a concrete type declared in this module")
+                       (car diags-ref))
+                 (setf ok nil)))))
+        ((generics-ownership-type-arg-p arg)
+         (push arg resolved))
+        ((generics-compound-type-arg-p arg)
+         (push arg resolved))
+        ((generics-nested-instantiation-p arg)
+         (multiple-value-bind (mangled sub-ok)
+             (link-handle-generic-site arg module extra-map seen-requests
+                                       pending-ref diags-ref depth chain
+                                       rewrites-type-map)
+           (if sub-ok
+               (progn
+                 (when mangled
+                   (push (cons (loaded-module-name module) mangled) (car rewrites-type-map)))
+                 (push (make-ast-node :symbol mangled (ast-node-span arg)) resolved))
+               (setf ok nil))))
+        (t
+         (push (module-diagnostic
+                arg "DRG-E3003"
+                "Invalid type argument in cross-module generic instantiation."
+                :expected "a concrete type name or generic instantiation"
+                :found (generics-describe arg)
+                :repair-hint "use a scalar type or a valid type instantiation")
+               (car diags-ref))
+         (setf ok nil))))
+    (values (nreverse resolved) ok)))
+
+(defun link-handle-generic-site (node module extra-map seen-requests
+                                 pending-ref diags-ref depth chain
+                                 rewrites-type-map)
+  "Inspect one instantiation site NODE in MODULE and enqueue any cross-module or local
+   generic request it requires. Returns (values mangled-or-nil ok-p)."
+  (let* ((kids (node-children node))
+         (head (node-symbol-name (first kids)))
+         (bracket (second kids))
+         (arg-nodes (and (generics-bracket-p bracket) (node-children bracket))))
+    (when (or (null head)
+              (member head *generics-reserved-heads* :test #'string=)
+              (not (generics-bracket-p bracket)))
+      (return-from link-handle-generic-site (values nil t)))
+    (let ((slash (position #\/ head)))
+      (if slash
+          ;; Qualified: check if prefix is an import alias of MODULE
+          (let* ((alias (subseq head 0 slash))
+                 (name (subseq head (1+ slash)))
+                 (dep (link-module-dep-by-alias module alias)))
+            (when (null dep)
+              ;; Not an import alias (e.g., assoc-fn Type/method or trait/method)
+              (return-from link-handle-generic-site (values nil t)))
+            (let ((decl (link-module-generic-decl dep name)))
+              (cond
+                ((null decl)
+                 ;; Could be a non-generic function called with bogus type args
+                 (when (link-module-local-decl-p dep name)
+                   (push (module-diagnostic
+                          node "DRG-E3003"
+                          (format nil "~A in module ~A is not generic and takes no type arguments."
+                                  name (loaded-module-name dep))
+                          :expected "a generic declaration"
+                          :found head
+                          :repair-hint "remove the type argument list")
+                         (car diags-ref)))
+                 (values nil nil))
+                ((not (getf decl :exported-p))
+                 (push (module-diagnostic
+                        node "DRG-E6003"
+                        (format nil "Generic ~A in module ~A is not exported."
+                                name (loaded-module-name dep))
+                        :expected (format nil "~A in (exports ...) of ~A"
+                                          name (loaded-module-name dep))
+                        :found head
+                        :repair-hint (format nil "add ~A to (exports ...) in ~A"
+                                             name (loaded-module-name dep)))
+                       (car diags-ref))
+                 (values nil nil))
+                ((null arg-nodes)
+                 (push (module-diagnostic
+                        bracket "DRG-E3003"
+                        (format nil "Type argument list for ~A must not be empty." head)
+                        :expected "a non-empty bracket list of types"
+                        :found "[]"
+                        :repair-hint "supply concrete type arguments")
+                       (car diags-ref))
+                 (values nil nil))
+                ((/= (length arg-nodes) (length (getf decl :params)))
+                 (push (module-diagnostic
+                        node "DRG-E3015"
+                        (format nil "Cross-module instantiation of ~A in module ~A expects ~D type arguments (~{~A~^ ~}), found ~D."
+                                name (loaded-module-name dep)
+                                (length (getf decl :params)) (getf decl :params)
+                                (length arg-nodes))
+                        :expected (format nil "~D type arguments (~{~A~^ ~})"
+                                          (length (getf decl :params)) (getf decl :params))
+                        :found (format nil "~D type arguments" (length arg-nodes))
+                        :repair-hint "match the exported generic's type parameter count")
+                       (car diags-ref))
+                 (values nil nil))
+                (t
+                 (multiple-value-bind (resolved-args args-ok)
+                     (link-resolve-generic-arg-nodes arg-nodes module extra-map
+                                                     seen-requests pending-ref diags-ref
+                                                     depth chain rewrites-type-map)
+                   (if (not args-ok)
+                       (values nil nil)
+                       (let* ((type-names (mapcar #'generics-type-arg-mangle resolved-args))
+                              (mangled (generics-mangle name type-names))
+                              (dep-name (loaded-module-name dep))
+                              (key (link-generic-request-key dep-name name type-names)))
+                         (unless (gethash key seen-requests)
+                           (cond
+                             ((> (1+ depth) *generics-max-depth*)
+                              (push (module-diagnostic
+                                     node "DRG-E3011"
+                                     (format nil "Generic instantiation depth limit (~D) exceeded along chain: ~{~A~^ -> ~} -> ~A."
+                                             *generics-max-depth* chain head)
+                                     :expected (format nil "depth at most ~D" *generics-max-depth*)
+                                     :found (format nil "depth ~D" (1+ depth))
+                                     :repair-hint "reduce the nesting depth of generic calls")
+                                    (car diags-ref))
+                              (return-from link-handle-generic-site (values nil nil)))
+                             ((>= (hash-table-count seen-requests) *generics-max-specializations*)
+                              (push (module-diagnostic
+                                     node "DRG-E3012"
+                                     (format nil "Generic instantiation budget (~D) exceeded."
+                                             *generics-max-specializations*)
+                                     :expected (format nil "at most ~D specializations"
+                                                       *generics-max-specializations*)
+                                     :found (format nil "~D specializations"
+                                                    (1+ (hash-table-count seen-requests)))
+                                     :repair-hint "reduce the number of distinct instantiations")
+                                    (car diags-ref))
+                              (return-from link-handle-generic-site (values nil nil)))
+                             (t
+                              (setf (gethash key seen-requests) t)
+                              (push (list name resolved-args) (gethash dep-name extra-map))
+                              (push (list dep name decl resolved-args (1+ depth)
+                                          (append chain (list (format nil "~A/~A" dep-name name))))
+                                    (car pending-ref)))))
+                         (values mangled t))))))))
+          ;; Unqualified: check local first, then imported modules
+          (let ((local-decl (link-module-generic-decl module head)))
+            (cond
+              (local-decl
+               (when (and arg-nodes (= (length arg-nodes) (length (getf local-decl :params))))
+                 (multiple-value-bind (resolved-args args-ok)
+                     (link-resolve-generic-arg-nodes arg-nodes module extra-map
+                                                     seen-requests pending-ref diags-ref
+                                                     depth chain rewrites-type-map)
+                   (when args-ok
+                     (let* ((type-names (mapcar #'generics-type-arg-mangle resolved-args))
+                            (mangled (generics-mangle head type-names))
+                            (mod-name (loaded-module-name module))
+                            (key (link-generic-request-key mod-name head type-names)))
+                       (unless (gethash key seen-requests)
+                         (setf (gethash key seen-requests) t)
+                         (push (list module head local-decl resolved-args (1+ depth)
+                                     (append chain (list (format nil "~A/~A" mod-name head))))
+                               (car pending-ref)))
+                       (return-from link-handle-generic-site (values mangled t))))))
+               (values nil t))
+              ((link-module-local-decl-p module head)
+               (values nil t))
+              (t
+               ;; Check imported dependencies for exported or private generics named HEAD
+               (let ((exported-matches '())
+                     (private-matches '()))
+                 (dolist (binding (loaded-module-deps module))
+                   (let* ((alias (car binding))
+                          (dep (cdr binding))
+                          (decl (link-module-generic-decl dep head)))
+                     (when decl
+                       (if (getf decl :exported-p)
+                           (push (list alias dep decl) exported-matches)
+                           (push (list alias dep decl) private-matches)))))
+                 (cond
+                   ((> (length exported-matches) 1)
+                    (push (module-diagnostic
+                           node "DRG-E6004"
+                           (format nil "Unqualified generic instantiation ~A matches multiple imported modules: ~{~A~^, ~}."
+                                   head (sort (mapcar #'first exported-matches) #'string<))
+                           :expected "a qualified alias/name instantiation"
+                           :found head
+                           :repair-hint "qualify the instantiation with the module alias")
+                          (car diags-ref))
+                    (values nil nil))
+                   ((and (null exported-matches) private-matches)
+                    (let ((dep (second (first private-matches))))
+                      (push (module-diagnostic
+                             node "DRG-E6003"
+                             (format nil "Generic ~A in module ~A is not exported."
+                                     head (loaded-module-name dep))
+                             :expected (format nil "~A in (exports ...) of ~A"
+                                               head (loaded-module-name dep))
+                             :found head
+                             :repair-hint (format nil "add ~A to (exports ...) in ~A"
+                                                  head (loaded-module-name dep)))
+                            (car diags-ref))
+                      (values nil nil)))
+                   ((= (length exported-matches) 1)
+                    (let* ((alias (first (first exported-matches)))
+                           (qual-head (format nil "~A/~A" alias head))
+                           (qual-node (make-ast-node :list
+                                                     (cons (make-ast-node :symbol qual-head
+                                                                          (ast-node-span (first kids)))
+                                                           (rest kids))
+                                                     (ast-node-span node))))
+                      (link-handle-generic-site qual-node module extra-map seen-requests
+                                                pending-ref diags-ref depth chain
+                                                rewrites-type-map)))
+                   (t (values nil t)))))))))))
+
+(defun link-scan-node-generics (node module extra-map seen-requests pending-ref
+                                 diags-ref depth chain rewrites-type-map)
+  "Recursively walk NODE in MODULE discovering cross-module generic instantiation sites."
+  (when (node-list-p node)
+    (link-handle-generic-site node module extra-map seen-requests pending-ref
+                              diags-ref depth chain rewrites-type-map)
+    (dolist (child (node-children node))
+      (link-scan-node-generics child module extra-map seen-requests pending-ref
+                               diags-ref depth chain rewrites-type-map))))
+
+(defun link-rewrite-unqualified-generics (node module)
+  "Rewrite unambiguous unqualified imported generic instantiations (name [T ...] ...)
+   in MODULE to their qualified form (alias/name [T ...] ...)."
+  (cond
+    ((null node) node)
+    ((not (node-list-p node)) node)
+    (t
+     (let* ((kids (node-children node))
+            (head (node-symbol-name (first kids)))
+            (bracket (second kids)))
+       (if (and head
+                (not (find #\/ head))
+                (not (member head *generics-reserved-heads* :test #'string=))
+                (generics-bracket-p bracket)
+                (not (link-module-generic-decl module head))
+                (not (link-module-local-decl-p module head)))
+           (let ((matches (remove-if-not
+                           (lambda (binding)
+                             (let ((d (link-module-generic-decl (cdr binding) head)))
+                               (and d (getf d :exported-p))))
+                           (loaded-module-deps module))))
+             (if (= (length matches) 1)
+                 (let* ((alias (car (first matches)))
+                        (qual (format nil "~A/~A" alias head)))
+                   (make-ast-node (ast-node-kind node)
+                                  (cons (make-ast-node :symbol qual (ast-node-span (first kids)))
+                                        (mapcar (lambda (c) (link-rewrite-unqualified-generics c module))
+                                                (rest kids)))
+                                  (ast-node-span node)))
+                 (make-ast-node (ast-node-kind node)
+                                (mapcar (lambda (c) (link-rewrite-unqualified-generics c module)) kids)
+                                (ast-node-span node))))
+           (make-ast-node (ast-node-kind node)
+                          (mapcar (lambda (c) (link-rewrite-unqualified-generics c module)) kids)
+                          (ast-node-span node)))))))
+
+(defun link-collect-cross-module-generics (program)
+  "Run deterministic whole-program cross-module generic discovery and validation.
+   Returns (values extra-map external-generics-map external-types-map diagnostics)."
+  (unless (link-program-has-generics-p program)
+    (return-from link-collect-cross-module-generics (values nil nil nil nil)))
+  (let ((extra-map (make-hash-table :test #'equal))
+        (ext-generics-map (make-hash-table :test #'equal))
+        (ext-types-map (make-hash-table :test #'equal))
+        (seen-requests (make-hash-table :test #'equal))
+        (pending-ref (list nil))
+        (diags-ref (list nil))
+        (rewrites-type-map (list nil)))
+    ;; Build external-generics interface map for every module from its imports.
+    (dolist (module (loaded-program-order program))
+      (let ((entries '()))
+        (dolist (binding (loaded-module-deps module))
+          (let* ((alias (car binding))
+                 (dep (cdr binding))
+                 (dep-name (loaded-module-name dep)))
+            (dolist (decl (loaded-module-generics dep))
+              (when (getf decl :exported-p)
+                (push (cons (format nil "~A/~A" alias (getf decl :name))
+                            (list dep-name (getf decl :kind) (getf decl :params)))
+                      entries)))))
+        (when entries
+          (setf (gethash (loaded-module-name module) ext-generics-map)
+                (nreverse entries)))))
+    ;; Seed from every non-template member of every module in topological order.
+    (dolist (module (loaded-program-order program))
+      (let ((form (loaded-module-form module)))
+        (dolist (member (cddr (node-children form)))
+          (unless (generics-template-member-p member)
+            (link-scan-node-generics member module extra-map seen-requests
+                                     pending-ref diags-ref 0 nil rewrites-type-map)))))
+    ;; Expand pending requests to fixpoint (handles transitive cross-module generics).
+    (loop while (and (car pending-ref) (null (car diags-ref))) do
+      (let ((batch (sort (car pending-ref) #'string<
+                         :key (lambda (req)
+                                (format nil "~A::~A::~{~A~^_~}"
+                                        (loaded-module-name (first req))
+                                        (second req)
+                                        (mapcar #'generics-type-arg-mangle (fourth req)))))))
+        (setf (car pending-ref) nil)
+        (dolist (req batch)
+          (destructuring-bind (owner-mod decl-name decl-plist arg-nodes depth chain) req
+            (declare (ignore decl-name))
+            (let* ((params (getf decl-plist :params))
+                   (tmpl-node (getf decl-plist :node))
+                   (substs (mapcar #'cons params
+                                   (mapcar (lambda (arg)
+                                             (or (and (ast-node-p arg) (node-symbol-name arg))
+                                                 (generics-type-arg-mangle arg)))
+                                           arg-nodes)))
+                   (body-nodes (cdddr (node-children tmpl-node))))
+              (dolist (bnode body-nodes)
+                (let ((substituted (generics-subst-node bnode substs)))
+                  (link-scan-node-generics substituted owner-mod extra-map seen-requests
+                                           pending-ref diags-ref depth chain
+                                           rewrites-type-map))))))))
+    ;; Sort extra-requests per module lexicographically by mangled name for determinism.
+    (let ((sorted-extra (make-hash-table :test #'equal)))
+      (maphash (lambda (mod-name reqs)
+                 (setf (gethash mod-name sorted-extra)
+                       (sort (copy-list reqs) #'string<
+                             :key (lambda (r)
+                                    (generics-mangle (first r)
+                                                     (mapcar #'generics-type-arg-mangle (second r)))))))
+               extra-map)
+      ;; Collect external specialized type names visible to each importing module.
+      (dolist (module (loaded-program-order program))
+        (let ((types '()))
+          (dolist (binding (loaded-module-deps module))
+            (let* ((dep (cdr binding))
+                   (dep-name (loaded-module-name dep)))
+              (dolist (req (gethash dep-name sorted-extra))
+                (let* ((dname (first req))
+                       (tnodes (second req))
+                       (decl (link-module-generic-decl dep dname)))
+                  (when (and decl (member (getf decl :kind) '(:struct :enum)))
+                    (let ((mangled (generics-mangle
+                                    dname (mapcar #'generics-type-arg-mangle tnodes))))
+                      (pushnew mangled types :test #'string=)))))))
+          (when types
+            (setf (gethash (loaded-module-name module) ext-types-map)
+                  (sort types #'string<)))))
+      (values sorted-extra ext-generics-map ext-types-map (nreverse (car diags-ref))))))
+
 (defun link-program (program)
   "Lower and link every module of PROGRAM into one flat Core IR (ir-module ...) node.
    Returns (values ir-node diagnostics). ir-node is nil whenever a diagnostic was
    recorded by the loader, the lowerer, or the linker."
-  (let ((diagnostics '())
-        (lowered '())
-        (seen-modules '())
-        (resolved-impls (make-hash-table :test #'equal))
-        (coherence-table (make-hash-table :test #'equal)))
-    (dolist (module (loaded-program-order program))
-      (multiple-value-bind (import-fns import-aliases) (link-import-fn-table module)
-        (multiple-value-bind (import-traits private-traits import-impls import-types extra-fns)
-            (link-module-trait-inputs module seen-modules resolved-impls)
-          (let ((captured-ctx nil)
-                (all-import-fns (if extra-fns
-                                    (append import-fns extra-fns)
-                                    import-fns)))
-            (multiple-value-bind (ir module-diagnostics)
-                (let ((*lower-traits-context-sink*
-                        (lambda (ctx) (setf captured-ctx ctx))))
-                  (lower-module (loaded-module-nodes module)
-                                :import-fn-table all-import-fns
-                                :import-modules import-aliases
-                                :import-traits import-traits
-                                :private-traits private-traits
-                                :import-impls import-impls
-                                :import-types import-types
-                                :module-name (loaded-module-name module)))
-              (when captured-ctx
-                (let ((local-recs '()))
-                  (maphash (lambda (k rec)
-                             (declare (ignore k))
-                             (push rec local-recs))
-                           (traits-context-impls captured-ctx))
-                  (setf (gethash (loaded-module-name module) resolved-impls)
-                        (nreverse local-recs)))
-                (let ((coh-diags (link-check-impl-coherence module captured-ctx
-                                                            coherence-table)))
-                  (when coh-diags
-                    (setf diagnostics (append diagnostics coh-diags)))))
-              (if module-diagnostics
-                  (setf diagnostics (append diagnostics module-diagnostics))
-                  (push (cons module ir) lowered))))))
-      (push module seen-modules))
-    (if diagnostics
-        (values nil diagnostics)
-        (module-link-ir program (nreverse lowered)))))
+  (multiple-value-bind (extra-generics-map ext-generics-map ext-types-map gen-diags)
+      (link-collect-cross-module-generics program)
+    (when gen-diags
+      (return-from link-program (values nil gen-diags)))
+    (let ((diagnostics '())
+          (lowered '())
+          (seen-modules '())
+          (resolved-impls (make-hash-table :test #'equal))
+          (resolved-fns (make-hash-table :test #'equal))
+          (resolved-exports (make-hash-table :test #'equal))
+          (resolved-structs (make-hash-table :test #'equal))
+          (resolved-enums (make-hash-table :test #'equal))
+          (coherence-table (make-hash-table :test #'equal))
+          (has-generics (not (null ext-generics-map))))
+      (dolist (module (loaded-program-order program))
+        (let* ((mod-name (loaded-module-name module))
+               (ext-generics (and has-generics (gethash mod-name ext-generics-map)))
+               (extra-requests (and extra-generics-map (gethash mod-name extra-generics-map)))
+               (ext-types (and ext-types-map (gethash mod-name ext-types-map)))
+               (ext-structs '())
+               (ext-enums '()))
+          (when has-generics
+            (dolist (binding (loaded-module-deps module))
+              (let ((dep-name (loaded-module-name (cdr binding))))
+                (dolist (s (gethash dep-name resolved-structs))
+                  (pushnew s ext-structs :test #'equal))
+                (dolist (e (gethash dep-name resolved-enums))
+                  (pushnew e ext-enums :test #'equal)))))
+          (multiple-value-bind (import-fns import-aliases)
+              (link-import-fn-table module resolved-fns resolved-exports)
+            (multiple-value-bind (import-traits private-traits import-impls import-types extra-fns)
+                (link-module-trait-inputs module seen-modules resolved-impls)
+              (let ((captured-ctx nil)
+                    (captured-structs nil)
+                    (captured-enums nil)
+                    (all-import-fns (if extra-fns
+                                        (append import-fns extra-fns)
+                                        import-fns))
+                    (mod-nodes (if (and has-generics (loaded-module-deps module))
+                                   (mapcar (lambda (n)
+                                             (if (module-form-p n)
+                                                 (link-rewrite-unqualified-generics n module)
+                                                 n))
+                                           (loaded-module-nodes module))
+                                   (loaded-module-nodes module))))
+                (multiple-value-bind (ir module-diagnostics)
+                    (let ((*lower-traits-context-sink*
+                            (lambda (ctx) (setf captured-ctx ctx)))
+                          (*lower-tables-sink*
+                            (lambda (st et)
+                              (setf captured-structs st
+                                    captured-enums et))))
+                      (lower-module mod-nodes
+                                    :import-fn-table all-import-fns
+                                    :import-modules import-aliases
+                                    :import-traits import-traits
+                                    :private-traits private-traits
+                                    :import-impls import-impls
+                                    :import-types import-types
+                                    :module-name mod-name
+                                    :extra-generic-requests extra-requests
+                                    :external-generic-types ext-types
+                                    :external-generics ext-generics
+                                    :external-structs ext-structs
+                                    :external-enums ext-enums))
+                  (when captured-ctx
+                    (let ((local-recs '()))
+                      (maphash (lambda (k rec)
+                                 (declare (ignore k))
+                                 (push rec local-recs))
+                               (traits-context-impls captured-ctx))
+                      (setf (gethash mod-name resolved-impls)
+                            (nreverse local-recs)))
+                    (let ((coh-diags (link-check-impl-coherence module captured-ctx
+                                                                coherence-table)))
+                      (when coh-diags
+                        (setf diagnostics (append diagnostics coh-diags)))))
+                  (when ir
+                    (setf (gethash mod-name resolved-fns) (link-ir-extract-fn-records ir))
+                    (setf (gethash mod-name resolved-exports) (link-ir-extract-exports ir))
+                    (when captured-structs
+                      (setf (gethash mod-name resolved-structs) captured-structs))
+                    (when captured-enums
+                      (setf (gethash mod-name resolved-enums) captured-enums)))
+                  (if module-diagnostics
+                      (setf diagnostics (append diagnostics module-diagnostics))
+                      (push (cons module ir) lowered)))))))
+        (push module seen-modules))
+      (if diagnostics
+          (values nil diagnostics)
+          (module-link-ir program (nreverse lowered))))))
 
 (defun load-linked-program (path)
   "Load and link the program whose entry file is PATH.

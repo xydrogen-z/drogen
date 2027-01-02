@@ -655,10 +655,10 @@ on `build`, `run`, and `test`, with `check` as the default:
 A module without contract clauses lowers identically in either mode. An invalid
 `--contracts` value exits `2`.
 
-### 4.9 Parametric generics
+### 4.9 Parametric generics (#87, #177)
 
-A `def-fn` or a `def-struct` MAY declare type parameters. The parameter list is a square
-bracket list of `symbol` names written right after the declared name:
+A `def-fn`, a `def-struct`, or a `def-enum` MAY declare type parameters. The parameter
+list is a square bracket list of `symbol` names written right after the declared name:
 
     (def-fn identity [t] ((x t)) -> t ! (pure)
       x)
@@ -666,6 +666,10 @@ bracket list of `symbol` names written right after the declared name:
     (def-struct pair [a b]
       (first a)
       (second b))
+
+    (def-enum maybe [t]
+      (nothing)
+      (just t))
 
 An instantiation names its type arguments with the same bracket list. A generic function
 is instantiated at the call site, and a generic struct is instantiated where a type name
@@ -698,8 +702,14 @@ resolved transitively, so `(def-fn double-id [t] ((x t)) -> t ! (pure) (identity
 instantiated at `i64` emits `double-id__i64`, which calls `identity__i64`. Every type
 argument is a concrete type name, so the reachable set of specializations is finite. The
 generic declarations themselves are removed, and an `(exports ...)` entry that names a
-generic function is replaced by the sorted list of its concrete specializations. A module
-that declares no generic and instantiates nothing passes through the pass unchanged.
+generic function is replaced by the sorted list of its concrete specializations. A module that declares no generic and instantiates nothing passes through the pass
+unchanged. Extended generics (`#177`, specified in `docs/GENERICS.md`) add generic
+`def-enum` declarations with exhaustive `match`, nested generic instantiation mangling
+(such as `(box [(pair [i32 i64])])` to `box__pair__i32_i64`), generic closures and
+higher-order generic functions preserving captures and explicit effects, trait
+implementations for instantiated generic structs and enums (`#173`), cross-module generic
+exports/imports with single-specialization deduplication (`#69`), and diagnostics
+`DRG-E3011` through `DRG-E3015` and `DRG-E3017`.
 
 Canonical spelling note: the type parameter names follow Section 2.3 like every other
 symbol, so they are lowercase (`[t]`, `[a b]`), not `[T]`.

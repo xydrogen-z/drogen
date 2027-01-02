@@ -5820,7 +5820,7 @@
          (fields (ir-closure-env-fields env-node))
          (closure-type (and type-node (ir-canonical-type type-node))))
     (cond
-      ((< (length kids) 5)
+      ((< (length kids) 4)
        (ir-diag "DRG-E3002" (ir-span node)
                 :expected "(closure-make EnvType ClosureType slot capture ...)"
                 :found (format nil "~D operands" (1- (length kids)))

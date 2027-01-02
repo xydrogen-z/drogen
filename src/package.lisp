@@ -54,7 +54,10 @@
            #:trace-module-name
            #:format-expansion-trace-json
            #:format-expansion-trace-sexp
-           ;; Deterministic monomorphization of parametric generics (#87)
+           ;; Deterministic monomorphization of parametric generics (#87, #177)
+           #:*generics-max-depth*
+           #:*generics-max-specializations*
+           #:generics-collect-module-decls
            #:monomorphize-module
            #:monomorphize-source
            ;; Explicit associated functions and qualified Type/method syntax (#175)
@@ -65,6 +68,7 @@
            #:traits-fn-elaborate-source
            #:traits-elaborate-pre-monomorph
            #:traits-rewrite-post-monomorph
+           #:traits-emitted-fn-names
            #:traits-collect-module-summary
            ;; Compile-time evaluation of const-fn, comptime, and static-assert (#176)
            #:comptime-eval-module

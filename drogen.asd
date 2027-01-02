@@ -116,6 +116,8 @@
                (:file "tests/fuel-tests")
                (:file "tests/contracts-tests")
                (:file "tests/generics-tests")
+               ;; extended parametric generics (#177)
+               (:file "tests/generics-ext-tests")
                (:file "tests/assoc-fn-tests")
                ;; explicit traits of issue #173
                (:file "tests/traits-tests")

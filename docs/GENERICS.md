@@ -2,12 +2,12 @@
 
 | Field | Value |
 | --- | --- |
-| Status | **Planned (#177), not yet implemented on `main`** |
+| Status | **Implemented (#177)** |
 | Version | 0.1 |
 | License | `AGPL-3.0-or-later` |
 | Provenance | Cleanroom, original work. No third-party source, compiler tables, or emitter tables. |
 | Issue | #177 (Extend parametric generics across enums, closures, traits, and multi-module imports) |
-| Implementation state | Planned. Only `def-fn` and `def-struct` accept a type parameter list today, and only inside one module (`src/generics.lisp`). No `def-enum` type parameter, no closure type parameter, no trait or `impl` type parameter, and no cross-module instantiation is accepted by `src/reader/`, `src/generics.lisp`, `src/lower/`, `src/checker/`, `src/modules/loader.lisp`, or either backend. |
+| Implementation state | Implemented across `src/generics.lisp`, `src/traits.lisp`, `src/lower/lower.lisp`, and `src/modules/loader.lisp`, with tests in `tests/generics-tests.lisp` and `tests/generics-ext-tests.lisp`. Supports generic `def-fn`, `def-struct`, `def-enum` (including exhaustive `match` and nested instantiation mangling), generic closures and higher-order generic functions (preserving captures and explicit effects), trait implementations and bounds for generic structs/enums (`#173`), cross-module generic exports/imports and single-specialization deduplication (`#69`), and diagnostics `DRG-E3011` through `DRG-E3015` and `DRG-E3017`. |
 | Depends on | `docs/SPEC.md`, `docs/CORE_IR.md`, `docs/ABI.md`, `docs/DIAGNOSTICS.md`, `docs/ARCHITECTURE.md`, `docs/TRAITS.md`, `docs/DYN_TRAITS.md`, `docs/ASSOCIATED_FUNCTIONS.md`, `docs/COMPTIME.md`, `docs/CLEANROOM.md` |
 
 This document specifies the extension of the parametric generics of `docs/SPEC.md` section
@@ -17,15 +17,14 @@ type rules, the monomorphization algorithm with its bounds, the cross-module man
 its canonical ordering, the diagnostics, the emission rules of both backends, and the
 conformance plan.
 
-**Nothing in this document describes shipped behaviour.** Every item below becomes real
-only when issue #177 lands with tests and updates the affected specification documents. On
-`main` today, a conforming compiler rejects every extension form of this document: a type
-parameter list on a `def-enum`, on a `closure`, on a `def-trait` or an `impl`, or on a
-cross-module instantiation, is not one of the forms `src/generics.lisp` recognizes and is
-refused with `DRG-E3003` at stage `generics`, or with `DRG-E4001` at stage `lower` or
-`backend-wasm` / `backend-native` when it reaches a later stage. No sentence of this
-document MAY be read as a claim that a feature exists. The rule of `docs/ABI.md` section 0.3
-applies here in full.
+The extension features of this document are implemented for issue #177 across
+`src/generics.lisp`, `src/traits.lisp`, `src/lower/lower.lisp`, and
+`src/modules/loader.lisp`, and verified by `tests/generics-tests.lisp` and
+`tests/generics-ext-tests.lisp`. Modules that declare no extended generics and perform no
+cross-module generic instantiation pass through unchanged (`eq` in `monomorphize-module`,
+byte-identical artifacts). Note that dynamic trait objects (`#174`) and aggregate values
+passed by value across ABI boundaries (`docs/ABI.md` section 6.5) remain separate from
+this implementation.
 
 The key words MUST, MUST NOT, SHOULD, and MAY are normative and carry the meaning given in
 `docs/CORE_IR.md`.
@@ -182,7 +181,7 @@ so the classification test of `src/generics.lisp` (`generics-generic-decl-p`, wh
 whether the third element of a declaration list is a bracket list) generalizes without a new
 shape rule.
 
-### 4.2 `def-enum` with type parameters (planned, extends #63)
+### 4.2 `def-enum` with type parameters (implemented, extends #63)
 
     (def-enum maybe [t]
       (nothing)
@@ -222,7 +221,7 @@ The rules are:
   vector is `DRG-E3017`, because the layout does not terminate. A recursion through a
   different vector is legal and is bounded by section 5.4.
 
-### 4.3 `def-struct` with methods (planned, extends #61 and #175)
+### 4.3 `def-struct` with methods (extends #61 and #175)
 
     (def-struct box [t]
       (value t))
@@ -254,7 +253,7 @@ The rules are:
   (`docs/ASSOCIATED_FUNCTIONS.md` section 3.4). Substitution treats `self` like any other
   parameter binding, so a specialization of a method on `(box [i32])` receives `(box [i32])`.
 
-### 4.4 Closures (planned, extends #88)
+### 4.4 Closures (implemented, extends #88)
 
     (def-fn apply-twice [t] ((f (closure [t] -> t ! (pure))) (x t)) -> t ! (pure)
       (closure-call f (closure-call f x)))
@@ -292,7 +291,7 @@ The rules are:
   change an effect set; a body that requires an effect the declared set does not name stays
   `DRG-E3004` after substitution.
 
-### 4.5 Trait declarations and `impl` (planned, extends #173)
+### 4.5 Trait declarations and `impl` (implemented for generic struct/enum targets, extends #173)
 
 - A `def-trait` MAY declare a type parameter list, which is the backing-type list of
   `docs/TRAITS.md` section 2.1. Each method signature MAY additionally declare its own
@@ -314,7 +313,7 @@ The rules are:
 - Monomorphizing a bounded declaration MUST NOT change its effect checking. An effect the
   bound's method signature does not declare stays `DRG-E3004`.
 
-### 4.6 Cross-module instantiation (planned, extends #69)
+### 4.6 Cross-module instantiation (implemented, extends #69)
 
     (module geolib (version "0.1") (exports pair pair/first box) (imports)
       (def-struct pair [a b] (first a) (second b))
@@ -612,7 +611,7 @@ registered code changes its meaning (`docs/DIAGNOSTICS.md` section 4.7).
 | `DRG-E6006` | The linked program would hold two declaration names that collide across modules. |
 | `DRG-E8005` | A qualified call of a generic associated function omits its type-argument list. |
 
-### 7.2 Codes reserved by this document (planned, not implemented)
+### 7.2 Codes added by this document (implemented, #177)
 
 | Code | Name | Condition | Fields |
 | --- | --- | --- | --- |
@@ -794,11 +793,12 @@ and the harness MUST compare both.
 
 ### 9.6 Test placement and the level reached
 
-The tests belong in `tests/generics-tests.lisp` (the existing file, extended), in
-`tests/modules-tests.lisp` for the cross-module cases, and in the conformance fixture
-directory for the fixture pairs. `tests/suite.lisp` registers the new checks. This document
-is documentation only: the level reached by #177 so far is **written and reviewed, not
-compiled**. No compiler behaviour, no fixture, and no test asserted here exists yet.
+The core generic tests live in `tests/generics-tests.lisp` and the extended generic tests
+for issue #177 (generic enums, nested instantiations, generic closures, trait-generic
+integration, cross-module generic instantiation and deduplication, bounds/collision/scoping
+diagnostics `DRG-E3011` through `DRG-E3015` and `DRG-E3017`, and deterministic Wasm/C99
+emission with Node.js Wasm execution parity) live in `tests/generics-ext-tests.lisp`,
+registered in `drogen.asd` and `tests/suite.lisp`.
 
 ## 10. Open Questions
 
@@ -847,6 +847,9 @@ from `docs/SPEC.md`, `docs/ABI.md`, `docs/DIAGNOSTICS.md`, `docs/TRAITS.md`,
 repository, and from a read-only reading of `src/generics.lisp`, `src/modules/loader.lisp`,
 `src/cache.lisp`, `src/lower/lower.lisp`, and `tests/generics-tests.lisp`.
 
-Everything this document states is **planned for issue #177 and is not implemented on
-`main`**. The level reached is: written and reviewed, not compiled, not tested. Nothing in
-this file is a claim that any form, name, bound, or code exists in the compiler today.
+The core capabilities of this document (generic `def-enum`, generic closures and
+higher-order generic functions, trait integration for generic structs/enums, cross-module
+generic exports/imports with deterministic deduplication, and diagnostics `DRG-E3011`
+through `DRG-E3015` and `DRG-E3017`) are implemented for issue #177 and tested in
+`tests/generics-tests.lisp` and `tests/generics-ext-tests.lisp`. Non-extended modules
+remain byte-identical.

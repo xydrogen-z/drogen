@@ -161,6 +161,7 @@
   (module-name "" :type string)
   (types (make-hash-table :test #'equal) :type hash-table)
   (owned-types (make-hash-table :test #'equal) :type hash-table)
+  (generic-types (make-hash-table :test #'equal) :type hash-table)
   (type-owners (make-hash-table :test #'equal) :type hash-table)
   (decl-names (make-hash-table :test #'equal) :type hash-table)
   (local-fns (make-hash-table :test #'equal) :type hash-table)
@@ -244,6 +245,23 @@
              (progn (push (subseq text start position) segments)
                     (setf start (1+ position)))
              (return (nreverse (cons (subseq text start) segments)))))))
+
+(defun traits-type-node-mangle (node)
+  "Canonical string name for a trait target or type argument node.
+   Accepts bare symbols (i32, key) and generic instantiations ((box [i32]) -> box__i32)."
+  (cond
+    ((null node) nil)
+    ((node-symbol-name node) (node-symbol-name node))
+    ((generics-nested-instantiation-p node) (generics-type-arg-mangle node))
+    (t nil)))
+
+(defun traits-type-node-base (node)
+  "Base type name for orphan checking: box for (box [i32]), i32 for i32."
+  (cond
+    ((null node) nil)
+    ((node-symbol-name node) (node-symbol-name node))
+    ((generics-nested-instantiation-p node) (generics-type-arg-base-name node))
+    (t nil)))
 
 (defun traits-target-key (target-types)
   "Canonical string key joining TARGET-TYPES with underscores."
@@ -492,8 +510,9 @@
                 (setf (gethash name (traits-context-owned-types context)) t)
                 (setf (gethash name (traits-context-type-owners context))
                       (traits-context-module-name context))
-                (unless (traits-bracket-p (third kids))
-                  (setf (gethash name (traits-context-types context)) t)))
+                (if (traits-bracket-p (third kids))
+                    (setf (gethash name (traits-context-generic-types context)) t)
+                    (setf (gethash name (traits-context-types context)) t)))
                ((equal head "def-type")
                 (setf (gethash name (traits-context-owned-types context)) t)
                 (setf (gethash name (traits-context-type-owners context))
@@ -535,12 +554,12 @@
 ;;; -------------------------------------------------------------------------------------
 
 (defun traits-parse-param-pair (node)
-  "Return (name type) for a two-symbol list NODE, or nil."
+  "Return (name type) for a two-element list NODE where type is a symbol or generic instantiation."
   (when (and (node-list-p node) (eq (ast-node-kind node) :list))
     (let ((kids (node-children node)))
       (when (= (length kids) 2)
         (let ((name (node-symbol-name (first kids)))
-              (type (node-symbol-name (second kids))))
+              (type (traits-type-node-mangle (second kids))))
           (when (and name type)
             (list name type)))))))
 
@@ -830,21 +849,30 @@
 
 (defun traits-parse-impl-targets (type-node trait-def)
   "Parse the target type(s) of a def-impl for TRAIT-DEF.
-   Returns (values target-types ok)."
+   Returns (values target-types target-bases ok)."
   (let ((arity (length (traits-trait-def-type-params trait-def))))
     (cond
       ((traits-bracket-p type-node)
        (let ((names '())
+             (bases '())
              (ok t))
          (dolist (child (node-children type-node))
-           (let ((name (node-symbol-name child)))
-             (if name (push name names) (setf ok nil))))
-         (let ((ordered (nreverse names)))
-           (values ordered (and ok (= (length ordered) arity))))))
-      ((and (<= arity 1) (node-symbol-name type-node))
-       (values (list (node-symbol-name type-node)) t))
+           (let ((name (traits-type-node-mangle child))
+                 (base (traits-type-node-base child)))
+             (if (and name base)
+                 (progn (push name names) (push base bases))
+                 (setf ok nil))))
+         (let ((ordered (nreverse names))
+               (ordered-bases (nreverse bases)))
+           (values ordered ordered-bases (and ok (= (length ordered) arity))))))
+      ((<= arity 1)
+       (let ((name (traits-type-node-mangle type-node))
+             (base (traits-type-node-base type-node)))
+         (if (and name base)
+             (values (list name) (list base) t)
+             (values nil nil nil))))
       (t
-       (values nil nil)))))
+       (values nil nil nil)))))
 
 (defun traits-register-impl-member (trait-def target-label substitutions node seen-names)
   "Validate one (def-fn ...) member of a def-impl for TRAIT-DEF and TARGET-LABEL.
@@ -867,7 +895,7 @@
                (params-node (third kids))
                (arrow-node (fourth kids))
                (ret-node (fifth kids))
-               (ret-name (and ret-node (node-symbol-name ret-node)))
+               (ret-name (and ret-node (traits-type-node-mangle ret-node)))
                (bang-node (sixth kids))
                (effects-node (seventh kids))
                (body-forms (nthcdr 7 kids)))
@@ -1024,25 +1052,31 @@
              (arity (length (traits-trait-def-type-params trait-def))))
         (when foreign-trait-p
           (setf (traits-context-import-trait-ref-seen context) t))
-        (multiple-value-bind (target-types targets-ok)
+        (multiple-value-bind (target-types target-bases targets-ok)
             (traits-parse-impl-targets type-node trait-def)
           (cond
             ((not targets-ok)
              (traits-diag type-node "DRG-E3003"
                           :expected (if (> arity 1)
                                         (format nil "a bracket list of ~D concrete type names" arity)
-                                        "a concrete type name")
+                                        "a concrete type name or generic instantiation")
                           :found (traits-describe type-node)
                           :message (format nil "def-impl ~A has invalid target type(s) for arity ~D."
                                            trait-name arity)
                           :repair-hint (if (> arity 1)
                                            "write (def-impl trait [type-a type-b] ...)"
-                                           "target a primitive type or a type declared in this module")))
-            ((some (lambda (tname) (not (gethash tname (traits-context-types context))))
-                   target-types)
-             (let ((bad (find-if-not (lambda (tname)
-                                       (gethash tname (traits-context-types context)))
-                                     target-types)))
+                                           "target a primitive type, a type declared in this module, or a generic instantiation")))
+            ((some (lambda (tname tbase)
+                     (not (or (gethash tname (traits-context-types context))
+                              (and (not (string= tname tbase))
+                                   (gethash tbase (traits-context-generic-types context))))))
+                   target-types target-bases)
+             (let ((bad (loop for tname in target-types
+                              for tbase in target-bases
+                              unless (or (gethash tname (traits-context-types context))
+                                         (and (not (string= tname tbase))
+                                              (gethash tbase (traits-context-generic-types context))))
+                                return tname)))
                (traits-diag type-node "DRG-E3003"
                             :expected "a primitive type or a concrete type declared in this module"
                             :found bad
@@ -1076,9 +1110,9 @@
                                                   trait-name type-label (first mods) (second mods))
                                  :repair-hint "keep only one def-impl for this (trait, type) pair")))
                  ((and foreign-trait-p
-                       (notany (lambda (tname)
-                                 (gethash tname (traits-context-owned-types context)))
-                               target-types))
+                       (notany (lambda (tbase)
+                                 (gethash tbase (traits-context-owned-types context)))
+                               target-bases))
                   (traits-diag node "DRG-E3003"
                                :expected "either a local trait or a type declared in this module"
                                :found (format nil "orphan impl of ~A (owned by ~A) for ~A in module ~A"
@@ -1462,7 +1496,9 @@
          (bracket (second kids))
          (target-info (gethash name (traits-context-generic-decls context))))
     (when (and target-info (traits-generic-info-bounds target-info))
-      (multiple-value-bind (type-names ok) (traits-bracket-names bracket)
+      (let* ((raw-args (and (traits-bracket-p bracket) (node-children bracket)))
+             (type-names (mapcar #'traits-type-node-mangle raw-args))
+             (ok (and raw-args (every #'stringp type-names))))
         (when (and ok (= (length type-names)
                          (length (traits-generic-info-params target-info))))
           (loop for param in (traits-generic-info-params target-info)
@@ -1840,6 +1876,33 @@
                        (ast-node-span node))
         node)))
 
+(defun traits-rewrite-def-enum (node context)
+  "Strip trait bounds from a generic def-enum header if present."
+  (let* ((kids (node-children node))
+         (name (node-symbol-name (second kids)))
+         (ginfo (and name (gethash name (traits-context-generic-decls context)))))
+    (if (and ginfo (traits-generic-info-bounds ginfo))
+        (make-ast-node :list
+                       (append (list (first kids) (second kids)
+                                     (traits-strip-bounds-bracket
+                                      (third kids) (traits-generic-info-params ginfo)))
+                               (cdddr kids))
+                       (ast-node-span node))
+        node)))
+
+(defun traits-emitted-fn-names (context)
+  "Return the sorted list of synthetic impl def-fn names emitted by CONTEXT."
+  (when context
+    (let ((names '()))
+      (maphash (lambda (key rec)
+                 (declare (ignore key))
+                 (let ((prefix (traits-impl-record-mangled-prefix rec)))
+                   (dolist (member (traits-impl-record-members rec))
+                     (push (concatenate 'string prefix (traits-impl-member-name member))
+                           names))))
+               (traits-context-impls context))
+      (sort names #'string<))))
+
 (defun traits-rewrite-exports (node context)
   "Remove exported trait names from (exports ...) so IR checker sees only functions."
   (let ((trait-names (traits-context-exported-trait-names context)))
@@ -1915,6 +1978,8 @@
          (push (traits-rewrite-def-fn member context) members))
         ((equal "def-struct" (traits-member-head member))
          (push (traits-rewrite-def-struct member context) members))
+        ((equal "def-enum" (traits-member-head member))
+         (push (traits-rewrite-def-enum member context) members))
         (t
          (push (traits-rewrite-expr member context nil nil nil nil) members))))
     (unless emitted
@@ -2031,7 +2096,9 @@
               ((traits-generic-decl-head-p member "def-fn")
                (traits-register-generic-decl member :fn context))
               ((traits-generic-decl-head-p member "def-struct")
-               (traits-register-generic-decl member :struct context))))
+               (traits-register-generic-decl member :struct context))
+              ((traits-generic-decl-head-p member "def-enum")
+               (traits-register-generic-decl member :enum context))))
           (if (not (or (traits-has-activity-p context)
                        import-traits
                        private-traits
