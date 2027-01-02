@@ -132,47 +132,47 @@ previous output.
 `run_ffi_demo_wasm.mjs` (supplying `env.drogen_c_mix`) and `run_ffi_demo_c99.c` (linked
 with the C implementation in `ffi_helper.c`) assert the same results on both backends.
 
-## 9. Planned Extension: Structs, Views, and Callbacks (Planned, #182)
+## 9. Extended FFI: Structs, Views, and Callbacks (Implemented, #182)
 
-**Planned (#182), not yet implemented on `main`.** Sections 1 to 8 describe the scalar-only
-behavior of v0.1 and stay exactly as written. This section is the normative target for the
-follow-up work, and until it lands a `def-extern` whose parameter or return type is a
-struct, a pointer, a view, or a callback is still rejected with `DRG-E3003`, because
-section 2 of v0.1 admits only the scalar ABI types.
+**Implemented (#182).** Sections 1 to 8 describe the scalar-only behavior of v0.1, which
+remains byte-identical for every scalar-only `def-extern` module and every non-FFI module.
+This section documents the implemented extensions for C-compatible structs by value, typed
+and nullable pointers, slice and string view descriptors, explicit NUL-terminated copy
+helpers, and C callback function pointers. Section 9.5 (header binding generator/exporter)
+is tracked separately under #183.
 
-Every rule below is written so that a future implementation can land each part
-independently without changing the bytes a v0.1 module produces.
+Every rule below preserves byte-identical output for existing v0.1 scalar-only modules.
 
-### 9.1 Structs by value and typed pointers (#169, #170)
+### 9.1 Structs by value and typed pointers (#169, #170, #182)
 
-A C-compatible `struct` is one whose fields are all scalar ABI types of section 2, or
-another C-compatible struct, recursively. Its layout is the struct layout of
-`docs/ABI.md` section 4.1 with `MAX_ALIGN = 8`: fields in declaration order, no packing and
-no reordering, every padding byte zero, and the trailing padding part of the type. A struct
-that contains a view descriptor of section 9.2 is also C-compatible, because the descriptor
-is itself such a struct.
+A C-compatible `struct` is one whose fields are all scalar ABI types of section 2, view
+descriptors of section 9.2, typed or nullable pointers, or another C-compatible struct,
+recursively (with cycle checking). Its layout is the struct layout of `docs/ABI.md` section
+4.1 with `MAX_ALIGN = 8`: fields in declaration order, no packing and no reordering, every
+padding byte zero, and the trailing padding part of the type. Structs containing enums,
+arrays, `(res T E)`, non-pointer `(opt T)`, `(fn ...)`, or `(closure ...)` are rejected
+with `DRG-E3003`.
 
 Two spellings cross the boundary:
 
 | Spelling | Meaning | Carrier |
 | --- | --- | --- |
-| `T` where `T` is a C-compatible `struct` | the value is passed or returned by value | the aggregate rule of `docs/ABI.md` section 6.5 |
-| `(ptr T)` and `(mut-ptr T)` | a typed pointer to one value of `T`, as planned in `docs/ABI.md` section 5.1 (#169) | one 32-bit word, never an aggregate |
+| `T` where `T` is a C-compatible `struct` | the value is passed or returned by value | the aggregate/sret rule of `docs/ABI.md` section 6.5 |
+| `(ptr T)` and `(mut-ptr T)` | a typed pointer to one value of `T` (`u8` and `i8` byte lanes allowed) | one 32-bit word (`i32` / `int32_t`), never an aggregate |
+| `(opt (ptr T))` and `(opt (mut-ptr T))` | a nullable typed pointer (`opt` layout of `docs/ABI.md` section 4.4) | one 32-bit word (`i32` / `int32_t`) offset of the tagged union |
 
-By value, the aggregate of `docs/ABI.md` section 6.5 applies unchanged: the value crosses
-an `i32` linear memory offset, never a raw C struct, and a struct return uses the sret
-rule, so the caller supplies the destination address as the first parameter. On the C99
-backend the same bytes are transferred as the matching C struct type with the same field
-order and the same offsets.
+By value, the aggregate rule of `docs/ABI.md` section 6.5 applies unchanged: a struct
+parameter crosses as an `i32` linear memory offset (accepting either the struct type or an
+`i32` address from `stack-alloc` / `alloc-bytes`), never a raw C struct, and a struct
+return uses the sret rule: the caller supplies the destination address as the first `i32`
+parameter, the callee returns `unit` (`void`), and the compiler checks the resulting arity
+with `DRG-E3002`.
 
-By pointer, the planned pointer rule of `docs/ABI.md` section 5.1 applies: the address MUST
-be aligned to `align-of(T)`, the extent `[addr, addr + size-of(T))` MUST lie inside linear
-memory, and a violation traps deterministically before any byte moves. `(mut-ptr T)` is a
-borrow the callee may write through, and `(ptr T)` is a read-only borrow. A nullable
-parameter is spelled `(opt (ptr T))` with the `opt` layout of `docs/ABI.md` section 4.4, and
-the null sentinel is never a valid pointer payload.
-
-The struct-layout request is tracked under #170 and the pointer spelling under #169.
+By pointer, the alignment and bounds rules of `docs/ABI.md` section 5.1 apply. The runtime
+helpers `drg_opt_ptr_is_some` and `drg_opt_ptr_unwrap` in `include/drogen_rt.h` enforce
+valid tag (`0` or `1`), non-null payload, linear memory bounds, and natural alignment,
+trapping deterministically before any byte moves. Non-pointer option types such as `(opt i32)`
+and result types `(res T E)` are rejected with `DRG-E3003`.
 
 ### 9.2 Slice and string view descriptors
 
@@ -292,10 +292,12 @@ The two directions of header binding are planned under #183:
 The generator and the exporter read the same type mapping, so a header and the declared
 bindings cannot drift apart.
 
-### 9.6 Conformance (planned)
+### 9.6 Conformance (implemented, #182)
 
-The planned conformance suite adds one fixture per capability: a struct passed by value and
-returned through sret, a struct reached through `(ptr T)` and `(mut-ptr T)`, a `str` and a
-`(slice i32)` through the `{ ptr, len }` descriptor with an embedded zero byte, the explicit
-NUL copy helper followed by its explicit release, and a callback invoked from C. As with
-section 8, the WebAssembly and C99 backends MUST agree on every observable result.
+`tests/ffi-ext-tests.lisp` covers C-compatible structs by value and sret returns, typed
+pointers `(ptr T)` / `(mut-ptr T)` (including `u8` / `i8` byte lanes), nullable pointers
+`(opt (ptr T))`, view descriptors `str` / `bytes` / `(slice T)` (including embedded zero
+bytes), explicit NUL copy/free helpers in `include/drogen_rt.h`, `def-callback` trampolines
+on both C99 and WebAssembly (including `__indirect_function_table` invocation), negative
+diagnostics (`DRG-E3002`, `DRG-E3003`, `DRG-E3004`), emission determinism, and
+byte-identity preservation for scalar-only and non-FFI modules.

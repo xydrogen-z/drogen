@@ -45,6 +45,9 @@
   (import-p nil)
   (extern-p nil)
   (extern-symbol nil)
+  (extern-raw-params nil)
+  (extern-raw-ret nil)
+  (extern-sret-p nil)
   (node nil))
 
 (defstruct ir-module-env
@@ -54,7 +57,10 @@
   (types '())
   (fields '())
   (arrays '())
-  (enums '()))
+  (enums '())
+  (callbacks '())
+  (extern-sigs '())
+  (callback-sigs '()))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; AST helpers
@@ -229,7 +235,14 @@
           ((null label) (return-from ir-labelled-type nil))
           ((null payload) (push (format nil "(~A)" label) parts))
           (t
-           (let ((text (ir-canonical-type payload)))
+           (let ((text (or (ir-canonical-type payload)
+                           (and (string= head "struct")
+                                (ir-symbol-name payload)
+                                *ir-module-env*
+                                (assoc (ir-symbol-name payload)
+                                       (ir-module-env-fields *ir-module-env*)
+                                       :test #'string=)
+                                (ir-symbol-name payload)))))
              (unless text (return-from ir-labelled-type nil))
              (push (format nil "(~A ~A)" label text) parts))))))
     (format nil "(~A~{ ~A~})" head (nreverse parts))))
@@ -383,6 +396,205 @@
                                       names))
                       (ir-fn-type-text params ret names))))))))))))
 
+(defun ir-byte-lane-type-p (type-text)
+  "True when TYPE-TEXT is one of the byte lane types u8 or i8 allowed inside FFI
+   pointers and byte slices (docs/FFI.md section 9.2)."
+  (and (stringp type-text)
+       (member type-text '("u8" "i8") :test #'string=)))
+
+(defun ir-callback-type-name (type-text)
+  "The callback declaration name of a (callback name) canonical type text, or nil."
+  (when (and (stringp type-text)
+             (> (length type-text) 1)
+             (char= (char type-text 0) #\()
+             (char= (char type-text (1- (length type-text))) #\)))
+    (let* ((parts (ir-canonical-type-parts (subseq type-text 1 (1- (length type-text)))))
+           (head (first parts)))
+      (when (and head (string= head "callback") (= (length parts) 2))
+        (second parts)))))
+
+(defun ir-callback-type-p (type-text)
+  "True when TYPE-TEXT is a (callback name) type text of docs/FFI.md section 9.3."
+  (not (null (ir-callback-type-name type-text))))
+
+(defun ir-extern-inner-type-text (node)
+  "Render a type node inside (ptr T), (mut-ptr T), or (slice T), allowing byte lanes
+   u8/i8 and declared struct/type names in addition to canonical types."
+  (let ((sym (ir-symbol-name node)))
+    (cond
+      ((and sym (ir-byte-lane-type-p sym)) sym)
+      ((ir-canonical-type node))
+      ((and sym *ir-module-env*
+            (assoc sym (ir-module-env-fields *ir-module-env*) :test #'string=))
+       sym)
+      ((and sym *ir-module-env*
+            (assoc sym (ir-module-env-types *ir-module-env*) :test #'string=))
+       sym)
+      (t nil))))
+
+(defun ir-extern-type-text (node)
+  "Render a type node in an extern or callback declaration before (types ...) and
+   (callbacks ...) are necessarily collected. Preserves declared struct names,
+   (ptr T), (mut-ptr T), (opt (ptr T)), (slice T), and (callback name)."
+  (cond
+    ((ir-symbol-name node) (ir-symbol-name node))
+    ((ir-node-list-p node)
+     (let* ((kids (ir-children node))
+            (head (ir-head node))
+            (n (length kids)))
+       (cond
+         ((and head (string= head "callback") (= n 2))
+          (let ((target (ir-symbol-name (second kids))))
+            (and target (format nil "(callback ~A)" target))))
+         ((and head (member head '("ptr" "mut-ptr" "slice" "opt") :test #'string=) (= n 2))
+          (let ((inner (ir-extern-type-text (second kids))))
+            (and inner (format nil "(~A ~A)" head inner))))
+         (t (ir-canonical-type node)))))
+    (t nil)))
+
+(defun ir-nullable-ptr-type-p (type-text)
+  "True when TYPE-TEXT is (opt (ptr T)) or (opt (mut-ptr T))."
+  (multiple-value-bind (kind payload err) (ir-opt-res-parts type-text)
+    (declare (ignore err))
+    (and (eq kind :opt) (ir-ptr-type-p payload))))
+
+(defun ir-c-abi-struct-fields (type-text &optional fields-table)
+  "The field alist of TYPE-TEXT when it names a struct (either a declared struct name or
+   a canonical (struct ...) text), or nil otherwise."
+  (let ((table (or fields-table
+                   (and *ir-module-env* (ir-module-env-fields *ir-module-env*)))))
+    (cond
+      ((not (stringp type-text)) nil)
+      ((and table (assoc type-text table :test #'string=))
+       (cdr (assoc type-text table :test #'string=)))
+      ((and (> (length type-text) 8)
+            (string= "(struct " type-text :end2 8)
+            (char= (char type-text (1- (length type-text))) #\)))
+       (multiple-value-bind (nodes diags) (read-source type-text :file "<type>")
+         (when (and (null diags) (= (length nodes) 1))
+           (ir-type-fields (first nodes)))))
+      (t nil))))
+
+(defun ir-c-abi-type-p (type-text &key (allow-callback t) (allow-struct t) (allow-unit t)
+                                    (allow-byte-lane nil) (visited nil)
+                                    fields-table callbacks-table)
+  "True when TYPE-TEXT is a C ABI boundary type of docs/FFI.md section 2 and section 9.
+   Rejects (res T E), (opt T) where T is not a typed pointer, (fn ...), (closure ...),
+   (array ...), (tuple ...), enums, and structs containing any non-C-compatible field."
+  (cond
+    ((not (stringp type-text)) nil)
+    ((member type-text visited :test #'string=) nil)
+    ((member type-text '("i32" "i64" "u32" "u64" "f32" "f64" "bool") :test #'string=) t)
+    ((string= type-text "unit") allow-unit)
+    ((and allow-byte-lane (ir-byte-lane-type-p type-text)) t)
+    ((member type-text '("str" "bytes") :test #'string=) t)
+    ((ir-slice-element-type type-text)
+     (let ((elem (ir-slice-element-type type-text)))
+       (ir-c-abi-type-p elem
+                        :allow-callback nil
+                        :allow-struct t
+                        :allow-unit nil
+                        :allow-byte-lane t
+                        :visited visited
+                        :fields-table fields-table
+                        :callbacks-table callbacks-table)))
+    ((ir-ptr-type-p type-text)
+     (let ((pointee (ir-ptr-pointee-type type-text)))
+       (ir-c-abi-type-p pointee
+                        :allow-callback nil
+                        :allow-struct t
+                        :allow-unit nil
+                        :allow-byte-lane t
+                        :visited visited
+                        :fields-table fields-table
+                        :callbacks-table callbacks-table)))
+    ((ir-nullable-ptr-type-p type-text)
+     (multiple-value-bind (kind payload err) (ir-opt-res-parts type-text)
+       (declare (ignore kind err))
+       (ir-c-abi-type-p payload
+                        :allow-callback nil
+                        :allow-struct t
+                        :allow-unit nil
+                        :allow-byte-lane t
+                        :visited visited
+                        :fields-table fields-table
+                        :callbacks-table callbacks-table)))
+    ((ir-callback-type-p type-text)
+     (and allow-callback
+          (let ((cb-name (ir-callback-type-name type-text))
+                (table (or callbacks-table
+                           (and *ir-module-env* (ir-module-env-callbacks *ir-module-env*)))))
+            (and cb-name table (not (null (assoc cb-name table :test #'string=)))))))
+    ((and allow-struct (ir-c-abi-struct-fields type-text fields-table))
+     (let ((fields (ir-c-abi-struct-fields type-text fields-table))
+           (next-visited (cons type-text visited)))
+       (and (not (null fields))
+            (every (lambda (field)
+                     (ir-c-abi-type-p (cdr field)
+                                      :allow-callback nil
+                                      :allow-struct t
+                                      :allow-unit nil
+                                      :allow-byte-lane t
+                                      :visited next-visited
+                                      :fields-table fields-table
+                                      :callbacks-table callbacks-table))
+                   fields))))
+    (t nil)))
+
+(defun ir-c-abi-struct-p (type-text &optional fields-table)
+  "True when TYPE-TEXT is a C-compatible struct type of docs/FFI.md section 9.1."
+  (and (stringp type-text)
+       (not (null (ir-c-abi-struct-fields type-text fields-table)))
+       (ir-c-abi-type-p type-text
+                        :allow-callback nil
+                        :allow-struct t
+                        :allow-unit nil
+                        :fields-table fields-table)))
+
+(defun ir-c-abi-type-size-align (type-text &optional fields-table visited)
+  "The (values size align) of a C ABI type of docs/FFI.md section 9."
+  (cond
+    ((not (stringp type-text)) (values nil nil))
+    ((member type-text visited :test #'string=) (values nil nil))
+    ((member type-text '("u8" "i8") :test #'string=) (values 1 1))
+    ((member type-text '("bool" "i32" "u32" "f32") :test #'string=) (values 4 4))
+    ((member type-text '("i64" "u64" "f64") :test #'string=) (values 8 8))
+    ((string= type-text "unit") (values 0 1))
+    ((or (ir-ptr-type-p type-text)
+         (ir-nullable-ptr-type-p type-text)
+         (ir-callback-type-p type-text))
+     (values 4 4))
+    ((or (member type-text '("str" "bytes") :test #'string=)
+         (ir-slice-element-type type-text))
+     (values 8 4))
+    ((ir-c-abi-struct-fields type-text fields-table)
+     (multiple-value-bind (entries total align)
+         (ir-c-abi-struct-layout (ir-c-abi-struct-fields type-text fields-table)
+                                 fields-table
+                                 (cons type-text visited))
+       (declare (ignore entries))
+       (values total align)))
+    (t (values nil nil))))
+
+(defun ir-c-abi-struct-layout (fields &optional fields-table visited)
+  "The deterministic layout (values entries total align) of a C-compatible struct,
+   supporting scalar ABI fields, view descriptors ({ ptr, len }, size 8, align 4),
+   typed pointers, nullable pointers, and nested C-compatible structs."
+  (let ((offset 0)
+        (max-align 1)
+        (entries '()))
+    (dolist (field fields)
+      (multiple-value-bind (size falign)
+          (ir-c-abi-type-size-align (cdr field) fields-table visited)
+        (when (null size)
+          (return-from ir-c-abi-struct-layout (values nil nil nil)))
+        (let* ((capped (min falign 8))
+               (at (ir-align-up offset capped)))
+          (push (list (car field) (cdr field) at size) entries)
+          (setf offset (+ at size))
+          (setf max-align (max max-align capped)))))
+    (values (nreverse entries) (ir-align-up offset max-align) max-align)))
+
 (defun ir-compound-type (node)
   "Render a compound type node as canonical type text, or nil when invalid."
   (let* ((kids (ir-children node))
@@ -391,9 +603,15 @@
     (cond
       ((and head (string= head "fn"))
        (ir-fn-type-node-text node))
-      ((and head (member head '("ptr" "mut-ptr" "slice" "opt") :test #'string=))
-       (let ((inner (and (= n 2) (ir-canonical-type (second kids)))))
+      ((and head (string= head "callback"))
+       (let ((target (and (= n 2) (ir-symbol-name (second kids)))))
+         (and target (format nil "(callback ~A)" target))))
+      ((and head (member head '("ptr" "mut-ptr" "slice") :test #'string=))
+       (let ((inner (and (= n 2) (ir-extern-inner-type-text (second kids)))))
          (and inner (format nil "(~A ~A)" head inner))))
+      ((and head (string= head "opt"))
+       (let ((inner (and (= n 2) (ir-canonical-type (second kids)))))
+         (and inner (format nil "(opt ~A)" inner))))
       ((and head (member head '("own" "borrow" "borrow-mut") :test #'string=))
        (let ((inner (and (= n 2) (ir-type-text (second kids)))))
          (and inner (format nil "(~A ~A)" head inner))))
@@ -426,6 +644,7 @@
          ((not (null (nth-value 0 (ir-opt-res-parts name)))) name)
          ((not (null (ir-slice-element-type name))) name)
          ((ir-ptr-type-p name) name)
+         ((ir-callback-type-p name) name)
          ((ir-ownership-type-p name) name)
          ((nth-value 3 (ir-fn-type-parts name)) name)
          ((nth-value 3 (ir-closure-type-parts name)) name)
@@ -1127,6 +1346,52 @@
             (ast-node-value value-node)
             nil))))
 
+(defun ir-parse-extern-bindings (node kind)
+  "Parse a (params ...) member of an extern or callback declaration, preserving
+   declared struct names, byte lanes inside pointers/slices, and (callback name)."
+  (let ((result '())
+        (seen '()))
+    (dolist (entry (rest (ir-children node)))
+      (let* ((kids (ir-children entry))
+             (name (ir-symbol-name (first kids)))
+             (type-node (second kids))
+             (type (and type-node (ir-extern-type-text type-node))))
+        (cond
+          ((or (null name) (null type-node))
+           (ir-diag "DRG-E3003" (ir-span entry)
+                    :expected (format nil "a ~A entry (name type)" kind)
+                    :found (ir-describe entry)
+                    :message (format nil "A ~A entry must be a list of a name and a type." kind)
+                    :repair-hint (format nil "write each ~A as (name type)" kind)))
+          ((member name seen :test #'string=)
+           (ir-diag "DRG-E3001" (ir-span entry)
+                    :expected "a distinct name"
+                    :found name
+                    :message (format nil "The ~A name ~A is declared twice." kind name)
+                    :repair-hint "rename or remove the duplicate entry"))
+          ((null type)
+           (ir-type-fail type-node (format nil "The ~A type of ~A" kind name)))
+          (t
+           (push name seen)
+           (push (cons name type) result)))))
+    (nreverse result)))
+
+(defun ir-parse-extern-ret (node)
+  "Parse a (ret T) member of an extern or callback declaration."
+  (let* ((kids (ir-children node))
+         (type-node (second kids)))
+    (cond
+      ((null type-node)
+       (ir-diag "DRG-E3003" (ir-span node)
+                :expected "(ret type)"
+                :found (ir-describe node)
+                :message "A ret member must name exactly one type."
+                :repair-hint "write (ret type), for example (ret i32)")
+       "unit")
+      (t (or (ir-extern-type-text type-node)
+             (ir-type-fail type-node "The return type")
+             "unit")))))
+
 (defun ir-extern-record (node)
   "The parsed record (name params ret effects symbol) of an (extern ...) node, or nil.
    Only valid extern nodes produce a record; the emitters call this after the checker has
@@ -1141,16 +1406,112 @@
            (symbol (and name (ir-extern-symbol-literal
                               (ir-member members "symbol") name))))
       (when (and name params-node ret-node effects-node symbol)
-        (let* ((params (ir-parse-bindings params-node "parameter"))
-               (ret (ir-parse-ret ret-node))
+        (let* ((params (ir-parse-extern-bindings params-node "parameter"))
+               (ret (ir-parse-extern-ret ret-node))
                (effects (ir-parse-effects effects-node)))
           (list name params ret effects symbol))))))
 
+(defun ir-callback-record (node)
+  "The parsed record (name params ret effects symbol) of a (callback ...) node, or nil."
+  (when (and (ir-node-list-p node) (equal "callback" (ir-head node)))
+    (let* ((kids (ir-children node))
+           (name (ir-symbol-name (second kids)))
+           (members (cddr kids))
+           (params-node (ir-member members "params"))
+           (ret-node (ir-member members "ret"))
+           (effects-node (ir-member members "effects"))
+           (symbol (and name (ir-extern-symbol-literal
+                              (ir-member members "symbol") name))))
+      (when (and name params-node ret-node effects-node symbol)
+        (let* ((params (ir-parse-extern-bindings params-node "parameter"))
+               (ret (ir-parse-extern-ret ret-node))
+               (effects (ir-parse-effects effects-node)))
+          (list name params ret effects symbol))))))
+
+(defun ir-callback-lookup (name)
+  "The callback record named NAME in the current module env, or nil."
+  (and *ir-module-env*
+       (cdr (assoc name (ir-module-env-callbacks *ir-module-env*) :test #'string=))))
+
+(defun ir-parse-callback (node)
+  "Parse one (callback ...) declaration, register its signature, and defer ABI type
+   validation until all (types ...) members are collected."
+  (let* ((kids (ir-children node))
+         (name-node (second kids))
+         (name (ir-symbol-name name-node))
+         (members (cddr kids))
+         (params-node (ir-member members "params"))
+         (ret-node (ir-member members "ret"))
+         (effects-node (ir-member members "effects"))
+         (symbol-node (ir-member members "symbol"))
+         (symbol (and name (ir-extern-symbol-literal symbol-node name))))
+    (cond
+      ((null name)
+       (ir-diag "DRG-E3003" (ir-span node)
+                :expected "a callback name symbol"
+                :found (ir-describe (second kids))
+                :message "A callback declaration must start with a name."
+                :repair-hint "write (callback name (params ...) (ret type) (effects ffi) (symbol \"c_name\"))") nil)
+      ((ir-callback-lookup name)
+       (ir-diag "DRG-E3003" (ir-span name-node)
+                :expected "a unique callback name"
+                :found name
+                :message (format nil "The callback name ~A is already declared in this module." name)
+                :repair-hint "rename the callback or remove the duplicate declaration") nil)
+      ((or (null params-node) (null ret-node) (null effects-node))
+       (ir-diag "DRG-E3003" (ir-span node)
+                :expected "(params ...) (ret type) (effects ffi)"
+                :found (ir-describe node)
+                :message (format nil "Callback ~A is missing a required member." name)
+                :repair-hint "write params, ret, and effects on every callback") nil)
+      ((and symbol-node (null symbol))
+       (ir-diag "DRG-E3003" (ir-span symbol-node)
+                :expected "a C symbol string"
+                :found (ir-describe symbol-node)
+                :message "The symbol member of a callback must name a C symbol string."
+                :repair-hint "write (symbol \"c_name\")") nil)
+      (t
+       (let* ((params (ir-parse-extern-bindings params-node "parameter"))
+              (ret (ir-parse-extern-ret ret-node))
+              (effects (ir-parse-effects effects-node))
+              (raw (mapcar #'ir-symbol-name (rest (ir-children effects-node))))
+              (record (list name params ret effects symbol)))
+         (when (and raw (not (member "ffi" raw :test #'string=)))
+           (ir-diag "DRG-E3004" (ir-span effects-node)
+                    :expected '("ffi")
+                    :found (or effects raw)
+                    :message (format nil "Callback ~A must declare the ffi effect." name)
+                    :repair-hint "declare the callback with (effects ffi)"))
+         (push (cons name record) (ir-module-env-callbacks *ir-module-env*))
+         (push (list record params-node ret-node) (ir-module-env-callback-sigs *ir-module-env*)))))
+    nil))
+
+(defun ir-validate-callback (entry)
+  "Validate parameter and return types of a parsed callback after all types are loaded."
+  (destructuring-bind (record params-node ret-node) entry
+    (destructuring-bind (name params ret effects symbol) record
+      (declare (ignore name effects symbol))
+      (dolist (param params)
+        (unless (ir-c-abi-type-p (cdr param) :allow-callback nil :allow-struct t :allow-unit nil)
+          (ir-diag "DRG-E3003" (ir-span params-node)
+                   :expected "a C ABI type (scalar, view, pointer, nullable pointer, or C-compatible struct)"
+                   :found (cdr param)
+                   :message (format nil "The callback parameter ~A has type ~A, which is not a C ABI callback type."
+                                    (car param) (cdr param))
+                   :repair-hint "use a scalar ABI type, view descriptor, typed pointer, or C-compatible struct")))
+      (unless (ir-c-abi-type-p ret :allow-callback nil :allow-struct t :allow-unit t)
+        (ir-diag "DRG-E3003" (ir-span ret-node)
+                 :expected "a C ABI return type"
+                 :found ret
+                 :message (format nil "The callback return type ~A is not a C ABI type." ret)
+                 :repair-hint "use a scalar ABI type, view descriptor, typed pointer, C-compatible struct, or unit")))))
+
 (defun ir-parse-extern (node)
-  "Parse one (extern ...) declaration, register its signature, and return it.
+  "Parse one (extern ...) declaration, register its signature, and defer ABI type
+   validation until all (types ...) and (callbacks ...) members are collected.
    An extern must declare the ffi effect (DRG-E3004 when it is absent), may only name a
-   C ABI type in its parameters and return type (DRG-E3003), and a duplicate extern name
-   is DRG-E3003."
+   C ABI type of docs/FFI.md section 2 or section 9 (DRG-E3003), and a duplicate extern
+   name is DRG-E3003."
   (let* ((kids (ir-children node))
          (name-node (second kids))
          (name (ir-symbol-name name-node))
@@ -1192,39 +1553,61 @@
                 :message "The symbol member of an extern must name a C symbol string."
                 :repair-hint "write (symbol \"c_name\")") nil)
       (t
-       (let* ((params (ir-parse-bindings params-node "parameter"))
-              (ret (ir-parse-ret ret-node))
+       (let* ((params (ir-parse-extern-bindings params-node "parameter"))
+              (ret (ir-parse-extern-ret ret-node))
               (effects (ir-parse-effects effects-node))
-              (raw (mapcar #'ir-symbol-name (rest (ir-children effects-node)))))
-         (dolist (param params)
-           (unless (member (cdr param) *ir-extern-abi-types* :test #'string=)
-             (ir-diag "DRG-E3003" (ir-span params-node)
-                      :expected *ir-extern-abi-types*
-                      :found (cdr param)
-                      :message (format nil "The extern parameter ~A has type ~A, which is not a C ABI type."
-                                       (car param) (cdr param))
-                      :repair-hint "use one of i32, i64, u32, u64, f32, f64, bool, or unit")))
-         (unless (member ret *ir-extern-abi-types* :test #'string=)
-           (ir-diag "DRG-E3003" (ir-span ret-node)
-                    :expected *ir-extern-abi-types*
-                    :found ret
-                    :message (format nil "The extern return type ~A is not a C ABI type." ret)
-                    :repair-hint "use one of i32, i64, u32, u64, f32, f64, bool, or unit"))
+              (raw (mapcar #'ir-symbol-name (rest (ir-children effects-node))))
+              (sig (make-ir-signature :name name
+                                      :params params
+                                      :ret ret
+                                      :effects effects
+                                      :import-p t
+                                      :extern-p t
+                                      :extern-symbol symbol
+                                      :extern-raw-params params
+                                      :extern-raw-ret ret
+                                      :node node)))
          (when (and raw (not (member "ffi" raw :test #'string=)))
            (ir-diag "DRG-E3004" (ir-span effects-node)
                     :expected '("ffi")
                     :found (or effects raw)
                     :message (format nil "Extern ~A must declare the ffi effect." name)
                     :repair-hint "declare the extern with (effects ffi)"))
-         (ir-register-fn (make-ir-signature :name name
-                                            :params params
-                                            :ret ret
-                                            :effects effects
-                                            :import-p t
-                                            :extern-p t
-                                            :extern-symbol symbol
-                                            :node node)))))
+         (ir-register-fn sig)
+         (push (list sig params-node ret-node) (ir-module-env-extern-sigs *ir-module-env*)))))
     nil))
+
+(defun ir-validate-extern (entry)
+  "Validate parameter and return types of a parsed extern after all (types ...) and
+   (callbacks ...) members are collected. Updates the signature for sret when the
+   declared return type is a C-compatible struct."
+  (destructuring-bind (sig params-node ret-node) entry
+    (let ((params (ir-signature-extern-raw-params sig))
+          (ret (ir-signature-extern-raw-ret sig)))
+      (dolist (param params)
+        (unless (ir-c-abi-type-p (cdr param)
+                                 :allow-callback t
+                                 :allow-struct t
+                                 :allow-unit nil)
+          (ir-diag "DRG-E3003" (ir-span params-node)
+                   :expected "a C ABI type (scalar, view, pointer, nullable pointer, C-compatible struct, or callback)"
+                   :found (cdr param)
+                   :message (format nil "The extern parameter ~A has type ~A, which is not a C ABI type."
+                                    (car param) (cdr param))
+                   :repair-hint "use a scalar ABI type, view descriptor, typed pointer, nullable pointer, C-compatible struct, or declared callback")))
+      (unless (ir-c-abi-type-p ret
+                               :allow-callback nil
+                               :allow-struct t
+                               :allow-unit t)
+        (ir-diag "DRG-E3003" (ir-span ret-node)
+                 :expected "a C ABI return type (scalar, view, pointer, nullable pointer, C-compatible struct, or unit)"
+                 :found ret
+                 :message (format nil "The extern return type ~A is not a C ABI type." ret)
+                 :repair-hint "use a scalar ABI type, view descriptor, typed pointer, nullable pointer, C-compatible struct, or unit"))
+      (when (ir-c-abi-struct-p ret)
+        (setf (ir-signature-extern-sret-p sig) t)
+        (setf (ir-signature-params sig) (cons (cons "_sret" ret) params))
+        (setf (ir-signature-ret sig) "unit")))))
 
 (defun ir-collect-global (node)
   "Parse one (global Name T (init ...)) declaration and register it.
@@ -1320,7 +1703,17 @@
                (label (ir-symbol-name (first pair)))
                (payload (second pair)))
           (when label
-            (push (cons label (or (and payload (ir-type-text payload)) "unit")) fields)))))
+            (push (cons label (or (and payload
+                                       (or (and (string= head "struct")
+                                                (ir-symbol-name payload)
+                                                *ir-module-env*
+                                                (assoc (ir-symbol-name payload)
+                                                       (ir-module-env-fields *ir-module-env*)
+                                                       :test #'string=)
+                                                (ir-symbol-name payload))
+                                           (ir-type-text payload)))
+                                  "unit"))
+                  fields)))))
     (nreverse fields)))
 
 (defun ir-layout-int (node)
@@ -1354,6 +1747,10 @@
   (let ((fields (ir-type-fields type-node)))
     (when fields
       (multiple-value-bind (entries total align) (ir-struct-layout fields)
+        (when (null total)
+          (multiple-value-bind (c-entries c-total c-align)
+              (ir-c-abi-struct-layout fields)
+            (setf entries c-entries total c-total align c-align)))
         (when total
           (let ((declared-size nil)
                 (declared-align nil)
@@ -1489,7 +1886,7 @@
       (multiple-value-bind (size falign) (ir-scalar-size-align (cdr field))
         (when (null size)
           (return-from ir-struct-layout (values nil nil nil)))
-        (let* ((capped (min falign *ir-max-align*))
+        (let* ((capped (min falign 8))
                (at (ir-align-up offset capped)))
           (push (list (car field) (cdr field) at size) entries)
           (setf offset (+ at size))
@@ -1912,7 +2309,7 @@
       (ir-own-check-fn sig))))
 
 (defparameter *ir-module-member-heads*
-  '("version" "imports" "externs" "globals" "types" "fns" "exports"))
+  '("version" "imports" "externs" "callbacks" "globals" "types" "fns" "exports"))
 
 (defun ir-check-member (member)
   "Dispatch one module member. Returns the two values of the member walk."
@@ -1931,6 +2328,9 @@
        nil)
       ((string= head "externs")
        (dolist (entry (rest (ir-children member))) (ir-parse-extern entry))
+       nil)
+      ((string= head "callbacks")
+       (dolist (entry (rest (ir-children member))) (ir-parse-callback entry))
        nil)
       ((string= head "globals")
        (dolist (entry (rest (ir-children member))) (ir-collect-global entry))
@@ -1970,6 +2370,12 @@
                :found "no version member"
                :message "An ir-module must declare (version \"0.1\")."
                :repair-hint "add (version \"0.1\") to the module"))
+    ;; Validate callbacks and externs after every (types ...) and (callbacks ...) member
+    ;; has been registered so forward references resolve cleanly.
+    (dolist (entry (nreverse (ir-module-env-callback-sigs *ir-module-env*)))
+      (ir-validate-callback entry))
+    (dolist (entry (nreverse (ir-module-env-extern-sigs *ir-module-env*)))
+      (ir-validate-extern entry))
     (dolist (name (remove-duplicates (nreverse fn-names) :test #'string= :from-end t))
       (let ((sig (ir-fn-lookup name)))
         (when (and sig (not (ir-signature-import-p sig)))
@@ -2031,6 +2437,7 @@
       ((string= head "if") (values (ir-check-if node scope labels sig) scope))
       ((string= head "call") (values (ir-check-call node scope labels sig) scope))
       ((string= head "fn-ref") (values (ir-check-fn-ref node scope sig) scope))
+      ((string= head "callback-ref") (values (ir-check-callback-ref node scope sig) scope))
       ((string= head "call-indirect")
        (values (ir-check-call-indirect node scope labels sig) scope))
       ((ir-io-builtin-p head)
@@ -2369,7 +2776,21 @@
                  :repair-hint (format nil "declare the ~A effect on ~A" tag (ir-signature-name sig))))))
   nil)
 
-(defun ir-check-call-arguments (name args param-types node scope labels sig)
+(defun ir-extern-arg-compatible-p (actual expected)
+  "True when an argument of type ACTUAL satisfies an extern parameter of type EXPECTED.
+   A C-compatible struct parameter crosses as an i32 linear memory offset (docs/ABI.md
+   section 6.5 and docs/FFI.md section 9.1), so either the struct type itself or an i32
+   address matches. All other types require exact equality."
+  (cond
+    ((string= actual expected) t)
+    ((and (ir-c-abi-struct-p expected) (string= actual "i32")) t)
+    ((and (ir-c-abi-struct-p expected)
+          (ir-c-abi-struct-p actual)
+          (equal (ir-c-abi-struct-fields actual) (ir-c-abi-struct-fields expected)))
+     t)
+    (t nil)))
+
+(defun ir-check-call-arguments (name args param-types node scope labels sig &optional extern-p)
   "Check the argument count and the argument types of a call."
   (cond
     ((/= (length args) (length param-types))
@@ -2383,7 +2804,10 @@
      (loop for arg in args
            for expected in param-types
            do (let ((actual (ir-expr-type arg scope labels sig)))
-                (when (and actual (not (string= actual expected)))
+                (when (and actual
+                           (not (if extern-p
+                                    (ir-extern-arg-compatible-p actual expected)
+                                    (string= actual expected))))
                   (ir-diag "DRG-E3003" (ir-span arg)
                            :expected expected
                            :found actual
@@ -2440,7 +2864,7 @@
                nil)
              (progn
                (ir-check-call-arguments name args (ir-signature-param-types callee)
-                                        node scope labels sig)
+                                        node scope labels sig (ir-signature-extern-p callee))
                (ir-check-call-effects name callee (ir-span node) sig)
                (ir-signature-ret callee))))))))
 
@@ -2479,6 +2903,89 @@
              (ir-fn-type-text (ir-signature-param-types callee)
                               (ir-signature-ret callee)
                               (ir-signature-effects callee))))))))
+
+(defun ir-check-callback-ref (node scope sig)
+  "Check (callback-ref cb-name fn-name) and return (callback cb-name).
+   Verifies that CB-NAME is a declared callback, FN-NAME is a top-level function in (fns ...)
+   (not an import, extern, or closure value), and that FN-NAME's parameter and return types
+   match CB-NAME's declared C callback signature (DRG-E3003 on any mismatch)."
+  (declare (ignore scope sig))
+  (let* ((kids (ir-children node))
+         (cb-node (second kids))
+         (fn-node (third kids))
+         (cb-name (ir-symbol-name cb-node))
+         (fn-name (ir-symbol-name fn-node)))
+    (cond
+      ((/= (length kids) 3)
+       (ir-diag "DRG-E3002" (ir-span node)
+                :expected "2 operands (callback-name fn-name)"
+                :found (format nil "~D operands" (1- (length kids)))
+                :message "A callback-ref takes a callback declaration name and a top-level function name."
+                :repair-hint "write (callback-ref cb-name fn-name)")
+       nil)
+      ((or (null cb-name) (null fn-name))
+       (ir-diag "DRG-E3003" (ir-span node)
+                :expected "two symbol names"
+                :found (ir-describe node)
+                :message "A callback-ref requires symbol names for the callback and target function."
+                :repair-hint "write (callback-ref cb-name fn-name)")
+       nil)
+      (t
+       (let ((cb (ir-callback-lookup cb-name))
+             (callee (ir-fn-lookup fn-name)))
+         (cond
+           ((null cb)
+            (ir-diag "DRG-E3003" (ir-span cb-node)
+                     :expected "a declared callback name"
+                     :found cb-name
+                     :message (format nil "Callback ~A is not declared in this module." cb-name)
+                     :repair-hint "declare the callback with (callbacks (callback ...))")
+            nil)
+           ((null callee)
+            (ir-diag "DRG-E3001" (ir-span fn-node)
+                     :expected "a top-level function declared in this module"
+                     :found fn-name
+                     :message (format nil "Callback target ~A names no declared function." fn-name)
+                     :repair-hint (format nil "declare a top-level function named ~A in (fns ...)" fn-name))
+            nil)
+           ((ir-signature-import-p callee)
+            (ir-diag "DRG-E3003" (ir-span fn-node)
+                     :expected "a top-level Drogen function"
+                     :found fn-name
+                     :message (format nil "Callback target ~A cannot be an import or extern." fn-name)
+                     :repair-hint "pass a top-level function declared in (fns ...)")
+            nil)
+           (t
+            (let ((cb-params (mapcar #'cdr (second cb)))
+                  (cb-ret (third cb))
+                  (fn-params (ir-signature-param-types callee))
+                  (fn-ret (ir-signature-ret callee)))
+              (cond
+                ((/= (length cb-params) (length fn-params))
+                 (ir-diag "DRG-E3003" (ir-span fn-node)
+                          :expected (format nil "~D callback parameters" (length cb-params))
+                          :found (format nil "~D function parameters" (length fn-params))
+                          :message (format nil "Function ~A has ~D parameters but callback ~A expects ~D."
+                                           fn-name (length fn-params) cb-name (length cb-params))
+                          :repair-hint "match the callback parameter list exactly")
+                 nil)
+                ((not (every #'ir-extern-arg-compatible-p fn-params cb-params))
+                 (ir-diag "DRG-E3003" (ir-span fn-node)
+                          :expected cb-params
+                          :found fn-params
+                          :message (format nil "Function ~A parameter types ~A do not match callback ~A types ~A."
+                                           fn-name fn-params cb-name cb-params)
+                          :repair-hint "match the callback parameter types exactly")
+                 nil)
+                ((not (ir-extern-arg-compatible-p fn-ret cb-ret))
+                 (ir-diag "DRG-E3003" (ir-span fn-node)
+                          :expected cb-ret
+                          :found fn-ret
+                          :message (format nil "Function ~A returns ~A but callback ~A expects ~A."
+                                           fn-name fn-ret cb-name cb-ret)
+                          :repair-hint "match the callback return type exactly")
+                 nil)
+                (t (format nil "(callback ~A)" cb-name)))))))))))
 
 (defun ir-check-call-indirect (node scope labels sig)
   "Check (call-indirect callee arg ...) and return the return type of the callee.

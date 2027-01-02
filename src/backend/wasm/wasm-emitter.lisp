@@ -350,6 +350,8 @@
     ("f64.promote_f32" . #xBB))
   "The WebAssembly MVP opcodes this backend can emit, keyed by text mnemonic.")
 
+(declaim (special *wasm-types*))
+
 (defun wasm-value-type (type-text)
   "The WebAssembly value type byte of a Core IR scalar type, or nil when unsupported."
   (cond
@@ -375,6 +377,11 @@
     ;; memory, which is the rep of docs/ABI.md section 5.1, so their WebAssembly value
     ;; type is i32 whatever the pointee type is.
     ((ir-ptr-type-p type-text) #x7F)
+    ;; A callback pointer of docs/FFI.md section 9.3 is one i32 funcref table slot.
+    ((ir-callback-type-p type-text) #x7F)
+    ;; A C-compatible struct passed by value crosses as an i32 linear memory offset
+    ;; (docs/ABI.md section 6.5 and docs/FFI.md section 9.1).
+    ((and *wasm-types* (ir-c-abi-struct-p type-text *wasm-types*)) #x7F)
     ;; A function reference of issue #70 is the i32 index of a funcref table entry, so
     ;; its WebAssembly value type is i32 whatever the signature of the function is.
     ((nth-value 3 (ir-fn-type-parts type-text)) #x7F)
@@ -515,6 +522,21 @@
   declaration order. A module that declares an extern without calling it emits no import,
   so an unreferenced extern never changes its bytes.")
 
+(defvar *wasm-callback-defs* nil
+  "The callback records declared in the module being emitted (docs/FFI.md section 9.3).")
+
+(defvar *wasm-ext-ffi-types* nil
+  "The struct field alist retained across wasm-assemble-module and wasm-wat-text so
+  wasm-extern-signature can identify sret struct returns cleanly.")
+
+(defvar *wasm-ext-ffi-memory-p* nil
+  "True when at least one referenced extern passes or returns a struct, pointer, nullable
+  pointer, or view descriptor, so the module exports its linear memory for the host.")
+
+(defvar *wasm-ext-ffi-table-p* nil
+  "True when the module declares callbacks and builds a funcref table, so the table is
+  exported as __indirect_function_table for host invocation.")
+
 (defvar *wasm-types* nil
   "An alist of struct type name to its field alist for the module being emitted.")
 
@@ -567,10 +589,43 @@
   "The number of io function imports the module being emitted declares."
   (length *wasm-io-imports*))
 
+(defun wasm-extern-carrier-type (type-text)
+  "The WebAssembly carrier type string for one extern parameter or return type."
+  (cond
+    ((member type-text '("i32" "i64" "u32" "u64" "f32" "f64" "bool" "unit") :test #'string=)
+     type-text)
+    (t "i32")))
+
+(defun wasm-extern-struct-return-p (record)
+  "True when extern RECORD returns a C-compatible struct by value (sret convention)."
+  (ir-c-abi-struct-p (third record) (or *wasm-types* *wasm-ext-ffi-types*)))
+
+(defun wasm-extern-uses-memory-p (record)
+  "True when extern RECORD transfers a struct, pointer, nullable pointer, or view descriptor
+   through linear memory (false for scalar-only v0.1 externs)."
+  (let ((types (cons (third record) (mapcar #'cdr (second record)))))
+    (some (lambda (ty)
+            (not (member ty '("i32" "i64" "u32" "u64" "f32" "f64" "bool" "unit") :test #'string=)))
+          types)))
+
 (defun wasm-extern-signature (record)
-  "The Type section signature key of one extern record."
-  (list (mapcar (lambda (param) (cdr param)) (second record))
-        (third record)))
+  "The Type section signature key of one extern record.
+   For a struct return (sret), prepends a leading i32 destination parameter and sets the
+   result to unit (docs/ABI.md section 6.5 and docs/FFI.md section 9.1)."
+  (let ((params (mapcar (lambda (param) (wasm-extern-carrier-type (cdr param)))
+                        (second record)))
+        (ret (third record)))
+    (if (wasm-extern-struct-return-p record)
+        (list (cons "i32" params) "unit")
+        (list params (wasm-extern-carrier-type ret)))))
+
+(defun wasm-module-callback-defs (node)
+  "The callback records the module node NODE declares, in declaration order."
+  (let* ((members (if (ir-node-list-p node) (cddr (ir-children node)) '()))
+         (cb-node (ir-member members "callbacks")))
+    (if cb-node
+        (remove nil (mapcar #'ir-callback-record (rest (ir-children cb-node))))
+        '())))
 
 (defun wasm-extern-import-count ()
   "The number of extern function imports the module being emitted declares."
@@ -1216,6 +1271,7 @@
       ((string= head "unop") (wasm-lower-operator (ir-symbol-name (second kids)) (cddr kids) node))
       ((string= head "call") (wasm-lower-call node))
       ((string= head "fn-ref") (wasm-lower-fn-ref node))
+      ((string= head "callback-ref") (wasm-lower-callback-ref node))
       ((string= head "call-indirect") (wasm-lower-call-indirect node))
       ((ir-io-builtin-p head) (wasm-lower-io-call head (rest kids)))
       ((wasm-host-builtin-p head) (wasm-lower-host-call head (rest kids)))
@@ -2421,8 +2477,10 @@
                  ((null item) nil)
                  ((not (ast-node-p item)) nil)
                  ((ir-node-list-p item)
-                  (when (equal "fn-ref" (ir-head item))
-                    (let ((name (ir-symbol-name (second (ir-children item)))))
+                  (when (member (ir-head item) '("fn-ref" "callback-ref") :test #'string=)
+                    (let ((name (if (equal "callback-ref" (ir-head item))
+                                    (ir-symbol-name (third (ir-children item)))
+                                    (ir-symbol-name (second (ir-children item))))))
                       (when name (push name referenced))))
                   (dolist (child (ir-children item)) (walk child))))))
       (walk node)
@@ -2461,6 +2519,24 @@
                   :found name
                   :message (format nil "The function ~A has no funcref table slot." name)
                   :repair-hint "reference a function declared in (fns ...)")
+       '())
+      (t (list (list "i32.const" slot))))))
+
+(defun wasm-lower-callback-ref (node)
+  "Lower (callback-ref cb-name fn-name) to the i32.const of the funcref table slot of
+   the top-level target function."
+  (let* ((name (ir-symbol-name (third (ir-children node))))
+         (slot (and name (wasm-fn-table-slot name))))
+    (cond
+      ((null name)
+       (wasm-fail (ir-span node) "a callback-ref without a target function name")
+       '())
+      ((null slot)
+       (wasm-diag "DRG-E4001" (ir-span node)
+                  :expected "a top-level function referenced by the module"
+                  :found name
+                  :message (format nil "The callback target ~A has no funcref table slot." name)
+                  :repair-hint "reference a top-level function declared in (fns ...)")
        '())
       (t (list (list "i32.const" slot))))))
 
@@ -2571,7 +2647,9 @@
       ((wasm-memory-builtin-p name)
        (let ((spec (ir-memory-op-spec name)))
          (if (ir-memory-op-store-p spec) "unit" (ir-memory-op-value-type spec))))
-      ((wasm-extern-record-of name) (third (wasm-extern-record-of name)))
+      ((wasm-extern-record-of name)
+       (let ((rec (wasm-extern-record-of name)))
+         (if (wasm-extern-struct-return-p rec) "unit" (third rec))))
       (t (and callee (wasm-function-return-type callee))))))
 
 (defun wasm-lower-const (node)
@@ -2745,6 +2823,8 @@
                 (append instructions (list (list "drop"))))))
          ((string= head "fn-ref")
           (append (wasm-lower-fn-ref node) (list (list "drop"))))
+         ((string= head "callback-ref")
+          (append (wasm-lower-callback-ref node) (list (list "drop"))))
          ((string= head "call-indirect")
           (let* ((instructions (wasm-lower-call-indirect node))
                  (callee-type (wasm-callee-type-text (second kids)))
@@ -3402,6 +3482,10 @@
         (*wasm-arena-alloc-index* nil)
         (*wasm-arena-reset-index* nil))
     (setf *wasm-fn-table* nil)
+    (setf *wasm-callback-defs* nil)
+    (setf *wasm-ext-ffi-types* nil)
+    (setf *wasm-ext-ffi-memory-p* nil)
+    (setf *wasm-ext-ffi-table-p* nil)
     (multiple-value-bind (check-ok check-diagnostics) (check-ir-module node)
       (unless check-ok
         (return-from wasm-compile-module
@@ -3428,9 +3512,13 @@
                         collect (cons (first entry) index)))
             (setf *wasm-extern-defs* (wasm-module-extern-defs node))
             (setf *wasm-extern-imports* (wasm-module-extern-imports node *wasm-extern-defs*))
+            (setf *wasm-callback-defs* (wasm-module-callback-defs node))
+            (setf *wasm-ext-ffi-memory-p*
+                  (some #'wasm-extern-uses-memory-p *wasm-extern-imports*))
             (setf *wasm-arena-used* (wasm-module-uses-arena-p node))
             (setf *wasm-stack-used* (wasm-module-uses-stack-p node))
-            (when (or *wasm-arena-used* *wasm-stack-used* *wasm-data-blob*)
+            (when (or *wasm-arena-used* *wasm-stack-used* *wasm-data-blob*
+                      *wasm-ext-ffi-memory-p*)
               (setf *wasm-memory-used* t))
             ;; An fs or env buffer shim hands the host a byte range of the linear memory, so
             ;; the module needs the Memory section and the memory export even when it
@@ -3441,12 +3529,15 @@
                                                       (+ (if *wasm-arena-used* 1 0)
                                                          (if *wasm-stack-used* 1 0))))
             (setf *wasm-types* (wasm-collect-types members))
+            (setf *wasm-ext-ffi-types* *wasm-types*)
             (setf *wasm-arrays* (wasm-collect-arrays members))
             (setf *wasm-enums* (wasm-collect-enums members))
             (let* ((functions (wasm-collect-functions members))
                    (helpers nil))
               (setf *wasm-functions* functions)
               (setf *wasm-fn-table* (wasm-collect-fn-refs node functions))
+              (setf *wasm-ext-ffi-table-p*
+                    (and *wasm-callback-defs* (wasm-fn-table-p)))
               (let ((index (wasm-total-import-count)))
                 (dolist (fn functions)
                   (setf (wasm-function-index fn) index)
@@ -3691,15 +3782,16 @@
     (wasm-append-bytes payload blob)
     (wasm-finish payload)))
 
-(defun wasm-export-section (exports &optional memory-export)
+(defun wasm-export-section (exports &optional memory-export table-export)
   "The Export section payload: the exported functions in declaration order, followed by
-   the memory export named memory when memory-export is true. The memory export is only
-   written for a module that uses print-str, whose host import reads the bytes of a str
-   from linear memory, so every other module keeps its bytes unchanged."
+   the memory export named memory when memory-export is true, and the funcref table export
+   named __indirect_function_table when table-export is true (for callback trampolines of
+   docs/FFI.md section 9.3). Scalar-only and non-FFI modules emit neither extra export."
   (let ((payload (wasm-buffer 32)))
     (wasm-append-bytes payload
                        (encode-u32-leb128 (+ (length exports)
-                                             (if memory-export 1 0))))
+                                             (if memory-export 1 0)
+                                             (if table-export 1 0))))
     (dolist (entry exports)
       (wasm-append-bytes payload (encode-name (car entry)))
       (wasm-push-byte payload #x00)
@@ -3707,6 +3799,10 @@
     (when memory-export
       (wasm-append-bytes payload (encode-name "memory"))
       (wasm-push-byte payload #x02)
+      (wasm-append-bytes payload (encode-u32-leb128 0)))
+    (when table-export
+      (wasm-append-bytes payload (encode-name "__indirect_function_table"))
+      (wasm-push-byte payload #x01)
       (wasm-append-bytes payload (encode-u32-leb128 0)))
     (wasm-finish payload)))
 
@@ -3735,7 +3831,9 @@
         (types (append (mapcar #'wasm-io-signature io-imports)
                        (mapcar #'wasm-extern-signature extern-imports)))
         (type-indices '())
-        (memory-export (wasm-io-export-memory-p io-imports)))
+        (memory-export (or (wasm-io-export-memory-p io-imports)
+                           *wasm-ext-ffi-memory-p*))
+        (table-export *wasm-ext-ffi-table-p*))
     (wasm-append-bytes out *wasm-magic*)
     (wasm-append-bytes out *wasm-version*)
     (dolist (fn functions)
@@ -3761,9 +3859,10 @@
     (when (or arena globals *wasm-stack-used*)
       (let ((*wasm-heap-base* (if data (+ 8 (length data)) 8)))
         (wasm-append-bytes out (encode-section 6 (wasm-global-section arena globals)))))
-    (when (or exports memory-export)
+    (when (or exports memory-export table-export)
       (wasm-append-bytes out
-                         (encode-section 7 (wasm-export-section exports memory-export))))
+                         (encode-section 7 (wasm-export-section exports memory-export
+                                                                table-export))))
     (when (wasm-fn-table-p)
       (wasm-append-bytes out (encode-section 9 (wasm-element-section functions))))
     (when functions
@@ -3951,21 +4050,22 @@
             (wasm-wat-result (third entry)))))
 
 (defun wasm-wat-extern-import (record)
-  "The WAT line of one env import of a referenced extern declaration of issue #76."
-  (let ((field (wasm-extern-import-field record)))
+  "The WAT line of one env import of a referenced extern declaration of issue #76 / #182."
+  (let* ((field (wasm-extern-import-field record))
+         (sig (wasm-extern-signature record))
+         (params (first sig))
+         (ret (second sig)))
     (format nil "  (import ~S ~S (func $~A~A~A))"
             *wasm-io-import-module*
             field
             (wasm-wat-id field)
-            (let ((params (mapcar (lambda (param) (cdr param)) (second record))))
-              (if params
-                  (format nil " (param ~{~A~^ ~})"
-                          (mapcar #'wasm-wat-value-type params))
-                  ""))
-            (let ((ret (third record)))
-              (if (string= ret "unit")
-                  ""
-                  (format nil " (result ~A)" (wasm-wat-value-type ret)))))))
+            (if params
+                (format nil " (param ~{~A~^ ~})"
+                        (mapcar #'wasm-wat-value-type params))
+                "")
+            (if (string= ret "unit")
+                ""
+                (format nil " (result ~A)" (wasm-wat-value-type ret))))))
 
 (defun wasm-wat-text (functions exports io-imports memory &optional arena data globals
                                                                    extern-imports)
@@ -4038,8 +4138,10 @@
             (push (format nil "  (export ~S (func $~A))" (car entry)
                           (wasm-wat-id (wasm-function-name fn)))
                   lines)))))
-    (when (wasm-io-export-memory-p io-imports)
+    (when (or (wasm-io-export-memory-p io-imports) *wasm-ext-ffi-memory-p*)
       (push "  (export \"memory\" (memory 0))" lines))
+    (when *wasm-ext-ffi-table-p*
+      (push "  (export \"__indirect_function_table\" (table 0))" lines))
     (push ")" lines)
     (format nil "~{~A~%~}" (nreverse lines))))
 

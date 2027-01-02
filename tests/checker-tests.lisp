@@ -3490,18 +3490,18 @@
       (check-source (checker-ffi-source :caller-params "(a f64) (b i32)"))
     (expect-rejected "an extern call argument type mismatch" diagnostics ok "DRG-E3003")
     (expect-diagnostic-fields "an extern call argument type mismatch" diagnostics))
-  ;; A non ABI parameter type is rejected cleanly.
+  ;; A non C ABI parameter type is rejected cleanly (view descriptor str is now allowed by #182).
   (multiple-value-bind (ok diagnostics)
-      (check-source (checker-ffi-source :extern-params "(s str)"
-                                        :caller-params "(s str)"
-                                        :call "(call ext-mix s)"))
-    (expect-rejected "an extern with a str parameter" diagnostics ok "DRG-E3003")
-    (expect-diagnostic-fields "an extern with a str parameter" diagnostics))
-  ;; A non ABI return type is rejected cleanly.
+      (check-source (checker-ffi-source :extern-params "(r (res i32 i32))"
+                                        :caller-params "(r (res i32 i32))"
+                                        :call "(call ext-mix r)"))
+    (expect-rejected "an extern with a res parameter" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "an extern with a res parameter" diagnostics))
+  ;; A non C ABI return type is rejected cleanly.
   (multiple-value-bind (ok diagnostics)
-      (check-source (checker-ffi-source :extern-ret "str" :caller-ret "str"))
-    (expect-rejected "an extern with a str return type" diagnostics ok "DRG-E3003")
-    (expect-diagnostic-fields "an extern with a str return type" diagnostics))
+      (check-source (checker-ffi-source :extern-ret "(opt i32)" :caller-ret "(opt i32)"))
+    (expect-rejected "an extern with a non-pointer opt return type" diagnostics ok "DRG-E3003")
+    (expect-diagnostic-fields "an extern with a non-pointer opt return type" diagnostics))
   ;; Two extern declarations with one name are rejected.
   (multiple-value-bind (ok diagnostics)
       (check-source
