@@ -45,9 +45,11 @@ static void drg_put_i32_le(int32_t ptr, int32_t val) {
   drg_fn_mem_x002dput_x002dbyte(ptr + 3, (u >> 24) & 0xFFu);
 }
 
+#if defined(DRG_ENABLE_NET)
 static int32_t drg_get_i32_le(int32_t ptr) {
   return drg_fn_mem_x002dget_x002di32(ptr);
 }
+#endif
 
 static void drg_put_ipv4(int32_t ptr, uint8_t a, uint8_t b, uint8_t c, uint8_t d, int32_t port) {
   int32_t i;
@@ -62,6 +64,7 @@ static void drg_put_ipv4(int32_t ptr, uint8_t a, uint8_t b, uint8_t c, uint8_t d
   drg_fn_mem_x002dput_x002dbyte(ptr + 11, d);
 }
 
+#if defined(DRG_ENABLE_NET)
 static void drg_put_bytes(int32_t ptr, const char *s, int32_t len) {
   int32_t i;
   for (i = 0; i < len; i += 1) {
@@ -95,10 +98,13 @@ static int32_t drg_wait_poll_one(int32_t sock, int32_t interest, int32_t timeout
   }
   return rc;
 }
+#endif
 
 int main(void) {
   int32_t addr = drg_fn_mem_x002dalloc(DRG_NET_ADDR_BYTES);
+#if defined(DRG_ENABLE_NET)
   int32_t addr2 = drg_fn_mem_x002dalloc(DRG_NET_ADDR_BYTES);
+#endif
   int32_t res = drg_fn_mem_x002dalloc(8);
   int32_t buf = drg_fn_mem_x002dalloc(128);
   int32_t out = drg_fn_mem_x002dalloc(128);
