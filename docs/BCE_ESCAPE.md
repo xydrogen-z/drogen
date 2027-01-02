@@ -2,13 +2,13 @@
 
 | Field | Value |
 | --- | --- |
-| Status | **Planned (#190), not yet implemented on `main`** |
+| Status | **Implemented (#190)** |
 | Version | 0.1 |
 | License | `AGPL-3.0-or-later` |
-| Related issues | #190 (this document), #189 (SSA Core IR optimizer, planned sibling), #170 (stack-allocated aggregates), #169 (typed pointers), #172 (`POINTER_ARITH.md`, pointer arithmetic and slice sub-ranging), #171 (`ALLOCATORS.md`, pool and slab allocators), #180 (`OWNERSHIP.md`), #179 (`defer` scope cleanup), #72 (the implemented deterministic Core IR optimizer) |
+| Related issues | #190 (this document), #189 (SSA Core IR optimizer), #170 (stack-allocated aggregates), #169 (typed pointers), #172 (`POINTER_ARITH.md`, pointer arithmetic and slice sub-ranging), #171 (`ALLOCATORS.md`, pool and slab allocators), #180 (`OWNERSHIP.md`), #179 (`defer` scope cleanup), #72 (the deterministic Core IR optimizer) |
 | Provenance | Cleanroom, original work. No third-party source, tables, or runtime code. |
 | Depends on | [CORE_IR.md](CORE_IR.md), [ABI.md](ABI.md), [ALLOCATORS.md](ALLOCATORS.md), [POINTER_ARITH.md](POINTER_ARITH.md), [OWNERSHIP.md](OWNERSHIP.md), [CAPABILITIES.md](CAPABILITIES.md), [DIAGNOSTICS.md](DIAGNOSTICS.md), [ARCHITECTURE.md](ARCHITECTURE.md) |
-| Implementation state | Planned. `main` ships the deterministic Core IR optimizer of issue #72 (`src/opt/optimize.lisp`) with constant folding, trivial branch selection, and dead pure temporary elimination only. `main` ships no range analysis, no bounds-check elimination, no escape lattice, no arena-to-stack promotion, no optimization report, and no `--opt-report` flag. |
+| Implementation state | Implemented in `src/opt/bce-escape.lisp`, wired into `optimize-ir-pipeline` (`src/opt/passes.lisp`) and `--opt-report` (`src/cli.lisp`), with unit and differential tests in `tests/opt-analysis-tests.lisp`. `:O0` remains strict identity. BCE rewrites provably safe `array-get`/`array-set` (and `stack-array-get`/`stack-array-set` inside `alloc`-effect functions) to unchecked address arithmetic + `mem-load-*`/`mem-store-*`; `slice-get`/`slice-set`/`ptr-add` are analyzed and reported in the decision map while kept checked in Core IR because no unchecked slice-pointer opcode exists without extending the Core IR instruction set. Escape analysis promotes eligible `no-escape` `(alloc Type (align A))` sites to the existing `#170` `stack-alloc`/`stack-field-*`/`stack-array-*` instructions at `:O2`/`:Os` inside arena-quiet functions, within the 1024-byte / 64-object / 8-byte alignment caps. |
 
 This document specifies the work of issue #190: two whole-function analyses over the Core IR
 of [CORE_IR.md](CORE_IR.md), a range analysis that lets a backend drop a bounds check that the
@@ -17,11 +17,11 @@ build an arena-allocated aggregate in the stack frame of the function instead. B
 compiler-internal: no surface form, no type, no effect tag, no runtime helper, and no
 diagnostic code is added to the language.
 
-Nothing here describes shipped behaviour. Every rule below is normative for the planned
-scope this document defines, and an implementation that does not satisfy it MUST keep the
-analysis side effect free and report the fallback, as section 3.6 and section 4.7 require.
-The planned surface of this document is one flag, `--opt-report`, and one numeric option,
-`--opt-level`, both described in section 5.3.
+Every rule below is normative for the implementation of issue #190. Any site that
+does not satisfy a proof or safety condition keeps its check or stays in the arena and
+reports the fallback, as section 3.6 and section 4.7 require.
+The CLI surface of this document is `--opt-report [<path>]`, paired with the existing
+`-O0|-O1|-O2|-Os` / `--opt-level 0|1|2|s` option group of `src/cli.lisp`.
 
 ## 1. Purpose, Scope, and Non-Goals
 
@@ -676,10 +676,10 @@ passes no `--opt-report` and reads no new flag sees no new file and no new line 
 
 ### 5.3 The `--opt-report` flag and its JSON shape
 
-**Planned (#190), not implemented on `main`.** The flag is one of the options of the existing
-`drogen build` command, parsed the same way as `--max-mem` and `--contracts` of
-`src/cli.lisp`: the option is recognised when present, and a value it cannot use is a usage
-error in the same way those two options report one.
+**Implemented (#190).** The flag is one of the options of the existing
+`drogen build` command in `src/cli.lisp`. When passed without a following non-flag path
+it writes the JSON report to stdout; when passed as `--opt-report <path>` it writes the
+same text to `<path>`, replacing it. When absent, no report text is produced.
 
 | Form | Meaning |
 | --- | --- |
@@ -743,13 +743,16 @@ Rules of the shape:
 - A level 0 build with `--opt-report` writes the same object with `"opt_level": 0` and every
   counter zero, because the flag reports and does not enable an analysis.
 
-## 6. Conformance and Verification Plan (Planned, #190)
+## 6. Conformance and Verification Plan (Implemented, #190)
 
 ### 6.1 Gate
 
-The implementation that lands #190 is accepted only when every item below holds. No Lisp build
-and no test is run for this document, because the change is documentation only; the plan is
-the acceptance gate of the implementation.
+Implemented checks live in `tests/opt-analysis-tests.lisp` (registered in `drogen.asd` and
+`tests/suite.lisp`) covering range/BCE elision, trap preservation (`trap-late-index`,
+`trap-negative-index`, `trap-arm-leak`, `trap-after-store`, `trap-after-call`, `trap-wrap`,
+`trap-div-zero`), escape analysis and promotion caps/fallback reasons, `--opt-report` JSON
+schema and determinism, `:O0` identity, and `:O0` vs `:O2` differential parity (including
+Node.js WebAssembly execution when available).
 
 ### 6.2 Differential parity of ON and OFF
 
@@ -856,7 +859,7 @@ expected value. On `main` today every fixture of section 6.4 that requires a pro
 expected to report `backend-unsupported` rather than to fail, so the runner distinguishes the
 planned unsupported case from a failing check.
 
-## 7. Provenance (Planned, #190)
+## 7. Provenance (Implemented, #190)
 
 This document is original cleanroom work released under `AGPL-3.0-or-later`, and it follows
 the policy of [CLEANROOM.md](CLEANROOM.md). Every rule of it is derived from documents this

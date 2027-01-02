@@ -898,35 +898,40 @@
                              (ir-children node))))
       node))
 
-(defun ssa-pipeline-stats (folded branches dce passes rounds ssa-dce gvn inlined licm ufe)
+(declaim (ftype (function (t &key (:level t)) (values t t)) optimize-ir-bce-escape)
+         (ftype (function (t &optional t) t) opt-empty-report-plist))
+
+(defun ssa-pipeline-stats (folded branches dce passes rounds ssa-dce gvn inlined licm ufe
+                           &optional (bce-elided-constant 0) (bce-elided-range 0)
+                                     (bce-kept 0) (escape-promoted 0)
+                                     (escape-promoted-bytes 0) (escape-fallback 0))
   "The statistics record of one pipeline run, in one fixed key order."
   (list :folded folded :branches branches :dce dce :passes passes
         :ssa-rounds rounds :ssa-dce ssa-dce
-        :gvn gvn :inlined inlined :licm licm :ufe ufe))
+        :gvn gvn :inlined inlined :licm licm :ufe ufe
+        :bce-elided-constant bce-elided-constant
+        :bce-elided-range bce-elided-range
+        :bce-kept bce-kept
+        :escape-promoted escape-promoted
+        :escape-promoted-bytes escape-promoted-bytes
+        :escape-fallback escape-fallback))
 
-(defun optimize-ir-pipeline (node &key (level :O0))
-  "Optimize one Core IR module node with the pipeline of docs/SSA_OPTIMIZER.md section 4 at
-   the optimization level of section 2.2.
+(defun optimize-ir-pipeline-with-report (node &key (level :O0))
+  "Optimize one Core IR module node with the pipeline of docs/SSA_OPTIMIZER.md section 4
+   and the BCE/escape passes of docs/BCE_ESCAPE.md (#190).
 
-   LEVEL is one of the four keywords :O0, :O1, :O2, or :Os. Returns (values node stats),
-   where stats is the plist (:folded N :branches N :dce N :passes K :ssa-rounds N
-   :ssa-dce N :gvn N :inlined N :licm N :ufe N).
-
-   :O0 is the pure identity of section 2.2: it returns node itself, unchanged, and reports
-   every counter as zero. :O1 runs the #72 rewrite set and then, to a fixed point of at
-   most *opt-max-passes* rounds, the SSA constant propagation, copy propagation, and dead
-   pure instruction elimination of sections 4.3, 4.4 and 4.8. :O2 and :Os also run the
-   inlining, value numbering, and loop motion of sections 4.5, 4.6 and 4.7 in the same
-   rounds, and then the unreachable function elimination of section 4.8 once, with the
-   stricter inline size guard of section 2.2 at :Os. The result is re-validated by the
-   output verification of section 4.10, and the input is returned unchanged whenever that
-   check fails, so the pipeline never emits a module the validator rejects."
+   Returns (values optimized-node stats-plist report-plist). :O0 is the strict identity:
+   it returns node itself unchanged, with all stats and report counters zero."
   (let ((effective (or level :O0)))
     (cond
       ((null node)
-       (values node (ssa-pipeline-stats 0 0 0 0 0 0 0 0 0 0)))
+       (values node
+               (ssa-pipeline-stats 0 0 0 0 0 0 0 0 0 0)
+               (opt-empty-report-plist :O0 nil)))
       ((eq effective :O0)
-       (values node (ssa-pipeline-stats 0 0 0 0 0 0 0 0 0 0)))
+       (values node
+               (ssa-pipeline-stats 0 0 0 0 0 0 0 0 0 0)
+               (opt-empty-report-plist :O0 node)))
       (t
        (multiple-value-bind (rewritten stats) (optimize-ir-module node :level 1)
          (let ((current rewritten)
@@ -955,11 +960,39 @@
                (when (> removed 0)
                  (setf current next)
                  (incf ufe removed))))
-           (if (not (check-ir-module current))
-               (values node (ssa-pipeline-stats 0 0 0 0 0 0 0 0 0 0))
-               (values current
-                       (ssa-pipeline-stats (getf stats :folded)
-                                           (getf stats :branches)
-                                           (getf stats :dce)
-                                           (getf stats :passes)
-                                           rounds ssa-dce gvn inlined licm ufe)))))))))
+           ;; Run BCE (at :O1/:O2/:Os) and escape promotion (at :O2/:Os), guarded by
+           ;; check-ir-module inside optimize-ir-bce-escape.
+           (multiple-value-bind (after-be report)
+               (optimize-ir-bce-escape current :level effective)
+             (let ((final (if (check-ir-module after-be) after-be nil)))
+               (if (null final)
+                   (values node
+                           (ssa-pipeline-stats 0 0 0 0 0 0 0 0 0 0)
+                           (opt-empty-report-plist effective node))
+                   (let ((bce (getf report :bce))
+                         (esc (getf report :escape)))
+                     (values final
+                             (ssa-pipeline-stats (getf stats :folded)
+                                                 (getf stats :branches)
+                                                 (getf stats :dce)
+                                                 (getf stats :passes)
+                                                 rounds ssa-dce gvn inlined licm ufe
+                                                 (or (getf bce :elided-constant) 0)
+                                                 (or (getf bce :elided-range) 0)
+                                                 (or (getf bce :kept) 0)
+                                                 (or (getf esc :promoted) 0)
+                                                 (or (getf esc :promoted-bytes) 0)
+                                                 (or (getf esc :fallback) 0))
+                             report)))))))))))
+
+(defun optimize-ir-pipeline (node &key (level :O0))
+  "Optimize one Core IR module node with the pipeline of docs/SSA_OPTIMIZER.md section 4 at
+   the optimization level of section 2.2, including BCE and escape analysis (#190).
+
+   LEVEL is one of the four keywords :O0, :O1, :O2, or :Os. Returns (values node stats).
+   :O0 is the pure identity of section 2.2: it returns node itself, unchanged, and reports
+   every counter as zero."
+  (multiple-value-bind (optimized stats report)
+      (optimize-ir-pipeline-with-report node :level level)
+    (declare (ignore report))
+    (values optimized stats)))

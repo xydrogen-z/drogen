@@ -35,6 +35,7 @@
                "        [--contracts check|strip] [--emit-sourcemap <path>]"
                " [--public-name <name>]"
                " [-O0|-O1|-O2|-Os|--opt-level 0|1|2|s]"
+               " [--opt-report [<path>]]"
                " [--no-cache] [--cache-dir <dir>]"
                (string #\Newline)
                "  query <file> [--format json|sexp]" (string #\Newline)
@@ -81,15 +82,40 @@
 (defun cli-positionals (args)
   "The positional tokens of ARGS, without option names and their values."
   (let ((result '())
-        (skip nil))
-    (dolist (arg args)
-      (cond
-        (skip (setf skip nil))
-        ((not (stringp arg)) nil)
-        ((cli-value-option-p arg) (setf skip t))
-        ((and (> (length arg) 0) (char= (char arg 0) #\-)) nil)
-        (t (push arg result))))
+        (rest args))
+    (loop while rest do
+      (let ((arg (first rest))
+            (tail (rest rest)))
+        (cond
+          ((not (stringp arg)) (setf rest tail))
+          ((string= arg "--opt-report")
+           ;; --opt-report takes an optional path when followed by a non-flag token
+           (if (and tail (stringp (first tail))
+                    (not (and (> (length (first tail)) 0)
+                              (char= (char (first tail) 0) #\-))))
+               (setf rest (rest tail))
+               (setf rest tail)))
+          ((cli-value-option-p arg)
+           (setf rest (if tail (rest tail) tail)))
+          ((and (> (length arg) 0) (char= (char arg 0) #\-))
+           (setf rest tail))
+          (t
+           (push arg result)
+           (setf rest tail)))))
     (nreverse result)))
+
+(defun cli-opt-report-option (args)
+  "Parse the optional --opt-report [<path>] option of ARGS.
+   Returns (values present-p path), where path is nil when the report goes to stdout."
+  (let ((rest (member "--opt-report" args :test #'string=)))
+    (if (null rest)
+        (values nil nil)
+        (let ((next (second rest)))
+          (if (and (stringp next)
+                   (> (length next) 0)
+                   (not (char= (char next 0) #\-)))
+              (values t next)
+              (values t nil))))))
 
 (defun cli-diag-format-ok-p (value)
   (or (string= value "json") (string= value "sexp")))
@@ -169,17 +195,26 @@
     (:Os "Os")
     (t "O0")))
 
-(defun cli-optimize-ir (ir level)
+(defun cli-optimize-ir (ir level &key collect-report)
   "Optimize one Core IR module node IR with the pipeline of docs/SSA_OPTIMIZER.md
-   section 4 at LEVEL and return the optimized node. :O0 returns IR itself, so a build at
-   the default level is byte for byte the build of a compiler without the optimizer. Never
-   signals: the pipeline itself falls back to its input whenever the output verification of
-   section 4.10 rejects its result."
-  (if (or (null ir) (eq (or level :O0) :O0))
-      ir
-      (multiple-value-bind (optimized stats) (optimize-ir-pipeline ir :level level)
-        (declare (ignore stats))
-        optimized)))
+   section 4 and BCE/escape (#190) at LEVEL. Returns (values optimized report-plist) when
+   COLLECT-REPORT is true, or optimized otherwise. :O0 returns IR itself unchanged."
+  (cond
+    ((null ir)
+     (if collect-report
+         (values ir (opt-empty-report-plist :O0 nil))
+         ir))
+    ((eq (or level :O0) :O0)
+     (if collect-report
+         (values ir (opt-empty-report-plist :O0 ir))
+         ir))
+    (t
+     (multiple-value-bind (optimized stats report)
+         (optimize-ir-pipeline-with-report ir :level level)
+       (declare (ignore stats))
+       (if collect-report
+           (values optimized report)
+           optimized)))))
 
 (defparameter *cli-default-max-mem-pages* 16
   "The linear memory page ceiling a build uses when --max-mem is absent: sixteen 64 KiB
@@ -635,36 +670,39 @@ run, and the envelope of the repaired text after --apply."
                              public-name)))))
 
 (defun cli-build-ir (ir output target err diag-format &optional
-                     (max-mem-pages *cli-default-max-mem-pages*) max-fuel &key (opt :O0))
-  "Validate the lowered Core IR node IR, optimize it at the OPT level of issue #189 when
-   that level is not the default :O0, and emit TARGET into OUTPUT, metered at MAX-FUEL
-   when given."
+                     (max-mem-pages *cli-default-max-mem-pages*) max-fuel &key (opt :O0)
+                       report-sink)
+  "Validate the lowered Core IR node IR, optimize it at the OPT level when that level is
+   not the default :O0, and emit TARGET into OUTPUT, metered at MAX-FUEL when given.
+   When REPORT-SINK is a cons cell, its car is populated with the report plist."
   (multiple-value-bind (ok diagnostics) (check-ir-module ir)
     (if (not ok)
         (progn (cli-emit-diagnostics diagnostics err diag-format) 1)
-        (let ((ir (cli-optimize-ir ir opt)))
+        (multiple-value-bind (opt-ir report)
+            (cli-optimize-ir ir opt :collect-report (not (null report-sink)))
+          (when report-sink (setf (car report-sink) report))
           (cond
             ((string= target "wasm")
              (multiple-value-bind (bytes emit-diagnostics)
-                 (emit-wasm-module ir :max-mem-pages max-mem-pages :max-fuel max-fuel)
+                 (emit-wasm-module opt-ir :max-mem-pages max-mem-pages :max-fuel max-fuel)
                (if emit-diagnostics
                    (progn (cli-emit-diagnostics emit-diagnostics err diag-format) 1)
                    (progn (write-wasm-file bytes output) 0))))
             ((string= target "c")
              (multiple-value-bind (text emit-diagnostics)
-                 (emit-c99-module ir :max-mem-pages max-mem-pages :max-fuel max-fuel)
+                 (emit-c99-module opt-ir :max-mem-pages max-mem-pages :max-fuel max-fuel)
                (if emit-diagnostics
                    (progn (cli-emit-diagnostics emit-diagnostics err diag-format) 1)
                    (progn (write-c99-file text output) 0))))
             (t
              (multiple-value-bind (text emit-diagnostics)
-                 (emit-wat-module ir :max-fuel max-fuel)
+                 (emit-wat-module opt-ir :max-fuel max-fuel)
                (if emit-diagnostics
                    (progn (cli-emit-diagnostics emit-diagnostics err diag-format) 1)
                    (progn (cli-write-text-file text output) 0)))))))))
 
 (defun cli-build-core-ir (source file target output err diag-format max-mem-pages
-                          max-fuel opt public-name)
+                          max-fuel opt public-name &optional report-sink)
   "Read, validate, and emit the Core IR source SOURCE for TARGET into OUTPUT at the OPT
    optimization level of issue #189. It is the optimizing companion of the unchanged
    cli-build-wasm, cli-build-c99, and cli-build-wat paths, which stay the :O0 path."
@@ -680,14 +718,17 @@ run, and the envelope of the repaired text after --apply."
         diag-format)
        1)
       ((string= target "c-lib")
-       (cli-build-c-lib-ir (cli-optimize-ir (first nodes) opt) output err diag-format
-                           max-mem-pages max-fuel public-name))
+       (multiple-value-bind (opt-ir report)
+           (cli-optimize-ir (first nodes) opt :collect-report (not (null report-sink)))
+         (when report-sink (setf (car report-sink) report))
+         (cli-build-c-lib-ir opt-ir output err diag-format
+                             max-mem-pages max-fuel public-name)))
       (t (cli-build-ir (first nodes) output target err diag-format max-mem-pages max-fuel
-                       :opt opt)))))
+                       :opt opt :report-sink report-sink)))))
 
 (defun cli-build-compile (source file target output err diag-format max-mem-pages
                           &optional max-fuel &key (contracts :check) public-name
-                            (opt :O0))
+                            (opt :O0) report-sink)
   "Compile SOURCE for TARGET into OUTPUT without consulting the build cache, with
    MAX-MEM-PAGES as the linear memory page ceiling of the emitted artifact, MAX-FUEL as
    the deterministic fuel budget when it is given, CONTRACTS as the contract lowering
@@ -698,9 +739,9 @@ run, and the envelope of the repaired text after --apply."
     (cond
       ((not surface-p)
        (cond
-         ((not (eq (or opt :O0) :O0))
+         ((or (not (eq (or opt :O0) :O0)) report-sink)
           (cli-build-core-ir source file target output err diag-format max-mem-pages
-                             max-fuel opt public-name))
+                             max-fuel opt public-name report-sink))
          ((string= target "wasm")
           (cli-build-wasm source file output err diag-format max-mem-pages max-fuel))
          ((string= target "c")
@@ -713,10 +754,13 @@ run, and the envelope of the repaired text after --apply."
        (cli-emit-diagnostics lower-diagnostics err diag-format)
        1)
       ((string= target "c-lib")
-       (cli-build-c-lib-ir (cli-optimize-ir ir opt) output err diag-format max-mem-pages
-                           max-fuel public-name))
+       (multiple-value-bind (opt-ir report)
+           (cli-optimize-ir ir opt :collect-report (not (null report-sink)))
+         (when report-sink (setf (car report-sink) report))
+         (cli-build-c-lib-ir opt-ir output err diag-format max-mem-pages
+                             max-fuel public-name)))
       (t (cli-build-ir ir output target err diag-format max-mem-pages max-fuel
-                       :opt opt)))))
+                       :opt opt :report-sink report-sink)))))
 
 (defun cli-build-cache-directory (args)
   "The build cache directory of one invocation: the value of --cache-dir when it is
@@ -769,76 +813,84 @@ run, and the envelope of the repaired text after --apply."
    is compiled without the cache, because its key would not cover the imported files.
    A c-lib build writes two files, the public header and its companion library unit of
    docs/BINDGEN.md section 4, so it is never stored under the one artifact key."
-  (declare (ignore out))
-  (let* ((file (first (cli-positionals args)))
-         (target (cli-option-value args "--target"))
-         (output (cli-option-value args "-o"))
-         (public-name (cli-option-value args "--public-name"))
-         (diag-format (or (cli-option-value args "--diag-format") "json"))
-         (emit-map-p (cli-flag-p args "--emit-sourcemap"))
-         (emit-map-path (cli-option-value args "--emit-sourcemap"))
-         (cache-p (and (not emit-map-p) (not (cli-flag-p args "--no-cache"))
-                       (not (equal target "c-lib"))))
-         (cache-dir (cli-build-cache-directory args)))
-    (multiple-value-bind (contracts-ok contracts) (cli-contracts-option args)
-      (multiple-value-bind (opt-ok opt) (cli-opt-level-option args)
-       (cond
-        ((null file) (cli-usage-error err "build: missing input file"))
-        ((null target) (cli-usage-error err "build: missing --target wasm|c|c-lib|wat"))
-        ((null output) (cli-usage-error err "build: missing -o <out>"))
-        ((not (member target '("wasm" "c" "c-lib" "wat") :test #'string=))
-         (cli-usage-error err "build: --target must be wasm, c, c-lib, or wat"))
-        ((not (cli-diag-format-ok-p diag-format))
-         (cli-usage-error err "build: --diag-format must be json or sexp"))
-        ((not contracts-ok)
-         (cli-usage-error err "build: --contracts must be check or strip"))
-        ((not opt-ok)
-         (cli-usage-error err
-                          "build: -O0|-O1|-O2|-Os or --opt-level 0|1|2|s is required"))
-        ((and emit-map-p (null emit-map-path))
-         (cli-usage-error err "build: --emit-sourcemap requires a path"))
-        ((and emit-map-p (string= target "c-lib"))
-         (cli-usage-error err
-                          "build: --emit-sourcemap is not supported with --target c-lib"))
-        (t
-         (multiple-value-bind (max-mem-ok max-mem-pages)
-             (cli-max-mem-pages args "build" err)
-           (multiple-value-bind (max-fuel-ok max-fuel) (cli-max-fuel args)
-             (cond
-               ((not max-mem-ok)
-                (cli-usage-error err "build: --max-mem must be a positive page count"))
-               ((not max-fuel-ok)
-                (cli-usage-error err "build: --max-fuel must be a positive tick count"))
-               (t
-                (let ((source (cli-read-file file)))
-                  (cond
-                    ((null source) (cli-no-file err "build" file))
-                    (t
-                     (let* ((key (and cache-p
-                                      (not (cli-source-multi-module-p source file))
-                                      (cache-key source target
-                                                 :max-mem max-mem-pages
-                                                 :max-fuel max-fuel
-                                                 :contracts (cli-contracts-text contracts)
-                                                 :opt (cli-opt-level-text opt))))
-                            (hit (and key (cache-lookup cache-dir key target))))
-                       (if (and hit (cli-copy-bytes-file hit output))
-                           0
-                           (let ((code (cli-build-compile source file target output err
-                                                          diag-format max-mem-pages
-                                                          max-fuel
-                                                          :contracts contracts
-                                                          :opt opt
-                                                          :public-name public-name)))
-                             (when (and emit-map-p (= code 0))
-                               (cli-write-sourcemap source file target output
-                                                    emit-map-path))
-                             (when (and key (= code 0))
-                               (let ((bytes (cache-read-bytes output)))
-                                 (when bytes
-                                   (ignore-errors
-                                    (cache-store cache-dir key target bytes)))))
-                             code))))))))))))))))
+  (multiple-value-bind (opt-report-p opt-report-path) (cli-opt-report-option args)
+   (let* ((file (first (cli-positionals args)))
+          (target (cli-option-value args "--target"))
+          (output (cli-option-value args "-o"))
+          (public-name (cli-option-value args "--public-name"))
+          (diag-format (or (cli-option-value args "--diag-format") "json"))
+          (emit-map-p (cli-flag-p args "--emit-sourcemap"))
+          (emit-map-path (cli-option-value args "--emit-sourcemap"))
+          (cache-p (and (not emit-map-p) (not opt-report-p)
+                        (not (cli-flag-p args "--no-cache"))
+                        (not (equal target "c-lib"))))
+          (cache-dir (cli-build-cache-directory args)))
+     (multiple-value-bind (contracts-ok contracts) (cli-contracts-option args)
+       (multiple-value-bind (opt-ok opt) (cli-opt-level-option args)
+        (cond
+         ((null file) (cli-usage-error err "build: missing input file"))
+         ((null target) (cli-usage-error err "build: missing --target wasm|c|c-lib|wat"))
+         ((null output) (cli-usage-error err "build: missing -o <out>"))
+         ((not (member target '("wasm" "c" "c-lib" "wat") :test #'string=))
+          (cli-usage-error err "build: --target must be wasm, c, c-lib, or wat"))
+         ((not (cli-diag-format-ok-p diag-format))
+          (cli-usage-error err "build: --diag-format must be json or sexp"))
+         ((not contracts-ok)
+          (cli-usage-error err "build: --contracts must be check or strip"))
+         ((not opt-ok)
+          (cli-usage-error err
+                           "build: -O0|-O1|-O2|-Os or --opt-level 0|1|2|s is required"))
+         ((and emit-map-p (null emit-map-path))
+          (cli-usage-error err "build: --emit-sourcemap requires a path"))
+         ((and emit-map-p (string= target "c-lib"))
+          (cli-usage-error err
+                           "build: --emit-sourcemap is not supported with --target c-lib"))
+         (t
+          (multiple-value-bind (max-mem-ok max-mem-pages)
+              (cli-max-mem-pages args "build" err)
+            (multiple-value-bind (max-fuel-ok max-fuel) (cli-max-fuel args)
+              (cond
+                ((not max-mem-ok)
+                 (cli-usage-error err "build: --max-mem must be a positive page count"))
+                ((not max-fuel-ok)
+                 (cli-usage-error err "build: --max-fuel must be a positive tick count"))
+                (t
+                 (let ((source (cli-read-file file)))
+                   (cond
+                     ((null source) (cli-no-file err "build" file))
+                     (t
+                      (let* ((key (and cache-p
+                                       (not (cli-source-multi-module-p source file))
+                                       (cache-key source target
+                                                  :max-mem max-mem-pages
+                                                  :max-fuel max-fuel
+                                                  :contracts (cli-contracts-text contracts)
+                                                  :opt (cli-opt-level-text opt))))
+                             (hit (and key (cache-lookup cache-dir key target))))
+                        (if (and hit (cli-copy-bytes-file hit output))
+                            0
+                            (let* ((report-sink (and opt-report-p (list nil)))
+                                   (code (cli-build-compile source file target output err
+                                                            diag-format max-mem-pages
+                                                            max-fuel
+                                                            :contracts contracts
+                                                            :opt opt
+                                                            :public-name public-name
+                                                            :report-sink report-sink)))
+                              (when (and emit-map-p (= code 0))
+                                (cli-write-sourcemap source file target output
+                                                     emit-map-path))
+                              (when (and opt-report-p (= code 0) (car report-sink))
+                                (let ((json (format-opt-report-json (car report-sink))))
+                                  (if opt-report-path
+                                      (cli-write-text-file json opt-report-path)
+                                      (write-string json out))))
+                              (when (and key (= code 0))
+                                (let ((bytes (cache-read-bytes output)))
+                                  (when bytes
+                                    (ignore-errors
+                                     (cache-store cache-dir key target bytes)))))
+                              code)))))))))))))))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; query (#78)
