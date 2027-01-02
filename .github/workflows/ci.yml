@@ -536,11 +536,17 @@ jobs:
             --eval '(push (truename ".") asdf:*central-registry*)' \
             --eval '(asdf:load-system "drogen")' \
             --eval '(drogen:main (list "check" "tests/conformance/net_io/net_io_demo.drg"))'
-          sbcl --non-interactive \
+          if sbcl --non-interactive \
             --eval '(require :asdf)' \
             --eval '(push (truename ".") asdf:*central-registry*)' \
             --eval '(asdf:load-system "drogen")' \
-            --eval '(let ((code (drogen:main (list "build" "tests/conformance/net_io/net_io_demo.drg" "--target" "wasm" "-o" "/tmp/net_io_demo.wasm")))) (unless (= code 1) (error "expected Wasm default-deny refusal")))'
+            --eval '(drogen:main (list "build" "tests/conformance/net_io/net_io_demo.drg" "--target" "wasm" "-o" "/tmp/net_io_demo.wasm"))'; then
+            echo "ERROR: expected Wasm default-deny exit 1" >&2
+            exit 1
+          else
+            rc=$?
+            test "$rc" -eq 1 || { echo "ERROR: expected exit 1, got $rc" >&2; exit 1; }
+          fi
           sbcl --non-interactive \
             --eval '(require :asdf)' \
             --eval '(push (truename ".") asdf:*central-registry*)' \
