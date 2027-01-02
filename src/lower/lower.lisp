@@ -5795,7 +5795,14 @@
 ;;; Public API
 ;;; -------------------------------------------------------------------------------------
 
+(defvar *lower-traits-context-sink* nil
+  "When bound to a single-argument function by src/modules/loader.lisp, invoked with
+   the traits-context produced while lowering a module so cross-module coherence and
+   impl visibility can reuse the validated impl records.")
+
 (defun lower-module (nodes &key import-fn-table import-modules
+                              import-traits private-traits
+                              import-impls import-types module-name
                               (contracts *lower-contracts-mode*))
   "Lower surface Drogen module AST NODES into one Core IR (ir-module ...) node.
    Macros are expanded first by the deterministic expander of stage expander, so the
@@ -5804,8 +5811,10 @@
    yields a partial Core IR tree. IMPORT-FN-TABLE and IMPORT-MODULES are supplied by the
    multi-module linker of issue #69 to resolve qualified and unqualified references into
    the imported modules; both default to nil, which keeps a single module lowering
-   unchanged. CONTRACTS is :check or :strip and selects whether contract clauses lower
-   to trap checks or are removed; it defaults to the enclosing *lower-contracts-mode*."
+   unchanged. IMPORT-TRAITS, PRIVATE-TRAITS, IMPORT-IMPLS, IMPORT-TYPES, and MODULE-NAME
+   are supplied by the linker for cross-module traits and coherence (#173). CONTRACTS is
+   :check or :strip and selects whether contract clauses lower to trap checks or are
+   removed; it defaults to the enclosing *lower-contracts-mode*."
   (let ((*lower-diagnostics* nil)
         (*lower-contracts-mode* contracts)
         (*lower-locals* nil)
@@ -5827,43 +5836,48 @@
       (declare (ignore trace))
       (if expander-diagnostics
           (values nil expander-diagnostics)
-          ;; the deterministic monomorphization of issue #87 is a surface to surface pass,
-          ;; so it runs on the expanded tree right before lowering. A program without a
-          ;; generic declaration and without an instantiation site comes back node for
-          ;; node, so a non generic module is lowered exactly as it was before.
-          (multiple-value-bind (monomorphic generic-diagnostics)
-              (monomorphize-module expanded)
-            (if generic-diagnostics
-                (values nil generic-diagnostics)
-                ;; explicit traits of issue #173 is a surface to surface pass
-                ;; that runs right after monomorphization and right before assoc-fn so
-                ;; trait/method calls are elaborated before assoc-fn validates Type/method
-                ;; qualifiers. A module without def-trait or def-impl comes back node for
-                ;; node, so it lowers exactly as it was before.
-                (multiple-value-bind (traited traits-diagnostics)
-                    (traits-fn-elaborate-module monomorphic
-                                                :import-fn-table import-fn-table)
-                  (if traits-diagnostics
-                      (values nil traits-diagnostics)
-                      ;; the associated function elaboration of issue #175 is a surface to surface
-                      ;; pass that runs right after traits and right before lowering. It expands
-                      ;; every (impl Type (def-fn ...)) into mangled top-level functions and
-                      ;; rewrites every (Type/member ...) call to one such name, and a module
-                      ;; without an impl and without a qualified type call comes back node for
-                      ;; node, so it is lowered exactly as it was before.
-                      (multiple-value-bind (elaborated assoc-diagnostics)
-                          (assoc-fn-elaborate-module traited
-                                                     :import-fn-table import-fn-table)
-                        (if assoc-diagnostics
-                            (values nil assoc-diagnostics)
-                            ;; compile-time evaluation of issue #176 is a surface to surface pass
-                            ;; over the monomorphic tree. A module without const-fn, comptime, or
-                            ;; static-assert comes back node for node, so it lowers as before.
-                            (multiple-value-bind (folded comptime-diagnostics)
-                                (comptime-eval-module elaborated)
-                              (if comptime-diagnostics
-                                  (values nil comptime-diagnostics)
-                                  (lower-monomorphic-module folded)))))))))))))
+          ;; Stage 2 traits & bounded generics (#173): validate def-trait, def-impl,
+          ;; orphan/coherence rules, bounded generic params [t: eq hash], unqualified
+          ;; trait calls, and effect propagation before monomorphization. Modules with
+          ;; no traits, impls, bounds, or imported trait references come back eq.
+          (multiple-value-bind (traits-prepared traits-ctx traits-pre-diags)
+              (traits-elaborate-pre-monomorph expanded
+                                              :import-fn-table import-fn-table
+                                              :import-traits import-traits
+                                              :private-traits private-traits
+                                              :import-impls import-impls
+                                              :import-types import-types
+                                              :module-name module-name)
+            (if traits-pre-diags
+                (values nil traits-pre-diags)
+                (progn
+                  (when (and traits-ctx *lower-traits-context-sink*)
+                    (funcall *lower-traits-context-sink* traits-ctx))
+                  ;; Deterministic monomorphization of issue #87 runs on the surface
+                  ;; AST right before lowering. Non-generic modules come back eq.
+                  (multiple-value-bind (monomorphic generic-diagnostics)
+                      (monomorphize-module traits-prepared)
+                    (if generic-diagnostics
+                        (values nil generic-diagnostics)
+                        ;; Rewrite remaining qualified trait calls produced when
+                        ;; monomorphization substituted bounded type parameters.
+                        ;; Returns monomorphic eq when traits-ctx is nil.
+                        (multiple-value-bind (traited traits-post-diags)
+                            (traits-rewrite-post-monomorph monomorphic traits-ctx)
+                          (if traits-post-diags
+                              (values nil traits-post-diags)
+                              ;; Associated function elaboration of issue #175.
+                              (multiple-value-bind (elaborated assoc-diagnostics)
+                                  (assoc-fn-elaborate-module traited
+                                                             :import-fn-table import-fn-table)
+                                (if assoc-diagnostics
+                                    (values nil assoc-diagnostics)
+                                    ;; Compile-time evaluation of issue #176.
+                                    (multiple-value-bind (folded comptime-diagnostics)
+                                        (comptime-eval-module elaborated)
+                                      (if comptime-diagnostics
+                                          (values nil comptime-diagnostics)
+                                          (lower-monomorphic-module folded))))))))))))))))
 
 (defun lower-monomorphic-module (expanded)
   "Lower the monomorphized surface AST EXPANDED into one Core IR (ir-module ...) node.

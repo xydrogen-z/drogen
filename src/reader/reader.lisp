@@ -178,6 +178,14 @@
                never (and (name-dot-p (char text i))
                           (name-dot-p (char text (1+ i))))))))
 
+(defun valid-bound-param-token-p (text)
+  "True when TEXT is a valid lowercase name followed by a single trailing colon,
+   the surface syntax of a bounded generic type parameter such as t: in [t: eq]."
+  (let ((n (length text)))
+    (and (> n 1)
+         (char= (char text (1- n)) #\:)
+         (valid-name-p (subseq text 0 (1- n))))))
+
 (defun valid-symbol-name-p (text)
   "True when TEXT is a name, or a chain of at most three names joined by qualifier slashes.
    The two segment form is the module qualified reference of docs/SPEC.md section 4.6 and the
@@ -367,6 +375,7 @@
       ((numeric-atom-p text) (read-number state mark text))
       ((string= text "->") (rs-node state mark :symbol text))
       ((string= text "!") (rs-node state mark :symbol text))
+      ((valid-bound-param-token-p text) (rs-node state mark :symbol text))
       ((valid-symbol-name-p text) (rs-node state mark :symbol text))
       (t
        (rs-diagnose state mark "DRG-E1004"

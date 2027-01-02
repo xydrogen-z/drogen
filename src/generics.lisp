@@ -100,6 +100,57 @@
   "True when NODE is a square bracket list."
   (and node (eq (ast-node-kind node) :bracket-list)))
 
+(defun generics-bound-param-token-p (name)
+  "True when NAME is a bounded generic parameter header ending in a colon, such as t:."
+  (and (stringp name)
+       (> (length name) 1)
+       (char= (char name (1- (length name))) #\:)))
+
+(defun generics-parse-bounded-params (bracket)
+  "Parse a generic type parameter list that may include trait bounds:
+   [t], [t: eq], [t: eq hash], [a: eq b: ord], [a b: eq].
+   Returns (values param-names bounds-alist ok error-node error-message).
+   PARAM-NAMES lists every parameter name in source order; BOUNDS-ALIST maps each
+   bounded parameter name to its list of trait names (in source order)."
+  (if (not (generics-bracket-p bracket))
+      (values nil nil nil bracket "the type parameter list must be a bracket list")
+      (let ((children (node-children bracket)))
+        (if (null children)
+            (values nil nil nil bracket "the type parameter list must not be empty")
+            (let ((params '())
+                  (bounds '())
+                  (current-param nil)
+                  (current-bounds '()))
+              (flet ((flush-current ()
+                       (when current-param
+                         (if (null current-bounds)
+                             (return-from generics-parse-bounded-params
+                               (values nil nil nil bracket
+                                       (format nil "bounded type parameter ~A must name at least one trait"
+                                               current-param)))
+                             (push (cons current-param (nreverse current-bounds)) bounds))
+                         (setf current-param nil
+                               current-bounds '()))))
+                (dolist (child children)
+                  (let ((name (node-symbol-name child)))
+                    (cond
+                      ((null name)
+                       (return-from generics-parse-bounded-params
+                         (values nil nil nil child
+                                 "each entry in a type parameter list must be a symbol")))
+                      ((generics-bound-param-token-p name)
+                       (flush-current)
+                       (let ((bare (subseq name 0 (1- (length name)))))
+                         (push bare params)
+                         (setf current-param bare
+                               current-bounds '())))
+                      (current-param
+                       (push name current-bounds))
+                      (t
+                       (push name params)))))
+                (flush-current)
+                (values (nreverse params) (nreverse bounds) t nil nil)))))))
+
 (defun generics-type-arg-names (bracket)
   "The (values names ok) of a bracket list of bare type names. OK is false when the node
    is not a bracket list, when it is empty, or when an element is not a bare symbol."
@@ -185,20 +236,23 @@
          (name-node (second kids))
          (name (node-symbol-name name-node))
          (bracket (third kids)))
-    (multiple-value-bind (params ok) (generics-type-arg-names bracket)
+    (multiple-value-bind (params bounds ok err-node err-msg)
+        (generics-parse-bounded-params bracket)
+      (declare (ignore bounds))
       (cond
         ((null name)
          (generics-diag name-node "DRG-E3003"
                         :expected "a generic declaration name symbol"
                         :found (generics-describe name-node)
                         :message "A generic declaration must name itself with a symbol."
-                        :repair-hint "write (def-fn identity [T] ((x T)) -> T ! (pure) x)"))
+                        :repair-hint "write (def-fn identity [t] ((x t)) -> t ! (pure) x)"))
         ((not ok)
-         (generics-diag bracket "DRG-E3003"
-                        :expected "a bracket list of type parameter names"
-                        :found (generics-describe bracket)
-                        :message (format nil "The type parameter list of ~A must be a non empty bracket list of symbols." name)
-                        :repair-hint "write [T] or [K V]"))
+         (generics-diag (or err-node bracket) "DRG-E3003"
+                        :expected "a bracket list of type parameter names or bounds"
+                        :found (generics-describe (or err-node bracket))
+                        :message (format nil "The type parameter list of ~A is malformed: ~A."
+                                         name (or err-msg "invalid syntax"))
+                        :repair-hint "write [t], [t: eq], or [a: eq b: ord]"))
         ((not (generics-distinct-p params))
          (generics-diag bracket "DRG-E3003"
                         :expected "distinct type parameter names"
