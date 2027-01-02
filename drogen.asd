@@ -121,6 +121,8 @@
                (:file "tests/assoc-fn-tests")
                ;; explicit traits of issue #173
                (:file "tests/traits-tests")
+               ;; dynamic trait objects and fat-pointer vtables of issue #174
+               (:file "tests/dyn-traits-tests")
                ;; linear ownership and move checking of issue #180
                (:file "tests/ownership-tests")
                (:file "tests/comptime-tests")

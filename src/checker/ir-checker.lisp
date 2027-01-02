@@ -60,7 +60,9 @@
   (enums '())
   (callbacks '())
   (extern-sigs '())
-  (callback-sigs '()))
+  (callback-sigs '())
+  (traits '())
+  (vtables '()))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; AST helpers
@@ -363,6 +365,30 @@
   "True when TEXT is the canonical text of a closure type of issue #88."
   (and (nth-value 3 (ir-closure-type-parts text)) t))
 
+(defun ir-dyn-type-text (trait-name)
+  "Canonical text of a dynamic trait object type (dyn TRAIT-NAME) of issue #174."
+  (format nil "(dyn ~A)" trait-name))
+
+(defun ir-dyn-type-parts (text)
+  "Parse canonical (dyn Trait) type text into (values trait-name ok)."
+  (if (and (stringp text)
+           (>= (length text) 7)
+           (char= (char text 0) #\()
+           (char= (char text (1- (length text))) #\))
+           (string= text "(dyn " :end1 5))
+      (let ((name (subseq text 5 (1- (length text)))))
+        (if (and (plusp (length name))
+                 (not (find #\Space name))
+                 (not (find #\( name))
+                 (not (find #\) name)))
+            (values name t)
+            (values nil nil)))
+      (values nil nil)))
+
+(defun ir-dyn-type-p (text)
+  "True when TEXT is the canonical text of a dynamic trait object type of issue #174."
+  (and (nth-value 1 (ir-dyn-type-parts text)) t))
+
 (defun ir-fn-type-node-text (node)
   "The canonical text of the (fn ...) type node NODE, or nil when it is malformed."
   (let* ((kids (ir-children node))
@@ -606,6 +632,9 @@
       ((and head (string= head "callback"))
        (let ((target (and (= n 2) (ir-symbol-name (second kids)))))
          (and target (format nil "(callback ~A)" target))))
+      ((and head (string= head "dyn"))
+       (let ((tname (and (= n 2) (ir-symbol-name (second kids)))))
+         (and tname (ir-dyn-type-text tname))))
       ((and head (member head '("ptr" "mut-ptr" "slice") :test #'string=))
        (let ((inner (and (= n 2) (ir-extern-inner-type-text (second kids)))))
          (and inner (format nil "(~A ~A)" head inner))))
@@ -648,6 +677,7 @@
          ((ir-ownership-type-p name) name)
          ((nth-value 3 (ir-fn-type-parts name)) name)
          ((nth-value 3 (ir-closure-type-parts name)) name)
+         ((ir-dyn-type-p name) name)
          (t nil))))
     ((ir-node-list-p node) (ir-compound-type node))
     (t nil)))
@@ -1870,6 +1900,9 @@
     ;; four aligned carriers that a closure environment record of docs/ABI.md section 6.7
     ;; can hold in one field.
     ((nth-value 3 (ir-fn-type-parts type-name)) (values 4 4))
+    ;; A dynamic trait object (dyn T) of issue #174 is the i32 offset of an eight byte
+    ;; fat pointer descriptor {data_ptr, vtable_ptr} in linear memory (docs/DYN_TRAITS.md 3.1).
+    ((ir-dyn-type-p type-name) (values 4 4))
     (t (values nil nil))))
 
 (defun ir-struct-layout (fields)
@@ -1949,6 +1982,8 @@
     ;; A typed pointer of issue #169 is the one i32 carrier word of docs/ABI.md section
     ;; 5.1, so a (ptr T) or (mut-ptr T) field is transferred as an i32.
     ((ir-ptr-type-p field-type) "i32")
+    ;; A dynamic trait object (dyn T) of issue #174 is carried by one i32 word.
+    ((ir-dyn-type-p field-type) "i32")
     (t nil)))
 
 (defun ir-field-memory-op (field-type kind)
@@ -2309,7 +2344,7 @@
       (ir-own-check-fn sig))))
 
 (defparameter *ir-module-member-heads*
-  '("version" "imports" "externs" "callbacks" "globals" "types" "fns" "exports"))
+  '("version" "imports" "externs" "callbacks" "globals" "types" "traits" "vtables" "fns" "exports"))
 
 (defun ir-check-member (member)
   "Dispatch one module member. Returns the two values of the member walk."
@@ -2337,6 +2372,12 @@
        nil)
       ((string= head "types")
        (dolist (entry (rest (ir-children member))) (ir-collect-type entry))
+       nil)
+      ((string= head "traits")
+       (ir-parse-traits-member member)
+       nil)
+      ((string= head "vtables")
+       (ir-parse-vtables-member member)
        nil)
       ((string= head "fns")
        (dolist (entry (rest (ir-children member))) (ir-parse-fn entry))
@@ -2520,6 +2561,12 @@
        (values (ir-check-opt-res-constructor node scope labels sig) scope))
       ((string= head "closure-make")
        (values (ir-check-closure-make node scope labels sig) scope))
+      ((string= head "vtable-ref")
+       (values (ir-check-vtable-ref node scope sig) scope))
+      ((string= head "dyn-make")
+       (values (ir-check-dyn-make node scope labels sig) scope))
+      ((string= head "dyn-call")
+       (values (ir-check-dyn-call node scope labels sig) scope))
       ((string= head "try")
        (values (ir-check-try node scope labels sig) scope))
       ((member head '("borrow" "borrow-mut") :test #'string=)
@@ -5368,6 +5415,16 @@
                                :repair-hint "capture an owned or copied value instead of a borrow")))
                   (ir-own-check-expr state cap sig)))
             (values nil nil nil)))
+         ((string= head "vtable-ref")
+          (values "i32" nil nil))
+         ((string= head "dyn-make")
+          (ir-own-check-use state (third kids) "dyn-make data" :move-p nil)
+          (ir-own-check-use state (fourth kids) "dyn-make vtable" :move-p nil)
+          (values (ir-type-text (second kids)) nil nil))
+         ((string= head "dyn-call")
+          (ir-own-check-use state (fourth kids) "dyn-call object" :move-p nil)
+          (ir-own-check-args state (cddddr kids) "dyn-call")
+          (values nil nil nil))
          ((member head '("opt/some" "res/ok" "res/err") :test #'string=)
           (let* ((res-p (member head '("res/ok" "res/err") :test #'string=))
                  (val (if res-p (fourth kids) (third kids)))
@@ -5892,6 +5949,228 @@
                                :repair-hint (format nil "capture a ~A value" (cdr field)))))))
          closure-type))))
 
+;;; -------------------------------------------------------------------------------------
+;;; Dynamic trait objects and fat-pointer vtables (issue #174)
+;;; -------------------------------------------------------------------------------------
+
+(defun ir-parse-trait-method-entry (node)
+  "Parse (method name (params T...) (ret R) (effects E...)) -> (name params ret effects)."
+  (let* ((kids (ir-children node))
+         (mname (ir-symbol-name (second kids)))
+         (params-node (ir-member (cddr kids) "params"))
+         (ret-node (ir-member (cddr kids) "ret"))
+         (eff-node (ir-member (cddr kids) "effects")))
+    (when (and (equal "method" (ir-head node)) mname)
+      (let ((params (if params-node
+                        (mapcar #'ir-type-text (rest (ir-children params-node)))
+                        '()))
+            (ret (if ret-node (ir-type-text (second (ir-children ret-node))) "unit"))
+            (effects (if eff-node
+                         (remove-if (lambda (e) (or (null e) (string= e "pure")))
+                                    (mapcar #'ir-symbol-name (rest (ir-children eff-node))))
+                         '())))
+        (list mname params (or ret "unit") effects)))))
+
+(defun ir-parse-traits-member (member)
+  "Register (traits (trait Name (method ...) ...) ...) into *ir-module-env*."
+  (dolist (entry (rest (ir-children member)))
+    (when (and (ir-node-list-p entry) (equal "trait" (ir-head entry)))
+      (let* ((tname (ir-symbol-name (second (ir-children entry))))
+             (methods (remove nil
+                              (mapcar #'ir-parse-trait-method-entry
+                                      (cddr (ir-children entry))))))
+        (when (and tname *ir-module-env*)
+          (push (cons tname methods) (ir-module-env-traits *ir-module-env*)))))))
+
+(defun ir-parse-vtables-member (member)
+  "Register (vtables (vtable Name (trait T) (type S) (size N) (align A) (wrappers ...)) ...)
+   into *ir-module-env*."
+  (dolist (entry (rest (ir-children member)))
+    (when (and (ir-node-list-p entry) (equal "vtable" (ir-head entry)))
+      (let* ((kids (ir-children entry))
+             (vname (ir-symbol-name (second kids)))
+             (rest-kids (cddr kids))
+             (trait-node (ir-member rest-kids "trait"))
+             (type-node (ir-member rest-kids "type"))
+             (size-node (ir-member rest-kids "size"))
+             (align-node (ir-member rest-kids "align"))
+             (wrappers-node (ir-member rest-kids "wrappers"))
+             (tname (and trait-node (ir-symbol-name (second (ir-children trait-node)))))
+             (sname (and type-node (ir-type-text (second (ir-children type-node)))))
+             (size (and size-node (ir-layout-int (second (ir-children size-node)))))
+             (align (and align-node (ir-layout-int (second (ir-children align-node)))))
+             (wrappers (and wrappers-node
+                            (mapcar #'ir-symbol-name (rest (ir-children wrappers-node))))))
+        (when (and vname tname sname (integerp size) (integerp align) *ir-module-env*)
+          (push (list vname tname sname size align wrappers)
+                (ir-module-env-vtables *ir-module-env*)))))))
+
+(defun ir-collect-traits-from-module (node)
+  "Extract the alist (trait-name . ((mname params ret effects) ...)) from an ir-module NODE."
+  (let* ((members (if (ir-node-list-p node) (cddr (ir-children node)) '()))
+         (member (ir-member members "traits"))
+         (result '()))
+    (when member
+      (dolist (entry (rest (ir-children member)))
+        (when (and (ir-node-list-p entry) (equal "trait" (ir-head entry)))
+          (let* ((tname (ir-symbol-name (second (ir-children entry))))
+                 (methods (remove nil
+                                  (mapcar #'ir-parse-trait-method-entry
+                                          (cddr (ir-children entry))))))
+            (when tname
+              (push (cons tname methods) result))))))
+    (nreverse result)))
+
+(defun ir-collect-vtables-from-module (node)
+  "Extract the list of (vtable-name trait-name type-name size align wrappers) records
+   from an ir-module NODE, in declaration order."
+  (let* ((members (if (ir-node-list-p node) (cddr (ir-children node)) '()))
+         (member (ir-member members "vtables"))
+         (result '()))
+    (when member
+      (dolist (entry (rest (ir-children member)))
+        (when (and (ir-node-list-p entry) (equal "vtable" (ir-head entry)))
+          (let* ((kids (ir-children entry))
+                 (vname (ir-symbol-name (second kids)))
+                 (rest-kids (cddr kids))
+                 (trait-node (ir-member rest-kids "trait"))
+                 (type-node (ir-member rest-kids "type"))
+                 (size-node (ir-member rest-kids "size"))
+                 (align-node (ir-member rest-kids "align"))
+                 (wrappers-node (ir-member rest-kids "wrappers"))
+                 (tname (and trait-node (ir-symbol-name (second (ir-children trait-node)))))
+                 (sname (and type-node (ir-symbol-name (second (ir-children type-node)))))
+                 (size (and size-node (ir-layout-int (second (ir-children size-node)))))
+                 (align (and align-node (ir-layout-int (second (ir-children align-node)))))
+                 (wrappers (and wrappers-node
+                                (mapcar #'ir-symbol-name (rest (ir-children wrappers-node))))))
+            (when (and vname tname sname (integerp size) (integerp align))
+              (push (list vname tname sname size align wrappers) result))))))
+    (nreverse result)))
+
+(defun ir-check-vtable-ref (node scope sig)
+  "Check (vtable-ref Name) and return i32."
+  (declare (ignore scope sig))
+  (let* ((kids (ir-children node))
+         (vname (ir-symbol-name (second kids))))
+    (cond
+      ((/= (length kids) 2)
+       (ir-diag "DRG-E3002" (ir-span node)
+                :expected "(vtable-ref vtable-name)"
+                :found (format nil "~D operands" (1- (length kids)))
+                :message "A vtable-ref instruction takes exactly one vtable name."
+                :repair-hint "write (vtable-ref vtable__trait__type)")
+       nil)
+      ((or (null vname)
+           (null *ir-module-env*)
+           (null (assoc vname (ir-module-env-vtables *ir-module-env*) :test #'string=)))
+       (ir-diag "DRG-E3001" (ir-span (or (second kids) node))
+                :expected "a vtable record declared in (vtables ...)"
+                :found (or vname (ir-describe (second kids)))
+                :message (format nil "Unknown vtable record ~A." (or vname "?"))
+                :repair-hint "emit the vtable in (vtables ...)")
+       nil)
+      (t "i32"))))
+
+(defun ir-check-dyn-make (node scope labels sig)
+  "Check (dyn-make (dyn T) %data %vtable) and return (dyn T)."
+  (declare (ignore labels))
+  (ir-require-effect "alloc" (ir-span node) sig "dyn-make")
+  (let* ((kids (ir-children node))
+         (type-node (second kids))
+         (data-node (third kids))
+         (vtable-node (fourth kids))
+         (dyn-type (and type-node (ir-canonical-type type-node))))
+    (cond
+      ((/= (length kids) 4)
+       (ir-diag "DRG-E3002" (ir-span node)
+                :expected "(dyn-make (dyn Trait) data-ptr vtable-ptr)"
+                :found (format nil "~D operands" (1- (length kids)))
+                :message "A dyn-make instruction takes a (dyn Trait) type, a data pointer, and a vtable pointer."
+                :repair-hint "write (dyn-make (dyn Trait) %data %vtable)")
+       nil)
+      ((not (ir-dyn-type-p dyn-type))
+       (ir-diag "DRG-E3003" (ir-span (or type-node node))
+                :expected "(dyn Trait)"
+                :found (or dyn-type (ir-describe type-node))
+                :message "A dyn-make instruction must produce a (dyn Trait) object type."
+                :repair-hint "write (dyn Trait)")
+       nil)
+      (t
+       (let ((data-type (ir-atom-type data-node scope sig))
+             (vt-type (ir-atom-type vtable-node scope sig)))
+         (when (and data-type (not (string= data-type "i32")))
+           (ir-diag "DRG-E3003" (ir-span data-node)
+                    :expected "i32"
+                    :found data-type
+                    :message "The data pointer operand of dyn-make must have type i32."
+                    :repair-hint "pass an i32 linear memory address"))
+         (when (and vt-type (not (string= vt-type "i32")))
+           (ir-diag "DRG-E3003" (ir-span vtable-node)
+                    :expected "i32"
+                    :found vt-type
+                    :message "The vtable pointer operand of dyn-make must have type i32."
+                    :repair-hint "pass the i32 result of (vtable-ref ...)")))
+       dyn-type))))
+
+(defun ir-check-dyn-call (node scope labels sig)
+  "Check (dyn-call Trait method %obj %arg ...) and return the method's declared return type."
+  (declare (ignore labels))
+  (let* ((kids (ir-children node))
+         (tname (ir-symbol-name (second kids)))
+         (mname (ir-symbol-name (third kids)))
+         (obj-node (fourth kids))
+         (args (cddddr kids)))
+    (cond
+      ((< (length kids) 4)
+       (ir-diag "DRG-E3002" (ir-span node)
+                :expected "(dyn-call Trait method obj arg ...)"
+                :found (format nil "~D operands" (1- (length kids)))
+                :message "A dyn-call requires a trait name, method name, and object operand."
+                :repair-hint "write (dyn-call Trait method %obj %arg ...)")
+       nil)
+      (t
+       (let ((trait-entry (and tname *ir-module-env*
+                               (assoc tname (ir-module-env-traits *ir-module-env*)
+                                      :test #'string=))))
+         (cond
+           ((null trait-entry)
+            (ir-diag "DRG-E3003" (ir-span (second kids))
+                     :expected "a trait declared in (traits ...)"
+                     :found (or tname (ir-describe (second kids)))
+                     :message (format nil "Unknown trait ~A in dyn-call." (or tname "?"))
+                     :repair-hint "declare the trait in (traits ...)")
+            nil)
+           (t
+            (let ((method-entry (and mname (assoc mname (cdr trait-entry) :test #'string=))))
+              (cond
+                ((null method-entry)
+                 (ir-diag "DRG-E3003" (ir-span (third kids))
+                          :expected (format nil "a method declared by trait ~A" tname)
+                          :found (or mname (ir-describe (third kids)))
+                          :message (format nil "Trait ~A has no method ~A." tname (or mname "?"))
+                          :repair-hint "name a method declared by the trait")
+                 nil)
+                (t
+                 (let ((params (second method-entry))
+                       (ret (third method-entry))
+                       (effects (fourth method-entry))
+                       (expected-obj (ir-dyn-type-text tname))
+                       (obj-type (ir-atom-type obj-node scope sig)))
+                   (when (and obj-type (not (string= obj-type expected-obj)))
+                     (ir-diag "DRG-E3003" (ir-span obj-node)
+                              :expected expected-obj
+                              :found obj-type
+                              :message (format nil "dyn-call receiver for trait ~A has type ~A, expected ~A."
+                                               tname obj-type expected-obj)
+                              :repair-hint (format nil "pass a value of type ~A" expected-obj)))
+                   (dolist (eff effects)
+                     (ir-require-effect eff (ir-span node) sig
+                                        (format nil "dyn-call ~A/~A" tname mname)))
+                   (ir-check-call-arguments (format nil "dyn-call ~A/~A" tname mname)
+                                            args params node scope nil sig)
+                   ret)))))))))))
+
 (defun ir-check-opt-res-constructor (node scope labels sig)
   "Check one opt or res constructor and return the Core IR type text it produces."
   (let ((head (ir-head node)))
@@ -6368,13 +6647,15 @@
       (walk node))
     seen))
 
-(defun ir-data-layout (literals)
-  "The (values entries blob heap-base) of the static data layout.
+(defun ir-data-layout (literals &optional vtables fn-table)
+  "The (values entries blob heap-base vtable-offsets) of the static data layout.
    ENTRIES is a list of (bytes payload-address descriptor-address) in layout order,
-   BLOB is the byte vector placed at offset 8, and HEAP-BASE is the aligned bump heap
-   base above the region."
+   BLOB is the byte vector placed at offset 8, HEAP-BASE is the aligned bump heap base
+   above the region, and VTABLE-OFFSETS is an alist of (vtable-name . byte-offset) for
+   any vtables of issue #174 (nil when VTABLES is nil)."
   (let ((cursor 8)
-        (entries '()))
+        (entries '())
+        (vtable-offsets '()))
     (dolist (bytes literals)
       (let* ((len (length bytes))
              (payload (if (> len 0) cursor 0))
@@ -6385,6 +6666,17 @@
         (setf descriptor cursor)
         (setf cursor (+ cursor 8))
         (push (list bytes payload descriptor) entries)))
+    ;; Place vtable records of docs/DYN_TRAITS.md section 3.2 right after literals,
+    ;; aligned to 4 bytes: (size u32) (align u32) (slot_0 u32) ... (slot_{k-1} u32).
+    (when vtables
+      (setf cursor (ir-align-up cursor 4))
+      (dolist (vt vtables)
+        (let* ((vname (first vt))
+               (wrappers (sixth vt))
+               (vsize (+ 8 (* 4 (length wrappers)))))
+          (push (cons vname cursor) vtable-offsets)
+          (setf cursor (+ cursor vsize)))))
+    (setf vtable-offsets (nreverse vtable-offsets))
     (let* ((heap-base (ir-align-up cursor 8))
            (blob (make-array (- heap-base 8)
                              :element-type '(unsigned-byte 8)
@@ -6403,7 +6695,25 @@
                            (logand (ash payload (* -8 i)) #xFF))
                      (setf (aref blob (+ base 4 i))
                            (logand (ash len (* -8 i)) #xFF))))))
-      (values (nreverse entries) blob heap-base))))
+      (when vtables
+        (flet ((write-u32 (byte-offset word)
+                 (let ((idx (- byte-offset 8)))
+                   (loop for i from 0 below 4
+                         do (setf (aref blob (+ idx i))
+                                  (logand (ash word (* -8 i)) #xFF))))))
+          (dolist (vt vtables)
+            (let* ((vname (first vt))
+                   (size (fourth vt))
+                   (align (fifth vt))
+                   (wrappers (sixth vt))
+                   (base (cdr (assoc vname vtable-offsets :test #'string=))))
+              (write-u32 base size)
+              (write-u32 (+ base 4) align)
+              (loop for wname in wrappers
+                    for i from 0
+                    for slot = (or (cdr (assoc wname fn-table :test #'string=)) 0)
+                    do (write-u32 (+ base 8 (* 4 i)) slot))))))
+      (values (nreverse entries) blob heap-base vtable-offsets))))
 
 (defun ir-data-entry-for (bytes entries)
   "The data layout entry whose payload bytes equal BYTES, or nil."

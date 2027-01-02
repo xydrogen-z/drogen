@@ -100,7 +100,8 @@
     "slice-get" "slice-len" "str-len" "str-byte-at"
     "enum-tag" "enum-payload" "opt-some" "opt-none" "res-ok" "res-err"
     "load" "store" "alloc" "free" "print-i32" "print-i64" "print-str"
-    "call-indirect" "fn-ref" "cast" "comptime")
+    "call-indirect" "fn-ref" "cast" "comptime"
+    "to-dyn" "dyn-call" "dyn")
   "Surface expression heads that never name a trait method call.")
 
 ;;; -------------------------------------------------------------------------------------
@@ -177,7 +178,9 @@
   (traits-seen nil)
   (impl-seen nil)
   (bounds-seen nil)
-  (import-trait-ref-seen nil))
+  (import-trait-ref-seen nil)
+  (dyn-seen nil)
+  (dyn-traits-used '()))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Helpers
@@ -553,13 +556,186 @@
 ;;; Signature and effect parsing
 ;;; -------------------------------------------------------------------------------------
 
+(defun traits-dyn-type-node-p (node)
+  "If NODE is a (dyn T) type node, return (values trait-name t).
+   If NODE is a malformed (dyn ...) list, return (values nil :malformed).
+   Otherwise return (values nil nil)."
+  (if (and (node-list-p node)
+           (eq (ast-node-kind node) :list)
+           (equal "dyn" (traits-member-head node)))
+      (let ((kids (node-children node)))
+        (if (and (= (length kids) 2) (node-symbol-name (second kids)))
+            (values (node-symbol-name (second kids)) t)
+            (values nil :malformed)))
+      (values nil nil)))
+
+(defun traits-type-node-text (node)
+  "Return canonical type string for a symbol type or (dyn T) node, or nil."
+  (multiple-value-bind (dyn-name dyn-status) (traits-dyn-type-node-p node)
+    (cond
+      ((eq dyn-status t) (format nil "(dyn ~A)" dyn-name))
+      ((eq dyn-status :malformed) nil)
+      (t (node-symbol-name node)))))
+
+(defun traits-type-contains-dyn-p (node)
+  "True when type NODE is or contains a (dyn ...) form."
+  (cond
+    ((null node) nil)
+    ((not (node-list-p node)) nil)
+    ((equal "dyn" (traits-member-head node)) t)
+    (t (some #'traits-type-contains-dyn-p (rest (node-children node))))))
+
+(defun traits-check-object-safety (trait-def node)
+  "Validate all five object-safety rules of docs/DYN_TRAITS.md section 2.3 for TRAIT-DEF.
+   Reports DRG-E3003 naming the trait, offending method, and rule violated.
+   Returns t when object safe, nil otherwise."
+  (let* ((tname (traits-trait-def-name trait-def))
+         (tparams (traits-trait-def-type-params trait-def))
+         (methods (traits-trait-def-methods trait-def)))
+    ;; Rule 1: Exactly one type parameter.
+    (when (/= (length tparams) 1)
+      (traits-diag node "DRG-E3003"
+                   :expected (format nil "an object-safe trait with exactly one type parameter")
+                   :found (format nil "trait ~A with ~D type parameter(s)" tname (length tparams))
+                   :message (format nil "Trait ~A is not object safe (rule 1: one type parameter): it declares ~D type parameter(s)."
+                                    tname (length tparams))
+                   :repair-hint (format nil "declare (def-trait ~A [t] ...) with exactly one type parameter" tname))
+      (return-from traits-check-object-safety nil))
+    (let ((tp (first tparams))
+          (ok t))
+      (dolist (sig methods)
+        (let ((mname (traits-method-sig-name sig))
+              (params (traits-method-sig-params sig))
+              (ret (traits-method-sig-return-type sig))
+              (effects (traits-method-sig-effects sig)))
+          ;; Rule 5: Explicit non-empty effect set.
+          (when (null effects)
+            (traits-diag node "DRG-E3003"
+                         :expected "an explicit effect set on every method"
+                         :found (format nil "trait ~A method ~A has no effect set" tname mname)
+                         :message (format nil "Trait ~A method ~A is not object safe (rule 5: explicit effects): missing effect set."
+                                          tname mname)
+                         :repair-hint "add ! (pure) or an explicit effect set")
+            (setf ok nil))
+          ;; Rule 4: Explicit receiver as first parameter with backing type parameter.
+          (cond
+            ((null params)
+             (traits-diag node "DRG-E3003"
+                          :expected (format nil "first parameter of type ~A" tp)
+                          :found (format nil "trait ~A method ~A has no parameters" tname mname)
+                          :message (format nil "Trait ~A method ~A is not object safe (rule 4: explicit receiver): method has no receiver parameter."
+                                           tname mname)
+                          :repair-hint (format nil "add (self ~A) as the first parameter" tp))
+             (setf ok nil))
+            ((not (string= (second (first params)) tp))
+             (traits-diag node "DRG-E3003"
+                          :expected (format nil "first parameter of type ~A" tp)
+                          :found (format nil "first parameter of type ~A" (second (first params)))
+                          :message (format nil "Trait ~A method ~A is not object safe (rule 4: explicit receiver): first parameter must have type ~A."
+                                           tname mname tp)
+                          :repair-hint (format nil "change the first parameter type to ~A" tp))
+             (setf ok nil)))
+          ;; Rule 3: No Self by value in return type or non-receiver parameter position.
+          (when (string= ret tp)
+            (traits-diag node "DRG-E3003"
+                         :expected "a return type other than Self"
+                         :found (format nil "return type ~A" ret)
+                         :message (format nil "Trait ~A method ~A is not object safe (rule 3: no Self by value): method returns backing type ~A."
+                                          tname mname tp)
+                         :repair-hint "return a concrete type instead of the backing type parameter")
+            (setf ok nil))
+          (dolist (p (rest params))
+            (when (string= (second p) tp)
+              (traits-diag node "DRG-E3003"
+                           :expected "no Self in non-receiver parameter position"
+                           :found (format nil "parameter ~A of type ~A" (first p) (second p))
+                           :message (format nil "Trait ~A method ~A is not object safe (rule 3: no Self by value): parameter ~A uses backing type ~A."
+                                            tname mname (first p) tp)
+                           :repair-hint "use a concrete type or another trait object instead of the backing type parameter")
+              (setf ok nil)))))
+      ok)))
+
+(defun traits-record-dyn-trait (trait-def context)
+  "Remember TRAIT-DEF as used in a (dyn T) position in CONTEXT."
+  (when (and trait-def context)
+    (let ((name (traits-trait-def-name trait-def)))
+      (unless (member name (traits-context-dyn-traits-used context) :test #'string=)
+        (push name (traits-context-dyn-traits-used context))))))
+
+(defun traits-validate-dyn-type (node context &key forbidden-context)
+  "Validate a type node that may contain (dyn T).
+   When FORBIDDEN-CONTEXT is non-nil (e.g. \"def-impl\", \"generic\", \"def-extern\"),
+   any (dyn ...) form is rejected with DRG-E3003.
+   Returns (values trait-def ok) when NODE is a valid (dyn T), or (values nil t) if NODE
+   contains no (dyn ...) form."
+  (when (or (null node) (not (node-list-p node)))
+    (return-from traits-validate-dyn-type (values nil t)))
+  (let ((head (traits-member-head node)))
+    (cond
+      ((equal head "dyn")
+       (setf (traits-context-dyn-seen context) t)
+       (cond
+         (forbidden-context
+          (traits-diag node "DRG-E3003"
+                       :expected (format nil "a concrete type (not a dyn trait object) in ~A" forbidden-context)
+                       :found (traits-describe node)
+                       :message (format nil "Trait object (dyn ...) is not allowed in ~A." forbidden-context)
+                       :repair-hint "use a concrete type instead of (dyn Trait)")
+          (values nil nil))
+         (t
+          (multiple-value-bind (tname dyn-status) (traits-dyn-type-node-p node)
+            (if (not (eq dyn-status t))
+                (progn
+                  (traits-diag node "DRG-E3003"
+                               :expected "(dyn Trait)"
+                               :found (traits-describe node)
+                               :message "A dynamic trait object type must have the form (dyn Trait)."
+                               :repair-hint "write (dyn Trait)")
+                  (values nil nil))
+                (multiple-value-bind (tdef status detail)
+                    (traits-resolve-trait tname context)
+                  (cond
+                    ((not (eq status :ok))
+                     (traits-report-bad-trait node tname status detail "dyn")
+                     (values nil nil))
+                    (t
+                     (unless (string= (traits-trait-def-owner-module tdef)
+                                      (traits-context-module-name context))
+                       (setf (traits-context-import-trait-ref-seen context) t))
+                     (if (traits-check-object-safety tdef node)
+                         (progn
+                           (traits-record-dyn-trait tdef context)
+                           (values tdef t))
+                         (values nil nil))))))))))
+      ((member head '("slice" "opt" "res" "ptr" "mut-ptr" "array" "own" "borrow" "borrow-mut")
+               :test #'string=)
+       (let ((ok t))
+         (dolist (child (rest (node-children node)))
+           (unless (nth-value 1 (traits-validate-dyn-type child context
+                                                          :forbidden-context forbidden-context))
+             (setf ok nil)))
+         (values nil ok)))
+      (t
+       (values nil t)))))
+
+(defun traits-scan-node-for-dyn-p (node)
+  "True when AST NODE contains any (dyn ...), (to-dyn ...), or (dyn-call ...) form."
+  (cond
+    ((null node) nil)
+    ((not (node-list-p node)) nil)
+    ((member (traits-member-head node) '("dyn" "to-dyn" "dyn-call") :test #'string=) t)
+    (t (some #'traits-scan-node-for-dyn-p (node-children node)))))
+
 (defun traits-parse-param-pair (node)
-  "Return (name type) for a two-element list NODE where type is a symbol or generic instantiation."
+  "Return (name type) for a two-element list NODE where type is a symbol, generic
+   instantiation, or (dyn T), or nil."
   (when (and (node-list-p node) (eq (ast-node-kind node) :list))
     (let ((kids (node-children node)))
       (when (= (length kids) 2)
         (let ((name (node-symbol-name (first kids)))
-              (type (traits-type-node-mangle (second kids))))
+              (type (if (nth-value 1 (traits-dyn-type-node-p (second kids)))
+                        (traits-type-node-text (second kids))
+                        (traits-type-node-mangle (second kids)))))
           (when (and name type)
             (list name type)))))))
 
@@ -700,12 +876,26 @@
                         :found name
                         :message (format nil "Trait ~A declares method ~A more than once." trait-name name)
                         :repair-hint "remove or rename the duplicate method signature"))
+          ((and (= (length kids) 6) (traits-bracket-p (second kids)))
+           (traits-diag (second kids) "DRG-E3003"
+                        :expected "a non-generic method signature"
+                        :found (format nil "generic method ~A in trait ~A" name trait-name)
+                        :message (format nil "Trait ~A method ~A is not object safe (rule 2: no generic methods): method declares type parameters."
+                                         trait-name name)
+                        :repair-hint "remove the type parameter list from the method signature"))
           ((> (length kids) 6)
-           (traits-diag node "DRG-E3003"
-                        :expected "a method signature without a body"
-                        :found (format nil "~D forms in method signature ~A" (length kids) name)
-                        :message (format nil "Trait ~A method ~A must not contain a body." trait-name name)
-                        :repair-hint "move the method body into a def-impl declaration"))
+           (if (traits-bracket-p (second kids))
+               (traits-diag (second kids) "DRG-E3003"
+                            :expected "a non-generic method signature"
+                            :found (format nil "generic method ~A in trait ~A" name trait-name)
+                            :message (format nil "Trait ~A method ~A is not object safe (rule 2: no generic methods): method declares type parameters."
+                                             trait-name name)
+                            :repair-hint "remove the type parameter list from the method signature")
+               (traits-diag node "DRG-E3003"
+                            :expected "a method signature without a body"
+                            :found (format nil "~D forms in method signature ~A" (length kids) name)
+                            :message (format nil "Trait ~A method ~A must not contain a body." trait-name name)
+                            :repair-hint "move the method body into a def-impl declaration")))
           ((/= (length kids) 6)
            (traits-diag node "DRG-E3003"
                         :expected "(name (params) -> ret ! (effects))"
@@ -1052,6 +1242,9 @@
              (arity (length (traits-trait-def-type-params trait-def))))
         (when foreign-trait-p
           (setf (traits-context-import-trait-ref-seen context) t))
+        (when (traits-type-contains-dyn-p type-node)
+          (traits-validate-dyn-type type-node context :forbidden-context "def-impl")
+          (return-from traits-register-impl nil))
         (multiple-value-bind (target-types target-bases targets-ok)
             (traits-parse-impl-targets type-node trait-def)
           (cond
@@ -1670,10 +1863,12 @@
                   (cond
                     ((= (length ckids) 3)
                      (let* ((ty-node (second ckids))
-                            (ty-name (node-symbol-name ty-node))
+                            (ty-name (traits-type-node-text ty-node))
                             (init-node (traits-rewrite-expr (third ckids) context new-env
                                                             generic-info caller-effects
                                                             post-monomorph-p)))
+                       (when (traits-type-contains-dyn-p ty-node)
+                         (traits-validate-dyn-type ty-node context))
                        (push (make-ast-node (ast-node-kind clause)
                                             (list (first ckids) ty-node init-node)
                                             (ast-node-span clause))
@@ -1750,6 +1945,111 @@
             (head-node (first kids))
             (head (node-symbol-name head-node)))
        (cond
+         ;; Dynamic coercion: (to-dyn (dyn T) expr)
+         ((and (stringp head) (string= head "to-dyn"))
+          (setf (traits-context-dyn-seen context) t)
+          (let ((args (rest kids)))
+            (cond
+              ((/= (length args) 2)
+               (traits-diag node "DRG-E3002"
+                            :expected "(to-dyn (dyn Trait) expr)"
+                            :found (format nil "~D operands" (length args))
+                            :message "A to-dyn coercion takes exactly two operands: the target (dyn Trait) type and an expression."
+                            :repair-hint "write (to-dyn (dyn Trait) expr)")
+               node)
+              (t
+               (let ((target-node (first args))
+                     (expr-node (second args)))
+                 (multiple-value-bind (dyn-name dyn-status) (traits-dyn-type-node-p target-node)
+                   (declare (ignore dyn-name))
+                   (if (not (eq dyn-status t))
+                       (traits-diag target-node "DRG-E3003"
+                                    :expected "(dyn Trait)"
+                                    :found (traits-describe target-node)
+                                    :message "The target type of to-dyn must be a (dyn Trait) object type."
+                                    :repair-hint "write (to-dyn (dyn Trait) expr)")
+                       (traits-validate-dyn-type target-node context)))
+                 (when (and caller-effects
+                            (not (member "alloc" caller-effects :test #'string=)))
+                   (traits-diag node "DRG-E3004"
+                                :expected "effect alloc"
+                                :found caller-effects
+                                :message "A to-dyn coercion allocates a value copy and descriptor, so the enclosing function must declare the alloc effect."
+                                :repair-hint "add alloc to the enclosing function's effect set"))
+                 (make-ast-node (ast-node-kind node)
+                                (list head-node
+                                      target-node
+                                      (traits-rewrite-expr expr-node context var-env
+                                                           generic-info caller-effects
+                                                           post-monomorph-p))
+                                (ast-node-span node)))))))
+         ;; Dynamic dispatch: (dyn-call Trait method obj arg ...)
+         ((and (stringp head) (string= head "dyn-call"))
+          (setf (traits-context-dyn-seen context) t)
+          (let ((args (rest kids)))
+            (if (< (length args) 3)
+                (progn
+                  (traits-diag node "DRG-E3002"
+                               :expected "(dyn-call Trait method obj arg ...)"
+                               :found (format nil "~D operands" (length args))
+                               :message "A dyn-call requires a trait name, method name, and object operand."
+                               :repair-hint "write (dyn-call Trait method obj arg ...)")
+                  node)
+                (let* ((trait-node (first args))
+                       (method-node (second args))
+                       (obj-node (third args))
+                       (call-args (cdddr args))
+                       (tname (node-symbol-name trait-node))
+                       (mname (node-symbol-name method-node)))
+                  (if (or (null tname) (null mname))
+                      (traits-diag node "DRG-E3003"
+                                   :expected "(dyn-call Trait method obj arg ...)"
+                                   :found (traits-describe node)
+                                   :message "A dyn-call requires bare symbol names for the trait and method."
+                                   :repair-hint "write (dyn-call Trait method obj arg ...)")
+                      (multiple-value-bind (tdef status detail)
+                          (traits-resolve-trait tname context)
+                        (cond
+                          ((not (eq status :ok))
+                           (traits-report-bad-trait trait-node tname status detail "dyn-call"))
+                          (t
+                           (unless (string= (traits-trait-def-owner-module tdef)
+                                            (traits-context-module-name context))
+                             (setf (traits-context-import-trait-ref-seen context) t))
+                           (when (traits-check-object-safety tdef trait-node)
+                             (traits-record-dyn-trait tdef context)
+                             (let ((sig (traits-find-sig tdef mname)))
+                               (cond
+                                 ((null sig)
+                                  (traits-diag method-node "DRG-E3003"
+                                               :expected (format nil "a method declared by trait ~A" tname)
+                                               :found mname
+                                               :message (format nil "Trait ~A has no method ~A." tname mname)
+                                               :repair-hint (format nil "declare ~A in def-trait ~A" mname tname)))
+                                 (t
+                                  (let ((expected-argc (1- (length (traits-method-sig-params sig)))))
+                                    (when (/= (length call-args) expected-argc)
+                                      (traits-diag node "DRG-E3002"
+                                                   :expected (format nil "~D argument(s) for ~A/~A" expected-argc tname mname)
+                                                   :found (format nil "~D argument(s)" (length call-args))
+                                                   :message (format nil "dyn-call to ~A/~A expected ~D argument(s), got ~D."
+                                                                    tname mname expected-argc (length call-args))
+                                                   :repair-hint "supply the exact number of method arguments after the object")))
+                                  (traits-check-effect-call node sig caller-effects
+                                                            (format nil "dyn-call ~A/~A" tname mname))))))))))
+                  (make-ast-node (ast-node-kind node)
+                                 (cons head-node
+                                       (cons trait-node
+                                             (cons method-node
+                                                   (cons (traits-rewrite-expr obj-node context var-env
+                                                                              generic-info caller-effects
+                                                                              post-monomorph-p)
+                                                         (mapcar (lambda (arg)
+                                                                   (traits-rewrite-expr arg context var-env
+                                                                                        generic-info caller-effects
+                                                                                        post-monomorph-p))
+                                                                 call-args)))))
+                                 (ast-node-span node))))))
          ;; Qualified trait call: (trait/method type arg ...) or (mod/trait/method type arg ...)
          ((and (stringp head) (find #\/ head))
           (traits-rewrite-qualified-call node context var-env generic-info caller-effects
@@ -1767,6 +2067,9 @@
                (stringp head)
                (not (member head *traits-special-expr-heads* :test #'string=))
                (traits-bracket-p (second kids)))
+          (dolist (targ (node-children (second kids)))
+            (when (traits-type-contains-dyn-p targ)
+              (traits-validate-dyn-type targ context :forbidden-context "generic instantiation")))
           (traits-check-instantiation-bounds node context generic-info caller-effects)
           (make-ast-node (ast-node-kind node)
                          (cons head-node
@@ -1835,6 +2138,13 @@
                                    (traits-rewrite-expr expr context var-env ginfo
                                                         caller-effects nil))
                                  body-forms)))
+          (when (and params-node (node-list-p params-node))
+            (dolist (p (node-children params-node))
+              (when (and (node-list-p p) (= (length (node-children p)) 2)
+                         (traits-type-contains-dyn-p (second (node-children p))))
+                (traits-validate-dyn-type (second (node-children p)) context))))
+          (when (traits-type-contains-dyn-p ret-node)
+            (traits-validate-dyn-type ret-node context))
           (make-ast-node :list
                          (append (list head name-node new-bracket params-node
                                        arrow-node ret-node bang-node effects-node)
@@ -1847,6 +2157,13 @@
                (bang-node (sixth kids))
                (effects-node (seventh kids))
                (body-forms (nthcdr 7 kids)))
+          (when (and params-node (node-list-p params-node))
+            (dolist (p (node-children params-node))
+              (when (and (node-list-p p) (= (length (node-children p)) 2)
+                         (traits-type-contains-dyn-p (second (node-children p))))
+                (traits-validate-dyn-type (second (node-children p)) context))))
+          (when (traits-type-contains-dyn-p ret-node)
+            (traits-validate-dyn-type ret-node context))
           (multiple-value-bind (ppairs pp-ok) (traits-parse-fn-params params-node)
             (let ((var-env (if pp-ok
                                (mapcar (lambda (pair) (cons (first pair) (second pair)))
@@ -1863,10 +2180,15 @@
                              (ast-node-span node))))))))
 
 (defun traits-rewrite-def-struct (node context)
-  "Strip trait bounds from a generic def-struct header if present."
+  "Strip trait bounds from a generic def-struct header if present and validate dyn fields."
   (let* ((kids (node-children node))
          (name (node-symbol-name (second kids)))
-         (ginfo (and name (gethash name (traits-context-generic-decls context)))))
+         (ginfo (and name (gethash name (traits-context-generic-decls context))))
+         (field-nodes (if (traits-bracket-p (third kids)) (cdddr kids) (cddr kids))))
+    (dolist (f field-nodes)
+      (when (and (node-list-p f) (= (length (node-children f)) 2)
+                 (traits-type-contains-dyn-p (second (node-children f))))
+        (traits-validate-dyn-type (second (node-children f)) context)))
     (if (and ginfo (traits-generic-info-bounds ginfo))
         (make-ast-node :list
                        (append (list (first kids) (second kids)
@@ -1877,10 +2199,15 @@
         node)))
 
 (defun traits-rewrite-def-enum (node context)
-  "Strip trait bounds from a generic def-enum header if present."
+  "Strip trait bounds from a generic def-enum header if present and validate dyn payloads."
   (let* ((kids (node-children node))
          (name (node-symbol-name (second kids)))
-         (ginfo (and name (gethash name (traits-context-generic-decls context)))))
+         (ginfo (and name (gethash name (traits-context-generic-decls context))))
+         (variants (if (traits-bracket-p (third kids)) (cdddr kids) (cddr kids))))
+    (dolist (v variants)
+      (when (and (node-list-p v) (>= (length (node-children v)) 2)
+                 (traits-type-contains-dyn-p (second (node-children v))))
+        (traits-validate-dyn-type (second (node-children v)) context)))
     (if (and ginfo (traits-generic-info-bounds ginfo))
         (make-ast-node :list
                        (append (list (first kids) (second kids)
@@ -1902,6 +2229,29 @@
                            names))))
                (traits-context-impls context))
       (sort names #'string<))))
+
+(defun traits-validate-def-extern (node context)
+  "Reject any (dyn ...) type inside a def-extern declaration (DRG-E3003)."
+  (let* ((kids (node-children node))
+         (params-node (third kids))
+         (ret-node (fifth kids)))
+    (when (and params-node (node-list-p params-node))
+      (dolist (p (node-children params-node))
+        (when (and (node-list-p p) (= (length (node-children p)) 2)
+                   (traits-type-contains-dyn-p (second (node-children p))))
+          (traits-validate-dyn-type (second (node-children p)) context
+                                    :forbidden-context "def-extern"))))
+    (when (and ret-node (traits-type-contains-dyn-p ret-node))
+      (traits-validate-dyn-type ret-node context :forbidden-context "def-extern"))
+    node))
+
+(defun traits-validate-def-array (node context)
+  "Validate element type of a def-array declaration for (dyn T)."
+  (let* ((kids (node-children node))
+         (elem-node (third kids)))
+    (when (and elem-node (traits-type-contains-dyn-p elem-node))
+      (traits-validate-dyn-type elem-node context))
+    node))
 
 (defun traits-rewrite-exports (node context)
   "Remove exported trait names from (exports ...) so IR checker sees only functions."
@@ -1978,8 +2328,12 @@
          (push (traits-rewrite-def-fn member context) members))
         ((equal "def-struct" (traits-member-head member))
          (push (traits-rewrite-def-struct member context) members))
+        ((equal "def-array" (traits-member-head member))
+         (push (traits-validate-def-array member context) members))
         ((equal "def-enum" (traits-member-head member))
          (push (traits-rewrite-def-enum member context) members))
+        ((equal "def-extern" (traits-member-head member))
+         (push (traits-validate-def-extern member context) members))
         (t
          (push (traits-rewrite-expr member context nil nil nil nil) members))))
     (unless emitted
@@ -1991,11 +2345,27 @@
                    (ast-node-span module))))
 
 (defun traits-has-activity-p (context)
-  "True when CONTEXT observed any trait, impl, bound, or imported trait reference."
+  "True when CONTEXT observed any trait, impl, bound, imported trait reference, or dyn form."
   (or (traits-context-traits-seen context)
       (traits-context-impl-seen context)
       (traits-context-bounds-seen context)
-      (traits-context-import-trait-ref-seen context)))
+      (traits-context-import-trait-ref-seen context)
+      (traits-context-dyn-seen context)))
+
+(defun traits-context-has-dyn-p (context)
+  "True when CONTEXT observed any dynamic trait object construct."
+  (and context (traits-context-dyn-seen context) t))
+
+(defun traits-context-lookup-trait (context name)
+  "Resolve trait NAME in CONTEXT, returning traits-trait-def or nil."
+  (when (and context name)
+    (multiple-value-bind (tdef status) (traits-resolve-trait name context)
+      (and (eq status :ok) tdef))))
+
+(defun traits-context-lookup-impl (context trait-def type-name)
+  "Find impl record for (TRAIT-DEF, TYPE-NAME) in CONTEXT, or nil."
+  (when (and context trait-def type-name)
+    (traits-lookup-impl context trait-def type-name)))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Cross-module summary helper for src/modules/loader.lisp
@@ -2099,6 +2469,8 @@
                (traits-register-generic-decl member :struct context))
               ((traits-generic-decl-head-p member "def-enum")
                (traits-register-generic-decl member :enum context))))
+          (when (some #'traits-scan-node-for-dyn-p members)
+            (setf (traits-context-dyn-seen context) t))
           (if (not (or (traits-has-activity-p context)
                        import-traits
                        private-traits

@@ -385,6 +385,9 @@
     ;; A function reference of issue #70 is the i32 index of a funcref table entry, so
     ;; its WebAssembly value type is i32 whatever the signature of the function is.
     ((nth-value 3 (ir-fn-type-parts type-text)) #x7F)
+    ;; A dynamic trait object (dyn T) of issue #174 is the i32 byte offset of its eight
+    ;; byte fat pointer descriptor {data_ptr, vtable_ptr}.
+    ((ir-dyn-type-p type-text) #x7F)
     (t nil)))
 
 (defun wasm-supportable-type-p (type-text)
@@ -557,6 +560,15 @@
 (defvar *wasm-data-blob* nil
   "The static data blob of issue #67 placed at byte offset 8, or nil when the module has
   no literals.")
+
+(defvar *wasm-dyn-traits* nil
+  "Alist of (trait-name . ((mname params ret effects) ...)) for issue #174.")
+
+(defvar *wasm-dyn-vtables* nil
+  "List of (vtable-name trait-name type-name size align wrappers) for issue #174.")
+
+(defvar *wasm-vtable-offsets* nil
+  "Alist of (vtable-name . byte-offset) in linear memory for issue #174.")
 
 (defvar *wasm-fn-table* nil
   "An alist of function name to its funcref table slot for the module being emitted, in
@@ -836,7 +848,9 @@
       ;; needs the internal alloc-bytes helper even when it calls no arena primitive.
       (wasm-module-calls-p node "addr-of")
       ;; slice-sub of issue #172 writes its eight byte result descriptor into the arena.
-      (wasm-module-calls-p node "slice-sub")))
+      (wasm-module-calls-p node "slice-sub")
+      ;; dyn-make of issue #174 allocates its eight byte fat-pointer descriptor in the arena.
+      (wasm-module-calls-p node "dyn-make")))
 
 (defun wasm-module-uses-arena-p (node)
   "True when the module node calls any arena primitive, so the module needs the Memory
@@ -1290,6 +1304,9 @@
       ((string= head "enum-payload") (wasm-lower-enum-access node :payload))
       ((wasm-opt-res-constructor-p head) (wasm-lower-opt-res-constructor node))
       ((string= head "closure-make") (wasm-lower-closure-make node))
+      ((string= head "vtable-ref") (wasm-lower-vtable-ref node))
+      ((string= head "dyn-make") (wasm-lower-dyn-make node))
+      ((string= head "dyn-call") (wasm-lower-dyn-call node))
       ((wasm-arena-builtin-p head) (wasm-lower-arena-primitive head (rest kids) node))
       ((member head '("str-len" "bytes-len" "slice-len" "bytes-get" "slice-get")
                :test #'string=)
@@ -2465,11 +2482,12 @@
                                         *wasm-memory-offset*)))))
              (append instructions (list (list "local.get" temp))))))))))
 
-(defun wasm-collect-fn-refs (node functions)
+(defun wasm-collect-fn-refs (node functions &optional vtables)
   "An alist of function name to its funcref table slot for the module NODE.
-   Every function of FUNCTIONS that some (fn-ref name) node of the module mentions takes
-   one slot, numbered from zero in declaration order, so the table of a module is a
-   deterministic function of its source."
+   Every function of FUNCTIONS that some (fn-ref name) node of the module mentions, or
+   that appears as a vtable wrapper in VTABLES (issue #174), takes one slot numbered
+   from zero in declaration order, so the table of a module is a deterministic function
+   of its source."
   (let ((referenced '())
         (result '()))
     (labels ((walk (item)
@@ -2484,6 +2502,9 @@
                       (when name (push name referenced))))
                   (dolist (child (ir-children item)) (walk child))))))
       (walk node)
+      (dolist (vt vtables)
+        (dolist (wname (sixth vt))
+          (when wname (push wname referenced))))
       (setf referenced (nreverse referenced))
       (let ((slot 0))
         (dolist (fn functions)
@@ -2520,7 +2541,108 @@
                   :message (format nil "The function ~A has no funcref table slot." name)
                   :repair-hint "reference a function declared in (fns ...)")
        '())
-      (t (list (list "i32.const" slot))))))
+      (t
+       (list (list "i32.const" slot))))))
+
+(defun wasm-lower-vtable-ref (node)
+  "Lower (vtable-ref Name) to the i32.const byte offset of the static vtable record."
+  (let* ((name (ir-symbol-name (second (ir-children node))))
+         (offset (and name (cdr (assoc name *wasm-vtable-offsets* :test #'string=)))))
+    (cond
+      ((null name)
+       (wasm-fail (ir-span node) "a vtable-ref without a name")
+       '())
+      ((null offset)
+       (wasm-diag "DRG-E4001" (ir-span node)
+                  :expected "a vtable emitted in the static data region"
+                  :found name
+                  :message (format nil "The vtable ~A has no static data offset." name)
+                  :repair-hint "emit the vtable in (vtables ...)")
+       '())
+      (t
+       (setf *wasm-memory-used* t)
+       (list (list "i32.const" offset))))))
+
+(defun wasm-lower-dyn-make (node)
+  "Lower (dyn-make (dyn T) %data %vtable) to one 8-byte {data_ptr, vtable_ptr} descriptor
+   allocated in the bump arena (docs/DYN_TRAITS.md section 3.1 & 4.2)."
+  (let* ((kids (ir-children node))
+         (data-node (third kids))
+         (vt-node (fourth kids)))
+    (cond
+      ((null *wasm-arena-alloc-index*)
+       (wasm-fail (ir-span node) "the internal alloc-bytes helper for dyn-make")
+       '())
+      (t
+       (setf *wasm-memory-used* t)
+       (let ((temp (wasm-fresh-temp)))
+         (append (list (list "i32.const" 8)
+                       (list "call" *wasm-arena-alloc-index*)
+                       (list "local.set" temp)
+                       (list "local.get" temp))
+                 (wasm-lower-atom data-node "i32")
+                 (list (list "i32.store" 2 0)
+                       (list "local.get" temp))
+                 (wasm-lower-atom vt-node "i32")
+                 (list (list "i32.store" 2 4)
+                       (list "local.get" temp))))))))
+
+(defun wasm-dyn-method-info (tname mname)
+  "Return (values method-entry method-index) for method MNAME of trait TNAME."
+  (let* ((trait-entry (assoc tname *wasm-dyn-traits* :test #'string=))
+         (methods (cdr trait-entry))
+         (idx (and methods (position mname methods :key #'first :test #'string=))))
+    (when idx
+      (values (nth idx methods) idx))))
+
+(defun wasm-lower-dyn-call (node)
+  "Lower (dyn-call Trait method %obj %arg ...) using the exact 5-step sequence of
+   docs/DYN_TRAITS.md section 4.4:
+     1. load data_ptr at offset 0
+     2. load vtable_ptr at offset 4
+     3. load slot_i at offset 8 + 4 * i
+     4. push data_ptr, then method arguments in declaration order
+     5. call_indirect with the wrapper signature type index and table 0."
+  (let* ((kids (ir-children node))
+         (tname (ir-symbol-name (second kids)))
+         (mname (ir-symbol-name (third kids)))
+         (obj-node (fourth kids))
+         (args (cddddr kids)))
+    (multiple-value-bind (method-entry method-index) (wasm-dyn-method-info tname mname)
+      (cond
+        ((null method-entry)
+         (wasm-diag "DRG-E4001" (ir-span node)
+                    :expected "a trait method declared in (traits ...)"
+                    :found (format nil "~A/~A" (or tname "?") (or mname "?"))
+                    :message "The target trait method of dyn-call is missing from (traits ...)."
+                    :repair-hint "declare the trait and method in (traits ...)")
+         '())
+        (t
+         (let* ((params (second method-entry))
+                (ret (third method-entry))
+                (key (list (cons "i32" params) ret))
+                (type-index (position key (wasm-module-type-list) :test #'equal)))
+           (cond
+             ((null type-index)
+              (wasm-diag "DRG-E4001" (ir-span node)
+                         :expected "a dyn-call wrapper signature in the Type section"
+                         :found (format nil "~S" key)
+                         :message "No wrapper function with the dyn-call signature exists in the Type section."
+                         :repair-hint "ensure a vtable wrapper is emitted for this trait method")
+              '())
+             (t
+              (setf *wasm-memory-used* t)
+              (let ((arg-insts '()))
+                (dolist (arg args)
+                  (setf arg-insts (append arg-insts (wasm-lower-atom arg))))
+                ;; Emit exact three i32.load immediates: align=2 offset=0, offset=4, offset=8+4*i.
+                (append (wasm-lower-atom obj-node "i32")
+                        (list (list "i32.load" 2 0))
+                        arg-insts
+                        (wasm-lower-atom obj-node "i32")
+                        (list (list "i32.load" 2 4)
+                              (list "i32.load" 2 (+ 8 (* 4 method-index)))
+                              (list "call_indirect" type-index))))))))))))
 
 (defun wasm-lower-callback-ref (node)
   "Lower (callback-ref cb-name fn-name) to the i32.const of the funcref table slot of
@@ -2896,6 +3018,18 @@
           (append (wasm-lower-opt-res-constructor node) (list (list "drop"))))
          ((string= head "closure-make")
           (append (wasm-lower-closure-make node) (list (list "drop"))))
+         ((string= head "vtable-ref")
+          (append (wasm-lower-vtable-ref node) (list (list "drop"))))
+         ((string= head "dyn-make")
+          (append (wasm-lower-dyn-make node) (list (list "drop"))))
+         ((string= head "dyn-call")
+          (let* ((kids (ir-children node))
+                 (entry (wasm-dyn-method-info (ir-symbol-name (second kids))
+                                              (ir-symbol-name (third kids))))
+                 (instructions (wasm-lower-dyn-call node)))
+            (if (or (null entry) (string= (third entry) "unit"))
+                instructions
+                (append instructions (list (list "drop"))))))
          ((member head '("str-len" "bytes-len" "slice-len" "bytes-get" "slice-get")
                   :test #'string=)
           (append (wasm-lower-view-primitive node) (list (list "drop"))))
@@ -3473,6 +3607,9 @@
         (*wasm-enums* nil)
         (*wasm-data-entries* nil)
         (*wasm-data-blob* nil)
+        (*wasm-dyn-traits* nil)
+        (*wasm-dyn-vtables* nil)
+        (*wasm-vtable-offsets* nil)
         (*wasm-io-import-p* nil)
         (*wasm-io-imports* nil)
         (*wasm-io-import-indexes* nil)
@@ -3535,9 +3672,19 @@
             (let* ((functions (wasm-collect-functions members))
                    (helpers nil))
               (setf *wasm-functions* functions)
-              (setf *wasm-fn-table* (wasm-collect-fn-refs node functions))
+              (setf *wasm-dyn-traits* (ir-collect-traits-from-module node))
+              (setf *wasm-dyn-vtables* (ir-collect-vtables-from-module node))
+              (setf *wasm-fn-table* (wasm-collect-fn-refs node functions *wasm-dyn-vtables*))
               (setf *wasm-ext-ffi-table-p*
                     (and *wasm-callback-defs* (wasm-fn-table-p)))
+              (when *wasm-dyn-vtables*
+                (multiple-value-bind (entries2 blob2 heap-base2 vtable-offsets)
+                    (ir-data-layout literals *wasm-dyn-vtables* *wasm-fn-table*)
+                  (setf *wasm-data-entries* entries2)
+                  (setf *wasm-data-blob* (if (plusp (length blob2)) blob2 nil))
+                  (setf *wasm-vtable-offsets* vtable-offsets)
+                  (setf *wasm-memory-used* t)
+                  (setf *wasm-heap-base* heap-base2)))
               (let ((index (wasm-total-import-count)))
                 (dolist (fn functions)
                   (setf (wasm-function-index fn) index)
@@ -3565,7 +3712,7 @@
 ;;; Binary encoding of lowered instructions
 ;;; -------------------------------------------------------------------------------------
 
-(defun wasm-write-operand (buffer mnemonic operand)
+(defun wasm-write-operand (buffer mnemonic operand &optional offset)
   "Append the immediate of one lowered instruction to buffer."
   (cond
     ((string= mnemonic "i32.const") (wasm-append-bytes buffer (encode-s32-leb128 operand)))
@@ -3582,7 +3729,7 @@
      ;; A memory access carries two immediates: the alignment exponent and the static
      ;; offset, both unsigned LEB128.
      (wasm-append-bytes buffer (encode-u32-leb128 operand))
-     (wasm-append-bytes buffer (encode-u32-leb128 *wasm-memory-offset*)))
+     (wasm-append-bytes buffer (encode-u32-leb128 (or offset *wasm-memory-offset*))))
     ((member mnemonic '("local.get" "local.set" "call" "br" "br_if"
                          "global.get" "global.set")
              :test #'string=)
@@ -3604,7 +3751,7 @@
        (wasm-fail nil (format nil "the opcode ~A" mnemonic)))
       (t
        (wasm-push-byte buffer byte)
-       (wasm-write-operand buffer mnemonic (second instruction))))
+       (wasm-write-operand buffer mnemonic (second instruction) (third instruction))))
     buffer))
 
 (defun wasm-local-declarations (fn)
@@ -3995,6 +4142,8 @@
        (format nil "~A ~D" mnemonic operand))
       ((member mnemonic '("f32.const" "f64.const") :test #'string=)
        (format nil "~A ~A" mnemonic (wasm-wat-float operand)))
+      ((and (wasm-memory-opcode-p mnemonic) (third instruction) (plusp (third instruction)))
+       (format nil "~A offset=~D" mnemonic (third instruction)))
       (t mnemonic))))
 
 (defun wasm-wat-params (bindings)
