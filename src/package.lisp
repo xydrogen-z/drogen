@@ -114,6 +114,11 @@
            #:elf64-parsed-symbols
            #:elf64-parsed-text-relocs
            #:elf64-parsed-section-name
+           #:elf64-parsed-section-type
+           #:elf64-parsed-section-flags
+           #:elf64-parsed-section-offset
+           #:elf64-parsed-section-size
+           #:elf64-parsed-section-addralign
            #:elf64-parsed-symbol-name
            #:elf64-parsed-symbol-binding
            #:elf64-parsed-reloc-symbol
@@ -173,6 +178,7 @@
            #:debug-bundle-types
            #:debug-bundle-locals
            #:build-debug-bundle
+           #:debug-build-elf-dwarf-sections
            #:emit-debug-info-json
            ;; Content addressed package manifest and lockfile verification
            #:verify-package
