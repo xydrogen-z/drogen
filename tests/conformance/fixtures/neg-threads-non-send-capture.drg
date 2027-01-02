@@ -1,0 +1,22 @@
+;; Negative conformance fixture: passing a non-sendable (borrow i32) to thread-spawn (#188).
+;; The checker must reject the module with DRG-E3020.
+(ir-module example/threads-non-send-capture
+  (version "0.1")
+  (fns
+    (ir-fn worker
+      (params (arg i32))
+      (ret i32)
+      (effects pure)
+      (locals)
+      (body
+        (return arg)))
+    (ir-fn bad
+      (params (b (borrow i32)) (res i32))
+      (ret i32)
+      (effects alloc threads)
+      (locals (r i32))
+      (body
+        (let r i32 (thread-spawn 0i32 b res))
+        (return r))))
+  (exports (bad))
+  (thread-entries (worker)))

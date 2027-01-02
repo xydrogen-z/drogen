@@ -1,0 +1,14 @@
+;; Negative conformance fixture: thread-spawn entry index out of range (#188).
+;; The checker must reject the module with DRG-E3024.
+(ir-module example/threads-bad-entry
+  (version "0.1")
+  (fns
+    (ir-fn run
+      (params (res i32))
+      (ret i32)
+      (effects alloc threads)
+      (locals (r i32))
+      (body
+        (let r i32 (thread-spawn 0i32 0i32 res))
+        (return r))))
+  (exports (run)))

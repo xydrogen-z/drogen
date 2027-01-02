@@ -1,0 +1,17 @@
+;; Negative conformance fixture: thread-reachable function reads unguarded mutable global (#188).
+;; The checker must reject the module with DRG-E3022.
+(ir-module example/threads-unguarded-global
+  (version "0.1")
+  (globals
+    (global counter i32 (init i32 0i32) (mut)))
+  (fns
+    (ir-fn worker
+      (params (arg i32))
+      (ret i32)
+      (effects pure)
+      (locals (v i32))
+      (body
+        (let v i32 (global-get counter))
+        (return v))))
+  (exports (worker))
+  (thread-entries (worker)))

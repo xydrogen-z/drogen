@@ -2,13 +2,13 @@
 
 | Field | Value |
 | --- | --- |
-| Status | **Planned (#188), not yet implemented on `main`** |
+| Status | **Implemented (#188)** |
 | Version | 0.1 |
 | License | `AGPL-3.0-or-later` |
-| Related issues | #188 (this document), #187 (actors and channels, planned sibling), #186 (`OS_RUNTIME.md`, planned sibling), #184 (`FS_IO.md`, planned sibling), #185 (`NET_IO.md`, planned sibling), #181 (`unsafe` capability and blocks), #180 (`OWNERSHIP.md`), #179 (`defer` scope cleanup) |
+| Related issues | #188 (this document), #187 (actors and channels, planned sibling), #186 (`OS_RUNTIME.md`), #184 (`FS_IO.md`), #185 (`NET_IO.md`), #181 (`unsafe` capability and blocks), #180 (`OWNERSHIP.md`), #179 (`defer` scope cleanup) |
 | Provenance | Cleanroom, original work. No third-party source, tables, or runtime code. |
 | Depends on | [CAPABILITIES.md](CAPABILITIES.md), [ABI.md](ABI.md), [BACKEND_NATIVE.md](BACKEND_NATIVE.md), [BACKEND_WASM.md](BACKEND_WASM.md), [CONCURRENCY.md](CONCURRENCY.md), [CORE_IR.md](CORE_IR.md), [DIAGNOSTICS.md](DIAGNOSTICS.md), [FS_IO.md](FS_IO.md), [NET_IO.md](NET_IO.md), [OS_RUNTIME.md](OS_RUNTIME.md), [OWNERSHIP.md](OWNERSHIP.md), [SPEC.md](SPEC.md) |
-| Implementation state | Planned. `main` ships no `threads` effect tag, no `thread-err` enum, no atomic cell, no mutex, no condvar, no thread handle, and no thread entry table. |
+| Implementation state | Implemented on this branch: `threads` effect tag at rank 11, `(thread-entries ...)` member, guarded globals and `(with-lock ...)`, 24 Core IR built-ins, `DRG-E3020`..`DRG-E3024` diagnostics, C99 `DRG_ENABLE_THREADS` POSIX/Win32 runtime with 3-tier atomics (C11 `<stdatomic.h>`, compiler `__atomic_*` builtins, and per-cell mutex-serialized fallback), default-deny Wasm `DRG-E4001` refusal, conformance fixtures, and CI C99 stress harness. |
 
 This document specifies the work of issue #188: one capability gated `threads` namespace that
 gives a Drogen program explicit operating system threads, atomic words with an explicit
@@ -806,12 +806,8 @@ visible in the source.
 
 ### 4.7 Proposed diagnostics
 
-Five codes are proposed for the rules of this section. They are **planned and are not yet
-registered in [DIAGNOSTICS.md](DIAGNOSTICS.md)**. The `DRG-E3xxx` band of that document holds
-`DRG-E3001` to `DRG-E3006` today, so the five codes below are reserved for this work and MUST
-be registered as rows of that section before an implementation reports them. Until they are
-registered, an implementation of a rule of this section reports the existing `DRG-E3003` type
-mismatch record with the same prose, and the diagnostic stream keeps the structure it has.
+Five codes are registered for the rules of this section in
+[DIAGNOSTICS.md](DIAGNOSTICS.md) section 4.3 and section 4.8:
 
 | Code | Name | Condition | Rule |
 | --- | --- | --- | --- |

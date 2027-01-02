@@ -1,0 +1,14 @@
+;; Negative conformance fixture: atomic-i32-new without alloc effect (#188).
+;; The checker must reject the module with DRG-E3004.
+(ir-module example/threads-missing-alloc
+  (version "0.1")
+  (fns
+    (ir-fn bad
+      (params (res i32))
+      (ret i32)
+      (effects threads)
+      (locals (r i32))
+      (body
+        (let r i32 (atomic-i32-new 0i32 res))
+        (return r))))
+  (exports (bad)))
