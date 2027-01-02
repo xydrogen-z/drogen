@@ -78,6 +78,12 @@
            #:optimize-ir-module
            ;; Deterministic SSA optimization pipeline (#189)
            #:optimize-ir-pipeline
+           #:optimize-ir-pipeline-with-report
+           ;; Bounds-check elimination, escape analysis, and --opt-report (#190)
+           #:analyze-ir-bce
+           #:analyze-ir-escape
+           #:optimize-ir-bce-escape
+           #:format-opt-report-json
            ;; Deterministic fuel metering (#96)
            #:instrument-ir-fuel
            #:fuel-remaining

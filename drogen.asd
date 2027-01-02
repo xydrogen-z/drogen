@@ -23,6 +23,9 @@
                ;; src/opt/optimize, and the driver of the optimization levels lives at
                ;; the bottom of this file, so it loads right after it
                (:file "src/opt/passes")
+               ;; bounds-check elimination, escape analysis, arena-to-stack promotion,
+               ;; and the deterministic --opt-report JSON formatter of issue #190
+               (:file "src/opt/bce-escape")
                ;; the fuel meter reads the Core IR shape the checker fixes and the emitters
                ;; honour, and the driver threads its budget into both backends, so it
                ;; loads after the checker and before the backends
@@ -101,6 +104,8 @@
                (:file "tests/lower-tests")
                (:file "tests/fuzz-tests")
                (:file "tests/opt-tests")
+               ;; bounds-check elimination and escape analysis tests (#190)
+               (:file "tests/opt-analysis-tests")
                (:file "tests/pkg-tests")
                (:file "tests/modules-tests")
                (:file "tests/mcp-tests")
