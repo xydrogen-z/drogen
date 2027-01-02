@@ -782,6 +782,64 @@ non-goals and the verification plan, is [ASSOCIATED_FUNCTIONS.md](ASSOCIATED_FUN
   declares no `impl` and writes no qualified type call passes through the pass node for
   node.
 
+### 4.12 Traits, implementations, and bounded generics (#173)
+
+A `def-trait` declaration defines a named set of method signatures over zero, one, or
+multiple type parameters, a `def-impl` declaration provides concrete `def-fn` definitions
+for an owned target type (or bracketed tuple of target types for multi-parameter traits),
+and a bounded generic parameter `[t: eq]` or `[t: eq hash]` constrains a generic type
+parameter statically. The full specification is [TRAITS.md](TRAITS.md).
+
+    (def-trait eq [t]
+      (is-eq ((self t) (that t)) -> bool ! (pure))
+      (is-neq ((self t) (that t)) -> bool ! (pure)))
+
+    (def-impl eq i64
+      (def-fn is-eq ((self i64) (that i64)) -> bool ! (pure)
+        (i64.eq self that))
+      (def-fn is-neq ((self i64) (that i64)) -> bool ! (pure)
+        (i64.ne self that)))
+
+    (def-fn max-of [t: eq] ((a t) (b t)) -> t ! (pure)
+      (if (is-eq a b) a b))
+
+- **Symbol naming.** Method and trait names follow Section 2.3 (lowercase ASCII letters,
+  digits, hyphens, underscores, and non-leading interior dots). `?` is not permitted in
+  surface symbol names, so predicate methods use valid names such as `is-eq` and `is-neq`.
+- **Method signatures and implementations.** Each `def-trait` method signature MUST
+  declare an explicit effect set `! (eff ...)`. Method parameter lists may be written
+  either as `((self t) (that t))` or flat `(self t that t)`. A `def-trait` with more than
+  one type parameter (e.g., `(def-trait conv [a b] ...)`) requires every method signature
+  to name every type parameter, and its `def-impl` targets are written in brackets
+  `(def-impl conv [i32 i64] ...)`. Every `def-impl` MUST implement all methods with
+  matching arity, substituted parameter types, and return type (`DRG-E3003`), and its
+  effect set MUST be a subset of the trait signature's effect set (`DRG-E3004`).
+- **Bounded generic parameters and resolution.** Bounds are written inside a generic's
+  bracket parameter list after a colon token (`t:`): `[t: eq]`, `[t: eq hash]`,
+  `[a: eq b: ord]`, or mixed `[a b: eq]`. Inside a bounded generic body, unqualified
+  calls `(is-eq a b)` resolve statically against the enclosing parameter bounds, and
+  qualified calls `(trait/method t a b)` or `(mod/trait/method t a b)` are also accepted.
+  Calling a method of an unbound trait, instantiating a bounded generic with a type
+  missing a required impl, or passing an enclosing type parameter missing a required
+  bound is `DRG-E3003`. Calling a trait method whose declared effect set exceeds the
+  enclosing function's declared effect set is `DRG-E3004`.
+- **Coherence, orphan rule, and cross-module visibility.** A trait is visible to an
+  importing module only when listed in `(exports ...)` (referencing an unexported trait
+  is `DRG-E3003`). An implementation is admissible only when the declaring module owns
+  either the trait or at least one target type; implementing a foreign trait for a
+  primitive type or a foreign type is rejected as an orphan (`DRG-E3003`). At most one
+  `def-impl` for a given `(trait-owner, trait, target-types)` may exist across all linked
+  modules; overlapping impls are rejected deterministically with `DRG-E3003` naming the
+  trait, target type(s), and conflicting modules in sorted order.
+- **Deterministic static monomorphization.** `src/traits.lisp` integrates with
+  `src/generics.lisp` in two surface-to-surface passes around monomorphization:
+  every `def-trait`, `def-impl`, and bound is checked and erased, impl methods are emitted
+  as top-level `def-fn` records named `<trait>__<type>__<method>` (or
+  `<trait>__<t1>_<t2>__<method>` for multi-parameter traits) sorted lexicographically,
+  and every call resolves directly to the concrete mangled function with zero runtime
+  overhead (no vtable, no fat pointer, no indirect dispatch). Modules without traits,
+  impls, bounds, or imported trait references pass through unchanged (`eq`).
+
 ## 5. Formal EBNF Grammar (v0.1)
 
 Tokens are the categories of Section 2. `Digit`, `Lower` are ASCII classes. `{ x }` is repetition
@@ -951,7 +1009,7 @@ Specified in other documents:
 Not in this version at all:
 
 - Recursive and mutually recursive types.
-- Trait or interface dispatch, dynamic dispatch, and subtyping.
+- Dynamic trait objects (fat pointers / vtables, #174) and subtyping.
 - Modules as first-class values, and module-private visibility beyond `exports`.
 - Arithmetic, comparison, and conversion core functions. These are required by any real program and
   are specified separately; v0.1 defines only the surface grammar, the type and effect system, and
@@ -964,8 +1022,10 @@ Not in this version at all:
   `docs/ABI.md` section 3.3.
 
 Implemented beyond the v0.1 surface: parametric generics with deterministic monomorphization
-(`src/generics.lisp`, issue #87), explicit associated functions and the qualified
-`Type/method` syntax (`src/assoc-fn.lisp`, issue #175, section 4.11), the aggregate types
+(`src/generics.lisp`, issue #87), explicit traits, implementations, bounded generics, and
+cross-module coherence (`src/traits.lisp`, issue #173, section 4.12), explicit associated
+functions and the qualified `Type/method` syntax (`src/assoc-fn.lisp`, issue #175,
+section 4.11), the aggregate types
 `struct`, `array`, `enum`, `opt`, and `res`, the `str` and byte `slice` views, first-class
 function references, `def-extern`, `def-const` and `def-global`, executable contract
 clauses, and multi-module `imports`.

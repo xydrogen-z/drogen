@@ -2,27 +2,35 @@
 
 | Field | Value |
 | --- | --- |
-| Status | Specification / Design Proposal (v0.1 draft) |
+| Status | Implemented (#173) |
 | Version | 0.1 |
 | License | `AGPL-3.0-or-later` |
 | Provenance | Cleanroom, original work. No third-party source, compiler tables, or emitter tables. |
-| Issue | #173 (Specify traits and bounded generics) |
+| Issue | #173 (Add traits / interfaces with bounded generic type parameters) |
 | Depends on | `docs/SPEC.md`, `docs/CORE_IR.md`, `docs/DIAGNOSTICS.md`, `docs/ARCHITECTURE.md` |
 
-This document specifies the planned trait system and bounded parametric generics of
-Drogen: named sets of method signatures, explicit implementations of those signatures for
-concrete types, and type parameters constrained by those traits. It is the direct
-continuation of the parametric generics of `docs/SPEC.md` section 4.9 and of the
-monomorphization pass of `src/generics.lisp`.
+This document specifies the trait system and bounded parametric generics of Drogen: named
+sets of method signatures, explicit implementations of those signatures for concrete types,
+and type parameters constrained by those traits. It is the direct continuation of the
+parametric generics of `docs/SPEC.md` section 4.9 and of the monomorphization pass of
+`src/generics.lisp`.
 
-**Traits and bounded generics are planned (#173) and are not implemented today.** No
-`def-trait`, `def-impl`, bounded parameter `[t: ...]`, or qualified `Type/method` form
-exists in the reader, the expander, `src/generics.lisp`, the lowerer, the checker, or
-either backend. Every such surface construct is rejected today with `DRG-E4001`
-(`unsupported-ir-node`) at stage `lower`, or earlier as a malformed declaration with
-`DRG-E3003`. Nothing in this document MAY be read as a claim that any trait, impl,
-bound, or dispatch rule is implemented. Each item below becomes real only when issue
-#173 lands with tests and updates the affected specification documents.
+**Static traits and bounded generics (#173) are implemented** in `src/traits.lisp`,
+`src/generics.lisp`, `src/reader/reader.lisp`, `src/lower/lower.lisp`, and
+`src/modules/loader.lisp`, covered by `tests/traits-tests.lisp`. Implemented capabilities
+include `def-trait` (zero, one, and multi-parameter `[a b]`), `def-impl` (single target or
+bracketed multi-parameter targets), bounded generic parameters `[t: eq]`, multiple bounds
+`[t: eq hash]`, independent bounded parameters `[a: eq b: ord]`, unqualified trait method
+calls inside bounded generic bodies, qualified `trait/method` and `mod/trait/method` calls,
+effect propagation (`DRG-E3004`), cross-module export visibility, orphan rule enforcement,
+overlapping-impl coherence rejection across linked modules, and deterministic static
+monomorphization with zero runtime overhead. Dynamic trait objects (#174) remain planned
+and are not implemented.
+
+Note on symbol naming: `src/reader/reader.lisp` forbids `?` in surface symbol names per
+`docs/SPEC.md` section 2.3. Examples in section 2 below that show `eq?`/`neq?` are
+illustrative shorthand; valid Drogen source uses lowercase symbol names such as `is-eq`
+and `is-neq`.
 
 The key words MUST, MUST NOT, SHOULD, and MAY are normative and carry the meaning given in
 `docs/CORE_IR.md`.

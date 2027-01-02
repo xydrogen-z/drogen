@@ -60,9 +60,12 @@
            ;; Explicit associated functions and qualified Type/method syntax (#175)
            #:assoc-fn-elaborate-module
            #:assoc-fn-elaborate-source
-           ;; Explicit traits (Stage 1 of #173)
+           ;; Explicit traits and bounded generics (#173)
            #:traits-fn-elaborate-module
            #:traits-fn-elaborate-source
+           #:traits-elaborate-pre-monomorph
+           #:traits-rewrite-post-monomorph
+           #:traits-collect-module-summary
            ;; Compile-time evaluation of const-fn, comptime, and static-assert (#176)
            #:comptime-eval-module
            ;; Surface to Core IR lowering

@@ -61,7 +61,10 @@
   (exports nil)
   (imports nil)
   (deps nil)
-  (fn-records nil))
+  (fn-records nil)
+  (traits nil)
+  (raw-impls nil)
+  (owned-types nil))
 
 (defstruct (loaded-program (:constructor make-loaded-program (entry order)))
   entry
@@ -259,7 +262,13 @@
                                          (module-form-exports elaborated))
                                    (setf (loaded-module-imports record) imports)
                                    (setf (loaded-module-fn-records record)
-                                         (module-collect-fn-records elaborated)))
+                                         (module-collect-fn-records elaborated))
+                                   (multiple-value-bind (trait-entries raw-impls owned-types)
+                                       (traits-collect-module-summary
+                                        form name (loaded-module-exports record))
+                                     (setf (loaded-module-traits record) trait-entries)
+                                     (setf (loaded-module-raw-impls record) raw-impls)
+                                     (setf (loaded-module-owned-types record) owned-types)))
                                  (values record nil))))))))))))))
 
 (defun module-cycle-diagnostic (stack position target key)
@@ -486,21 +495,147 @@
         (push (list fn-name params ret effects target status dep-name) entries)))
     (values (nreverse entries) (nreverse aliases))))
 
+(defun link-module-trait-inputs (module seen-modules resolved-impls)
+  "Gather cross-module trait inputs for MODULE from its loaded dependencies.
+   Returns (values import-traits private-traits import-impls import-types extra-fns)."
+  (let ((import-traits '())
+        (private-traits '())
+        (import-impls '())
+        (import-types '())
+        (extra-fns '())
+        (is-entry nil))
+    (declare (ignore is-entry))
+    ;; Direct dependencies contribute visible (exported) and private trait metadata.
+    (dolist (binding (loaded-module-deps module))
+      (let* ((alias (car binding))
+             (dep (cdr binding))
+             (dep-name (loaded-module-name dep)))
+        (dolist (tdef (loaded-module-traits dep))
+          (let ((tname (traits-trait-def-name tdef))
+                (owner (traits-trait-def-owner-module tdef)))
+            (if (traits-trait-def-exported-p tdef)
+                (progn
+                  (push (cons tname tdef) import-traits)
+                  (push (cons (format nil "~A/~A" alias tname) tdef) import-traits)
+                  (unless (string= alias owner)
+                    (push (cons (format nil "~A/~A" owner tname) tdef) import-traits)))
+                (progn
+                  (push (cons tname dep-name) private-traits)
+                  (push (cons (format nil "~A/~A" alias tname) dep-name) private-traits)))))))
+    ;; All previously lowered modules in topological order contribute known foreign types
+    ;; (for orphan checking) and mangled impl records (for resolution and coherence).
+    (dolist (dep seen-modules)
+      (dolist (tentry (loaded-module-owned-types dep))
+        (push tentry import-types))
+      (let ((dep-name (loaded-module-name dep)))
+        (dolist (rec (gethash dep-name resolved-impls))
+          (let* ((ext-prefix (concatenate 'string
+                                          (substitute #\_ #\/ dep-name)
+                                          "__"
+                                          (traits-impl-record-mangled-prefix rec)))
+                 (ext-rec (make-traits-impl-record
+                           :owner-module (traits-impl-record-owner-module rec)
+                           :trait-owner (traits-impl-record-trait-owner rec)
+                           :trait-name (traits-impl-record-trait-name rec)
+                           :target-types (traits-impl-record-target-types rec)
+                           :target-key (traits-impl-record-target-key rec)
+                           :mangled-prefix ext-prefix
+                           :members (traits-impl-record-members rec)
+                           :external-p t
+                           :node (traits-impl-record-node rec))))
+            (push ext-rec import-impls)
+            (dolist (member (traits-impl-record-members rec))
+              (let ((target (concatenate 'string
+                                         ext-prefix
+                                         (traits-impl-member-name member))))
+                (push (list target
+                            (traits-impl-member-params member)
+                            (traits-impl-member-return-type member)
+                            (traits-impl-member-effects member)
+                            target
+                            :ok
+                            dep-name)
+                      extra-fns)))))))
+    (values (nreverse import-traits)
+            (nreverse private-traits)
+            (nreverse import-impls)
+            (nreverse import-types)
+            (nreverse extra-fns))))
+
+(defun link-check-impl-coherence (module ctx coherence-table)
+  "Register all local impls from CTX in COHERENCE-TABLE and return any DRG-E3003
+   diagnostics for overlapping impls across linked modules."
+  (let ((diags '())
+        (mod-name (loaded-module-name module)))
+    (maphash (lambda (key rec)
+               (let ((prev (gethash key coherence-table)))
+                 (if prev
+                     (let* ((other-mod (car prev))
+                            (mods (sort (list mod-name other-mod) #'string<))
+                            (tname (traits-impl-record-trait-name rec))
+                            (tkey (traits-impl-record-target-key rec)))
+                       (push (make-diagnostic
+                              :severity :error
+                              :code "DRG-E3003"
+                              :stage "traits"
+                              :span (and (traits-impl-record-node rec)
+                                         (ast-node-p (traits-impl-record-node rec))
+                                         (ast-node-span (traits-impl-record-node rec)))
+                              :expected "a single coherent implementation across all linked modules"
+                              :found (format nil "conflicting impls of ~A for ~A in ~A and ~A"
+                                             tname tkey (first mods) (second mods))
+                              :message (format nil "Overlapping impl of trait ~A for type ~A between modules ~A and ~A."
+                                               tname tkey (first mods) (second mods))
+                              :repair-hint "keep only one def-impl for this (trait, type) pair")
+                             diags))
+                     (setf (gethash key coherence-table) (cons mod-name rec)))))
+             (traits-context-impls ctx))
+    (nreverse diags)))
+
 (defun link-program (program)
   "Lower and link every module of PROGRAM into one flat Core IR (ir-module ...) node.
    Returns (values ir-node diagnostics). ir-node is nil whenever a diagnostic was
    recorded by the loader, the lowerer, or the linker."
   (let ((diagnostics '())
-        (lowered '()))
+        (lowered '())
+        (seen-modules '())
+        (resolved-impls (make-hash-table :test #'equal))
+        (coherence-table (make-hash-table :test #'equal)))
     (dolist (module (loaded-program-order program))
       (multiple-value-bind (import-fns import-aliases) (link-import-fn-table module)
-        (multiple-value-bind (ir module-diagnostics)
-            (lower-module (loaded-module-nodes module)
-                          :import-fn-table import-fns
-                          :import-modules import-aliases)
-          (if module-diagnostics
-              (setf diagnostics (append diagnostics module-diagnostics))
-              (push (cons module ir) lowered)))))
+        (multiple-value-bind (import-traits private-traits import-impls import-types extra-fns)
+            (link-module-trait-inputs module seen-modules resolved-impls)
+          (let ((captured-ctx nil)
+                (all-import-fns (if extra-fns
+                                    (append import-fns extra-fns)
+                                    import-fns)))
+            (multiple-value-bind (ir module-diagnostics)
+                (let ((*lower-traits-context-sink*
+                        (lambda (ctx) (setf captured-ctx ctx))))
+                  (lower-module (loaded-module-nodes module)
+                                :import-fn-table all-import-fns
+                                :import-modules import-aliases
+                                :import-traits import-traits
+                                :private-traits private-traits
+                                :import-impls import-impls
+                                :import-types import-types
+                                :module-name (loaded-module-name module)))
+              (when captured-ctx
+                (let ((local-recs '()))
+                  (maphash (lambda (k rec)
+                             (declare (ignore k))
+                             (push rec local-recs))
+                           (traits-context-impls captured-ctx))
+                  (setf (gethash (loaded-module-name module) resolved-impls)
+                        (nreverse local-recs)))
+                (let ((coh-diags (link-check-impl-coherence module captured-ctx
+                                                            coherence-table)))
+                  (when coh-diags
+                    (setf diagnostics (append diagnostics coh-diags)))))
+              (if module-diagnostics
+                  (setf diagnostics (append diagnostics module-diagnostics))
+                  (push (cons module ir) lowered))))))
+      (push module seen-modules))
     (if diagnostics
         (values nil diagnostics)
         (module-link-ir program (nreverse lowered)))))
