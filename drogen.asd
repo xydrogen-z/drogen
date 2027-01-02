@@ -34,6 +34,9 @@
                ;; before lowering, so the pass reuses the substitution and mangling helpers of
                ;; src/generics.lisp and the lowerer never sees an impl declaration
                (:file "src/assoc-fn")
+                ;; explicit traits of issue #173 run right after the assoc-fn pass and right
+                ;; before lowering, so the lowerer never sees an impl or def-trait declaration
+                (:file "src/traits")
                ;; compile-time evaluation of issue #176 runs on the monomorphic surface AST
                ;; before lowering, so it loads after the generics pass it reuses
                (:file "src/comptime/eval")
@@ -109,6 +112,8 @@
                (:file "tests/contracts-tests")
                (:file "tests/generics-tests")
                (:file "tests/assoc-fn-tests")
+                ;; explicit traits of issue #173
+                (:file "tests/traits-tests")
                (:file "tests/comptime-tests")
                (:file "tests/sourcemap-tests")
                (:file "tests/stack-aggregates-tests")

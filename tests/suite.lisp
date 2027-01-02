@@ -27,6 +27,7 @@
                   (run-contracts-tests)
                   (run-generics-tests)
                   (run-assoc-fn-tests)
+                 (run-tr-tests)
                   (run-comptime-tests)
                   (run-sourcemap-tests)
                   (run-stack-aggregates-tests)

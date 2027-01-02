@@ -5846,7 +5846,18 @@
                                                :import-fn-table import-fn-table)
                   (if assoc-diagnostics
                       (values nil assoc-diagnostics)
-                      ;; compile-time evaluation of issue #176 is a surface to surface pass
+                      ;; explicit traits of issue #173 is a surface to surface pass
+                      ;; that runs right after assoc-fn and right before lowering. It
+                      ;; expands every (def-impl Trait Type (def-fn ...)) into mangled
+                      ;; top-level functions and rewrites every (Trait/member ...) call
+                      ;; to one such name, and a module without a trait and without a
+                      ;; qualified type call comes back node for node, so it lowers as before.
+                      (multiple-value-bind (traits-diagnostics)
+                          (traits-fn-elaborate-module elaborated
+                                                     :import-fn-table import-fn-table)
+                        (if traits-diagnostics
+                            (values nil traits-diagnostics)
+                            ;; compile-time evaluation of issue #176 is a surface to surface pass
                       ;; over the monomorphic tree. A module without const-fn, comptime, or
                       ;; static-assert comes back node for node, so it lowers as before.
                       (multiple-value-bind (folded comptime-diagnostics)
