@@ -55,7 +55,7 @@
 (defparameter *generics-reserved-heads*
   '("let" "match" "try" "if" "loop" "recur" "do"
     "module" "version" "imports" "exports"
-    "def-fn" "def-struct" "def-enum" "def-array" "def-const" "def-global" "def-extern"
+    "def-fn" "def-struct" "def-enum" "def-array" "def-const" "def-global" "def-extern" "def-callback"
     "def-test" "def-macro"
     ;; the surface type constructors of docs/SPEC.md section 3.2 spell their parameters in
     ;; a bracket list too, as (fn [i32] -> i32 ! (pure)) does, so they never name a

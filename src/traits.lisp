@@ -78,7 +78,7 @@
 
 (defparameter *traits-reserved-members*
   '("module" "version" "exports" "imports" "def-type" "def-const" "def-global" "def-fn"
-    "def-test" "def-struct" "def-enum" "def-array" "def-extern" "def-macro" "def-trait"
+    "def-test" "def-struct" "def-enum" "def-array" "def-extern" "def-callback" "def-macro" "def-trait"
     "def-impl" "let" "if" "match" "loop" "recur" "do" "try" "defer" "global-set"
     "pre" "post" "invariant"
     "fn" "tuple" "struct" "enum" "slice" "array" "opt" "res"
@@ -89,7 +89,7 @@
 
 (defparameter *traits-top-level-decls*
   '("def-fn" "def-struct" "def-enum" "def-array" "def-type"
-    "def-const" "def-global" "def-extern")
+    "def-const" "def-global" "def-extern" "def-callback")
   "Module declaration heads checked for name collisions with def-trait.")
 
 (defparameter *traits-special-expr-heads*

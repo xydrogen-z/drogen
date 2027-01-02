@@ -1928,4 +1928,163 @@ DRG_MAYBE_UNUSED static inline int32_t drg_arena_allocator(int32_t a) {
   return a;
 }
 
+/* -------------------------------------------------------------------------------------
+ * Extended FFI helpers: view descriptors, NUL copy, and nullable pointers (#182)
+ *
+ * Implements the C99 runtime side of docs/FFI.md section 9 and docs/ABI.md section 5:
+ *   - drg_fat_ptr is the two-word { u32 ptr, u32 len } view descriptor (size 8, align 4).
+ *   - drg_utf8_valid checks strict RFC 3629 UTF-8 byte sequences.
+ *   - drg_cstr_from_str copies exactly len bytes into a fresh arena buffer and appends a
+ *     terminating NUL byte; a zero-length string yields a one-byte buffer holding '\0'.
+ *   - drg_cstr_free validates the explicit release of a buffer returned by
+ *     drg_cstr_from_str.
+ *   - drg_opt_ptr_is_some / drg_opt_ptr_unwrap read (opt (ptr T)) values following the
+ *     tagged union layout of docs/ABI.md section 4.4 and the alignment and non-null
+ *     invariants of docs/ABI.md section 5.1.
+ * ------------------------------------------------------------------------------------- */
+
+typedef struct drg_fat_ptr {
+  uint32_t ptr;
+  uint32_t len;
+} drg_fat_ptr;
+
+DRG_MAYBE_UNUSED static inline int drg_utf8_valid(const uint8_t *bytes, size_t len) {
+  size_t i = 0u;
+  while (i < len) {
+    uint8_t b0 = bytes[i];
+    if (b0 <= 0x7Fu) {
+      i += 1u;
+    } else if (b0 >= 0xC2u && b0 <= 0xDFu) {
+      if (i + 1u >= len) {
+        return 0;
+      }
+      if ((bytes[i + 1u] & 0xC0u) != 0x80u) {
+        return 0;
+      }
+      i += 2u;
+    } else if (b0 >= 0xE0u && b0 <= 0xEFu) {
+      uint8_t b1;
+      uint8_t b2;
+      if (i + 2u >= len) {
+        return 0;
+      }
+      b1 = bytes[i + 1u];
+      b2 = bytes[i + 2u];
+      if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) {
+        return 0;
+      }
+      if (b0 == 0xE0u && b1 < 0xA0u) {
+        return 0;
+      }
+      if (b0 == 0xEDu && b1 >= 0xA0u) {
+        return 0;
+      }
+      i += 3u;
+    } else if (b0 >= 0xF0u && b0 <= 0xF4u) {
+      uint8_t b1;
+      uint8_t b2;
+      uint8_t b3;
+      if (i + 3u >= len) {
+        return 0;
+      }
+      b1 = bytes[i + 1u];
+      b2 = bytes[i + 2u];
+      b3 = bytes[i + 3u];
+      if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) {
+        return 0;
+      }
+      if (b0 == 0xF0u && b1 < 0x90u) {
+        return 0;
+      }
+      if (b0 == 0xF4u && b1 >= 0x90u) {
+        return 0;
+      }
+      i += 4u;
+    } else {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+DRG_MAYBE_UNUSED static inline drg_fat_ptr drg_fat_ptr_read(int32_t fat) {
+  drg_fat_ptr desc;
+  desc.ptr = drg_mem_load_u32(fat);
+  desc.len = drg_mem_load_u32(drg_i32_add(fat, 4));
+  if (desc.len > 0u) {
+    if (desc.ptr == 0u || (uint64_t)desc.ptr + (uint64_t)desc.len > (uint64_t)drg_mem_bytes()) {
+      drg_trap("ffi: view descriptor out of bounds");
+    }
+  }
+  return desc;
+}
+
+DRG_MAYBE_UNUSED static inline void drg_fat_ptr_write(int32_t fat, drg_fat_ptr desc) {
+  drg_mem_store_u32(fat, desc.ptr);
+  drg_mem_store_u32(drg_i32_add(fat, 4), desc.len);
+}
+
+DRG_MAYBE_UNUSED static inline void drg_fat_ptr_validate_str(drg_fat_ptr desc) {
+  if (desc.len > 0u) {
+    if (desc.ptr == 0u || (uint64_t)desc.ptr + (uint64_t)desc.len > (uint64_t)drg_mem_bytes()) {
+      drg_trap("ffi: str descriptor out of bounds");
+    }
+    if (!drg_utf8_valid(&drg_mem[(size_t)desc.ptr], (size_t)desc.len)) {
+      drg_trap("ffi: str descriptor contains invalid UTF-8");
+    }
+  }
+}
+
+DRG_MAYBE_UNUSED static inline void drg_fat_ptr_validate_slice(drg_fat_ptr desc, uint32_t stride) {
+  if (desc.len > 0u) {
+    uint64_t extent = (uint64_t)desc.len * (uint64_t)stride;
+    if (desc.ptr == 0u || extent > (uint64_t)drg_mem_bytes() ||
+        (uint64_t)desc.ptr + extent > (uint64_t)drg_mem_bytes()) {
+      drg_trap("ffi: slice descriptor out of bounds");
+    }
+  }
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_cstr_from_str(int32_t fat) {
+  drg_fat_ptr desc = drg_fat_ptr_read(fat);
+  int32_t out_addr;
+  drg_fat_ptr_validate_str(desc);
+  if (desc.len >= UINT32_MAX || (uint64_t)desc.len + 1u > (uint64_t)INT32_MAX) {
+    drg_trap("ffi: drg_cstr_from_str length overflow");
+  }
+  out_addr = drg_arena_alloc_bytes((int32_t)(desc.len + 1u));
+  if (desc.len > 0u) {
+    memcpy(&drg_mem[(size_t)out_addr], &drg_mem[(size_t)desc.ptr], (size_t)desc.len);
+  }
+  drg_mem[(size_t)out_addr + (size_t)desc.len] = 0u;
+  return out_addr;
+}
+
+DRG_MAYBE_UNUSED static inline void drg_cstr_free(int32_t ptr) {
+  if (ptr == 0 || ptr < (int32_t)DRG_HEAP_BASE || (size_t)ptr >= drg_mem_bytes()) {
+    drg_trap("ffi: drg_cstr_free invalid pointer");
+  }
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_opt_ptr_is_some(int32_t opt_addr) {
+  int32_t tag = drg_mem_load_i32(opt_addr);
+  if (tag != 0 && tag != 1) {
+    drg_trap("ffi: invalid opt pointer tag");
+  }
+  return tag;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_opt_ptr_unwrap(int32_t opt_addr, uint32_t align) {
+  int32_t tag = drg_opt_ptr_is_some(opt_addr);
+  int32_t ptr;
+  if (tag == 0) {
+    drg_trap("ffi: unwrap of none opt pointer");
+  }
+  ptr = drg_mem_load_i32(drg_i32_add(opt_addr, 4));
+  if (ptr == 0 || ptr < (int32_t)DRG_HEAP_BASE || (size_t)ptr >= drg_mem_bytes()) {
+    drg_trap("ffi: opt pointer payload is null or out of bounds");
+  }
+  return drg_ptr_addr(ptr, align);
+}
+
 #endif /* DROGEN_RT_H */

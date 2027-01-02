@@ -164,6 +164,10 @@
   "The names bound by the function whose closure body is being lowered. A body symbol that
   names one of them is an implicit capture of issue #88 and is rejected with DRG-E3001.")
 
+(defvar *lower-callback-table* nil
+  "An alist of callback name to its (name params ret effects symbol node) record for the
+  module being lowered (docs/FFI.md section 9.3).")
+
 (defparameter *lower-scalar-types*
   '("unit" "bool" "i32" "i64" "u32" "u64" "f32" "f64" "str" "bytes")
   "The Core IR scalar type names the v0.1 lowering subset understands.")
@@ -580,15 +584,36 @@
              (err (lower-type-name (third (node-children node)))))
          (and ok err (format nil "(res ~A ~A)" ok err))))
       ((and (node-list-p node)
+            (equal "callback" (node-symbol-name (first (node-children node)))))
+       (let* ((kids (node-children node))
+              (cb-name (and (= (length kids) 2) (node-symbol-name (second kids)))))
+         (and cb-name (format nil "(callback ~A)" cb-name))))
+      ((and (node-list-p node)
             (equal "slice" (node-symbol-name (first (node-children node)))))
-       (let ((element (lower-type-name (second (node-children node)))))
+       (let* ((kids (node-children node))
+              (elem-node (second kids))
+              (elem-sym (node-symbol-name elem-node))
+              (element (and (= (length kids) 2)
+                            (or (and elem-sym (member elem-sym '("u8" "i8") :test #'string=) elem-sym)
+                                (lower-type-name elem-node)
+                                (and elem-sym
+                                     (assoc elem-sym *lower-struct-table* :test #'string=)
+                                     elem-sym)))))
          (and element (format nil "(slice ~A)" element))))
       ((and (node-list-p node)
             (member (node-symbol-name (first (node-children node)))
                     '("ptr" "mut-ptr") :test #'string=))
-       (let ((pointee (lower-type-name (second (node-children node)))))
+       (let* ((kids (node-children node))
+              (ptr-node (second kids))
+              (ptr-sym (node-symbol-name ptr-node))
+              (pointee (and (= (length kids) 2)
+                            (or (and ptr-sym (member ptr-sym '("u8" "i8") :test #'string=) ptr-sym)
+                                (lower-type-name ptr-node)
+                                (and ptr-sym
+                                     (assoc ptr-sym *lower-struct-table* :test #'string=)
+                                     ptr-sym)))))
          (and pointee (format nil "(~A ~A)"
-                              (node-symbol-name (first (node-children node))) pointee))))
+                              (node-symbol-name (first kids)) pointee))))
       ((and (node-list-p node)
             (member (node-symbol-name (first (node-children node)))
                     '("own" "borrow" "borrow-mut") :test #'string=))
@@ -1304,6 +1329,7 @@
           (values '() nil nil))
          ((lower-memory-primitive-p head) (lower-memory-primitive node env))
          ((string= head "global-set") (lower-global-set-expr node env))
+         ((string= head "callback-ref") (lower-callback-ref-expr node env))
          ((string= head "slice-get") (lower-slice-get-expr node env))
          ((lower-pointer-primitive-p head env)
           (cond
@@ -4181,6 +4207,79 @@
                                   temp
                                   ret))))))))))))))
 
+(defun lower-callback-ref-expr (node env)
+  "Lower a surface (callback-ref cb-name fn-name) expression into ANF."
+  (declare (ignore env))
+  (let* ((kids (node-children node))
+         (cb-node (second kids))
+         (fn-node (third kids))
+         (cb-name (node-symbol-name cb-node))
+         (fn-name (node-symbol-name fn-node)))
+    (cond
+      ((/= (length kids) 3)
+       (lower-diag node
+                   :expected "(callback-ref cb-name fn-name)"
+                   :found (lower-describe node)
+                   :message "A callback-ref takes a callback declaration name and a top-level function name."
+                   :repair-hint "write (callback-ref cb-name fn-name)"
+                   :code "DRG-E3002")
+       (values '() nil nil))
+      ((or (null cb-name) (null fn-name))
+       (lower-diag node
+                   :expected "two symbol names"
+                   :found (lower-describe node)
+                   :message "A callback-ref requires symbol names for the callback and target function."
+                   :repair-hint "write (callback-ref cb-name fn-name)"
+                   :code "DRG-E3003")
+       (values '() nil nil))
+      ((null (assoc cb-name *lower-callback-table* :test #'string=))
+       (lower-diag cb-node
+                   :expected "a declared callback name"
+                   :found cb-name
+                   :message (format nil "Callback ~A is not declared in this module." cb-name)
+                   :repair-hint "declare the callback with (def-callback ...)"
+                   :code "DRG-E3003")
+       (values '() nil nil))
+      (t
+       (let* ((type (format nil "(callback ~A)" cb-name))
+              (temp (lower-fresh-temp type node))
+              (instr (lower-form (list (lower-sym "callback-ref" node)
+                                       (lower-sym cb-name cb-node)
+                                       (lower-sym fn-name fn-node))
+                                 node)))
+         (values (list (lower-bind (ast-node-value temp) type instr node))
+                 temp
+                 type))))))
+
+(defun lower-call-args-for-extern (args param-types env)
+  "Lower arguments for an extern call. When a parameter expects (callback cb-name) and
+   the surface argument is a bare top-level function symbol (not shadowed in ENV and not
+   an extern), lower it directly to (callback-ref cb-name fn-name) with no closure capture."
+  (let ((instructions '())
+        (atoms '()))
+    (loop for arg in args
+          for expected in (append param-types (make-list (max 0 (- (length args) (length param-types)))))
+          do (let* ((cb-name (and expected (ir-callback-type-name expected)))
+                    (sym (and cb-name (node-symbol-name arg)))
+                    (shadowed (and sym (assoc sym env :test #'string=)))
+                    (sig (and sym (not shadowed) (cdr (assoc sym *lower-fn-table* :test #'string=)))))
+               (cond
+                 ((and cb-name sym sig (not (eq (fifth sig) :extern)))
+                  (let* ((type expected)
+                         (temp (lower-fresh-temp type arg))
+                         (instr (lower-form (list (lower-sym "callback-ref" arg)
+                                                  (lower-sym cb-name arg)
+                                                  (lower-sym sym arg))
+                                            arg)))
+                    (setf instructions (append instructions
+                                               (list (lower-bind (ast-node-value temp) type instr arg))))
+                    (push temp atoms)))
+                 (t
+                  (multiple-value-bind (arg-ins atom) (lower-expr arg env expected)
+                    (setf instructions (append instructions arg-ins))
+                    (push atom atoms))))))
+    (values instructions (nreverse atoms))))
+
 (defun lower-call (node env)
   "Lower a surface call (name arg ...) into ANF."
   (let* ((kids (node-children node))
@@ -4190,58 +4289,63 @@
          (binding (and name (assoc name env :test #'string=))))
     (when (and binding (nth-value 3 (ir-fn-type-parts (cdr binding))))
       (return-from lower-call (lower-indirect-call node name (cdr binding) env)))
-    (multiple-value-bind (instructions atoms) (lower-argument-atoms args env)
-      (let* ((signature (cdr (assoc name *lower-fn-table* :test #'string=)))
-             (ret (second signature))
-             (status (fifth signature))
-             (target (fourth signature))
-             (target-node (if target (lower-sym target name-node) name-node))
-             (call (lower-form (cons (lower-sym "call" node) (cons target-node atoms)) node)))
-        (when (and signature (member "unsafe" (third signature) :test #'string=))
-          (setf *lower-unsafe-used-p* t))
-        (cond
-          ((null signature)
-           (if (lower-implicit-capture-p name)
-               (lower-diag name-node
-                           :expected "a capture declared by this closure"
-                           :found name
-                           :message (format nil "The closure body calls ~A, which is not listed in its captures." name)
-                           :repair-hint (format nil "add ~A to the (captures ...) list of the closure" name)
-                           :code "DRG-E3001")
-               (lower-diag name-node
-                           :expected "a function declared by def-fn in this module"
-                           :found name
-                           :message (format nil "Call target ~A is not a surface function of this module."
-                                            name)
-                           :repair-hint "declare the callee with def-fn in the same module"))
-           (values instructions nil nil))
-          ((eq status :unexported)
-           (lower-link-diag name-node "DRG-E6003"
-                            :expected (format nil "a function exported by module ~A"
-                                              (sixth signature))
-                            :found name
-                            :message (format nil "The function ~A is declared by module ~A but not exported."
-                                             name (sixth signature))
-                            :repair-hint (format nil "export ~A in module ~A or call an exported function"
-                                                 name (sixth signature)))
-           (values instructions nil nil))
-          ((eq status :ambiguous)
-           (lower-link-diag name-node "DRG-E6004"
-                            :expected "an unambiguous imported function"
-                            :found name
-                            :message (format nil "The imported name ~A matches exports of several imported modules."
-                                             name)
-                            :repair-hint (format nil "qualify the call as module/~A" name))
-           (values instructions nil nil))
-          ((some #'null atoms) (values instructions nil nil))
-          ((equal ret "unit")
-           (values (append instructions (list call)) (lower-unit node) "unit"))
-          (t
-           (let ((temp (lower-fresh-temp ret node)))
-             (values (append instructions
-                             (list (lower-bind (ast-node-value temp) ret call node)))
-                     temp
-                     ret))))))))
+    (let* ((signature (cdr (assoc name *lower-fn-table* :test #'string=)))
+           (status (fifth signature))
+           (extern-p (eq status :extern))
+           (param-types (and signature (mapcar #'second (first signature)))))
+      (multiple-value-bind (instructions atoms)
+          (if extern-p
+              (lower-call-args-for-extern args param-types env)
+              (lower-argument-atoms args env))
+        (let* ((ret (second signature))
+               (target (fourth signature))
+               (target-node (if target (lower-sym target name-node) name-node))
+               (call (lower-form (cons (lower-sym "call" node) (cons target-node atoms)) node)))
+          (when (and signature (member "unsafe" (third signature) :test #'string=))
+            (setf *lower-unsafe-used-p* t))
+          (cond
+            ((null signature)
+             (if (lower-implicit-capture-p name)
+                 (lower-diag name-node
+                             :expected "a capture declared by this closure"
+                             :found name
+                             :message (format nil "The closure body calls ~A, which is not listed in its captures." name)
+                             :repair-hint (format nil "add ~A to the (captures ...) list of the closure" name)
+                             :code "DRG-E3001")
+                 (lower-diag name-node
+                             :expected "a function declared by def-fn in this module"
+                             :found name
+                             :message (format nil "Call target ~A is not a surface function of this module."
+                                              name)
+                             :repair-hint "declare the callee with def-fn in the same module"))
+             (values instructions nil nil))
+            ((eq status :unexported)
+             (lower-link-diag name-node "DRG-E6003"
+                              :expected (format nil "a function exported by module ~A"
+                                                (sixth signature))
+                              :found name
+                              :message (format nil "The function ~A is declared by module ~A but not exported."
+                                               name (sixth signature))
+                              :repair-hint (format nil "export ~A in module ~A or call an exported function"
+                                                   name (sixth signature)))
+             (values instructions nil nil))
+            ((eq status :ambiguous)
+             (lower-link-diag name-node "DRG-E6004"
+                              :expected "an unambiguous imported function"
+                              :found name
+                              :message (format nil "The imported name ~A matches exports of several imported modules."
+                                               name)
+                              :repair-hint (format nil "qualify the call as module/~A" name))
+             (values instructions nil nil))
+            ((some #'null atoms) (values instructions nil nil))
+            ((equal ret "unit")
+             (values (append instructions (list call)) (lower-unit node) "unit"))
+            (t
+             (let ((temp (lower-fresh-temp ret node)))
+               (values (append instructions
+                               (list (lower-bind (ast-node-value temp) ret call node)))
+                       temp
+                       ret)))))))))
 
 (defun lower-let-clause (clause env)
   "Lower one surface let clause (name type expr).
@@ -5089,6 +5193,250 @@
                (lower-form (cons (lower-sym "body" node) instructions) node))
          node)))))
 
+(defun lower-type-to-ir-node (type-text source)
+  "Convert a canonical type text TYPE-TEXT into its Core IR AST node.
+   Simple scalar and struct names become bare symbols (preserving byte-identical Core IR
+   for existing v0.1 modules); compound forms such as (ptr i32) or (callback compare)
+   become nested list nodes."
+  (if (and (stringp type-text)
+           (> (length type-text) 1)
+           (char= (char type-text 0) #\()
+           (char= (char type-text (1- (length type-text))) #\)))
+      (let ((parts (ir-canonical-type-parts (subseq type-text 1 (1- (length type-text))))))
+        (lower-form (mapcar (lambda (part) (lower-type-to-ir-node part source)) parts)
+                    source))
+      (lower-sym type-text source)))
+
+(defun lower-extern-type-name (node)
+  "The type text of a surface extern or callback parameter/return type node.
+   Accepts scalars, view descriptors, (ptr T), (mut-ptr T), (opt (ptr T)), (slice T),
+   (callback name), declared struct names, and byte lanes inside pointers/slices."
+  (let ((sym (node-symbol-name node)))
+    (cond
+      ((and sym (member sym *lower-scalar-types* :test #'string=)) sym)
+      ((and sym (assoc sym *lower-struct-table* :test #'string=)) sym)
+      ((and (node-list-p node)
+            (equal "callback" (node-symbol-name (first (node-children node))))
+            (= (length (node-children node)) 2))
+       (let ((target (node-symbol-name (second (node-children node)))))
+         (and target (format nil "(callback ~A)" target))))
+      ((and (node-list-p node)
+            (member (node-symbol-name (first (node-children node)))
+                    '("ptr" "mut-ptr" "slice") :test #'string=)
+            (= (length (node-children node)) 2))
+       (let* ((head (node-symbol-name (first (node-children node))))
+              (inner-node (second (node-children node)))
+              (inner-sym (node-symbol-name inner-node))
+              (inner (or (and inner-sym (member inner-sym '("u8" "i8") :test #'string=) inner-sym)
+                         (lower-extern-type-name inner-node))))
+         (and inner (format nil "(~A ~A)" head inner))))
+      ((and (node-list-p node)
+            (equal "opt" (node-symbol-name (first (node-children node))))
+            (= (length (node-children node)) 2))
+       (let ((inner (lower-extern-type-name (second (node-children node)))))
+         (and inner (format nil "(opt ~A)" inner))))
+      (t (lower-type-name node)))))
+
+(defun lower-parse-extern-params (node)
+  "The ((name type) ...) pairs of a surface def-extern or def-callback parameter list."
+  (if (not (node-list-p node))
+      (progn
+        (lower-diag node
+                    :expected "a parameter list of (name type) pairs"
+                    :found (lower-describe node)
+                    :message "A signature requires a parameter list."
+                    :repair-hint "write the parameters as ((a i32) (b i32))"
+                    :code "DRG-E3003")
+        nil)
+      (let ((result '())
+            (ok t))
+        (dolist (entry (node-children node))
+          (let* ((parts (node-children entry))
+                 (name (node-symbol-name (first parts)))
+                 (type-node (second parts))
+                 (type (and type-node (lower-extern-type-name type-node))))
+            (cond
+              ((or (null name) (null type))
+               (lower-diag entry
+                           :expected "a parameter (name type) with a C ABI type"
+                           :found (lower-describe entry)
+                           :message "A parameter must be a list of a name and a C ABI type."
+                           :repair-hint "use a scalar, view, pointer, nullable pointer, C-compatible struct, or callback type"
+                           :code "DRG-E3003")
+               (setf ok nil))
+              (t (push (list name type) result)))))
+        (if ok (nreverse result) nil))))
+
+(defun lower-struct-fields-alist ()
+  "Return *lower-struct-table* in the ((name . ((field . type) ...)) ...) shape
+   expected by ir-c-abi-type-p."
+  *lower-struct-table*)
+
+(defun lower-def-callback-form-p (node)
+  "True when node is a surface (def-callback ...) declaration."
+  (and (node-list-p node)
+       (equal "def-callback" (node-symbol-name (first (node-children node))))))
+
+(defun lower-parse-def-callback (node)
+  "Parse one surface (def-callback ...) declaration into (name params ret effects symbol node)."
+  (let* ((kids (node-children node))
+         (name-node (second kids))
+         (name (node-symbol-name name-node))
+         (rest-kids (cddr kids))
+         (params-node (first rest-kids))
+         (arrow-node (second rest-kids))
+         (ret-node (third rest-kids))
+         (bang-node (fourth rest-kids))
+         (effects-node (fifth rest-kids))
+         (symbol-node (sixth rest-kids))
+         (extra (nthcdr 6 rest-kids)))
+    (cond
+      ((null name)
+       (lower-diag name-node
+                   :expected "a callback name symbol"
+                   :found (lower-describe name-node)
+                   :message "A def-callback declaration must start with a name."
+                   :repair-hint "write (def-callback name ((p i32)) -> i32 ! (ffi))"
+                   :code "DRG-E3003") nil)
+      ((not (equal "->" (node-symbol-name arrow-node)))
+       (lower-diag node
+                   :expected "the signature ((p T) ...) -> T ! (ffi)"
+                   :found (lower-describe node)
+                   :message "A def-callback signature requires -> before the return type."
+                   :repair-hint "write (def-callback name ((p i32)) -> i32 ! (ffi))"
+                   :code "DRG-E3003") nil)
+      ((not (equal "!" (node-symbol-name bang-node)))
+       (lower-diag node
+                   :expected "the signature ((p T) ...) -> T ! (ffi)"
+                   :found (lower-describe node)
+                   :message "A def-callback signature requires ! before the effect set."
+                   :repair-hint "write (def-callback name ((p i32)) -> i32 ! (ffi))"
+                   :code "DRG-E3003") nil)
+      ((null params-node)
+       (lower-diag node
+                   :expected "a parameter list of (name type) pairs"
+                   :found (lower-describe node)
+                   :message "A def-callback declaration requires a parameter list."
+                   :repair-hint "write the parameters as ((a i32) (b i32))"
+                   :code "DRG-E3003") nil)
+      (t
+       (let ((params (lower-parse-extern-params params-node))
+             (ret (and ret-node (lower-extern-type-name ret-node)))
+             (effects (and effects-node
+                           (node-list-p effects-node)
+                           (lower-parse-effect-set effects-node)))
+             (fields-table (lower-struct-fields-alist)))
+         (cond
+           ((and (null params) (node-children params-node)) nil)
+           ((null ret-node)
+            (lower-diag node
+                        :expected "a return type"
+                        :found (lower-describe node)
+                        :message "A def-callback declaration requires a return type."
+                        :repair-hint "write -> i32 after the parameter list"
+                        :code "DRG-E3003") nil)
+           ((null ret)
+            (lower-diag ret-node
+                        :expected "a C ABI return type"
+                        :found (lower-describe ret-node)
+                        :message "The return type of the callback is not a C ABI type."
+                        :repair-hint "use a scalar ABI type, view descriptor, typed pointer, C-compatible struct, or unit"
+                        :code "DRG-E3003") nil)
+           ((null effects-node)
+            (lower-diag node
+                        :expected "an effect set"
+                        :found "no effect set"
+                        :message "A def-callback declaration requires an effect set."
+                        :repair-hint "write ! (ffi) after the return type"
+                        :code "DRG-E3004") nil)
+           ((not (node-list-p effects-node))
+            (lower-diag effects-node
+                        :expected "an effect set such as (ffi)"
+                        :found (lower-describe effects-node)
+                        :message "An effect set must be a list of effect tags."
+                        :repair-hint "write (ffi) after the ! marker"
+                        :code "DRG-E3003") nil)
+           ((null effects) nil)
+           ((not (member "ffi" effects :test #'string=))
+            (lower-diag effects-node
+                        :expected '("ffi")
+                        :found effects
+                        :message (format nil "Callback ~A must declare the ffi effect." name)
+                        :repair-hint "declare the callback with ! (ffi)"
+                        :code "DRG-E3004") nil)
+           ((and symbol-node (not (eq :string (ast-node-kind symbol-node))))
+            (lower-diag symbol-node
+                        :expected "a C symbol string"
+                        :found (lower-describe symbol-node)
+                        :message "The optional callback C symbol must be a string literal."
+                        :repair-hint "write a quoted C symbol such as \"c_compare\""
+                        :code "DRG-E3003") nil)
+           (extra
+            (lower-diag node
+                        :expected "the optional C symbol string as the last element"
+                        :found (format nil "~D extra elements" (length extra))
+                        :message "A def-callback declaration takes at most one trailing C symbol."
+                        :repair-hint "remove the extra elements"
+                        :code "DRG-E3002") nil)
+           (t
+            (let ((ok t))
+              (dolist (param params)
+                (unless (ir-c-abi-type-p (second param)
+                                         :allow-callback nil
+                                         :allow-struct t
+                                         :allow-unit nil
+                                         :fields-table fields-table
+                                         :callbacks-table *lower-callback-table*)
+                  (lower-diag params-node
+                              :expected "a C ABI callback parameter type"
+                              :found (second param)
+                              :message (format nil "Callback parameter ~A has type ~A, which is not a C ABI callback type."
+                                               (first param) (second param))
+                              :repair-hint "use a scalar ABI type, view descriptor, typed pointer, nullable pointer, or C-compatible struct"
+                              :code "DRG-E3003")
+                  (setf ok nil)))
+              (unless (ir-c-abi-type-p ret
+                                       :allow-callback nil
+                                       :allow-struct t
+                                       :allow-unit t
+                                       :fields-table fields-table
+                                       :callbacks-table *lower-callback-table*)
+                (lower-diag ret-node
+                            :expected "a C ABI callback return type"
+                            :found ret
+                            :message (format nil "Callback return type ~A is not a C ABI callback type." ret)
+                            :repair-hint "use a scalar ABI type, view descriptor, typed pointer, C-compatible struct, or unit"
+                            :code "DRG-E3003")
+                (setf ok nil))
+              (when ok
+                (list name params ret effects
+                      (if symbol-node
+                          (ast-node-value symbol-node)
+                          (ir-default-extern-symbol name))
+                      node))))))))))
+
+(defun lower-build-ir-callback (record)
+  "Build the Core IR (callback ...) node of one parsed surface callback record."
+  (destructuring-bind (name params ret effects symbol node) record
+    (lower-form
+     (list (lower-sym "callback" node)
+           (lower-sym name node)
+           (lower-form (cons (lower-sym "params" node)
+                             (mapcar (lambda (param)
+                                       (lower-form (list (lower-sym (first param) node)
+                                                         (lower-type-to-ir-node (second param) node))
+                                                   node))
+                                     params))
+                       node)
+           (lower-form (list (lower-sym "ret" node) (lower-type-to-ir-node ret node)) node)
+           (lower-form (cons (lower-sym "effects" node)
+                             (mapcar (lambda (tag) (lower-sym tag node)) effects))
+                       node)
+           (lower-form (list (lower-sym "symbol" node)
+                             (lower-string symbol node))
+                       node))
+     node)))
+
 (defun lower-def-extern-form-p (node)
   "True when node is a surface (def-extern ...) declaration."
   (and (node-list-p node)
@@ -5140,11 +5488,12 @@
                    :repair-hint "write the parameters as ((a i32) (b i32))"
                    :code "DRG-E3003") nil)
       (t
-       (let ((params (lower-parse-params params-node))
-             (ret (and ret-node (lower-type-name ret-node)))
+       (let ((params (lower-parse-extern-params params-node))
+             (ret (and ret-node (lower-extern-type-name ret-node)))
              (effects (and effects-node
                            (node-list-p effects-node)
-                           (lower-parse-effect-set effects-node))))
+                           (lower-parse-effect-set effects-node)))
+             (fields-table (lower-struct-fields-alist)))
          (cond
            ((and (null params) (node-children params-node)) nil)
            ((null ret-node)
@@ -5158,8 +5507,8 @@
             (lower-diag ret-node
                         :expected "a C ABI return type"
                         :found (lower-describe ret-node)
-                        :message "The return type of the extern is not a v0.1 type."
-                        :repair-hint "use one of i32, i64, u32, u64, f32, f64, bool, or unit"
+                        :message "The return type of the extern is not a C ABI type."
+                        :repair-hint "use a scalar ABI type, view descriptor, typed pointer, nullable pointer, C-compatible struct, or unit"
                         :code "DRG-E3003") nil)
            ((null effects-node)
             (lower-diag node
@@ -5198,11 +5547,41 @@
                         :repair-hint "remove the extra elements"
                         :code "DRG-E3002") nil)
            (t
-            (list name params ret effects
-                  (if symbol-node
-                      (ast-node-value symbol-node)
-                      (ir-default-extern-symbol name))
-                  node))))))))
+            (let ((ok t))
+              (dolist (param params)
+                (unless (ir-c-abi-type-p (second param)
+                                         :allow-callback t
+                                         :allow-struct t
+                                         :allow-unit nil
+                                         :fields-table fields-table
+                                         :callbacks-table *lower-callback-table*)
+                  (lower-diag params-node
+                              :expected "a C ABI type"
+                              :found (second param)
+                              :message (format nil "Extern parameter ~A has type ~A, which is not a C ABI type."
+                                               (first param) (second param))
+                              :repair-hint "use a scalar ABI type, view descriptor, typed pointer, nullable pointer, C-compatible struct, or declared callback"
+                              :code "DRG-E3003")
+                  (setf ok nil)))
+              (unless (ir-c-abi-type-p ret
+                                       :allow-callback nil
+                                       :allow-struct t
+                                       :allow-unit t
+                                       :fields-table fields-table
+                                       :callbacks-table *lower-callback-table*)
+                (lower-diag ret-node
+                            :expected "a C ABI return type"
+                            :found ret
+                            :message (format nil "Extern return type ~A is not a C ABI type." ret)
+                            :repair-hint "use a scalar ABI type, view descriptor, typed pointer, nullable pointer, C-compatible struct, or unit"
+                            :code "DRG-E3003")
+                (setf ok nil))
+              (when ok
+                (list name params ret effects
+                      (if symbol-node
+                          (ast-node-value symbol-node)
+                          (ir-default-extern-symbol name))
+                      node))))))))))
 
 (defun lower-build-ir-extern (record)
   "Build the Core IR (extern ...) node of one parsed surface extern record."
@@ -5213,11 +5592,11 @@
            (lower-form (cons (lower-sym "params" node)
                              (mapcar (lambda (param)
                                        (lower-form (list (lower-sym (first param) node)
-                                                         (lower-sym (second param) node))
+                                                         (lower-type-to-ir-node (second param) node))
                                                    node))
                                      params))
                        node)
-           (lower-form (list (lower-sym "ret" node) (lower-sym ret node)) node)
+           (lower-form (list (lower-sym "ret" node) (lower-type-to-ir-node ret node)) node)
            (lower-form (cons (lower-sym "effects" node)
                              (mapcar (lambda (tag) (lower-sym tag node)) effects))
                        node)
@@ -5262,7 +5641,11 @@
     (dolist (entry rest-kids)
       (let* ((pair (node-children entry))
              (name (node-symbol-name (first pair)))
-             (type (lower-type-name (second pair))))
+             (type-node (second pair))
+             (type (or (lower-type-name type-node)
+                       (and (node-symbol-name type-node)
+                            (assoc (node-symbol-name type-node) *lower-struct-table* :test #'string=)
+                            (node-symbol-name type-node)))))
         (cond
           ((not (node-list-p entry))
            (lower-diag entry
@@ -5323,6 +5706,10 @@
        nil)
       (t
        (multiple-value-bind (entries total align) (ir-struct-layout fields)
+         (when (null total)
+           (multiple-value-bind (c-entries c-total c-align)
+               (ir-c-abi-struct-layout fields (lower-struct-fields-alist))
+             (setf entries c-entries total c-total align c-align)))
          (if (null total)
              (progn
                (lower-diag member
@@ -5568,7 +5955,7 @@
                   (mapcar (lambda (entry)
                             (lower-form
                              (list (lower-sym (first entry) source)
-                                   (lower-sym (second entry) source))
+                                   (lower-type-to-ir-node (second entry) source))
                              source))
                           entries))
             source)
@@ -5803,6 +6190,7 @@
          (enums '())
          (globals '())
          (externs '())
+         (callbacks '())
          (table '()))
     (when (null name)
       (lower-diag name-node
@@ -5811,25 +6199,14 @@
                   :message "A surface module must name itself with a symbol."
                   :repair-hint "write (module name (version \"0.1\") ...)")
       (return-from lower-module-node nil))
+    ;; Pre-collect struct, array, enum declarations so def-callback, def-extern, and
+    ;; def-fn can reference structs declared anywhere in the module.
     (dolist (member members)
-      (when (lower-def-fn-form-p member)
-        (let ((record (lower-parse-def-fn member)))
-          (when record
-            (push record records)
-            (push (cons (first record)
-                        (list (second record) (third record) (fourth record)))
-                  table))))
-      (when (lower-def-extern-form-p member)
-        (let ((record (lower-parse-def-extern member)))
-          (when record
-            (push record externs)
-            (push (list (first record) (second record) (third record) (fourth record)
-                        (first record) :extern nil)
-                  table))))
       (when (lower-def-struct-form-p member)
         (let ((record (lower-def-struct-record member)))
           (when record
-            (push (cons :struct record) declarations))))
+            (push (cons :struct record) declarations)
+            (push (cons (first record) (second record)) *lower-struct-table*))))
       (when (lower-def-array-form-p member)
         (let ((record (lower-def-array-record member)))
           (when record
@@ -5839,11 +6216,58 @@
         (let ((record (lower-def-enum-record member)))
           (when record
             (push (cons :enum record) declarations)
-            (push (cons (first record) (second record)) enums))))
-      (when (lower-def-global-form-p member)
-        (let ((record (lower-def-global-record member)))
+            (push (cons (first record) (second record)) enums)))))
+    (setf declarations (nreverse declarations))
+    (setf *lower-struct-table*
+          (mapcar (lambda (declaration)
+                    (cons (first (cdr declaration)) (second (cdr declaration))))
+                  (remove-if-not (lambda (declaration) (eq (car declaration) :struct))
+                                 declarations)))
+    (setf *lower-array-table* (nreverse arrays))
+    (setf *lower-enum-table* (nreverse enums))
+    ;; Collect callbacks before externs and functions so (callback name) resolves in any order.
+    (dolist (member members)
+      (when (lower-def-callback-form-p member)
+        (let ((record (lower-parse-def-callback member)))
           (when record
-            (push record globals)))))
+            (if (assoc (first record) callbacks :test #'string=)
+                (lower-diag (sixth record)
+                            :expected "a unique callback name"
+                            :found (first record)
+                            :message (format nil "The callback name ~A is already declared in this module."
+                                             (first record))
+                            :repair-hint "rename the callback or remove the duplicate declaration"
+                            :code "DRG-E3003")
+                (push record callbacks))))))
+    (setf callbacks (nreverse callbacks))
+    (setf *lower-callback-table* callbacks)
+    (let ((fields-table (lower-struct-fields-alist)))
+      (dolist (member members)
+        (when (lower-def-fn-form-p member)
+          (let ((record (lower-parse-def-fn member)))
+            (when record
+              (push record records)
+              (push (cons (first record)
+                          (list (second record) (third record) (fourth record)))
+                    table))))
+        (when (lower-def-extern-form-p member)
+          (let ((record (lower-parse-def-extern member)))
+            (when record
+              (let* ((ext-name (first record))
+                     (ext-params (second record))
+                     (ext-ret (third record))
+                     (ext-effects (fourth record))
+                     (sret-p (ir-c-abi-struct-p ext-ret fields-table))
+                     (eff-params (if sret-p (cons (list "_sret" ext-ret) ext-params) ext-params))
+                     (eff-ret (if sret-p "unit" ext-ret)))
+                (push record externs)
+                (push (list ext-name eff-params eff-ret ext-effects
+                            ext-name :extern nil)
+                      table)))))
+        (when (lower-def-global-form-p member)
+          (let ((record (lower-def-global-record member)))
+            (when record
+              (push record globals))))))
     (setf globals (nreverse globals))
     (setf externs (nreverse externs))
     (let ((seen '()))
@@ -5870,14 +6294,6 @@
                                         (list (first record) (second record) (third record)))
                                       globals))
     (setf records (nreverse records))
-    (setf declarations (nreverse declarations))
-    (setf *lower-struct-table*
-          (mapcar (lambda (declaration)
-                    (cons (first (cdr declaration)) (second (cdr declaration))))
-                  (remove-if-not (lambda (declaration) (eq (car declaration) :struct))
-                                 declarations)))
-    (setf *lower-array-table* (nreverse arrays))
-    (setf *lower-enum-table* (nreverse enums))
     (setf *lower-fn-table* (append (nreverse table) *lower-import-fn-table*))
     (dolist (member members)
       (let ((head (and (node-list-p member)
@@ -5903,18 +6319,19 @@
           ;; stripped here, so check, build, and run emit artifacts that carry no test
           ;; code: src/test-runner.lisp is the only consumer of the blocks, and the
           ;; lowered module of a tested source is the module without the blocks.
-          ((member head '("def-fn" "def-extern" "def-struct" "def-array" "def-enum" "def-const"
-                          "def-global" "def-test")
+          ((member head '("def-fn" "def-extern" "def-callback" "def-struct" "def-array"
+                          "def-enum" "def-const" "def-global" "def-test")
                    :test #'string=)
            nil)
           (t
            (lower-diag member
-                       :expected '("version" "exports" "imports" "def-fn" "def-extern" "def-struct"
-                                   "def-array" "def-enum" "def-const" "def-global" "def-test")
+                       :expected '("version" "exports" "imports" "def-fn" "def-extern"
+                                   "def-callback" "def-struct" "def-array" "def-enum"
+                                   "def-const" "def-global" "def-test")
                        :found head
                        :message (format nil "The surface member ~A is outside the v0.1 lowering subset."
                                         head)
-                       :repair-hint "use version, exports, imports, def-fn, def-extern, def-struct, def-array, def-enum, def-const, def-global, or def-test")))))
+                       :repair-hint "use version, exports, imports, def-fn, def-extern, def-callback, def-struct, def-array, def-enum, def-const, def-global, or def-test")))))
     (let* ((*lower-ownership-used-p* (lower-node-uses-ownership-p node))
            (*lower-scope-index* 0)
            (fn-nodes (append (mapcar #'lower-build-ir-fn records)
@@ -5929,6 +6346,10 @@
                              (lower-form (cons (lower-sym "externs" node)
                                                (mapcar #'lower-build-ir-extern externs))
                                          node)))
+           (callbacks-member (when callbacks
+                               (lower-form (cons (lower-sym "callbacks" node)
+                                                 (mapcar #'lower-build-ir-callback callbacks))
+                                           node)))
            (version-member (or version-node
                                (lower-form (list (lower-sym "version" node)
                                                  (lower-string "0.1" node))
@@ -5940,6 +6361,7 @@
         (lower-form
          (append head-forms
                  (if externs-member (list externs-member) '())
+                 (if callbacks-member (list callbacks-member) '())
                  (list (lower-form (cons (lower-sym "globals" node)
                                          (mapcar (lambda (record) (lower-global-entry record node))
                                                  globals))
@@ -5989,7 +6411,8 @@
         (*lower-closure-types* nil)
         (*lower-closure-fns* nil)
         (*lower-closure-index* 0)
-        (*lower-closure-outer-names* nil))
+        (*lower-closure-outer-names* nil)
+        (*lower-callback-table* nil))
     (multiple-value-bind (expanded trace expander-diagnostics) (expand-module nodes)
       (declare (ignore trace))
       (if expander-diagnostics

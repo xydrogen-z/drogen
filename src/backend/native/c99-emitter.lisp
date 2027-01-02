@@ -46,6 +46,14 @@
   being emitted, in declaration order. It is nil for a module without externs, so a
   non-FFI module emits no extern prototypes and stays byte identical.")
 
+(defvar *c99-callbacks* nil
+  "An alist of callback name to its (name params ret effects symbol) record for the
+  module being emitted (docs/FFI.md section 9.3). It is nil when no callbacks exist.")
+
+(defvar *c99-callback-trampolines* nil
+  "Deduplicated list of (cb-name fn-name tramp-c-name) records for every
+  (callback-ref cb-name fn-name) referenced in the module being emitted.")
+
 (defvar *c99-types* nil
   "An alist of struct type name to its ((field-name . field-type) ...) field alist for the
   module being emitted.")
@@ -183,6 +191,14 @@
     ;; linear memory, which is the rep of docs/ABI.md section 5.1, so their C99 type is
     ;; the int32_t address the pointer helpers take and hand back.
     ((ir-ptr-type-p type-text) "int32_t")
+    ;; A callback pointer of docs/FFI.md section 9.3 maps to its emitted C function pointer
+    ;; typedef when declared in this module, or int32_t otherwise.
+    ((ir-callback-type-p type-text)
+     (let ((cb (c99-callback-record (ir-callback-type-name type-text))))
+       (if cb (c99-callback-typedef-name (fifth cb)) "int32_t")))
+    ;; A C-compatible struct passed by value crosses as an int32_t linear memory offset
+    ;; (docs/ABI.md section 6.5 and docs/FFI.md section 9.1).
+    ((and *c99-types* (ir-c-abi-struct-p type-text *c99-types*)) "int32_t")
     ;; A function reference of issue #70 is the int32_t slot of one entry of the module
     ;; function table, and a call-indirect dispatches through the matching typed
     ;; dispatch function, so a (fn ...) value carries an int32_t slot index.
@@ -313,6 +329,7 @@
       ((string= head "unop") (c99-operator-expression (ir-symbol-name (second kids)) (cddr kids) node))
       ((string= head "call") (c99-call-expression node))
       ((string= head "fn-ref") (c99-fn-ref-text node))
+      ((string= head "callback-ref") (c99-callback-ref-text node))
       ((string= head "call-indirect") (c99-call-indirect-expression node))
       ((string= head "closure-make") (c99-closure-make-expression node))
       ((c99-io-builtin-p head) (c99-io-expression head (rest kids) node))
@@ -1818,6 +1835,8 @@
                   (list (format nil "~A(void)(~A);" indent text)))))
            ((string= head "fn-ref")
             (list (format nil "~A(void)(~A);" indent (c99-instruction-expression node))))
+           ((string= head "callback-ref")
+            (list (format nil "~A(void)(~A);" indent (c99-instruction-expression node))))
            ((string= head "closure-make")
             (list (format nil "~A(void)(~A);" indent (c99-instruction-expression node))))
            ((c99-io-builtin-p head)
@@ -2146,23 +2165,183 @@
   "The extern record named NAME, or nil."
   (cdr (assoc name *c99-externs* :test #'string=)))
 
+(defun c99-extern-struct-return-p (record)
+  "True when extern RECORD returns a C-compatible struct by value (sret convention)."
+  (and *c99-types* (ir-c-abi-struct-p (third record) *c99-types*)))
+
 (defun c99-extern-prototype (record)
-  "The C99 extern prototype line of one extern record."
+  "The C99 extern prototype line of one extern record.
+   For a struct return (sret), emits void return and prepends int32_t _drg_sret
+   (docs/ABI.md section 6.5 and docs/FFI.md section 9.1)."
   (destructuring-bind (name params ret effects symbol) record
     (declare (ignore name effects))
-    (let ((param-text
-            (if params
-                (format nil "~{~A~^, ~}"
-                        (mapcar (lambda (param)
-                                  (format nil "~A ~A"
-                                          (c99-type-name (cdr param))
-                                          (c99-variable (car param))))
-                                params))
-                "void")))
-      (format nil "extern ~A ~A(~A);"
-              (c99-type-name ret)
-              symbol
+    (let* ((sret-p (c99-extern-struct-return-p record))
+           (rendered-params
+             (mapcar (lambda (param)
+                       (format nil "~A ~A"
+                               (or (c99-type-name (cdr param)) "int32_t")
+                               (c99-variable (car param))))
+                     params))
+           (all-params (if sret-p
+                           (cons "int32_t _drg_sret" rendered-params)
+                           rendered-params))
+           (param-text (if all-params
+                           (format nil "~{~A~^, ~}" all-params)
+                           "void"))
+           (ret-text (if sret-p
+                         "void"
+                         (or (c99-type-name ret) "void"))))
+      (format nil "extern ~A ~A(~A);" ret-text symbol param-text))))
+
+(defun c99-collect-callbacks (members)
+  "An alist of callback name to its (name params ret effects symbol) record, in
+   declaration order."
+  (let ((result '())
+        (cb-node (ir-member members "callbacks")))
+    (when cb-node
+      (dolist (entry (rest (ir-children cb-node)))
+        (let ((record (ir-callback-record entry)))
+          (when record
+            (push (cons (first record) record) result)))))
+    (nreverse result)))
+
+(defun c99-callback-record (name)
+  "The callback record named NAME, or nil."
+  (cdr (assoc name *c99-callbacks* :test #'string=)))
+
+(defun c99-callback-typedef-name (symbol)
+  "The deterministic C99 function pointer typedef name for a callback C symbol."
+  (format nil "drg_cb_~A_t" (c99-safe-name symbol)))
+
+(defun c99-callback-trampoline-name (cb-name fn-name)
+  "The deterministic static C99 trampoline identifier for (CB-NAME, FN-NAME)."
+  (format nil "drg_cb_tramp_~A_~A" (c99-safe-name cb-name) (c99-safe-name fn-name)))
+
+(defun c99-callback-typedef-line (record)
+  "The C99 typedef line for one callback declaration."
+  (destructuring-bind (name params ret effects symbol) record
+    (declare (ignore name effects))
+    (let* ((sret-p (and *c99-types* (ir-c-abi-struct-p ret *c99-types*)))
+           (rendered-params
+             (mapcar (lambda (param)
+                       (format nil "~A ~A"
+                               (or (c99-type-name (cdr param)) "int32_t")
+                               (c99-variable (car param))))
+                     params))
+           (all-params (if sret-p
+                           (cons "int32_t _drg_sret" rendered-params)
+                           rendered-params))
+           (param-text (if all-params
+                           (format nil "~{~A~^, ~}" all-params)
+                           "void"))
+           (ret-text (if sret-p
+                         "void"
+                         (or (c99-type-name ret) "void"))))
+      (format nil "typedef ~A (*~A)(~A);"
+              ret-text
+              (c99-callback-typedef-name symbol)
               param-text))))
+
+(defun c99-collect-callback-refs (node)
+  "Deduplicated list of (cb-name fn-name tramp-c-name) for every (callback-ref ...)
+   in NODE, in first-occurrence order."
+  (let ((seen '())
+        (result '()))
+    (labels ((walk (item)
+               (when (and item (ast-node-p item) (ir-node-list-p item))
+                 (when (equal "callback-ref" (ir-head item))
+                   (let* ((kids (ir-children item))
+                          (cb-name (ir-symbol-name (second kids)))
+                          (fn-name (ir-symbol-name (third kids)))
+                          (key (and cb-name fn-name (cons cb-name fn-name))))
+                     (when (and key (not (member key seen :test #'equal)))
+                       (push key seen)
+                       (push (list cb-name fn-name
+                                   (c99-callback-trampoline-name cb-name fn-name))
+                             result))))
+                 (dolist (child (ir-children item)) (walk child)))))
+      (walk node))
+    (nreverse result)))
+
+(defun c99-callback-ref-text (node)
+  "The C99 static trampoline function name for a (callback-ref cb-name fn-name) node."
+  (let* ((kids (ir-children node))
+         (cb-name (ir-symbol-name (second kids)))
+         (fn-name (ir-symbol-name (third kids))))
+    (if (and cb-name fn-name)
+        (c99-callback-trampoline-name cb-name fn-name)
+        (progn
+          (c99-fail (ir-span node) "a malformed callback-ref")
+          "NULL"))))
+
+(defun c99-callback-trampoline-decl-lines ()
+  "Forward declarations for static C99 callback trampolines so function bodies can take
+   their address under strict ISO C99."
+  (let ((lines '()))
+    (dolist (entry *c99-callback-trampolines*)
+      (destructuring-bind (cb-name fn-name tramp-name) entry
+        (declare (ignore fn-name))
+        (let ((cb (c99-callback-record cb-name)))
+          (when cb
+            (destructuring-bind (name params ret effects symbol) cb
+              (declare (ignore name effects symbol))
+              (let* ((sret-p (and *c99-types* (ir-c-abi-struct-p ret *c99-types*)))
+                     (rendered-params
+                       (mapcar (lambda (param)
+                                 (format nil "~A ~A"
+                                         (or (c99-type-name (cdr param)) "int32_t")
+                                         (c99-variable (car param))))
+                               params))
+                     (all-params (if sret-p
+                                     (cons "int32_t _drg_sret" rendered-params)
+                                     rendered-params))
+                     (param-text (if all-params
+                                     (format nil "~{~A~^, ~}" all-params)
+                                     "void"))
+                     (ret-text (if sret-p
+                                   "void"
+                                   (or (c99-type-name ret) "void"))))
+                (push (format nil "DRG_MAYBE_UNUSED static ~A ~A(~A);"
+                              ret-text tramp-name param-text)
+                      lines)))))))
+    (nreverse lines)))
+
+(defun c99-callback-trampoline-lines ()
+  "The static C99 trampoline definitions for every referenced (callback-ref ...)."
+  (let ((lines '()))
+    (dolist (entry *c99-callback-trampolines*)
+      (destructuring-bind (cb-name fn-name tramp-name) entry
+        (let ((cb (c99-callback-record cb-name)))
+          (when cb
+            (destructuring-bind (name params ret effects symbol) cb
+              (declare (ignore name effects symbol))
+              (let* ((sret-p (and *c99-types* (ir-c-abi-struct-p ret *c99-types*)))
+                     (rendered-params
+                       (mapcar (lambda (param)
+                                 (format nil "~A ~A"
+                                         (or (c99-type-name (cdr param)) "int32_t")
+                                         (c99-variable (car param))))
+                               params))
+                     (arg-names (mapcar (lambda (param) (c99-variable (car param))) params))
+                     (all-params (if sret-p
+                                     (cons "int32_t _drg_sret" rendered-params)
+                                     rendered-params))
+                     (all-args (if sret-p (cons "_drg_sret" arg-names) arg-names))
+                     (param-text (if all-params
+                                     (format nil "~{~A~^, ~}" all-params)
+                                     "void"))
+                     (ret-text (if sret-p
+                                   "void"
+                                   (or (c99-type-name ret) "void")))
+                     (call-text (format nil "~A(~{~A~^, ~})"
+                                        (c99-function-id fn-name)
+                                        all-args)))
+                (push (format nil "DRG_MAYBE_UNUSED static ~A ~A(~A) {" ret-text tramp-name param-text) lines)
+                (if (string= ret-text "void")
+                    (push (format nil "  ~A;" call-text) lines)
+                    (push (format nil "  return ~A;" call-text) lines))
+                (push "}" lines)))))))
+    (nreverse lines)))
 
 (defun c99-collect-types (members)
   "An alist of struct type name to its ((field-name . field-type) ...) field alist.
@@ -2539,7 +2718,7 @@
   section declares, so both backends refuse the same growth requests.")
 
 (defun c99-module-text (functions data-blob globals &optional (max-mem-pages *c99-default-max-mem-pages*)
-                                                       externs)
+                                                       externs callbacks)
   "The deterministic C99 translation unit of one lowered module.
    max-mem-pages is the page ceiling the runtime keeps unless it is the default one, which
    include/drogen_rt.h already carries, in which case no macro line is written and a unit
@@ -2554,6 +2733,10 @@
       (push (format nil "#define DRG_MEM_MAX_PAGES ~Du" max-mem-pages) lines))
     (push "#include \"drogen_rt.h\"" lines)
     (push "" lines)
+    (when callbacks
+      (dolist (record callbacks)
+        (push (c99-callback-typedef-line record) lines))
+      (push "" lines))
     (when externs
       (dolist (record externs)
         (push (c99-extern-prototype record) lines))
@@ -2569,6 +2752,9 @@
     (push "/* Forward declarations of every function of the module. */" lines)
     (dolist (fn functions)
       (push (format nil "~A;" (c99-function-signature fn)) lines))
+    (when *c99-callback-trampolines*
+      (dolist (line (c99-callback-trampoline-decl-lines))
+        (push line lines)))
     (when *c99-dispatch-groups*
       (push "" lines)
       (dolist (line (c99-dispatch-lines))
@@ -2584,6 +2770,11 @@
       (dolist (line (c99-function-lines fn))
         (push line lines))
       (push "}" lines))
+    (when *c99-callback-trampolines*
+      (push "" lines)
+      (push "/* Static C callback trampolines (#182). */" lines)
+      (dolist (line (c99-callback-trampoline-lines))
+        (push line lines)))
     (format nil "~{~A~%~}" (nreverse lines))))
 
 ;;; -------------------------------------------------------------------------------------
@@ -2606,6 +2797,8 @@
         (*c99-functions* nil)
         (*c99-globals* nil)
         (*c99-externs* nil)
+        (*c99-callbacks* nil)
+        (*c99-callback-trampolines* nil)
         (*c99-types* nil)
         (*c99-arrays* nil)
         (*c99-enums* nil)
@@ -2627,6 +2820,8 @@
       (setf *c99-dispatch-groups* (c99-build-dispatch-groups *c99-fn-table* functions))
       (setf *c99-globals* (c99-collect-globals members))
       (setf *c99-externs* (c99-collect-externs members))
+      (setf *c99-callbacks* (c99-collect-callbacks members))
+      (setf *c99-callback-trampolines* (c99-collect-callback-refs node))
       (setf *c99-types* (c99-collect-types members))
       (setf *c99-arrays* (c99-collect-arrays members))
       (setf *c99-enums* (c99-collect-enums members))
@@ -2650,7 +2845,8 @@
           (values (c99-module-text functions *c99-data-blob*
                                     (mapcar #'cdr *c99-globals*)
                                     max-mem-pages
-                                    (mapcar #'cdr *c99-externs*))
+                                    (mapcar #'cdr *c99-externs*)
+                                    (mapcar #'cdr *c99-callbacks*))
                   nil)))))
 
 (defun emit-c99-source (source &key (file "<input>") (max-mem-pages

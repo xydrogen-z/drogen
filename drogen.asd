@@ -128,6 +128,8 @@
                (:file "tests/doc-tests")
                (:file "tests/stdlib-alloc-tests")
                (:file "tests/bindgen-tests")
+               ;; extended FFI: structs, pointers, views, and callbacks (#182)
+               (:file "tests/ffi-ext-tests")
                (:file "tests/suite"))
   :perform (test-op (o s)
              (uiop:symbol-call :drogen/tests :run)))
