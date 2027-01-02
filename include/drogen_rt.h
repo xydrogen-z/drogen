@@ -975,6 +975,44 @@ DRG_MAYBE_UNUSED static inline void *drg_arena_alloc(drg_arena *arena, size_t si
 }
 
 /* ---------------------------------------------------------------------------------------
+ * Shadow stack (issue #170)
+ *
+ * docs/ABI.md section 5.2 places a stack aggregate in the shadow stack frame of the
+ * function that created it. The shadow stack is the top of the first 64 KiB page and it
+ * grows down: drg_stack_pointer starts at DRG_STACK_TOP and the frame reservation of a
+ * function prologue subtracts the frame size from it and rounds the result down to eight,
+ * so every frame address is eight byte aligned and inside the page. The release of a
+ * function exit adds the frame size back, which restores exactly the pointer the caller
+ * left behind. A trap ends the whole computation, so it never has to release anything.
+ *
+ * The offets inside a frame are the deterministic ones of the emitted unit, so
+ * drg_stack_addr is the one place the emitted code turns a frame offset into an address.
+ * No heap byte and no arena byte is touched by any of these helpers.
+ * ------------------------------------------------------------------------------------- */
+
+#define DRG_STACK_TOP DRG_MEM_SIZE
+
+DRG_MAYBE_UNUSED static int32_t drg_stack_pointer = (int32_t)DRG_STACK_TOP;
+
+/* Reserve one frame of size bytes and return its base address. */
+DRG_MAYBE_UNUSED static inline int32_t drg_stack_enter(uint32_t size) {
+  uint32_t next = (uint32_t)drg_stack_pointer - size;
+  next = next & (uint32_t)~(uint32_t)7u;
+  drg_stack_pointer = (int32_t)next;
+  return drg_stack_pointer;
+}
+
+/* Release one frame of size bytes, restoring the pointer of the caller. */
+DRG_MAYBE_UNUSED static inline void drg_stack_leave(uint32_t size) {
+  drg_stack_pointer = (int32_t)((uint32_t)drg_stack_pointer + size);
+}
+
+/* The address of the frame offset offset inside the current frame. */
+DRG_MAYBE_UNUSED static inline int32_t drg_stack_addr(int32_t offset) {
+  return (int32_t)((uint32_t)drg_stack_pointer + (uint32_t)offset);
+}
+
+/* ---------------------------------------------------------------------------------------
  * Allocator interface (issue #171, stage 1)
  *
  * docs/ALLOCATORS.md sections 2 and 3 specify one allocator descriptor of sixteen bytes

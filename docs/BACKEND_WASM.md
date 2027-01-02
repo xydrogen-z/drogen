@@ -82,6 +82,16 @@ refused with `DRG-E4001`.
 | every `mem-store-*` of `*ir-memory-ops*`, bare or through `call` | the address, the value, then the store opcode with the alignment exponent of the table and offset 0 |
 | every `mem-load-*` of `*ir-memory-ops*`, bare or through `call` | the address, then the load opcode with the alignment exponent of the table and offset 0 |
 | `binop`, `unop`, and bare opcode forms | the matching numeric opcode |
+| `stack-alloc Type` | `global.get` of the stack pointer, the frame offset of the site, and `i32.add` (issue #170) |
+| `stack-field-get`, `stack-field-set` | the pointer operand and the field offset, then the load or store opcode of the field type (issue #170) |
+| `stack-array-get`, `stack-array-set` | the unsigned bound check, then the element address, then the load or store opcode of the element type (issue #170) |
+| `stack-copy dst src Type` | one load of the region of `src` and one store of it into `dst` per struct field or per array element, in declaration order (issue #170) |
+
+A function whose body reserves a shadow stack frame of issue #170 gets two extra sequences,
+where no new opcode is involved either: the prologue subtracts the frame size from the
+stack pointer global and rounds the result down to eight with `i32.and`, and every `return`
+of the function, plus the fallthrough of a body that returns `unit`, adds the frame size
+back before it leaves. A trap ends the whole computation, so it needs no release.
 
 Supported integer and bool operations, for the `i32`, `u32`, `i64`, `u64`, and `bool`
 prefixes: `add`, `sub`, `mul`, `div`, `div-s`, `div-u`, `rem`, `rem-s`, `rem-u`, `and`,
@@ -238,7 +248,7 @@ followed by the version `#x01 #x00 #x00 #x00`. Sections follow in ascending id o
 | Function | 3 | the module declares at least one function |
 | Table | 4 | the module mentions `fn-ref` or `call-indirect` (issue #70) |
 | Memory | 5 | the caller passes `:memory t` to `emit-wasm-module`, the module uses any load or store of `*ir-memory-ops*`, uses a view primitive or literal of section 2.7, calls any arena primitive of section 2.6, or calls `mem-pages` or `mem-grow` |
-| Global | 6 | the module declares at least one global in `(globals ...)`, or calls any arena primitive of section 2.6 |
+| Global | 6 | the module declares at least one global in `(globals ...)`, calls any arena primitive of section 2.6, or uses any stack aggregate instruction of issue #170 |
 | Export | 7 | the module exports at least one function, or the module uses `print-str` and therefore exports its memory under the name `memory` |
 | Element | 9 | the module mentions `fn-ref` or `call-indirect` (issue #70) |
 | Code | 10 | the module declares at least one function |
@@ -257,7 +267,10 @@ default of `include/drogen_rt.h`. A build may lower or raise the ceiling with
 
 The Global section of issue #89 holds the arena bump pointer of issue #66 first, when the
 module needs it, so that global keeps index 0 and every arena instruction of the emitter
-keeps naming it. The module level globals follow in declaration order, which gives each
+keeps naming it. The mutable `i32` shadow stack pointer of issue #170 follows it, when the
+module uses a stack aggregate, and it is initialized to 65536, the first byte past the first
+page, so a frame reservation subtracts from it and every frame byte stays inside the page
+the Memory section declares. The module level globals follow in declaration order, which gives each
 one the index its `global.get` and `global.set` instructions carry. One entry is the value
 type byte, the mutability byte (`#x01` for a mutable `def-global`, `#x00` for an immutable
 `def-const`), the const instruction of the initializer literal, and `#x0B`. A module that
@@ -313,8 +326,12 @@ The emitter is a pure function of the input AST node.
 - No GC, no reference types, no SIMD, no threads, no atomics, no exceptions.
 - No multiple return values. The only table is the single funcref table of section 3.1,
   written only for a module that uses `fn-ref` or `call-indirect`.
-- Aggregates are refused until the layout and region model of `docs/CORE_IR.md` section 3.5
-  is lowered to memory instructions.
+- Aggregates are addressed only through the instructions of section 2.2: the arena
+  allocated struct, array, and enum instructions, and the stack allocated ones of issue
+  #170. An aggregate is never a value on the operand stack, which is why the memory
+  instructions of `docs/CORE_IR.md` section 3.5 are still refused.
+- The shadow stack of issue #170 shares the first page with the arena, so a module that
+  uses both keeps the sum of its arena use and its deepest frame inside the 64 KiB page.
 - Floating point literals that cannot be decoded on the host are encoded as the matching
   infinity, and subnormal values are truncated toward zero. Both cases are deterministic.
 - The WAT emitter is a readable rendering of the same lowered program. Its identifiers are

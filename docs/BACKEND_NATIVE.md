@@ -697,15 +697,36 @@ items below.
 | Reproducibility test | Compile every test module twice and assert byte-identical generated source and object output per platform. | host compiler driver | `DRG-E4003` |
 | Stage C decision record | A written record that either accepts or rejects LLVM IR emission based on measured numbers from Stage B, with no code. | differential conformance harness | none |
 
-## 7. Stack-Allocated Aggregates (Planned, #170)
+## 7. Stack-Allocated Aggregates (Implemented, #170)
 
-**Planned (#170), not implemented on `main` yet.** The C99 backend refuses stack-allocated
-aggregates with `DRG-E4001` until issue #170 lands.
+A stack aggregate of issue #170 lives in the shadow stack frame of `docs/ABI.md` section
+5.2, which `include/drogen_rt.h` keeps in the `drg_stack_pointer` file scope variable of
+the runtime header. The emitted unit reaches it through three helpers of that header:
 
-- Automatic C99 struct and array local variables are passed and returned by value.
-- Compilation is strict: `-std=c99 -Wall -Wextra -Werror`.
-- Zero aliasing and undefined-behavior assumptions are made; equality with the WebAssembly
-  shadow-stack semantics of ABI section 5.2 is deterministic.
+| Helper | Signature | Purpose |
+| --- | --- | --- |
+| `drg_stack_enter` | `int32_t drg_stack_enter(uint32_t size)` | reserves one frame, rounding the stack pointer down to eight, and returns its base |
+| `drg_stack_leave` | `void drg_stack_leave(uint32_t size)` | releases one frame, restoring the pointer of the caller |
+| `drg_stack_addr` | `int32_t drg_stack_addr(int32_t offset)` | the address of the frame offset `offset` of the current frame |
+
+The stack pointer starts at `DRG_STACK_TOP`, the first byte past the first 64 KiB page, so a
+frame reservation subtracts from it exactly as the WebAssembly backend subtracts from its
+stack pointer global. The frame size and the offset of every `(stack-alloc Type)` site are
+the ones the shared `ir-stack-frame-layout` helper of `src/checker/ir-checker.lisp`
+computes, so the two backends reserve the same bytes at the same offsets.
+
+- The prologue of a function that reserves a frame calls `drg_stack_enter` with the frame
+  size, and every `return` of that function calls `drg_stack_leave` first. A trap ends the
+  whole computation through `drg_trap`, so it never has to release anything.
+- A field, an element, and a value copy are the same `drg_mem_load_<suffix>` and
+  `drg_mem_store_<suffix>` helpers the arena allocated instructions of section 4 reach, so a
+  shadow stack byte and an arena byte are transferred identically.
+- No C struct and no C array type is declared anywhere, so invariant 5 of `docs/ABI.md`
+  holds and the emitted unit stays portable. Every access goes through `memcpy` in the
+  runtime helpers, so no unaligned access and no strict aliasing violation exists.
+- Compilation is strict: `-std=c99 -Wall -Wextra -Werror`. Zero aliasing and
+  undefined-behavior assumptions are made, so equality with the WebAssembly shadow stack
+  semantics of ABI section 5.2 is deterministic.
 
 ## References
 
