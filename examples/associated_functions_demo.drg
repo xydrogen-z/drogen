@@ -1,0 +1,89 @@
+;; associated_functions_demo.drg: explicit associated functions and the qualified
+;; Type/method syntax (issue #175).
+;;
+;; This is the dogfood example of issue #175. A type's functions are written once, inside
+;; an impl declaration that names the type, and are reached by the qualified spelling
+;; Type/member:
+;;
+;;   (impl bucket
+;;     (def-fn add ((self i32) (v i64)) -> unit ! (alloc) ...))
+;;
+;;   (bucket/add p 10i64)
+;;
+;; The rules of docs/ASSOCIATED_FUNCTIONS.md hold here:
+;;
+;;   - the receiver of a struct target is the i32 pointer that addresses storage of that
+;;     type, and it is bound explicitly to self. There is no implicit receiver, no dot
+;;     call, and no automatic borrow;
+;;   - a member whose first parameter is not named self is an associated function with no
+;;     receiver, such as bucket/empty and i64/zero below;
+;;   - lookup is lexical and single pass. A qualifier names a type of this module or a
+;;     primitive type name, and the member must be a member of the impl set of that type.
+;;     The argument expressions are never consulted, so there is no argument-dependent
+;;     lookup, no overload set, and no dynamic dispatch;
+;;   - an unqualified name never denotes a member. The module-level function total below
+;;     and the member bucket/total also hold the same name, and the two spellings reach
+;;     two different functions.
+;;
+;; The pass of src/assoc-fn.lisp runs on the surface AST right after monomorphization and
+;; right before lowering. It turns every member into one ordinary top-level def-fn whose
+;; name is Type::member, and every qualified call into one ordinary call of that name, so
+;; the lowerer, the checker, and both backends see nothing new. The C99 emitter escapes
+;; the two colons of a member name with its existing byte mapping, and the WebAssembly
+;; export keeps the name verbatim.
+;;
+;; Compile it straight from the command line:
+;;   drogen check examples/associated_functions_demo.drg
+;;   drogen build examples/associated_functions_demo.drg --target wasm -o assoc_fn.wasm
+;;   drogen build examples/associated_functions_demo.drg --target c -o assoc_fn.c
+
+(module associated-functions-demo
+  (version "0.1")
+  (exports main total bucket/add bucket/total bucket/empty i64/zero i32/clamp-low
+           i32/clamp-high)
+  (imports)
+  ;; One struct type and one primitive type, each organized into its own impl set.
+  (def-struct bucket (total i64) (slots i64))
+  (impl bucket
+    ;; A method: the receiver is the i32 pointer that addresses the storage of the bucket,
+    ;; and reading or writing a field is a linear memory access, so the member declares
+    ;; the alloc effect.
+    (def-fn add ((self i32) (v i64)) -> unit ! (alloc)
+      (field-set self bucket total (i64.add (field-get self bucket total) v)))
+    (def-fn total ((self i32)) -> i64 ! (alloc)
+      (field-get self bucket total))
+    ;; An associated function: no receiver, because the empty total of a bucket depends on
+    ;; no bucket at all.
+    (def-fn empty () -> i64 ! (pure)
+      0i64))
+  ;; A primitive target. Each module that targets a primitive gets its own independent
+  ;; impl set, so i64/zero here collides with nothing.
+  (impl i64
+    (def-fn zero () -> i64 ! (pure)
+      0i64))
+  (impl i32
+    (def-fn clamp-low ((self i32) (low i32)) -> i32 ! (pure)
+      (if (i32.lt self low) low self))
+    (def-fn clamp-high ((self i32) (high i32)) -> i32 ! (pure)
+      (if (i32.lt high self) high self)))
+  ;; The same name as the member bucket/total, declared at module level. The two
+  ;; spellings are different names, so both declarations coexist and both calls reach the
+  ;; function they name.
+  (def-fn total ((n i32)) -> i32 ! (pure)
+    (i32.add n 1i32))
+  ;; The entry point: build one bucket, fill it through two method calls, read the total
+  ;; back through a third, clamp it into the range 5 to 40, and return the two module-level
+  ;; total results added together. The stored total is 32 + 10 = 42, the clamped value is
+  ;; 40, and the answer is total(40) + total(0) = 41 + 1 = 42.
+  (def-fn main () -> i32 ! (alloc)
+    (let [(m i32 (arena-mark))
+          (p i32 (alloc-bytes (struct-size bucket)))
+          (u0 unit (field-set p bucket slots 4i64))
+          (u1 unit (field-set p bucket total (bucket/empty)))
+          (u2 unit (bucket/add p 10i64))
+          (u3 unit (bucket/add p 32i64))
+          (t0 i64 (bucket/total p))
+          (t1 i32 (i32/clamp-low (i64.to-i32-wrap t0) 5i32))
+          (t2 i32 (i32/clamp-high t1 40i32))
+          (u4 unit (arena-reset m))]
+      (i32.add (total t2) (total 0i32)))))

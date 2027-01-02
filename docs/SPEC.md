@@ -116,7 +116,7 @@ apply to the whole language, the specification, and any future IR.
 ### 2.3 Symbols
 
     symbol         = name | qualified-name ;
-    qualified-name = name "/" name ;
+    qualified-name = name "/" name [ "/" name ] ;
     name           = name-start { name-char } ;
     name-start     = lower | "_" ;
     name-char      = lower | digit | "-" | "_" | "." ;
@@ -128,7 +128,12 @@ apply to the whole language, the specification, and any future IR.
   `f64.sub`, and `a.b.c` are valid canonical symbols.
 - `.` MUST NOT start a `name` (`.foo`), MUST NOT end a `name` (`foo.`), and MUST NOT be
   adjacent to another `.` (`a..b`). Each of those forms is a lexical error.
-- `/` appears at most once per symbol and only as the module qualifier separator.
+- `/` appears at most twice per symbol and only as a qualifier separator. A two-segment
+  symbol is the module-qualified reference `mod/fn` of section 4.6 or the type-qualified
+  reference `Type/member` of section 4.11 and section 3.1 of
+  [ASSOCIATED_FUNCTIONS.md](ASSOCIATED_FUNCTIONS.md). A three-segment symbol is the
+  module-qualified associated function `mod/Type/member` of section 4.11. A symbol with
+  three or more `/` separators is a lexical error.
 - No case folding is applied anywhere. `Foo` is a lexical error, not the symbol `foo`.
 - Reserved symbols are listed in Section 4.1 and MUST NOT be used as user-defined function,
   function parameter, or module names.
@@ -313,7 +318,9 @@ The following symbols are reserved and MUST NOT be defined by a module, used as 
 used as a module name:
 
 - Top-level heads: `module`, `version`, `exports`, `imports`, `def-type`, `def-const`,
-  `def-global`, `def-fn`, `def-test`.
+  `def-global`, `def-fn`, `def-test`, `impl`.
+- Binding names reserved by the associated function syntax of section 4.11: `self`. It MAY
+  be bound only as the first parameter of an `impl` member.
 - Expression heads: `let`, `if`, `match`, `loop`, `recur`, `do`, `try`, `defer`, `global-set`.
 - Contract clause heads: `pre`, `post`, `invariant`.
 - Type heads: `fn`, `tuple`, `struct`, `enum`, `slice`, `array`, `opt`, `res`.
@@ -694,6 +701,66 @@ and the form evaluates to `unit`.
 - **Effect soundness.** The declared effect set of the enclosing function MUST cover the union of the effect sets of every deferred expression lexically enclosed by that function, together with the effects of its ordinary body. When the declared set omits any tag required by a deferred expression, the program is rejected with `DRG-E3004`. A `pure` function therefore cannot defer an `io`, `alloc`, `ffi`, or `panic` expression.
 - **No silent panic swallowing.** A trap inside a deferred expression propagates deterministically with the same semantics as a trap in ordinary code. It aborts at the defined trap point, no handler or unwinding frame catches or suppresses it, and deferred expressions registered after the trapping one do not run. The enclosing function MUST declare `panic` whenever any deferred expression may trap (`DRG-E3004` otherwise).
 
+### 4.11 Explicit associated functions and qualified `Type/method` syntax (#175)
+
+An `impl` declaration attaches functions to one named type of the declaring module, and a
+member is reached by the qualified spelling `Type/member`. The facility is implemented by
+the surface pass of `src/assoc-fn.lisp`, which runs immediately after the monomorphization
+of section 4.9 and immediately before lowering. The full normative text, including the
+non-goals and the verification plan, is [ASSOCIATED_FUNCTIONS.md](ASSOCIATED_FUNCTIONS.md).
+
+    (impl Type
+      (def-fn name ((self T1) (p2 T2)) -> R ! (eff ...) body)
+      (def-fn plain ((p1 T1)) -> R ! (eff ...) body))
+
+    (Type/name a1 ... an)
+    (Type/plain a1 ... am)
+    (mod/Type/name a1 ... an)
+
+- **Placement.** `impl` is a top-level module member beside `def-fn` and `def-struct`. It
+  is legal nowhere else, and every element after the target type MUST be a `def-fn`. A
+  member of an `impl` carries the signature, the contract clauses, the type parameters,
+  the effect set, and the body of an ordinary `def-fn`.
+- **Target type.** The target is a bare name, and it MUST be one of: a primitive type name
+  of section 3.1 other than `unit`; a `def-type` name of this module whose body is such a
+  primitive; or a `def-struct` or `def-enum` name this module declares with no type
+  parameter list. The receiver type of a primitive target is that primitive, and the
+  receiver type of a struct or enum target is `i32`, the pointer that addresses storage of
+  that type, exactly as `field-get` and `field-set` address it.
+- **Methods and associated functions.** A member whose first parameter is named `self` is
+  a method, and `self` MUST be the first parameter, MUST be declared with the receiver type
+  of the target, and MUST appear once. A member with no `self` parameter is an associated
+  function. There is no implicit receiver, no dot-call syntax, and no automatic borrow or
+  dereference: a method is called with the receiver as its first argument.
+- **Lookup.** Lookup is lexical and single pass, and the argument expressions are never
+  consulted. For a call head `h`: with no `/`, the ordinary rules of section 4.4 and
+  section 4.6 apply and no impl set is consulted, so an unqualified name never denotes a
+  member; for `a/b` whose `a` is an imported alias, the module-qualified rule of
+  section 4.6 applies; for `a/b` whose `a` is a type name of this module or a primitive,
+  `b` MUST be a member of the impl set of `a` (`DRG-E8001` otherwise); for `a/b/c` whose
+  `a` is an import alias, `b` MUST be a type exported by that module (`DRG-E8003`
+  otherwise) and `c` MUST be a member of it that the module exports (`DRG-E8001` for a
+  missing member, `DRG-E6003` for an unexported one). The qualifier `opt` and `res` of the
+  constructor spellings `opt/some` and `res/ok` of section 3.2 are never associated
+  functions.
+- **Generics.** A member MAY declare type parameters, and a qualified call of a generic
+  member carries the type-argument list of section 4.9 right after the qualified name:
+  `(i32/same [i64] b)`. The specialization is named `Type::member__t1_t2`.
+- **Diagnostics.** `DRG-E8001` for a missing member, `DRG-E8002` for a duplicated member or
+  a qualifier that is both a type name and an import alias, `DRG-E8003` for an invalid
+  target or a malformed `impl`, `DRG-E8004` for a `self` convention violation, and
+  `DRG-E8005` for a type-argument list that does not match the member. They are reported at
+  the stage `assoc` and are registered in [DIAGNOSTICS.md](DIAGNOSTICS.md) section 4.6.3.
+- **Lowering and determinism.** Every member becomes one ordinary top-level `def-fn` whose
+  Core IR name is `Type::member`, or `Type::member__t1_t2` for a specialization, and every
+  qualified call becomes one ordinary `call` of that name, so no Core IR node, no backend
+  rule, and no runtime helper is added. The imported form is `<module>__Type::member` after
+  the mangling of section 4.6. The members are emitted in lexicographic order of their Core
+  IR names at the position of the first `impl` declaration, so the order of the `impl`
+  declarations and of their members never changes the emitted artifact, and a module that
+  declares no `impl` and writes no qualified type call passes through the pass node for
+  node.
+
 ## 5. Formal EBNF Grammar (v0.1)
 
 Tokens are the categories of Section 2. `Digit`, `Lower` are ASCII classes. `{ x }` is repetition
@@ -708,7 +775,7 @@ matched against whole tokens, not character prefixes.
     imports         = "(" "imports" { import } ")" ;
     import          = "(" symbol string ")" | string ;
 
-    decl            = def-type | def-const | def-global | def-fn | def-test ;
+    decl            = def-type | def-const | def-global | def-fn | def-test | impl ;
 
     def-type        = "(" "def-type" symbol type ")" ;
     def-const       = "(" "def-const" symbol type expr ")" ;
@@ -716,6 +783,7 @@ matched against whole tokens, not character prefixes.
     def-fn          = "(" "def-fn" symbol params "->" type effects { clause } expr ")" ;
     clause          = "(" "pre" expr ")" | "(" "post" expr ")" ;
     def-test        = "(" "def-test" symbol expr ")" ;
+    impl            = "(" "impl" symbol { def-fn } ")" ;
     params          = "(" { param } ")" ;
     param           = "(" symbol type ")" ;
 
@@ -796,7 +864,7 @@ matched against whole tokens, not character prefixes.
     unicode-escape  = "\u{", { hex-digit }, "}" ;
 
     symbol          = name | qualified-name ;
-    qualified-name  = name "/" name ;
+    qualified-name  = name "/" name [ "/" name ] ;
     name            = ( lower | "_" ), { lower | digit | "-" | "_" } ;
     keyword         = ":", name ;
 
@@ -875,9 +943,11 @@ Not in this version at all:
   `docs/ABI.md` section 3.3.
 
 Implemented beyond the v0.1 surface: parametric generics with deterministic monomorphization
-(`src/generics.lisp`, issue #87), the aggregate types `struct`, `array`, `enum`, `opt`, and
-`res`, the `str` and byte `slice` views, first-class function references, `def-extern`,
-`def-const` and `def-global`, executable contract clauses, and multi-module `imports`.
+(`src/generics.lisp`, issue #87), explicit associated functions and the qualified
+`Type/method` syntax (`src/assoc-fn.lisp`, issue #175, section 4.11), the aggregate types
+`struct`, `array`, `enum`, `opt`, and `res`, the `str` and byte `slice` views, first-class
+function references, `def-extern`, `def-const` and `def-global`, executable contract
+clauses, and multi-module `imports`.
 
 ## 8. Conformance
 

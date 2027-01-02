@@ -366,6 +366,27 @@ jobs:
             --eval '(drogen:main (list "build" "examples/closures_demo.drg" "--target" "c" "-o" "/tmp/closures_demo.c"))'
           gcc -std=c99 -Wall -Wextra -Werror -Iinclude -c /tmp/closures_demo.c -o /tmp/closures_demo.o
           rm -f /tmp/closures_demo.o
+      - name: Compile the associated_functions_demo example
+        run: |
+          set -euo pipefail
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "check" "examples/associated_functions_demo.drg"))'
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "build" "examples/associated_functions_demo.drg" "--target" "wasm" "-o" "/tmp/associated_functions_demo.wasm"))'
+          node -e 'const fs=require("fs"); const b=fs.readFileSync(process.argv[1]); try { new WebAssembly.Module(b); console.log("Valid WASM:", process.argv[1], b.length, "bytes"); } catch (e) { console.error("Invalid WASM:", process.argv[1], e.message); process.exit(1); }' /tmp/associated_functions_demo.wasm
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "build" "examples/associated_functions_demo.drg" "--target" "c" "-o" "/tmp/associated_functions_demo.c"))'
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -c /tmp/associated_functions_demo.c -o /tmp/associated_functions_demo.o
+          rm -f /tmp/associated_functions_demo.o
       - name: Compile the structs_demo example
         run: |
           set -euo pipefail

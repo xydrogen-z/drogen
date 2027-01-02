@@ -26,6 +26,7 @@
                   (run-fuel-tests)
                   (run-contracts-tests)
                   (run-generics-tests)
+                  (run-assoc-fn-tests)
                   (run-comptime-tests)
                   (run-sourcemap-tests)
                   (run-lint-tests)

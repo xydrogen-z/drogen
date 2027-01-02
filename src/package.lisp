@@ -57,6 +57,9 @@
            ;; Deterministic monomorphization of parametric generics (#87)
            #:monomorphize-module
            #:monomorphize-source
+           ;; Explicit associated functions and qualified Type/method syntax (#175)
+           #:assoc-fn-elaborate-module
+           #:assoc-fn-elaborate-source
            ;; Compile-time evaluation of const-fn, comptime, and static-assert (#176)
            #:comptime-eval-module
            ;; Surface to Core IR lowering
