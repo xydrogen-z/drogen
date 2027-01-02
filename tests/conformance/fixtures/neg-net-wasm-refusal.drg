@@ -1,0 +1,14 @@
+;; Negative conformance fixture: Wasm default-deny refuses net primitives (#185).
+;; The WebAssembly backend must reject the module with DRG-E4001.
+(ir-module example/net-wasm-refusal
+  (version "0.1")
+  (fns
+    (ir-fn entry
+      (params (addr i32) (res i32))
+      (ret i32)
+      (effects net alloc)
+      (locals (r i32))
+      (body
+        (let r i32 (tcp-connect addr res))
+        (return r))))
+  (exports (entry)))

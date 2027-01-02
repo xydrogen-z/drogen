@@ -201,11 +201,11 @@
   "The Core IR scalar type names the v0.1 lowering subset understands.")
 
 (defparameter *lower-effect-tags*
-  '("pure" "alloc" "io" "ffi" "panic" "fs" "env" "unsafe")
+  '("pure" "alloc" "io" "ffi" "panic" "fs" "env" "unsafe" "net")
   "The effect tags accepted in a surface effect set, the same set as *ir-effect-tags* of the
    checker so a surface function can declare every capability of docs/CAPABILITIES.md. The
-   unsafe tag of issue #181 is appended at rank 7, so the canonical order of the tags a
-   program already names never changes.")
+   unsafe tag of issue #181 is at rank 7 and the net tag of issue #185 is at rank 8, so the
+   canonical order of the tags a program already names never changes.")
 
 (defparameter *lower-bool-result-ops*
   '("eq" "ne" "lt" "gt" "le" "ge"
@@ -299,11 +299,22 @@
     ("fs-remove" "i32" "i32" "i32" "i32")
     ("env-argc" "i32")
     ("env-get-arg" "i32" "i32" "i32" "i32")
-    ("env-get-var" "i32" "i32" "i32" "i32" "i32"))
-  "The fs and env host shims of issues #75 and #184 that the surface lowerer recognises
-  by name. A surface module writes them as the checked primitive forms of
-  docs/CAPABILITIES.md and docs/FS_IO.md, and the checker rejects a caller that does not
-  declare the required effect with DRG-E3004.")
+    ("env-get-var" "i32" "i32" "i32" "i32" "i32")
+    ;; capability gated TCP/UDP sockets and polling (issue #185, docs/NET_IO.md)
+    ("tcp-listen" "i32" "i32" "i32" "i32")
+    ("tcp-accept" "i32" "i32" "i32" "i32")
+    ("tcp-connect" "i32" "i32" "i32")
+    ("sock-read" "i32" "i32" "i32" "i32" "i32")
+    ("sock-write" "i32" "i32" "i32" "i32" "i32")
+    ("udp-bind" "i32" "i32" "i32")
+    ("udp-send" "i32" "i32" "i32" "i32" "i32" "i32")
+    ("udp-recv" "i32" "i32" "i32" "i32" "i32" "i32")
+    ("sock-close" "i32" "i32")
+    ("poll" "i32" "i32" "i32" "i32" "i32" "i32"))
+  "The fs, env, and net host shims of issues #75, #184, and #185 that the surface lowerer
+  recognises by name. A surface module writes them as the checked primitive forms of
+  docs/CAPABILITIES.md, docs/FS_IO.md, and docs/NET_IO.md, and the checker rejects a
+  caller that does not declare the required effect with DRG-E3004.")
 
 (defparameter *lower-primitives*
   (append *lower-memory-primitives* *lower-arena-primitives* *lower-view-primitives*

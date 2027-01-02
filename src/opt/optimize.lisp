@@ -827,7 +827,7 @@
   "The Core IR instructions that allocate.")
 
 (defparameter *ssa-barrier-heads*
-  '("call" "call-indirect" "dyn-call" "io" "fs" "env" "ffi" "unsafe"
+  '("call" "call-indirect" "dyn-call" "io" "fs" "env" "ffi" "unsafe" "net"
     "fuel-tick" "atomic-load" "atomic-store" "atomic-rmw" "atomic-fence" "cmpxchg"
     "proc-exit")
   "The instruction heads that no rewrite may cross, per sections 3.5, 5 and 6.4.")

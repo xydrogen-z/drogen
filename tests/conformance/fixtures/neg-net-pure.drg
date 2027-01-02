@@ -1,0 +1,14 @@
+;; Negative conformance fixture: a pure function calls tcp-listen (#185).
+;; The checker must reject the module with DRG-E3004.
+(ir-module example/net-pure
+  (version "0.1")
+  (fns
+    (ir-fn bad
+      (params (addr i32) (backlog i32) (res i32))
+      (ret i32)
+      (effects pure)
+      (locals (r i32))
+      (body
+        (let r i32 (tcp-listen addr backlog res))
+        (return r))))
+  (exports (bad)))

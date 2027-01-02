@@ -2,24 +2,25 @@
 
 | Field | Value |
 | --- | --- |
-| Status | **Proposed Specification — Refs #185**, not yet implemented on `main` |
+| Status | **Implemented - Refs #185** |
 | Version | 0.1 |
 | License | `AGPL-3.0-or-later` |
-| Related issues | #185 (this document), #184 (streaming `fs` descriptors, planned sibling), #181 (`unsafe` capability and blocks), #179 (`defer` scope cleanup), #180 (ownership and move checking), #186 (async I/O follow-up) |
+| Related issues | #185 (this document), #184 (streaming `fs` descriptors), #181 (`unsafe` capability and blocks), #179 (`defer` scope cleanup), #180 (ownership and move checking), #186 (async I/O follow-up) |
 | Provenance | Cleanroom, original work. No third-party source, tables, or runtime code. |
 | Depends on | [CAPABILITIES.md](CAPABILITIES.md), [ABI.md](ABI.md), [BACKEND_NATIVE.md](BACKEND_NATIVE.md), [BACKEND_WASM.md](BACKEND_WASM.md), [DIAGNOSTICS.md](DIAGNOSTICS.md), [FS_IO.md](FS_IO.md), [CONCURRENCY.md](CONCURRENCY.md), [CORE_IR.md](CORE_IR.md), [SPEC.md](SPEC.md) |
-| Implementation state | Planned. `main` ships no socket shim, no `net` effect tag, no `net-err` enum, and no readiness poll. |
+| Implementation state | Implemented: `net` effect tag at rank 8, 10 Core IR built-ins, `DRG-E3004` gating, C99 `drg_net_*` shims behind `-DDRG_ENABLE_NET` (POSIX + Winsock2), Wasm default-deny `DRG-E4001` refusal, and loopback C99 conformance harness. |
 
-This document specifies the work of issue #185: a small, capability gated TCP and UDP socket
-surface and one deterministic, non-blocking readiness poll that behaves identically on the
-C99 backend (POSIX and Winsock2) and fails closed on a WebAssembly target that offers no
-socket host imports.
+This document specifies and records the work of issue #185: a small, capability gated TCP
+and UDP socket surface and one deterministic, non-blocking readiness poll that behaves
+identically on the C99 backend (POSIX and Winsock2) and fails closed on a WebAssembly target
+that offers no socket host imports.
 
-Nothing here describes shipped behaviour. [CAPABILITIES.md](CAPABILITIES.md) stays the
-normative record of the effect lattice and of the `fs` and `env` shims of `main`, and every
-name, code, flag, and argument list below is normative only for the planned scope this
-document defines. A form that is not spelled here is not part of the surface, and a program
-that uses one is `DRG-E4001` until the tracking issues land.
+> Implementation note: in the shipped implementation, the nine primitives that read or write
+> caller-supplied linear memory pointers (`tcp-listen`, `tcp-accept`, `tcp-connect`,
+> `sock-read`, `sock-write`, `udp-bind`, `udp-send`, `udp-recv`, and `poll`) require
+> `net alloc`, matching the `#184` `fs` streaming surface, while `sock-close` requires
+> `net` alone. [CAPABILITIES.md](CAPABILITIES.md) remains the normative record of the
+> earlier `fs` and `env` shims.
 
 ## 1. Purpose and Scope
 
@@ -87,14 +88,11 @@ The lattice stays the flat set of independent capabilities of that section:
 
 | Primitive | Effect set | Why |
 | --- | --- | --- |
-| `tcp-listen`, `tcp-accept`, `tcp-connect`, `sock-close` | `net` | the shim carries the address record of section 3.3, which the caller already holds, and no buffer shares its extent with caller data |
-| `sock-read`, `sock-write`, `udp-send`, `udp-recv` | `net alloc` | the shim reads or writes caller-owned bytes of the linear memory |
-| `udp-bind` | `net` | the address record is the only buffer and it is the caller's own record |
-| `poll` | `net alloc` | the shim both reads the entry array and writes the result array of the caller |
+| `tcp-listen`, `tcp-accept`, `tcp-connect`, `sock-read`, `sock-write`, `udp-bind`, `udp-send`, `udp-recv`, `poll` | `net alloc` | the shim reads or writes caller-owned address records, byte buffers, or result cells in linear memory |
+| `sock-close` | `net` | the shim takes only the handle word and touches no linear memory |
 
-The two exception shapes of that table are intentional and are the same shape
-[FS_IO.md](FS_IO.md) section 2.1 fixes: a shim that carries no byte buffer of the caller
-needs `net` alone, and a shim that touches a caller buffer needs `net alloc`. A function that
+This matches the shape [FS_IO.md](FS_IO.md) fixes for `#184`: every primitive that touches
+linear memory requires `net alloc`, while `sock-close` requires `net` alone. A function that
 calls `sock-close` from a body declaring only `net` checks clean, and one that calls
 `sock-close` from an `! (pure)` body does not.
 
@@ -284,12 +282,12 @@ the linear memory before a byte is read or written.
 
 | Core IR | Parameters | Effect set | Return |
 | --- | --- | --- | --- |
-| `tcp-listen` | `addr-ptr i32`, `backlog i32`, `res-ptr i32` | `net` | `i32` |
-| `tcp-accept` | `listener i32`, `res-ptr i32`, `addr-ptr i32` | `net` | `i32` |
-| `tcp-connect` | `addr-ptr i32`, `res-ptr i32` | `net` | `i32` |
+| `tcp-listen` | `addr-ptr i32`, `backlog i32`, `res-ptr i32` | `net alloc` | `i32` |
+| `tcp-accept` | `listener i32`, `res-ptr i32`, `addr-ptr i32` | `net alloc` | `i32` |
+| `tcp-connect` | `addr-ptr i32`, `res-ptr i32` | `net alloc` | `i32` |
 | `sock-read` | `sock i32`, `out-ptr i32`, `out-cap i32`, `res-ptr i32` | `net alloc` | `i32` |
 | `sock-write` | `sock i32`, `data-ptr i32`, `data-len i32`, `res-ptr i32` | `net alloc` | `i32` |
-| `udp-bind` | `addr-ptr i32`, `res-ptr i32` | `net` | `i32` |
+| `udp-bind` | `addr-ptr i32`, `res-ptr i32` | `net alloc` | `i32` |
 | `udp-send` | `sock i32`, `addr-ptr i32`, `data-ptr i32`, `data-len i32`, `res-ptr i32` | `net alloc` | `i32` |
 | `udp-recv` | `sock i32`, `out-ptr i32`, `out-cap i32`, `res-ptr i32`, `addr-ptr i32` | `net alloc` | `i32` |
 | `sock-close` | `sock i32` | `net` | `i32` |

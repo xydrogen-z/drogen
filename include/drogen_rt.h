@@ -42,6 +42,14 @@
 #include <math.h>
 
 #if defined(_WIN32)
+#if defined(DRG_ENABLE_NET)
+#if !defined(_WIN32_WINNT) || (_WIN32_WINNT < 0x0600)
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#endif
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -54,6 +62,12 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <dirent.h>
+#if defined(DRG_ENABLE_NET)
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <time.h>
+#endif
 #endif
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -345,9 +359,11 @@ DRG_MAYBE_UNUSED static inline void drg_print_f64(double v) {
 }
 
 DRG_MAYBE_UNUSED static inline void drg_fs_close_all(void);
+DRG_MAYBE_UNUSED static inline void drg_net_close_all(void);
 
 DRG_MAYBE_UNUSED static inline void drg_proc_exit(int32_t code) {
   drg_fs_close_all();
+  drg_net_close_all();
   exit((int)code);
 }
 
@@ -1988,6 +2004,1293 @@ DRG_MAYBE_UNUSED static inline void drg_fs_close_all(void) {
     }
   }
 }
+
+/* ---------------------------------------------------------------------------------------
+ * Capability gated TCP/UDP sockets and deterministic polling (issue #185, docs/NET_IO.md)
+ *
+ * When DRG_ENABLE_NET is not defined, no socket header is included and every helper
+ * compiles to a one-line stub returning DRG_NET_NOT_SUPPORTED. When DRG_ENABLE_NET is
+ * defined, POSIX sockets/poll(2) or Win32 Winsock2/WSAPoll are used behind a fixed
+ * 32-slot generational handle table with 24-byte IPv4/IPv6 address records (no DNS).
+ * ------------------------------------------------------------------------------------- */
+
+#define DRG_NET_MAX_HANDLES        32u
+#define DRG_NET_FIRST_HANDLE       1u
+#define DRG_NET_BACKLOG_MAX        128
+#define DRG_NET_ADDR_BYTES         24
+#define DRG_NET_POLL_ENTRY_BYTES   8
+#define DRG_NET_POLL_RESULT_BYTES  12
+#define DRG_NET_POLL_MAX_MS        2147483
+
+#define DRG_NET_AF_INET            4
+#define DRG_NET_AF_INET6           6
+
+#define DRG_NET_INTEREST_READ      1
+#define DRG_NET_INTEREST_WRITE     2
+#define DRG_NET_INTEREST_MASK      3
+
+#define DRG_NET_READY_READ         1
+#define DRG_NET_READY_WRITE        2
+#define DRG_NET_READY_FAILED       4
+
+#define DRG_NET_POLL_NOW           0
+#define DRG_NET_POLL_FOREVER       (-1)
+
+#define DRG_NET_OK                 0
+#define DRG_NET_WOULD_BLOCK        1
+#define DRG_NET_CONN_REFUSED       2
+#define DRG_NET_CONN_RESET         3
+#define DRG_NET_TIMED_OUT          4
+#define DRG_NET_ADDR_IN_USE        5
+#define DRG_NET_INVALID_ADDR       6
+#define DRG_NET_BROKEN_PIPE        7
+#define DRG_NET_INTERRUPTED        8
+#define DRG_NET_PERMISSION_DENIED  9
+#define DRG_NET_NOT_SUPPORTED      10
+#define DRG_NET_IN_PROGRESS        11
+#define DRG_NET_INVALID_ARG        12
+#define DRG_NET_BAD_HANDLE         13
+#define DRG_NET_TOOMANY            14
+#define DRG_NET_OOB                15
+#define DRG_NET_UNREACHABLE        16
+#define DRG_NET_MSG_SIZE           17
+#define DRG_NET_IO                 18
+
+#if !defined(DRG_ENABLE_NET)
+
+DRG_MAYBE_UNUSED static inline int32_t drg_net_tcp_listen(int32_t addr_ptr, int32_t backlog, int32_t res_ptr) {
+  (void)addr_ptr; (void)backlog; (void)res_ptr; return DRG_NET_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_net_tcp_accept(int32_t listener, int32_t res_ptr, int32_t addr_ptr) {
+  (void)listener; (void)res_ptr; (void)addr_ptr; return DRG_NET_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_net_tcp_connect(int32_t addr_ptr, int32_t res_ptr) {
+  (void)addr_ptr; (void)res_ptr; return DRG_NET_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_net_sock_read(int32_t sock, int32_t out_ptr, int32_t out_cap, int32_t res_ptr) {
+  (void)sock; (void)out_ptr; (void)out_cap; (void)res_ptr; return DRG_NET_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_net_sock_write(int32_t sock, int32_t data_ptr, int32_t data_len, int32_t res_ptr) {
+  (void)sock; (void)data_ptr; (void)data_len; (void)res_ptr; return DRG_NET_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_net_udp_bind(int32_t addr_ptr, int32_t res_ptr) {
+  (void)addr_ptr; (void)res_ptr; return DRG_NET_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_net_udp_send(int32_t sock, int32_t addr_ptr, int32_t data_ptr, int32_t data_len, int32_t res_ptr) {
+  (void)sock; (void)addr_ptr; (void)data_ptr; (void)data_len; (void)res_ptr; return DRG_NET_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_net_udp_recv(int32_t sock, int32_t out_ptr, int32_t out_cap, int32_t res_ptr, int32_t addr_ptr) {
+  (void)sock; (void)out_ptr; (void)out_cap; (void)res_ptr; (void)addr_ptr; return DRG_NET_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_net_sock_close(int32_t sock) {
+  (void)sock; return DRG_NET_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_net_poll(int32_t entries_ptr, int32_t entry_count, int32_t timeout_ms, int32_t results_ptr, int32_t count_ptr) {
+  (void)entries_ptr; (void)entry_count; (void)timeout_ms; (void)results_ptr; (void)count_ptr; return DRG_NET_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline void drg_net_close_all(void) {}
+
+#else /* defined(DRG_ENABLE_NET) */
+
+#define DRG_NET_SLOT_MASK     0x3Fu
+#define DRG_NET_GEN_SHIFT     6u
+#define DRG_NET_GEN_MASK      0x00FFFFFFu
+
+#define DRG_NET_KIND_NONE     0
+#define DRG_NET_KIND_LISTENER 1
+#define DRG_NET_KIND_TCP      2
+#define DRG_NET_KIND_UDP      3
+
+#if defined(_WIN32)
+typedef SOCKET drg_net_fd_t;
+#define DRG_NET_INVALID_FD INVALID_SOCKET
+#define DRG_NET_BAD_FD(f) ((f) == INVALID_SOCKET)
+typedef WSAPOLLFD drg_net_pollfd_t;
+typedef int drg_net_socklen_t;
+#else
+typedef int drg_net_fd_t;
+#define DRG_NET_INVALID_FD (-1)
+#define DRG_NET_BAD_FD(f) ((f) < 0)
+typedef struct pollfd drg_net_pollfd_t;
+typedef socklen_t drg_net_socklen_t;
+#endif
+
+typedef struct drg_net_slot {
+  drg_net_fd_t fd;
+  int in_use;
+  int kind;
+  int family;
+  int connecting;
+  int has_err;
+  int32_t stored_err;
+  uint32_t gen;
+} drg_net_slot;
+
+/* Slot 0 is unused so issued handles start at 1 and 0 is always invalid. */
+DRG_MAYBE_UNUSED static drg_net_slot drg_net_table[DRG_NET_MAX_HANDLES + 1u];
+
+DRG_MAYBE_UNUSED static inline void drg_net_write_i32_le(int32_t ptr, int32_t val) {
+  uint32_t u = (uint32_t)val;
+  drg_mem[(size_t)ptr + 0u] = (uint8_t)(u & 0xFFu);
+  drg_mem[(size_t)ptr + 1u] = (uint8_t)((u >> 8) & 0xFFu);
+  drg_mem[(size_t)ptr + 2u] = (uint8_t)((u >> 16) & 0xFFu);
+  drg_mem[(size_t)ptr + 3u] = (uint8_t)((u >> 24) & 0xFFu);
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_net_read_i32_le(int32_t ptr) {
+  uint32_t u = ((uint32_t)drg_mem[(size_t)ptr + 0u]) |
+               ((uint32_t)drg_mem[(size_t)ptr + 1u] << 8) |
+               ((uint32_t)drg_mem[(size_t)ptr + 2u] << 16) |
+               ((uint32_t)drg_mem[(size_t)ptr + 3u] << 24);
+  return (int32_t)u;
+}
+
+DRG_MAYBE_UNUSED static inline void drg_net_zero_res(int32_t res_ptr) {
+  if (drg_host_out_buffer(res_ptr, 4)) {
+    drg_net_write_i32_le(res_ptr, 0);
+  }
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_net_make_handle(uint32_t slot, uint32_t gen) {
+  return (int32_t)(((gen & DRG_NET_GEN_MASK) << DRG_NET_GEN_SHIFT) | (slot & DRG_NET_SLOT_MASK));
+}
+
+DRG_MAYBE_UNUSED static inline drg_net_slot *drg_net_lookup_slot(int32_t word, uint32_t *out_idx) {
+  uint32_t slot;
+  uint32_t gen;
+  if (word <= 0) {
+    return NULL;
+  }
+  slot = (uint32_t)word & DRG_NET_SLOT_MASK;
+  gen = ((uint32_t)word >> DRG_NET_GEN_SHIFT) & DRG_NET_GEN_MASK;
+  if (slot < DRG_NET_FIRST_HANDLE || slot > DRG_NET_MAX_HANDLES) {
+    return NULL;
+  }
+  if (!drg_net_table[slot].in_use || drg_net_table[slot].gen != gen) {
+    return NULL;
+  }
+  if (out_idx != NULL) {
+    *out_idx = slot;
+  }
+  return &drg_net_table[slot];
+}
+
+DRG_MAYBE_UNUSED static inline int drg_net_alloc_slot(uint32_t *out_slot) {
+  uint32_t i;
+  for (i = DRG_NET_FIRST_HANDLE; i <= DRG_NET_MAX_HANDLES; i += 1u) {
+    if (!drg_net_table[i].in_use) {
+      *out_slot = i;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+DRG_MAYBE_UNUSED static inline int drg_net_init_platform(void) {
+#if defined(_WIN32)
+  static int initialized = 0;
+  static int ok = 0;
+  if (!initialized) {
+    WSADATA wsa;
+    initialized = 1;
+    ok = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+  }
+  return ok;
+#else
+  return 1;
+#endif
+}
+
+DRG_MAYBE_UNUSED static inline void drg_net_close_fd(drg_net_fd_t fd) {
+#if defined(_WIN32)
+  closesocket(fd);
+#else
+  close(fd);
+#endif
+}
+
+DRG_MAYBE_UNUSED static inline int drg_net_last_err(void) {
+#if defined(_WIN32)
+  return WSAGetLastError();
+#else
+  return errno;
+#endif
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_net_map_err(int err, int is_addr_op, int is_write) {
+#if defined(_WIN32)
+  (void)is_addr_op;
+  switch (err) {
+    case WSAEWOULDBLOCK:
+      return DRG_NET_WOULD_BLOCK;
+    case WSAECONNREFUSED:
+      return DRG_NET_CONN_REFUSED;
+    case WSAECONNRESET:
+    case WSAECONNABORTED:
+    case WSAENOTCONN:
+      return DRG_NET_CONN_RESET;
+    case WSAESHUTDOWN:
+      return is_write ? DRG_NET_BROKEN_PIPE : DRG_NET_CONN_RESET;
+    case WSAETIMEDOUT:
+      return DRG_NET_TIMED_OUT;
+    case WSAEADDRINUSE:
+      return DRG_NET_ADDR_IN_USE;
+    case WSAEADDRNOTAVAIL:
+    case WSAEAFNOSUPPORT:
+    case WSAEPROTONOSUPPORT:
+    case WSAESOCKTNOSUPPORT:
+      return DRG_NET_INVALID_ADDR;
+    case WSAEINTR:
+      return DRG_NET_INTERRUPTED;
+    case WSAEACCES:
+      return DRG_NET_PERMISSION_DENIED;
+    case WSAEOPNOTSUPP:
+    case WSASYSCALLFAILURE:
+      return DRG_NET_NOT_SUPPORTED;
+    case WSAEINPROGRESS:
+    case WSAEALREADY:
+      return DRG_NET_IN_PROGRESS;
+    case WSAEINVAL:
+      return DRG_NET_INVALID_ARG;
+    case WSAENOTSOCK:
+    case WSAEBADF:
+      return DRG_NET_BAD_HANDLE;
+    case WSAEMFILE:
+      return DRG_NET_TOOMANY;
+    case WSAENETUNREACH:
+    case WSAEHOSTUNREACH:
+    case WSAENETDOWN:
+    case WSAEHOSTDOWN:
+      return DRG_NET_UNREACHABLE;
+    case WSAEMSGSIZE:
+      return DRG_NET_MSG_SIZE;
+    default:
+      return DRG_NET_IO;
+  }
+#else
+  (void)is_write;
+  if (err == EAGAIN || err == EWOULDBLOCK || err == EINPROGRESS) {
+    return DRG_NET_WOULD_BLOCK;
+  }
+  if (err == ECONNREFUSED) {
+    return DRG_NET_CONN_REFUSED;
+  }
+  if (err == ECONNRESET || err == ECONNABORTED || err == ENOTCONN
+#ifdef ESHUTDOWN
+      || err == ESHUTDOWN
+#endif
+  ) {
+    return DRG_NET_CONN_RESET;
+  }
+  if (err == ETIMEDOUT) {
+    return DRG_NET_TIMED_OUT;
+  }
+  if (err == EADDRINUSE) {
+    return DRG_NET_ADDR_IN_USE;
+  }
+  if (err == EADDRNOTAVAIL || err == EAFNOSUPPORT || err == EPROTONOSUPPORT
+#ifdef ESOCKTNOSUPPORT
+      || err == ESOCKTNOSUPPORT
+#endif
+  ) {
+    return DRG_NET_INVALID_ADDR;
+  }
+  if (err == EPIPE) {
+    return DRG_NET_BROKEN_PIPE;
+  }
+  if (err == EINTR) {
+    return DRG_NET_INTERRUPTED;
+  }
+  if (err == EACCES || err == EPERM) {
+    return DRG_NET_PERMISSION_DENIED;
+  }
+  if (err == ENOSYS || err == EOPNOTSUPP
+#ifdef EPFNOSUPPORT
+      || err == EPFNOSUPPORT
+#endif
+  ) {
+    return DRG_NET_NOT_SUPPORTED;
+  }
+  if (err == EALREADY) {
+    return DRG_NET_IN_PROGRESS;
+  }
+  if (err == EINVAL) {
+    return is_addr_op ? DRG_NET_INVALID_ADDR : DRG_NET_INVALID_ARG;
+  }
+  if (err == EBADF || err == ENOTSOCK) {
+    return DRG_NET_BAD_HANDLE;
+  }
+  if (err == EMFILE || err == ENFILE) {
+    return DRG_NET_TOOMANY;
+  }
+  if (err == ENETUNREACH || err == EHOSTUNREACH
+#ifdef ENETDOWN
+      || err == ENETDOWN
+#endif
+#ifdef EHOSTDOWN
+      || err == EHOSTDOWN
+#endif
+  ) {
+    return DRG_NET_UNREACHABLE;
+  }
+  if (err == EMSGSIZE) {
+    return DRG_NET_MSG_SIZE;
+  }
+  return DRG_NET_IO;
+#endif
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_net_configure_socket(drg_net_fd_t fd, int family) {
+#if defined(_WIN32)
+  u_long one = 1u;
+  if (ioctlsocket(fd, FIONBIO, &one) != 0) {
+    return drg_net_map_err(drg_net_last_err(), 0, 0);
+  }
+  if (family == DRG_NET_AF_INET6) {
+    int v6only = 1;
+    if (setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&v6only, (int)sizeof(v6only)) != 0) {
+      return drg_net_map_err(drg_net_last_err(), 0, 0);
+    }
+  }
+  return DRG_NET_OK;
+#else
+  int flags;
+  errno = 0;
+  flags = fcntl(fd, F_GETFL, 0);
+  if (flags < 0) {
+    return drg_net_map_err(errno, 0, 0);
+  }
+  errno = 0;
+  if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+    return drg_net_map_err(errno, 0, 0);
+  }
+#if !defined(MSG_NOSIGNAL) && defined(SO_NOSIGPIPE)
+  {
+    int nosig = 1;
+    errno = 0;
+    if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, (socklen_t)sizeof(nosig)) != 0) {
+      return drg_net_map_err(errno, 0, 0);
+    }
+  }
+#endif
+  if (family == DRG_NET_AF_INET6) {
+    int v6only = 1;
+    errno = 0;
+    if (setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, (socklen_t)sizeof(v6only)) != 0) {
+      return drg_net_map_err(errno, 0, 0);
+    }
+  }
+  return DRG_NET_OK;
+#endif
+}
+
+DRG_MAYBE_UNUSED static inline int64_t drg_net_now_ms(void) {
+#if defined(_WIN32)
+  return (int64_t)GetTickCount64();
+#else
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+    return 0;
+  }
+  return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000L);
+#endif
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_net_decode_addr(int32_t ptr,
+                                                           struct sockaddr_storage *ss,
+                                                           drg_net_socklen_t *out_len,
+                                                           int *out_family,
+                                                           int require_nonzero_port) {
+  int32_t family = drg_net_read_i32_le(ptr);
+  int32_t port = drg_net_read_i32_le(ptr + 4);
+  if (port < 0 || port > 65535) {
+    return DRG_NET_INVALID_ADDR;
+  }
+  if (require_nonzero_port && port == 0) {
+    return DRG_NET_INVALID_ADDR;
+  }
+  memset(ss, 0, sizeof(*ss));
+  if (family == DRG_NET_AF_INET) {
+    struct sockaddr_in sin;
+    size_t i;
+    for (i = 12u; i < (size_t)DRG_NET_ADDR_BYTES; i += 1u) {
+      if (drg_mem[(size_t)ptr + i] != 0u) {
+        return DRG_NET_INVALID_ADDR;
+      }
+    }
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_port = htons((uint16_t)port);
+    memcpy(&sin.sin_addr, &drg_mem[(size_t)ptr + 8u], 4u);
+    memcpy(ss, &sin, sizeof(sin));
+    *out_len = (drg_net_socklen_t)sizeof(sin);
+    if (out_family != NULL) {
+      *out_family = DRG_NET_AF_INET;
+    }
+    return DRG_NET_OK;
+  }
+  if (family == DRG_NET_AF_INET6) {
+    struct sockaddr_in6 sin6;
+    memset(&sin6, 0, sizeof(sin6));
+    sin6.sin6_family = AF_INET6;
+    sin6.sin6_port = htons((uint16_t)port);
+    memcpy(&sin6.sin6_addr, &drg_mem[(size_t)ptr + 8u], 16u);
+    memcpy(ss, &sin6, sizeof(sin6));
+    *out_len = (drg_net_socklen_t)sizeof(sin6);
+    if (out_family != NULL) {
+      *out_family = DRG_NET_AF_INET6;
+    }
+    return DRG_NET_OK;
+  }
+  return DRG_NET_INVALID_ADDR;
+}
+
+DRG_MAYBE_UNUSED static inline void drg_net_encode_addr(int32_t ptr,
+                                                        const struct sockaddr_storage *ss) {
+  memset(&drg_mem[(size_t)ptr], 0, (size_t)DRG_NET_ADDR_BYTES);
+  if (ss->ss_family == AF_INET) {
+    struct sockaddr_in sin;
+    memcpy(&sin, ss, sizeof(sin));
+    drg_net_write_i32_le(ptr, DRG_NET_AF_INET);
+    drg_net_write_i32_le(ptr + 4, (int32_t)ntohs(sin.sin_port));
+    memcpy(&drg_mem[(size_t)ptr + 8u], &sin.sin_addr, 4u);
+  } else if (ss->ss_family == AF_INET6) {
+    struct sockaddr_in6 sin6;
+    memcpy(&sin6, ss, sizeof(sin6));
+    drg_net_write_i32_le(ptr, DRG_NET_AF_INET6);
+    drg_net_write_i32_le(ptr + 4, (int32_t)ntohs(sin6.sin6_port));
+    memcpy(&drg_mem[(size_t)ptr + 8u], &sin6.sin6_addr, 16u);
+  }
+}
+
+DRG_MAYBE_UNUSED static inline int drg_net_read_so_error(drg_net_fd_t fd, int *out_err) {
+  int so_err = 0;
+  drg_net_socklen_t so_len = (drg_net_socklen_t)sizeof(so_err);
+#if defined(_WIN32)
+  if (getsockopt(fd, SOL_SOCKET, SO_ERROR, (char *)&so_err, &so_len) != 0) {
+    return drg_net_last_err();
+  }
+#else
+  errno = 0;
+  if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0) {
+    return errno;
+  }
+#endif
+  *out_err = so_err;
+  return 0;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_net_tcp_listen(int32_t addr_ptr, int32_t backlog,
+                                                          int32_t res_ptr) {
+  struct sockaddr_storage ss;
+  drg_net_socklen_t alen = 0;
+  int family = 0;
+  uint32_t slot_idx = 0u;
+  drg_net_fd_t fd;
+  int32_t rc;
+  struct sockaddr_storage bound;
+  drg_net_socklen_t blen = (drg_net_socklen_t)sizeof(bound);
+  if (!drg_host_out_buffer(res_ptr, 4) || !drg_host_out_buffer(addr_ptr, DRG_NET_ADDR_BYTES)) {
+    drg_net_zero_res(res_ptr);
+    return DRG_NET_OOB;
+  }
+  drg_net_zero_res(res_ptr);
+  if (!drg_net_init_platform()) {
+    return DRG_NET_NOT_SUPPORTED;
+  }
+  if (backlog < 1) {
+    return DRG_NET_INVALID_ARG;
+  }
+  if (backlog > DRG_NET_BACKLOG_MAX) {
+    backlog = DRG_NET_BACKLOG_MAX;
+  }
+  rc = drg_net_decode_addr(addr_ptr, &ss, &alen, &family, 0);
+  if (rc != DRG_NET_OK) {
+    return rc;
+  }
+  if (!drg_net_alloc_slot(&slot_idx)) {
+    return DRG_NET_TOOMANY;
+  }
+#if !defined(_WIN32)
+  errno = 0;
+#endif
+  fd = socket(family == DRG_NET_AF_INET6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0);
+  if (DRG_NET_BAD_FD(fd)) {
+    return drg_net_map_err(drg_net_last_err(), 1, 0);
+  }
+  rc = drg_net_configure_socket(fd, family);
+  if (rc != DRG_NET_OK) {
+    drg_net_close_fd(fd);
+    return rc;
+  }
+#if !defined(_WIN32)
+  errno = 0;
+#endif
+  if (bind(fd, (const struct sockaddr *)&ss, alen) != 0) {
+    rc = drg_net_map_err(drg_net_last_err(), 1, 0);
+    drg_net_close_fd(fd);
+    return rc;
+  }
+#if !defined(_WIN32)
+  errno = 0;
+#endif
+  if (listen(fd, backlog) != 0) {
+    rc = drg_net_map_err(drg_net_last_err(), 0, 0);
+    drg_net_close_fd(fd);
+    return rc;
+  }
+  memset(&bound, 0, sizeof(bound));
+#if !defined(_WIN32)
+  errno = 0;
+#endif
+  if (getsockname(fd, (struct sockaddr *)&bound, &blen) != 0) {
+    rc = drg_net_map_err(drg_net_last_err(), 0, 0);
+    drg_net_close_fd(fd);
+    return rc;
+  }
+  drg_net_encode_addr(addr_ptr, &bound);
+  drg_net_table[slot_idx].fd = fd;
+  drg_net_table[slot_idx].in_use = 1;
+  drg_net_table[slot_idx].kind = DRG_NET_KIND_LISTENER;
+  drg_net_table[slot_idx].family = family;
+  drg_net_table[slot_idx].connecting = 0;
+  drg_net_table[slot_idx].has_err = 0;
+  drg_net_table[slot_idx].stored_err = DRG_NET_OK;
+  drg_net_write_i32_le(res_ptr, drg_net_make_handle(slot_idx, drg_net_table[slot_idx].gen));
+  return DRG_NET_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_net_tcp_accept(int32_t listener, int32_t res_ptr,
+                                                          int32_t addr_ptr) {
+  drg_net_slot *slot;
+  uint32_t new_idx = 0u;
+  struct sockaddr_storage peer;
+  drg_net_socklen_t plen;
+  drg_net_fd_t cfd;
+  int32_t rc;
+  if (!drg_host_out_buffer(res_ptr, 4) ||
+      (addr_ptr != 0 && !drg_host_out_buffer(addr_ptr, DRG_NET_ADDR_BYTES))) {
+    drg_net_zero_res(res_ptr);
+    return DRG_NET_OOB;
+  }
+  drg_net_zero_res(res_ptr);
+  if (!drg_net_init_platform()) {
+    return DRG_NET_NOT_SUPPORTED;
+  }
+  slot = drg_net_lookup_slot(listener, NULL);
+  if (slot == NULL || slot->kind != DRG_NET_KIND_LISTENER) {
+    return DRG_NET_BAD_HANDLE;
+  }
+  if (!drg_net_alloc_slot(&new_idx)) {
+    return DRG_NET_TOOMANY;
+  }
+  for (;;) {
+    memset(&peer, 0, sizeof(peer));
+    plen = (drg_net_socklen_t)sizeof(peer);
+#if !defined(_WIN32)
+    errno = 0;
+#endif
+    cfd = accept(slot->fd, (struct sockaddr *)&peer, &plen);
+    if (!DRG_NET_BAD_FD(cfd)) {
+      break;
+    }
+    {
+      int err = drg_net_last_err();
+#if defined(_WIN32)
+      if (err == WSAEINTR) {
+        continue;
+      }
+#else
+      if (err == EINTR) {
+        continue;
+      }
+#endif
+      return drg_net_map_err(err, 0, 0);
+    }
+  }
+  rc = drg_net_configure_socket(cfd, slot->family);
+  if (rc != DRG_NET_OK) {
+    drg_net_close_fd(cfd);
+    return rc;
+  }
+  if (addr_ptr != 0) {
+    drg_net_encode_addr(addr_ptr, &peer);
+  }
+  drg_net_table[new_idx].fd = cfd;
+  drg_net_table[new_idx].in_use = 1;
+  drg_net_table[new_idx].kind = DRG_NET_KIND_TCP;
+  drg_net_table[new_idx].family = slot->family;
+  drg_net_table[new_idx].connecting = 0;
+  drg_net_table[new_idx].has_err = 0;
+  drg_net_table[new_idx].stored_err = DRG_NET_OK;
+  drg_net_write_i32_le(res_ptr, drg_net_make_handle(new_idx, drg_net_table[new_idx].gen));
+  return DRG_NET_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_net_tcp_connect(int32_t addr_ptr, int32_t res_ptr) {
+  struct sockaddr_storage ss;
+  drg_net_socklen_t alen = 0;
+  int family = 0;
+  uint32_t slot_idx = 0u;
+  drg_net_fd_t fd;
+  int32_t rc;
+  int cret;
+  if (!drg_host_out_buffer(res_ptr, 4) || !drg_host_out_buffer(addr_ptr, DRG_NET_ADDR_BYTES)) {
+    drg_net_zero_res(res_ptr);
+    return DRG_NET_OOB;
+  }
+  drg_net_zero_res(res_ptr);
+  if (!drg_net_init_platform()) {
+    return DRG_NET_NOT_SUPPORTED;
+  }
+  rc = drg_net_decode_addr(addr_ptr, &ss, &alen, &family, 1);
+  if (rc != DRG_NET_OK) {
+    return rc;
+  }
+  if (!drg_net_alloc_slot(&slot_idx)) {
+    return DRG_NET_TOOMANY;
+  }
+#if !defined(_WIN32)
+  errno = 0;
+#endif
+  fd = socket(family == DRG_NET_AF_INET6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0);
+  if (DRG_NET_BAD_FD(fd)) {
+    return drg_net_map_err(drg_net_last_err(), 1, 0);
+  }
+  rc = drg_net_configure_socket(fd, family);
+  if (rc != DRG_NET_OK) {
+    drg_net_close_fd(fd);
+    return rc;
+  }
+#if !defined(_WIN32)
+  errno = 0;
+#endif
+  cret = connect(fd, (const struct sockaddr *)&ss, alen);
+  if (cret == 0) {
+    drg_net_table[slot_idx].fd = fd;
+    drg_net_table[slot_idx].in_use = 1;
+    drg_net_table[slot_idx].kind = DRG_NET_KIND_TCP;
+    drg_net_table[slot_idx].family = family;
+    drg_net_table[slot_idx].connecting = 0;
+    drg_net_table[slot_idx].has_err = 0;
+    drg_net_table[slot_idx].stored_err = DRG_NET_OK;
+    drg_net_write_i32_le(res_ptr, drg_net_make_handle(slot_idx, drg_net_table[slot_idx].gen));
+    return DRG_NET_OK;
+  }
+  {
+    int err = drg_net_last_err();
+#if defined(_WIN32)
+    if (err == WSAEWOULDBLOCK || err == WSAEINPROGRESS || err == WSAEINTR) {
+#else
+    if (err == EINPROGRESS || err == EAGAIN || err == EWOULDBLOCK || err == EINTR) {
+#endif
+      drg_net_table[slot_idx].fd = fd;
+      drg_net_table[slot_idx].in_use = 1;
+      drg_net_table[slot_idx].kind = DRG_NET_KIND_TCP;
+      drg_net_table[slot_idx].family = family;
+      drg_net_table[slot_idx].connecting = 1;
+      drg_net_table[slot_idx].has_err = 0;
+      drg_net_table[slot_idx].stored_err = DRG_NET_OK;
+      drg_net_write_i32_le(res_ptr, drg_net_make_handle(slot_idx, drg_net_table[slot_idx].gen));
+      return DRG_NET_WOULD_BLOCK;
+    }
+    drg_net_close_fd(fd);
+    return drg_net_map_err(err, 1, 0);
+  }
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_net_sock_read(int32_t sock, int32_t out_ptr,
+                                                         int32_t out_cap, int32_t res_ptr) {
+  drg_net_slot *slot;
+  if (!drg_host_out_buffer(res_ptr, 4) || !drg_host_out_buffer(out_ptr, out_cap)) {
+    drg_net_zero_res(res_ptr);
+    return DRG_NET_OOB;
+  }
+  drg_net_zero_res(res_ptr);
+  if (!drg_net_init_platform()) {
+    return DRG_NET_NOT_SUPPORTED;
+  }
+  slot = drg_net_lookup_slot(sock, NULL);
+  if (slot == NULL || slot->kind != DRG_NET_KIND_TCP) {
+    return DRG_NET_BAD_HANDLE;
+  }
+  if (out_cap == 0) {
+    return DRG_NET_INVALID_ARG;
+  }
+  for (;;) {
+#if defined(_WIN32)
+    int n = recv(slot->fd, (char *)&drg_mem[(size_t)out_ptr], (int)out_cap, 0);
+    if (n >= 0) {
+      drg_net_write_i32_le(res_ptr, (int32_t)n);
+      return DRG_NET_OK;
+    }
+    {
+      int err = drg_net_last_err();
+      if (err == WSAEINTR) {
+        continue;
+      }
+      return drg_net_map_err(err, 0, 0);
+    }
+#else
+    ssize_t n;
+    errno = 0;
+    n = recv(slot->fd, &drg_mem[(size_t)out_ptr], (size_t)out_cap, 0);
+    if (n >= 0) {
+      drg_net_write_i32_le(res_ptr, (int32_t)n);
+      return DRG_NET_OK;
+    }
+    if (errno == EINTR) {
+      continue;
+    }
+    return drg_net_map_err(errno, 0, 0);
+#endif
+  }
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_net_sock_write(int32_t sock, int32_t data_ptr,
+                                                          int32_t data_len, int32_t res_ptr) {
+  drg_net_slot *slot;
+  if (!drg_host_out_buffer(res_ptr, 4) || !drg_host_out_buffer(data_ptr, data_len)) {
+    drg_net_zero_res(res_ptr);
+    return DRG_NET_OOB;
+  }
+  drg_net_zero_res(res_ptr);
+  if (!drg_net_init_platform()) {
+    return DRG_NET_NOT_SUPPORTED;
+  }
+  slot = drg_net_lookup_slot(sock, NULL);
+  if (slot == NULL || slot->kind != DRG_NET_KIND_TCP) {
+    return DRG_NET_BAD_HANDLE;
+  }
+  if (data_len == 0) {
+    if (slot->has_err && slot->stored_err != DRG_NET_OK) {
+      return slot->stored_err;
+    }
+    return DRG_NET_OK;
+  }
+  for (;;) {
+#if defined(_WIN32)
+    int n = send(slot->fd, (const char *)&drg_mem[(size_t)data_ptr], (int)data_len, 0);
+    if (n >= 0) {
+      drg_net_write_i32_le(res_ptr, (int32_t)n);
+      return DRG_NET_OK;
+    }
+    {
+      int err = drg_net_last_err();
+      if (err == WSAEINTR) {
+        continue;
+      }
+      return drg_net_map_err(err, 0, 1);
+    }
+#else
+    int sflags = 0;
+    ssize_t n;
+#ifdef MSG_NOSIGNAL
+    sflags = MSG_NOSIGNAL;
+#endif
+    errno = 0;
+    n = send(slot->fd, &drg_mem[(size_t)data_ptr], (size_t)data_len, sflags);
+    if (n >= 0) {
+      drg_net_write_i32_le(res_ptr, (int32_t)n);
+      return DRG_NET_OK;
+    }
+    if (errno == EINTR) {
+      continue;
+    }
+    return drg_net_map_err(errno, 0, 1);
+#endif
+  }
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_net_udp_bind(int32_t addr_ptr, int32_t res_ptr) {
+  struct sockaddr_storage ss;
+  drg_net_socklen_t alen = 0;
+  int family = 0;
+  uint32_t slot_idx = 0u;
+  drg_net_fd_t fd;
+  int32_t rc;
+  struct sockaddr_storage bound;
+  drg_net_socklen_t blen = (drg_net_socklen_t)sizeof(bound);
+  if (!drg_host_out_buffer(res_ptr, 4) || !drg_host_out_buffer(addr_ptr, DRG_NET_ADDR_BYTES)) {
+    drg_net_zero_res(res_ptr);
+    return DRG_NET_OOB;
+  }
+  drg_net_zero_res(res_ptr);
+  if (!drg_net_init_platform()) {
+    return DRG_NET_NOT_SUPPORTED;
+  }
+  rc = drg_net_decode_addr(addr_ptr, &ss, &alen, &family, 0);
+  if (rc != DRG_NET_OK) {
+    return rc;
+  }
+  if (!drg_net_alloc_slot(&slot_idx)) {
+    return DRG_NET_TOOMANY;
+  }
+#if !defined(_WIN32)
+  errno = 0;
+#endif
+  fd = socket(family == DRG_NET_AF_INET6 ? AF_INET6 : AF_INET, SOCK_DGRAM, 0);
+  if (DRG_NET_BAD_FD(fd)) {
+    return drg_net_map_err(drg_net_last_err(), 1, 0);
+  }
+  rc = drg_net_configure_socket(fd, family);
+  if (rc != DRG_NET_OK) {
+    drg_net_close_fd(fd);
+    return rc;
+  }
+#if !defined(_WIN32)
+  errno = 0;
+#endif
+  if (bind(fd, (const struct sockaddr *)&ss, alen) != 0) {
+    rc = drg_net_map_err(drg_net_last_err(), 1, 0);
+    drg_net_close_fd(fd);
+    return rc;
+  }
+  memset(&bound, 0, sizeof(bound));
+#if !defined(_WIN32)
+  errno = 0;
+#endif
+  if (getsockname(fd, (struct sockaddr *)&bound, &blen) != 0) {
+    rc = drg_net_map_err(drg_net_last_err(), 0, 0);
+    drg_net_close_fd(fd);
+    return rc;
+  }
+  drg_net_encode_addr(addr_ptr, &bound);
+  drg_net_table[slot_idx].fd = fd;
+  drg_net_table[slot_idx].in_use = 1;
+  drg_net_table[slot_idx].kind = DRG_NET_KIND_UDP;
+  drg_net_table[slot_idx].family = family;
+  drg_net_table[slot_idx].connecting = 0;
+  drg_net_table[slot_idx].has_err = 0;
+  drg_net_table[slot_idx].stored_err = DRG_NET_OK;
+  drg_net_write_i32_le(res_ptr, drg_net_make_handle(slot_idx, drg_net_table[slot_idx].gen));
+  return DRG_NET_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_net_udp_send(int32_t sock, int32_t addr_ptr,
+                                                        int32_t data_ptr, int32_t data_len,
+                                                        int32_t res_ptr) {
+  drg_net_slot *slot;
+  struct sockaddr_storage ss;
+  drg_net_socklen_t alen = 0;
+  int32_t rc;
+  uint8_t dummy = 0u;
+  if (!drg_host_out_buffer(res_ptr, 4) ||
+      !drg_host_out_buffer(addr_ptr, DRG_NET_ADDR_BYTES) ||
+      !drg_host_out_buffer(data_ptr, data_len)) {
+    drg_net_zero_res(res_ptr);
+    return DRG_NET_OOB;
+  }
+  drg_net_zero_res(res_ptr);
+  if (!drg_net_init_platform()) {
+    return DRG_NET_NOT_SUPPORTED;
+  }
+  slot = drg_net_lookup_slot(sock, NULL);
+  if (slot == NULL || slot->kind != DRG_NET_KIND_UDP) {
+    return DRG_NET_BAD_HANDLE;
+  }
+  rc = drg_net_decode_addr(addr_ptr, &ss, &alen, NULL, 1);
+  if (rc != DRG_NET_OK) {
+    return rc;
+  }
+  for (;;) {
+    const void *buf = data_len > 0 ? (const void *)&drg_mem[(size_t)data_ptr] : (const void *)&dummy;
+#if defined(_WIN32)
+    int n = sendto(slot->fd, (const char *)buf, (int)data_len, 0,
+                   (const struct sockaddr *)&ss, alen);
+    if (n >= 0) {
+      drg_net_write_i32_le(res_ptr, (int32_t)n);
+      return DRG_NET_OK;
+    }
+    {
+      int err = drg_net_last_err();
+      if (err == WSAEINTR) {
+        continue;
+      }
+      return drg_net_map_err(err, 0, 1);
+    }
+#else
+    int sflags = 0;
+    ssize_t n;
+#ifdef MSG_NOSIGNAL
+    sflags = MSG_NOSIGNAL;
+#endif
+    errno = 0;
+    n = sendto(slot->fd, buf, (size_t)data_len, sflags,
+               (const struct sockaddr *)&ss, alen);
+    if (n >= 0) {
+      drg_net_write_i32_le(res_ptr, (int32_t)n);
+      return DRG_NET_OK;
+    }
+    if (errno == EINTR) {
+      continue;
+    }
+    return drg_net_map_err(errno, 0, 1);
+#endif
+  }
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_net_udp_recv(int32_t sock, int32_t out_ptr,
+                                                        int32_t out_cap, int32_t res_ptr,
+                                                        int32_t addr_ptr) {
+  drg_net_slot *slot;
+  struct sockaddr_storage peer;
+  drg_net_socklen_t plen;
+  uint8_t dummy = 0u;
+  if (!drg_host_out_buffer(res_ptr, 4) ||
+      !drg_host_out_buffer(out_ptr, out_cap) ||
+      (addr_ptr != 0 && !drg_host_out_buffer(addr_ptr, DRG_NET_ADDR_BYTES))) {
+    drg_net_zero_res(res_ptr);
+    return DRG_NET_OOB;
+  }
+  drg_net_zero_res(res_ptr);
+  if (!drg_net_init_platform()) {
+    return DRG_NET_NOT_SUPPORTED;
+  }
+  slot = drg_net_lookup_slot(sock, NULL);
+  if (slot == NULL || slot->kind != DRG_NET_KIND_UDP) {
+    return DRG_NET_BAD_HANDLE;
+  }
+  for (;;) {
+    void *buf = out_cap > 0 ? (void *)&drg_mem[(size_t)out_ptr] : (void *)&dummy;
+    memset(&peer, 0, sizeof(peer));
+    plen = (drg_net_socklen_t)sizeof(peer);
+#if defined(_WIN32)
+    {
+      int n = recvfrom(slot->fd, (char *)buf, (int)out_cap, 0,
+                       (struct sockaddr *)&peer, &plen);
+      if (n >= 0) {
+        if (addr_ptr != 0) {
+          drg_net_encode_addr(addr_ptr, &peer);
+        }
+        drg_net_write_i32_le(res_ptr, (int32_t)n);
+        return DRG_NET_OK;
+      }
+      {
+        int err = drg_net_last_err();
+        if (err == WSAEINTR) {
+          continue;
+        }
+        return drg_net_map_err(err, 0, 0);
+      }
+    }
+#else
+    {
+      int rflags = 0;
+      ssize_t n;
+#ifdef MSG_TRUNC
+      rflags = MSG_TRUNC;
+#endif
+      errno = 0;
+      n = recvfrom(slot->fd, buf, (size_t)out_cap, rflags,
+                   (struct sockaddr *)&peer, &plen);
+      if (n >= 0) {
+        if (n > (ssize_t)out_cap) {
+          return DRG_NET_MSG_SIZE;
+        }
+        if (addr_ptr != 0) {
+          drg_net_encode_addr(addr_ptr, &peer);
+        }
+        drg_net_write_i32_le(res_ptr, (int32_t)n);
+        return DRG_NET_OK;
+      }
+      if (errno == EINTR) {
+        continue;
+      }
+      return drg_net_map_err(errno, 0, 0);
+    }
+#endif
+  }
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_net_sock_close(int32_t sock) {
+  drg_net_slot *slot;
+  if (!drg_net_init_platform()) {
+    return DRG_NET_NOT_SUPPORTED;
+  }
+  slot = drg_net_lookup_slot(sock, NULL);
+  if (slot == NULL) {
+    return DRG_NET_BAD_HANDLE;
+  }
+  drg_net_close_fd(slot->fd);
+  slot->fd = DRG_NET_INVALID_FD;
+  slot->in_use = 0;
+  slot->kind = DRG_NET_KIND_NONE;
+  slot->family = 0;
+  slot->connecting = 0;
+  slot->has_err = 0;
+  slot->stored_err = DRG_NET_OK;
+  slot->gen = (slot->gen + 1u) & DRG_NET_GEN_MASK;
+  return DRG_NET_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_net_poll(int32_t entries_ptr, int32_t entry_count,
+                                                    int32_t timeout_ms, int32_t results_ptr,
+                                                    int32_t count_ptr) {
+  uint64_t entries_bytes;
+  uint64_t results_bytes;
+  int32_t i;
+  int32_t out_count = 0;
+  int has_immediate = 0;
+  int live_count = 0;
+  drg_net_pollfd_t stack_pfds[DRG_NET_MAX_HANDLES];
+  uint32_t stack_slots[DRG_NET_MAX_HANDLES];
+  int32_t stack_ready[DRG_NET_MAX_HANDLES];
+  int32_t stack_code[DRG_NET_MAX_HANDLES];
+  int32_t stack_handles[DRG_NET_MAX_HANDLES];
+  drg_net_pollfd_t *pfds = stack_pfds;
+  uint32_t *entry_slots = stack_slots;
+  int32_t *entry_ready = stack_ready;
+  int32_t *entry_code = stack_code;
+  int32_t *entry_handles = stack_handles;
+  int heap_used = 0;
+  /* Per-slot snapshot cache so duplicate entries for one handle match identically. */
+  int slot_seen[DRG_NET_MAX_HANDLES + 1u];
+  int slot_pfd[DRG_NET_MAX_HANDLES + 1u];
+  int32_t slot_ready[DRG_NET_MAX_HANDLES + 1u];
+  int32_t slot_code[DRG_NET_MAX_HANDLES + 1u];
+  int slot_req_interest[DRG_NET_MAX_HANDLES + 1u];
+  uint32_t s;
+  if (!drg_host_out_buffer(count_ptr, 4)) {
+    return DRG_NET_OOB;
+  }
+  drg_net_zero_res(count_ptr);
+  if (!drg_net_init_platform()) {
+    return DRG_NET_NOT_SUPPORTED;
+  }
+  if (entry_count < 1) {
+    return DRG_NET_INVALID_ARG;
+  }
+  if (timeout_ms < DRG_NET_POLL_FOREVER || timeout_ms > DRG_NET_POLL_MAX_MS) {
+    return DRG_NET_INVALID_ARG;
+  }
+  entries_bytes = (uint64_t)(uint32_t)entry_count * (uint64_t)DRG_NET_POLL_ENTRY_BYTES;
+  results_bytes = (uint64_t)(uint32_t)entry_count * (uint64_t)DRG_NET_POLL_RESULT_BYTES;
+  if (entries_ptr < 0 || results_ptr < 0 ||
+      (uint64_t)(uint32_t)entries_ptr + entries_bytes > (uint64_t)drg_mem_bytes() ||
+      (uint64_t)(uint32_t)results_ptr + results_bytes > (uint64_t)drg_mem_bytes()) {
+    return DRG_NET_OOB;
+  }
+  /* Validate all interest words before touching any host state. */
+  for (i = 0; i < entry_count; i += 1) {
+    int32_t eptr = entries_ptr + i * DRG_NET_POLL_ENTRY_BYTES;
+    int32_t interest = drg_net_read_i32_le(eptr + 4);
+    if (interest == 0 || (interest & ~DRG_NET_INTEREST_MASK) != 0) {
+      return DRG_NET_INVALID_ARG;
+    }
+  }
+  if ((uint32_t)entry_count > DRG_NET_MAX_HANDLES) {
+    pfds = (drg_net_pollfd_t *)calloc((size_t)entry_count, sizeof(*pfds));
+    entry_slots = (uint32_t *)calloc((size_t)entry_count, sizeof(*entry_slots));
+    entry_ready = (int32_t *)calloc((size_t)entry_count, sizeof(*entry_ready));
+    entry_code = (int32_t *)calloc((size_t)entry_count, sizeof(*entry_code));
+    entry_handles = (int32_t *)calloc((size_t)entry_count, sizeof(*entry_handles));
+    heap_used = 1;
+    if (pfds == NULL || entry_slots == NULL || entry_ready == NULL || entry_code == NULL ||
+        entry_handles == NULL) {
+      free(pfds);
+      free(entry_slots);
+      free(entry_ready);
+      free(entry_code);
+      free(entry_handles);
+      return DRG_NET_IO;
+    }
+  }
+  memset(slot_seen, 0, sizeof(slot_seen));
+  memset(slot_pfd, 0, sizeof(slot_pfd));
+  memset(slot_ready, 0, sizeof(slot_ready));
+  memset(slot_code, 0, sizeof(slot_code));
+  memset(slot_req_interest, 0, sizeof(slot_req_interest));
+  for (i = 0; i < entry_count; i += 1) {
+    int32_t eptr = entries_ptr + i * DRG_NET_POLL_ENTRY_BYTES;
+    int32_t handle = drg_net_read_i32_le(eptr);
+    int32_t interest = drg_net_read_i32_le(eptr + 4);
+    uint32_t sidx = 0u;
+    drg_net_slot *slot = drg_net_lookup_slot(handle, &sidx);
+    entry_handles[i] = handle;
+    entry_slots[i] = 0u;
+    entry_ready[i] = 0;
+    entry_code[i] = DRG_NET_OK;
+    if (slot == NULL) {
+      entry_ready[i] = DRG_NET_READY_FAILED;
+      entry_code[i] = DRG_NET_BAD_HANDLE;
+      has_immediate = 1;
+    } else if (slot->kind == DRG_NET_KIND_LISTENER) {
+      entry_ready[i] = DRG_NET_READY_FAILED;
+      entry_code[i] = DRG_NET_INVALID_ARG;
+      has_immediate = 1;
+    } else if (slot->has_err && slot->stored_err != DRG_NET_OK) {
+      entry_ready[i] = DRG_NET_READY_FAILED;
+      entry_code[i] = slot->stored_err;
+      has_immediate = 1;
+    } else {
+      entry_slots[i] = sidx;
+      slot_req_interest[sidx] |= interest;
+      if (!slot_seen[sidx]) {
+        slot_seen[sidx] = 1;
+        slot_pfd[sidx] = live_count;
+        pfds[live_count].fd = slot->fd;
+        pfds[live_count].events = 0;
+        pfds[live_count].revents = 0;
+        live_count += 1;
+      }
+    }
+  }
+  if (live_count > 0) {
+    int wait_ms = has_immediate ? 0 : timeout_ms;
+    int64_t deadline = (wait_ms > 0) ? (drg_net_now_ms() + (int64_t)wait_ms) : 0;
+    int remaining = wait_ms;
+    int prc;
+    for (s = DRG_NET_FIRST_HANDLE; s <= DRG_NET_MAX_HANDLES; s += 1u) {
+      if (slot_seen[s]) {
+        int idx = slot_pfd[s];
+        short ev = 0;
+        if ((slot_req_interest[s] & DRG_NET_INTEREST_READ) != 0) {
+          ev = (short)(ev | POLLIN);
+        }
+        if ((slot_req_interest[s] & DRG_NET_INTEREST_WRITE) != 0) {
+          ev = (short)(ev | POLLOUT);
+        }
+        pfds[idx].events = ev;
+      }
+    }
+    for (;;) {
+#if defined(_WIN32)
+      prc = WSAPoll(pfds, (ULONG)live_count, remaining);
+      if (prc >= 0) {
+        break;
+      }
+      if (drg_net_last_err() == WSAEINTR) {
+        if (wait_ms > 0) {
+          int64_t rem = deadline - drg_net_now_ms();
+          remaining = (rem > 0) ? (int)rem : 0;
+        }
+        continue;
+      }
+      {
+        int32_t mapped = drg_net_map_err(drg_net_last_err(), 0, 0);
+        if (heap_used) {
+          free(pfds); free(entry_slots); free(entry_ready); free(entry_code);
+          free(entry_handles);
+        }
+        return mapped;
+      }
+#else
+      errno = 0;
+      prc = poll(pfds, (nfds_t)live_count, remaining);
+      if (prc >= 0) {
+        break;
+      }
+      if (errno == EINTR) {
+        if (wait_ms > 0) {
+          int64_t rem = deadline - drg_net_now_ms();
+          remaining = (rem > 0) ? (int)rem : 0;
+        }
+        continue;
+      }
+      {
+        int32_t mapped = drg_net_map_err(errno, 0, 0);
+        if (heap_used) {
+          free(pfds); free(entry_slots); free(entry_ready); free(entry_code);
+          free(entry_handles);
+        }
+        return mapped;
+      }
+#endif
+    }
+    for (s = DRG_NET_FIRST_HANDLE; s <= DRG_NET_MAX_HANDLES; s += 1u) {
+      if (slot_seen[s]) {
+        int idx = slot_pfd[s];
+        short rev = pfds[idx].revents;
+        drg_net_slot *slot = &drg_net_table[s];
+        int32_t rbits = 0;
+        int32_t code = DRG_NET_OK;
+        if (rev != 0) {
+          if (slot->connecting && !slot->has_err) {
+            int so_err = 0;
+            int gerr = drg_net_read_so_error(slot->fd, &so_err);
+            slot->connecting = 0;
+            slot->has_err = 1;
+            if (gerr != 0) {
+              slot->stored_err = drg_net_map_err(gerr, 0, 0);
+            } else if (so_err != 0) {
+              slot->stored_err = drg_net_map_err(so_err, 0, 0);
+            } else {
+              slot->stored_err = DRG_NET_OK;
+            }
+          }
+          if (slot->has_err && slot->stored_err != DRG_NET_OK) {
+            rbits = DRG_NET_READY_FAILED;
+            code = slot->stored_err;
+          } else {
+            if ((rev & POLLIN) != 0) {
+              rbits |= DRG_NET_READY_READ;
+            }
+            if ((rev & POLLOUT) != 0) {
+              rbits |= DRG_NET_READY_WRITE;
+            }
+            if ((rev & (POLLERR | POLLNVAL)) != 0) {
+              int so_err = 0;
+              int gerr = drg_net_read_so_error(slot->fd, &so_err);
+              rbits = DRG_NET_READY_FAILED;
+              if (gerr != 0) {
+                code = drg_net_map_err(gerr, 0, 0);
+              } else if (so_err != 0) {
+                code = drg_net_map_err(so_err, 0, 0);
+              } else {
+                code = DRG_NET_IO;
+              }
+            } else if ((rev & POLLHUP) != 0) {
+              if ((slot_req_interest[s] & DRG_NET_INTEREST_READ) != 0) {
+                rbits |= DRG_NET_READY_READ;
+                code = DRG_NET_OK;
+              } else {
+                rbits = DRG_NET_READY_FAILED;
+                code = DRG_NET_CONN_RESET;
+              }
+            }
+          }
+        }
+        slot_ready[s] = rbits;
+        slot_code[s] = code;
+      }
+    }
+  }
+  /* Emit ready results strictly in ascending entry index order. */
+  for (i = 0; i < entry_count; i += 1) {
+    int32_t rbits = entry_ready[i];
+    int32_t code = entry_code[i];
+    if (entry_slots[i] != 0u) {
+      rbits = slot_ready[entry_slots[i]];
+      code = slot_code[entry_slots[i]];
+    }
+    if (rbits != 0) {
+      int32_t rptr = results_ptr + out_count * DRG_NET_POLL_RESULT_BYTES;
+      drg_net_write_i32_le(rptr, entry_handles[i]);
+      drg_net_write_i32_le(rptr + 4, rbits);
+      drg_net_write_i32_le(rptr + 8, code);
+      out_count += 1;
+    }
+  }
+  if (heap_used) {
+    free(pfds); free(entry_slots); free(entry_ready); free(entry_code);
+    free(entry_handles);
+  }
+  drg_net_write_i32_le(count_ptr, out_count);
+  return (out_count > 0) ? DRG_NET_OK : DRG_NET_TIMED_OUT;
+}
+
+/* Close every live socket handle in ascending handle order on proc-exit. */
+DRG_MAYBE_UNUSED static inline void drg_net_close_all(void) {
+  uint32_t i;
+  for (i = DRG_NET_FIRST_HANDLE; i <= DRG_NET_MAX_HANDLES; i += 1u) {
+    if (drg_net_table[i].in_use) {
+      drg_net_sock_close(drg_net_make_handle(i, drg_net_table[i].gen));
+    }
+  }
+}
+
+#endif /* defined(DRG_ENABLE_NET) */
 
 /* ---------------------------------------------------------------------------------------
  * Wrapping two's complement arithmetic
