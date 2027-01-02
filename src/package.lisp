@@ -107,6 +107,55 @@
            #:build-sourcemap
            #:emit-sourcemap-json
            #:resolve-trap-location
+           ;; Deterministic DWARF v5 and COFF CodeView debug info (#192)
+           #:debug-normalize-path
+           #:debug-normalize-comp-dir
+           #:debug-path-policy-violations
+           #:debug-bytes-path-policy-violations
+           #:debug-pdb-guid
+           #:debug-build-line-table
+           #:debug-collect-type-entries
+           #:debug-collect-local-entries
+           #:debug-line-row-address
+           #:debug-line-row-file
+           #:debug-line-row-line
+           #:debug-line-row-col
+           #:debug-line-row-end-line
+           #:debug-line-row-end-col
+           #:debug-line-row-fn
+           #:debug-line-row-end-sequence-p
+           #:debug-type-entry-name
+           #:debug-type-entry-size
+           #:debug-type-entry-align
+           #:debug-type-entry-fields
+           #:debug-type-entry-line
+           #:debug-local-entry-fn
+           #:debug-local-entry-name
+           #:debug-local-entry-type-text
+           #:debug-local-entry-kind
+           #:debug-local-entry-line
+           #:debug-local-entry-col
+           #:dwarf-sections-debug-info
+           #:dwarf-sections-debug-abbrev
+           #:dwarf-sections-debug-line
+           #:dwarf-sections-debug-str
+           #:emit-dwarf-sections
+           #:read-dwarf-sections
+           #:codeview-sections-debug-s
+           #:codeview-sections-debug-t
+           #:codeview-sections-pdb-guid
+           #:codeview-sections-pdb-age
+           #:emit-codeview-sections
+           #:read-codeview-sections
+           #:debug-bundle-dwarf
+           #:debug-bundle-codeview
+           #:debug-bundle-line-table
+           #:debug-bundle-pdb-guid
+           #:debug-bundle-pdb-age
+           #:debug-bundle-types
+           #:debug-bundle-locals
+           #:build-debug-bundle
+           #:emit-debug-info-json
            ;; Content addressed package manifest and lockfile verification
            #:verify-package
            #:pkg-package-digest

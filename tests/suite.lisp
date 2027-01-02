@@ -34,6 +34,7 @@
                   (run-ownership-tests)
                   (run-comptime-tests)
                   (run-sourcemap-tests)
+                  (run-debug-info-tests)
                   (run-stack-aggregates-tests)
                   (run-lint-tests)
                   (run-doc-tests)

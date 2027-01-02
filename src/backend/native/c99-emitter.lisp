@@ -144,6 +144,10 @@
 (defvar *c99-actor-step-mode* nil
   "True while emitting an explicit continuation step function for an actor entry (#187).")
 
+(defvar *c99-debug-lines* nil
+  "Optional alist of (fn-name line . posix-rel-path) for #line emission under --debug (#192).
+  NIL outside debug mode so default C99 output stays byte-identical.")
+
 (defvar *c99-active-locks* nil
   "Stack of C99 mutex temp variable names held by enclosing (with-lock ...) regions (#188).")
 
@@ -3332,6 +3336,12 @@
         (push line lines)))
     (dolist (fn functions)
       (push "" lines)
+      (let ((debug-entry (and *c99-debug-lines*
+                              (assoc (c99-function-name fn) *c99-debug-lines*
+                                     :test #'string=))))
+        (when debug-entry
+          (push (format nil "#line ~D \"~A\"" (second debug-entry) (cddr debug-entry))
+                lines)))
       (push (format nil "~A {" (c99-function-signature fn)) lines)
       (dolist (line (c99-function-lines fn))
         (push line lines))
@@ -3359,7 +3369,7 @@
   "Optional initial scheduler fuel budget for actor modules (#187).")
 
 (defun emit-c99-module (node &key (max-mem-pages *c99-default-max-mem-pages*) max-fuel
-                               exported actor-quantum actor-seed actor-trace)
+                               exported actor-quantum actor-seed actor-trace debug-lines)
   "Emit the deterministic C99 source of one validated Core IR module node.
    Returns (values source diagnostics). source is nil when any diagnostic was recorded,
    so a failed emission never yields a partial translation unit. max-mem-pages is the page
@@ -3367,8 +3377,11 @@
    meters the module with instrument-ir-fuel of issue #96 before emission, so a metered
    unit traps through drg_trap when its budget is spent; a NIL max-fuel emits the module
    exactly as it was handed in. exported is the list of function names the c-lib target
-   of docs/BINDGEN.md section 4 links against, and nil keeps every function static."
+   of docs/BINDGEN.md section 4 links against, and nil keeps every function static.
+   debug-lines is an optional alist of (fn-name line . posix-rel-path) for #line emission
+   under --debug (#192); nil keeps default output byte-identical."
   (let ((*c99-exported-functions* exported)
+        (*c99-debug-lines* debug-lines)
         (node (if max-fuel (instrument-ir-fuel node max-fuel) node))
         (*c99-diagnostics* nil)
         (*c99-functions* nil)
@@ -3450,7 +3463,7 @@
 
 (defun emit-c99-source (source &key (file "<input>") (max-mem-pages
                                                    *c99-default-max-mem-pages*)
-                                  max-fuel actor-quantum actor-seed actor-trace)
+                                  max-fuel actor-quantum actor-seed actor-trace debug-lines)
   "Read, validate, and emit C99 source for Core IR source text.
    Returns (values text diagnostics). max-mem-pages is the page ceiling the emitted unit
    configures, and max-fuel meters the module as emit-c99-module does."
@@ -3471,7 +3484,8 @@
                                         :max-fuel max-fuel
                                         :actor-quantum actor-quantum
                                         :actor-seed actor-seed
-                                        :actor-trace actor-trace)))))
+                                        :actor-trace actor-trace
+                                        :debug-lines debug-lines)))))
 
 (defun write-c99-file (c-source path)
   "Write the C99 text c-source to path as a UTF-8 file and return path."

@@ -2,12 +2,12 @@
 
 | Field | Value |
 | --- | --- |
-| Status | Design Proposal (planned target) |
+| Status | Implemented (C99 `#line` + standalone DWARF v5 / CodeView section emitters; direct native object embedding awaits `#191`) |
 | Version | 0.1 |
 | License | `AGPL-3.0-or-later` |
 | Provenance | Cleanroom, original work. No third-party source, compiler tables, or emitter tables. |
 | Issue | #192 (Debug info emission) |
-| Implementation state | **Planned (#192), not yet implemented on `main`.** Nothing in this document describes shipped behaviour. Every flag, section, and table below is the normative target an implementation MUST satisfy. |
+| Implementation state | **Implemented in `src/debug-info.lisp`, `src/backend/native/c99-emitter.lisp`, and `src/cli.lisp`.** C99 `#line` directives and `-g` compilation are live under `--debug`, and standalone deterministic DWARF v5 (`.debug_info`, `.debug_abbrev`, `.debug_line`, `.debug_str`) and COFF CodeView (`.debug$S`, `.debug$T`, deterministic PDB GUID/age) section emitters and structural round-trip readers are shipped. Live native object-file embedding into ELF/Mach-O/COFF containers integrates cleanly once `#191` lands. |
 | Depends on | `docs/SPEC.md`, `docs/ABI.md`, `docs/BACKEND_NATIVE.md`, `docs/DIAGNOSTICS.md` |
 
 This document specifies how a Drogen build emits debug information so that Drogen programs
@@ -75,8 +75,8 @@ of `src/sourcemap.lisp`: the `fn`, `source-line`, `source-col`, `source-end-line
 Every path that appears in a debug section MUST be repo-relative with POSIX forward slashes.
 
 - The compilation directory is the empty string by default. When the build sets a
-  compilation directory explicitly through an environment variable documented in this
-  document, the value MUST be normalized to a repo-relative POSIX path before emission.
+  compilation directory explicitly through `DROGEN_DEBUG_COMP_DIR`, the value MUST be
+  normalized to a repo-relative POSIX path before emission.
 - No debug section, no side file, and no `#line` directive MAY contain a drive letter, a user
   home directory, a temporary directory, or any other absolute host path.
 - Line numbers are 1-based and column numbers are 1-based, matching
@@ -86,8 +86,8 @@ Every path that appears in a debug section MUST be repo-relative with POSIX forw
 
 ## 4. C99 Backend Path
 
-**Planned (#192), not yet implemented on `main`.** The C99 emitter of
-`src/backend/native/c99-emitter.lisp` gains a debug mode that only adds preprocessor line
+Implemented in `src/backend/native/c99-emitter.lisp`. The C99 emitter provides a debug mode
+(`:debug-lines`, enabled by `--debug` in `src/cli.lisp`) that only adds preprocessor line
 directives and never changes the emitted code.
 
 Line directives:
@@ -109,8 +109,10 @@ The emitted unit MUST stay strict C99 and MUST compile clean under
 
 ## 5. Native Backend Path
 
-**Planned (#192), not yet implemented on `main`.** The native backend of `#191` emits object
-code directly and MUST write the debug sections itself instead of delegating to a C compiler.
+The standalone deterministic DWARF v5 and COFF CodeView section emitters and structural
+round-trip readers are implemented in `src/debug-info.lisp`. Live embedding of those
+sections into direct native ELF, Mach-O, and COFF object files integrates cleanly once
+`#191` lands.
 
 ### 5.1 DWARF v5 on ELF and Mach-O
 

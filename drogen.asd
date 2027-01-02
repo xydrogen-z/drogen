@@ -53,6 +53,9 @@
                ;; writes a map behind --emit-sourcemap, so it loads after both backends
                ;; and before cli
                (:file "src/sourcemap")
+               ;; deterministic DWARF v5, COFF CodeView, and debug side-file emitters
+               ;; reuse src/sourcemap spans and query-sha256-hex (#192)
+               (:file "src/debug-info")
                ;; the pkg module reuses the SHA-256 of the query module and the reader,
                ;; and the driver dispatches its verify command, so it loads before the driver
                (:file "src/pkg")
@@ -129,6 +132,8 @@
                (:file "tests/ownership-tests")
                (:file "tests/comptime-tests")
                (:file "tests/sourcemap-tests")
+               ;; DWARF v5, CodeView, C99 #line, determinism, and path-policy tests (#192)
+               (:file "tests/debug-info-tests")
                (:file "tests/stack-aggregates-tests")
                (:file "tests/lint-tests")
                (:file "tests/doc-tests")

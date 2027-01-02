@@ -1164,6 +1164,45 @@ jobs:
           /tmp/drogen check examples/contracts_demo.drg
           /tmp/drogen build examples/contracts_demo.drg --contracts strip --target wasm -o /tmp/contracts_strip.wasm
           /tmp/drogen build examples/math_utils.drg --target wasm -o /tmp/smap.wasm --emit-sourcemap /tmp/smap.json
+      - name: Verify C99 --debug #line, -g compile, and debug side-file path policy (#192)
+        run: |
+          set -euo pipefail
+          /tmp/drogen build examples/math_utils.drg --target c --debug --debug-level 2 --emit-debug /tmp/debug.json -o /tmp/math_utils_debug.c
+          gcc -std=c99 -Wall -Wextra -Werror -g -Iinclude -c /tmp/math_utils_debug.c -o /tmp/math_utils_debug.o
+          python3 - <<'PY'
+          import json
+          import pathlib
+          import re
+          import sys
+
+          c_text = pathlib.Path("/tmp/math_utils_debug.c").read_text(encoding="utf-8")
+          dbg_text = pathlib.Path("/tmp/debug.json").read_text(encoding="utf-8")
+          directives = [line for line in c_text.splitlines() if line.startswith("#line ")]
+          if not directives:
+              print("ERROR: expected #line directives in debug C99 output", file=sys.stderr)
+              sys.exit(1)
+          markers = ["C:/Users/", "C:\\Users\\", "/Users/", "/home/", "/tmp/", "AppData/Local/Temp/"]
+          drive_re = re.compile(r"(?<![A-Za-z])[A-Za-z]:[\\/]")
+          for label, text in [("c99 #line", "\n".join(directives)), ("debug.json", dbg_text)]:
+              if drive_re.search(text):
+                  print(f"ERROR: drive letter path in {label}", file=sys.stderr)
+                  sys.exit(1)
+              if "\\" in text:
+                  print(f"ERROR: backslash separator in {label}", file=sys.stderr)
+                  sys.exit(1)
+              for marker in markers:
+                  if marker in text:
+                      print(f"ERROR: host path marker {marker!r} in {label}", file=sys.stderr)
+                      sys.exit(1)
+          doc = json.loads(dbg_text)
+          assert doc["schema_version"] == "0.1"
+          assert doc["debug_level"] == 2
+          assert doc["dwarf"]["version"] == 5
+          assert doc["codeview"]["signature"] == 4
+          assert len(doc["line_table"]) >= 3
+          print("Debug C99 -g compile and path-policy check passed.")
+          PY
+          rm -f /tmp/math_utils_debug.c /tmp/math_utils_debug.o /tmp/debug.json
       - name: Benchmark the content-addressed build cache
         run: |
           set -euo pipefail
@@ -1272,6 +1311,7 @@ jobs:
           rm -f /tmp/run_selfhost_c99 /tmp/run_selfhost_stage2_c99
           rm -f /tmp/generics_demo.wasm /tmp/generics_demo.c /tmp/contracts_strip.wasm
           rm -f /tmp/smap.wasm /tmp/smap.json
+          rm -f /tmp/math_utils_debug.c /tmp/math_utils_debug.o /tmp/debug.json
           rm -f /tmp/drogen /tmp/loops_bin.wasm
 
   reproducible-builds:
