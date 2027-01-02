@@ -26,6 +26,13 @@
 #define _CRT_SECURE_NO_WARNINGS
 #endif
 
+/* Expose POSIX.1-2008 declarations (open, read, write, lseek, fsync, close, stat,
+ * opendir, readdir, closedir, mkdir, rename, unlink, rmdir) under strict
+ * -std=c99 compilation on POSIX hosts. Must appear before the first system header. */
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <stdint.h>
 #include <inttypes.h>
 #include <stddef.h>
@@ -33,6 +40,21 @@
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <wchar.h>
+#else
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/types.h>
+#include <sys/stat.h>
+#include <dirent.h>
+#endif
 
 #if defined(__GNUC__) || defined(__clang__)
 #define DRG_MAYBE_UNUSED __attribute__((unused))
@@ -322,7 +344,10 @@ DRG_MAYBE_UNUSED static inline void drg_print_f64(double v) {
   printf("%.6f\n", v);
 }
 
+DRG_MAYBE_UNUSED static inline void drg_fs_close_all(void);
+
 DRG_MAYBE_UNUSED static inline void drg_proc_exit(int32_t code) {
+  drg_fs_close_all();
   exit((int)code);
 }
 
@@ -467,6 +492,1501 @@ DRG_MAYBE_UNUSED static inline int32_t drg_env_get_var(int32_t name_ptr, int32_t
     return -1;
   }
   return drg_host_store_string(getenv(name), out_ptr, out_cap);
+}
+
+/* ---------------------------------------------------------------------------------------
+ * Capability gated POSIX and Win32 file descriptor and directory I/O (issue #184)
+ *
+ * Implements the streaming descriptor, directory, stat, rename, remove, and standard
+ * stream surface specified in docs/FS_IO.md. Every helper returns a portable io-error
+ * code (DRG_IO_*), validates linear memory ranges before any host call (returning
+ * DRG_IO_OOB rather than trapping), and writes 0 into the caller's result cell on failure
+ * whenever the result cell itself is in bounds.
+ *
+ * Handle words are non-negative i32 values encoding (gen << 6) | slot with DRG_FS_MAX_HANDLES
+ * = 64. Slots 0..3 are reserved (0 invalid, 1 stdin, 2 stdout, 3 stderr); fs-open hands out
+ * slots 4..63 so the first allocated handle word is 4.
+ * ------------------------------------------------------------------------------------- */
+
+#define DRG_FS_MAX_HANDLES   64u
+#define DRG_FS_FIRST_HANDLE  4u
+#define DRG_FS_SLOT_MASK     0x3Fu
+#define DRG_FS_GEN_SHIFT     6u
+#define DRG_FS_GEN_MASK      0x01FFFFFFu
+
+#define DRG_FS_STDIN         1
+#define DRG_FS_STDOUT        2
+#define DRG_FS_STDERR        3
+
+#define DRG_FS_O_READ        1
+#define DRG_FS_O_WRITE       2
+#define DRG_FS_O_APPEND      4
+#define DRG_FS_O_CREATE      8
+#define DRG_FS_O_TRUNCATE    16
+#define DRG_FS_O_EXCLUSIVE   32
+#define DRG_FS_O_DIRECTORY   64
+#define DRG_FS_O_MASK        127
+
+#define DRG_FS_SEEK_SET      0
+#define DRG_FS_SEEK_CUR      1
+#define DRG_FS_SEEK_END      2
+
+#define DRG_FS_RM_FILE       0
+#define DRG_FS_RM_RECURSIVE  1
+
+#define DRG_FS_KIND_FILE     0
+#define DRG_FS_KIND_DIR      1
+#define DRG_FS_KIND_OTHER    2
+
+#define DRG_FS_MODE_READ     1
+#define DRG_FS_MODE_WRITE    2
+#define DRG_FS_MODE_EXEC     4
+
+#define DRG_IO_OK            0
+#define DRG_IO_NOTFOUND      1
+#define DRG_IO_EXISTS        2
+#define DRG_IO_DENIED        3
+#define DRG_IO_AGAIN         4
+#define DRG_IO_BADF          5
+#define DRG_IO_INVAL         6
+#define DRG_IO_NOSPC         7
+#define DRG_IO_RANGE         8
+#define DRG_IO_NOTDIR        9
+#define DRG_IO_ISDIR         10
+#define DRG_IO_NOTEMPTY      11
+#define DRG_IO_NAMETOOLONG   12
+#define DRG_IO_TOOMANY       13
+#define DRG_IO_IO            14
+#define DRG_IO_UNSUPPORTED   15
+#define DRG_IO_BUSY          16
+#define DRG_IO_XDEV          17
+#define DRG_IO_OOB           18
+#define DRG_IO_UTF8          19
+
+typedef struct drg_fs_slot {
+  uint32_t gen;
+  uint8_t in_use;
+  uint8_t is_dir;
+  int32_t flags;
+#if defined(_WIN32)
+  HANDLE handle;
+  int win_first_pending;
+  WIN32_FIND_DATAW win_find_data;
+#else
+  int fd;
+  DIR *dir;
+#endif
+  char pending_name[DRG_HOST_PATH_MAX + 1];
+  int32_t pending_len;
+} drg_fs_slot;
+
+DRG_MAYBE_UNUSED static drg_fs_slot drg_fs_table[DRG_FS_MAX_HANDLES];
+
+DRG_MAYBE_UNUSED static inline void drg_fs_write_i32_le(int32_t ptr, int32_t val) {
+  uint32_t u = (uint32_t)val;
+  drg_mem[(size_t)ptr + 0u] = (uint8_t)(u & 0xFFu);
+  drg_mem[(size_t)ptr + 1u] = (uint8_t)((u >> 8) & 0xFFu);
+  drg_mem[(size_t)ptr + 2u] = (uint8_t)((u >> 16) & 0xFFu);
+  drg_mem[(size_t)ptr + 3u] = (uint8_t)((u >> 24) & 0xFFu);
+}
+
+DRG_MAYBE_UNUSED static inline void drg_fs_zero_res(int32_t res_ptr, int32_t width) {
+  if (width > 0 && drg_host_out_buffer(res_ptr, width)) {
+    memset(&drg_mem[(size_t)res_ptr], 0, (size_t)width);
+  }
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_fs_make_handle(uint32_t slot, uint32_t gen) {
+  return (int32_t)(((gen & DRG_FS_GEN_MASK) << DRG_FS_GEN_SHIFT) | (slot & DRG_FS_SLOT_MASK));
+}
+
+DRG_MAYBE_UNUSED static inline int drg_fs_is_std(int32_t word) {
+  return word == DRG_FS_STDIN || word == DRG_FS_STDOUT || word == DRG_FS_STDERR;
+}
+
+DRG_MAYBE_UNUSED static inline drg_fs_slot *drg_fs_lookup_slot(int32_t word) {
+  uint32_t slot;
+  uint32_t gen;
+  if (word <= 0) {
+    return NULL;
+  }
+  slot = (uint32_t)word & DRG_FS_SLOT_MASK;
+  gen = ((uint32_t)word >> DRG_FS_GEN_SHIFT) & DRG_FS_GEN_MASK;
+  if (slot < DRG_FS_FIRST_HANDLE || slot >= DRG_FS_MAX_HANDLES) {
+    return NULL;
+  }
+  if (!drg_fs_table[slot].in_use || drg_fs_table[slot].gen != gen) {
+    return NULL;
+  }
+  return &drg_fs_table[slot];
+}
+
+DRG_MAYBE_UNUSED static inline int drg_fs_alloc_slot(uint32_t *out_slot) {
+  uint32_t i;
+  for (i = DRG_FS_FIRST_HANDLE; i < DRG_FS_MAX_HANDLES; i += 1u) {
+    if (!drg_fs_table[i].in_use) {
+      *out_slot = i;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* Validate and copy a path slice whose memory range the caller already bounds checked.
+ * Rejects empty paths and embedded NUL bytes with DRG_IO_INVAL, and paths longer than
+ * DRG_HOST_PATH_MAX with DRG_IO_NAMETOOLONG. */
+DRG_MAYBE_UNUSED static inline int32_t drg_fs_copy_path(int32_t ptr, int32_t len,
+                                                        char *out) {
+  int32_t i;
+  if (len == 0) {
+    return DRG_IO_INVAL;
+  }
+  if (len > DRG_HOST_PATH_MAX) {
+    return DRG_IO_NAMETOOLONG;
+  }
+  for (i = 0; i < len; i += 1) {
+    uint8_t b = drg_mem[(size_t)ptr + (size_t)i];
+    if (b == 0u) {
+      return DRG_IO_INVAL;
+    }
+    out[(size_t)i] = (char)b;
+  }
+  out[(size_t)len] = '\0';
+  return DRG_IO_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_fs_validate_open_flags(int32_t flags) {
+  if ((flags & ~DRG_FS_O_MASK) != 0) {
+    return DRG_IO_INVAL;
+  }
+  if ((flags & (DRG_FS_O_READ | DRG_FS_O_WRITE)) == 0) {
+    return DRG_IO_INVAL;
+  }
+  if ((flags & DRG_FS_O_TRUNCATE) != 0 && (flags & DRG_FS_O_WRITE) == 0) {
+    return DRG_IO_INVAL;
+  }
+  if ((flags & DRG_FS_O_EXCLUSIVE) != 0 && (flags & DRG_FS_O_CREATE) == 0) {
+    return DRG_IO_INVAL;
+  }
+  if ((flags & DRG_FS_O_DIRECTORY) != 0 &&
+      (flags & (DRG_FS_O_WRITE | DRG_FS_O_APPEND | DRG_FS_O_CREATE |
+                DRG_FS_O_TRUNCATE | DRG_FS_O_EXCLUSIVE)) != 0) {
+    return DRG_IO_INVAL;
+  }
+  return DRG_IO_OK;
+}
+
+#if !defined(_WIN32)
+
+DRG_MAYBE_UNUSED static inline int32_t drg_fs_map_errno(int err) {
+  if (err == ENOENT || err == ENXIO) {
+    return DRG_IO_NOTFOUND;
+  }
+  if (err == EEXIST) {
+    return DRG_IO_EXISTS;
+  }
+  if (err == EACCES || err == EPERM) {
+    return DRG_IO_DENIED;
+  }
+  if (err == EAGAIN || err == EWOULDBLOCK) {
+    return DRG_IO_AGAIN;
+  }
+  if (err == EBADF) {
+    return DRG_IO_BADF;
+  }
+  if (err == EINVAL) {
+    return DRG_IO_INVAL;
+  }
+#ifdef EISNAM
+  if (err == EISNAM) {
+    return DRG_IO_INVAL;
+  }
+#endif
+  if (err == ENOSPC) {
+    return DRG_IO_NOSPC;
+  }
+#ifdef EDQUOT
+  if (err == EDQUOT) {
+    return DRG_IO_NOSPC;
+  }
+#endif
+  if (err == EOVERFLOW || err == ESPIPE) {
+    return DRG_IO_RANGE;
+  }
+  if (err == ENOTDIR) {
+    return DRG_IO_NOTDIR;
+  }
+  if (err == EISDIR) {
+    return DRG_IO_ISDIR;
+  }
+  if (err == ENOTEMPTY) {
+    return DRG_IO_NOTEMPTY;
+  }
+  if (err == ENAMETOOLONG) {
+    return DRG_IO_NAMETOOLONG;
+  }
+  if (err == EMFILE || err == ENFILE) {
+    return DRG_IO_TOOMANY;
+  }
+  if (err == ENOSYS || err == ENOTSUP || err == EOPNOTSUPP) {
+    return DRG_IO_UNSUPPORTED;
+  }
+  if (err == EBUSY || err == ETXTBSY) {
+    return DRG_IO_BUSY;
+  }
+  if (err == EXDEV) {
+    return DRG_IO_XDEV;
+  }
+  return DRG_IO_IO;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_fs_remove_recursive_posix(const char *path,
+                                                                     int depth) {
+  struct stat st;
+  DIR *dir;
+  struct dirent *ent;
+  char child[DRG_HOST_PATH_MAX + 1];
+  size_t plen;
+  size_t nlen;
+  int32_t rc;
+  if (depth > 128) {
+    return DRG_IO_NAMETOOLONG;
+  }
+  errno = 0;
+  if (stat(path, &st) != 0) {
+    return drg_fs_map_errno(errno);
+  }
+  if (!S_ISDIR(st.st_mode)) {
+    errno = 0;
+    if (unlink(path) != 0) {
+      return drg_fs_map_errno(errno);
+    }
+    return DRG_IO_OK;
+  }
+  errno = 0;
+  dir = opendir(path);
+  if (dir == NULL) {
+    return drg_fs_map_errno(errno);
+  }
+  plen = strlen(path);
+  while (1) {
+    errno = 0;
+    ent = readdir(dir);
+    if (ent == NULL) {
+      if (errno != 0) {
+        rc = drg_fs_map_errno(errno);
+        closedir(dir);
+        return rc;
+      }
+      break;
+    }
+    if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+      continue;
+    }
+    nlen = strlen(ent->d_name);
+    if (plen + 1u + nlen > (size_t)DRG_HOST_PATH_MAX) {
+      closedir(dir);
+      return DRG_IO_NAMETOOLONG;
+    }
+    memcpy(child, path, plen);
+    if (plen > 0u && path[plen - 1u] != '/') {
+      child[plen] = '/';
+      memcpy(child + plen + 1u, ent->d_name, nlen);
+      child[plen + 1u + nlen] = '\0';
+    } else {
+      memcpy(child + plen, ent->d_name, nlen);
+      child[plen + nlen] = '\0';
+    }
+    rc = drg_fs_remove_recursive_posix(child, depth + 1);
+    if (rc != DRG_IO_OK) {
+      closedir(dir);
+      return rc;
+    }
+  }
+  closedir(dir);
+  errno = 0;
+  if (rmdir(path) != 0) {
+    return drg_fs_map_errno(errno);
+  }
+  return DRG_IO_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_fs_open(int32_t path_ptr, int32_t path_len,
+                                                   int32_t flags, int32_t res_ptr) {
+  char path[DRG_HOST_PATH_MAX + 1];
+  int32_t err;
+  uint32_t slot_idx = 0u;
+  drg_fs_slot *slot;
+  if (!drg_host_out_buffer(res_ptr, 4) || !drg_host_out_buffer(path_ptr, path_len)) {
+    return DRG_IO_OOB;
+  }
+  err = drg_fs_copy_path(path_ptr, path_len, path);
+  if (err != DRG_IO_OK) {
+    drg_fs_zero_res(res_ptr, 4);
+    return err;
+  }
+  err = drg_fs_validate_open_flags(flags);
+  if (err != DRG_IO_OK) {
+    drg_fs_zero_res(res_ptr, 4);
+    return err;
+  }
+  if (!drg_fs_alloc_slot(&slot_idx)) {
+    drg_fs_zero_res(res_ptr, 4);
+    return DRG_IO_TOOMANY;
+  }
+  slot = &drg_fs_table[slot_idx];
+  if ((flags & DRG_FS_O_DIRECTORY) != 0) {
+    DIR *d;
+    errno = 0;
+    d = opendir(path);
+    if (d == NULL) {
+      drg_fs_zero_res(res_ptr, 4);
+      return drg_fs_map_errno(errno);
+    }
+    slot->in_use = 1u;
+    slot->is_dir = 1u;
+    slot->flags = flags;
+    slot->fd = -1;
+    slot->dir = d;
+    slot->pending_len = 0;
+    drg_fs_write_i32_le(res_ptr, drg_fs_make_handle(slot_idx, slot->gen));
+    return DRG_IO_OK;
+  }
+  {
+    int oflags = 0;
+    int fd;
+    if ((flags & DRG_FS_O_READ) != 0 && (flags & DRG_FS_O_WRITE) != 0) {
+      oflags |= O_RDWR;
+    } else if ((flags & DRG_FS_O_WRITE) != 0) {
+      oflags |= O_WRONLY;
+    } else {
+      oflags |= O_RDONLY;
+    }
+    if ((flags & DRG_FS_O_APPEND) != 0) {
+      oflags |= O_APPEND;
+    }
+    if ((flags & DRG_FS_O_CREATE) != 0) {
+      oflags |= O_CREAT;
+    }
+    if ((flags & DRG_FS_O_TRUNCATE) != 0) {
+      oflags |= O_TRUNC;
+    }
+    if ((flags & DRG_FS_O_EXCLUSIVE) != 0) {
+      oflags |= O_EXCL;
+    }
+    errno = 0;
+    fd = open(path, oflags, (mode_t)(S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH));
+    if (fd < 0) {
+      drg_fs_zero_res(res_ptr, 4);
+      return drg_fs_map_errno(errno);
+    }
+    slot->in_use = 1u;
+    slot->is_dir = 0u;
+    slot->flags = flags;
+    slot->fd = fd;
+    slot->dir = NULL;
+    slot->pending_len = 0;
+    drg_fs_write_i32_le(res_ptr, drg_fs_make_handle(slot_idx, slot->gen));
+    return DRG_IO_OK;
+  }
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_fs_read(int32_t handle, int32_t out_ptr,
+                                                   int32_t out_cap, int32_t res_ptr) {
+  int fd;
+  ssize_t got;
+  if (!drg_host_out_buffer(res_ptr, 4) || !drg_host_out_buffer(out_ptr, out_cap)) {
+    return DRG_IO_OOB;
+  }
+  if (handle == DRG_FS_STDIN) {
+    fd = STDIN_FILENO;
+  } else if (handle == DRG_FS_STDOUT || handle == DRG_FS_STDERR) {
+    drg_fs_zero_res(res_ptr, 4);
+    return DRG_IO_BADF;
+  } else {
+    drg_fs_slot *slot = drg_fs_lookup_slot(handle);
+    if (slot == NULL || slot->is_dir || (slot->flags & DRG_FS_O_READ) == 0) {
+      drg_fs_zero_res(res_ptr, 4);
+      return DRG_IO_BADF;
+    }
+    fd = slot->fd;
+  }
+  if (out_cap == 0) {
+    drg_fs_write_i32_le(res_ptr, 0);
+    return DRG_IO_OK;
+  }
+  do {
+    errno = 0;
+    got = read(fd, &drg_mem[(size_t)out_ptr], (size_t)out_cap);
+  } while (got < 0 && errno == EINTR);
+  if (got < 0) {
+    drg_fs_zero_res(res_ptr, 4);
+    return drg_fs_map_errno(errno);
+  }
+  drg_fs_write_i32_le(res_ptr, (int32_t)got);
+  return DRG_IO_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_fs_write(int32_t handle, int32_t data_ptr,
+                                                    int32_t data_len, int32_t res_ptr) {
+  int fd;
+  ssize_t put;
+  if (!drg_host_out_buffer(res_ptr, 4) || !drg_host_out_buffer(data_ptr, data_len)) {
+    return DRG_IO_OOB;
+  }
+  if (handle == DRG_FS_STDOUT || handle == DRG_FS_STDERR) {
+    FILE *stream = (handle == DRG_FS_STDOUT) ? stdout : stderr;
+    fflush(stream);
+    fd = (handle == DRG_FS_STDOUT) ? STDOUT_FILENO : STDERR_FILENO;
+  } else if (handle == DRG_FS_STDIN) {
+    drg_fs_zero_res(res_ptr, 4);
+    return DRG_IO_BADF;
+  } else {
+    drg_fs_slot *slot = drg_fs_lookup_slot(handle);
+    if (slot == NULL || slot->is_dir || (slot->flags & DRG_FS_O_WRITE) == 0) {
+      drg_fs_zero_res(res_ptr, 4);
+      return DRG_IO_BADF;
+    }
+    fd = slot->fd;
+  }
+  if (data_len == 0) {
+    drg_fs_write_i32_le(res_ptr, 0);
+    return DRG_IO_OK;
+  }
+  do {
+    errno = 0;
+    put = write(fd, &drg_mem[(size_t)data_ptr], (size_t)data_len);
+  } while (put < 0 && errno == EINTR);
+  if (put < 0) {
+    drg_fs_zero_res(res_ptr, 4);
+    return drg_fs_map_errno(errno);
+  }
+  drg_fs_write_i32_le(res_ptr, (int32_t)put);
+  return DRG_IO_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_fs_seek(int32_t handle, int32_t offset,
+                                                   int32_t whence, int32_t res_ptr) {
+  int sys_whence;
+  drg_fs_slot *slot;
+  off_t cur;
+  off_t base;
+  off_t target;
+  if (!drg_host_out_buffer(res_ptr, 4)) {
+    return DRG_IO_OOB;
+  }
+  if (drg_fs_is_std(handle)) {
+    drg_fs_zero_res(res_ptr, 4);
+    return DRG_IO_RANGE;
+  }
+  slot = drg_fs_lookup_slot(handle);
+  if (slot == NULL || slot->is_dir) {
+    drg_fs_zero_res(res_ptr, 4);
+    return DRG_IO_BADF;
+  }
+  if (whence == DRG_FS_SEEK_SET) {
+    sys_whence = SEEK_SET;
+    base = 0;
+  } else if (whence == DRG_FS_SEEK_CUR) {
+    sys_whence = SEEK_CUR;
+    errno = 0;
+    base = lseek(slot->fd, 0, SEEK_CUR);
+    if (base == (off_t)-1) {
+      drg_fs_zero_res(res_ptr, 4);
+      return drg_fs_map_errno(errno);
+    }
+  } else if (whence == DRG_FS_SEEK_END) {
+    sys_whence = SEEK_END;
+    errno = 0;
+    base = lseek(slot->fd, 0, SEEK_END);
+    if (base == (off_t)-1) {
+      drg_fs_zero_res(res_ptr, 4);
+      return drg_fs_map_errno(errno);
+    }
+  } else {
+    drg_fs_zero_res(res_ptr, 4);
+    return DRG_IO_INVAL;
+  }
+  /* Compute the destination in int64_t first so a negative seek never moves the cursor. */
+  if ((int64_t)base + (int64_t)offset < 0 ||
+      (int64_t)base + (int64_t)offset > (int64_t)INT32_MAX) {
+    drg_fs_zero_res(res_ptr, 4);
+    return DRG_IO_RANGE;
+  }
+  target = (off_t)((int64_t)base + (int64_t)offset);
+  (void)sys_whence;
+  errno = 0;
+  cur = lseek(slot->fd, target, SEEK_SET);
+  if (cur == (off_t)-1) {
+    drg_fs_zero_res(res_ptr, 4);
+    return drg_fs_map_errno(errno);
+  }
+  drg_fs_write_i32_le(res_ptr, (int32_t)cur);
+  return DRG_IO_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_fs_flush(int32_t handle) {
+  drg_fs_slot *slot;
+  if (handle == DRG_FS_STDIN) {
+    return DRG_IO_OK;
+  }
+  if (handle == DRG_FS_STDOUT) {
+    fflush(stdout);
+    return DRG_IO_OK;
+  }
+  if (handle == DRG_FS_STDERR) {
+    fflush(stderr);
+    return DRG_IO_OK;
+  }
+  slot = drg_fs_lookup_slot(handle);
+  if (slot == NULL || slot->is_dir) {
+    return DRG_IO_BADF;
+  }
+  if ((slot->flags & DRG_FS_O_WRITE) == 0) {
+    return DRG_IO_OK;
+  }
+  errno = 0;
+  if (fsync(slot->fd) != 0) {
+    return drg_fs_map_errno(errno);
+  }
+  return DRG_IO_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_fs_close(int32_t handle) {
+  drg_fs_slot *slot;
+  int rc = 0;
+  int err = 0;
+  if (drg_fs_is_std(handle)) {
+    return DRG_IO_BADF;
+  }
+  slot = drg_fs_lookup_slot(handle);
+  if (slot == NULL) {
+    return DRG_IO_BADF;
+  }
+  errno = 0;
+  if (slot->is_dir) {
+    if (slot->dir != NULL) {
+      rc = closedir(slot->dir);
+      err = errno;
+    }
+    slot->dir = NULL;
+  } else {
+    rc = close(slot->fd);
+    err = errno;
+    slot->fd = -1;
+  }
+  slot->in_use = 0u;
+  slot->is_dir = 0u;
+  slot->flags = 0;
+  slot->pending_len = 0;
+  slot->gen = (slot->gen + 1u) & DRG_FS_GEN_MASK;
+  if (rc != 0) {
+    return drg_fs_map_errno(err);
+  }
+  return DRG_IO_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_fs_stat(int32_t path_ptr, int32_t path_len,
+                                                   int32_t res_ptr) {
+  char path[DRG_HOST_PATH_MAX + 1];
+  struct stat st;
+  int32_t err;
+  int32_t kind;
+  uint64_t size;
+  int32_t mode = 0;
+  uint64_t mtime;
+  if (!drg_host_out_buffer(res_ptr, 24) || !drg_host_out_buffer(path_ptr, path_len)) {
+    return DRG_IO_OOB;
+  }
+  err = drg_fs_copy_path(path_ptr, path_len, path);
+  if (err != DRG_IO_OK) {
+    drg_fs_zero_res(res_ptr, 24);
+    return err;
+  }
+  errno = 0;
+  if (stat(path, &st) != 0) {
+    drg_fs_zero_res(res_ptr, 24);
+    return drg_fs_map_errno(errno);
+  }
+  if (S_ISREG(st.st_mode)) {
+    kind = DRG_FS_KIND_FILE;
+  } else if (S_ISDIR(st.st_mode)) {
+    kind = DRG_FS_KIND_DIR;
+  } else {
+    kind = DRG_FS_KIND_OTHER;
+  }
+  size = (st.st_size > 0) ? (uint64_t)st.st_size : UINT64_C(0);
+  if ((st.st_mode & S_IRUSR) != 0) {
+    mode |= DRG_FS_MODE_READ;
+  }
+  if ((st.st_mode & S_IWUSR) != 0) {
+    mode |= DRG_FS_MODE_WRITE;
+  }
+  if ((st.st_mode & S_IXUSR) != 0) {
+    mode |= DRG_FS_MODE_EXEC;
+  }
+  mtime = (uint64_t)((int64_t)st.st_mtime);
+  drg_fs_write_i32_le(res_ptr + 0, kind);
+  drg_fs_write_i32_le(res_ptr + 4, (int32_t)(uint32_t)(size & UINT64_C(0xFFFFFFFF)));
+  drg_fs_write_i32_le(res_ptr + 8, (int32_t)(uint32_t)(size >> 32));
+  drg_fs_write_i32_le(res_ptr + 12, mode);
+  drg_fs_write_i32_le(res_ptr + 16, (int32_t)(uint32_t)(mtime & UINT64_C(0xFFFFFFFF)));
+  drg_fs_write_i32_le(res_ptr + 20, (int32_t)(uint32_t)(mtime >> 32));
+  return DRG_IO_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_fs_mkdir(int32_t path_ptr, int32_t path_len,
+                                                    int32_t mode) {
+  char path[DRG_HOST_PATH_MAX + 1];
+  mode_t pm = 0;
+  int32_t err;
+  if (!drg_host_out_buffer(path_ptr, path_len)) {
+    return DRG_IO_OOB;
+  }
+  err = drg_fs_copy_path(path_ptr, path_len, path);
+  if (err != DRG_IO_OK) {
+    return err;
+  }
+  if ((mode & 7) == 0) {
+    pm = (mode_t)(S_IRWXU | S_IRGRP | S_IXGRP | S_IROTH | S_IXOTH);
+  } else {
+    if ((mode & DRG_FS_MODE_READ) != 0) {
+      pm |= (mode_t)(S_IRUSR | S_IRGRP | S_IROTH);
+    }
+    if ((mode & DRG_FS_MODE_WRITE) != 0) {
+      pm |= (mode_t)S_IWUSR;
+    }
+    if ((mode & DRG_FS_MODE_EXEC) != 0) {
+      pm |= (mode_t)(S_IXUSR | S_IXGRP | S_IXOTH);
+    }
+  }
+  errno = 0;
+  if (mkdir(path, pm) != 0) {
+    return drg_fs_map_errno(errno);
+  }
+  return DRG_IO_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_fs_readdir(int32_t dir_handle, int32_t out_ptr,
+                                                      int32_t out_cap, int32_t res_ptr) {
+  drg_fs_slot *slot;
+  const char *name;
+  size_t nlen;
+  if (!drg_host_out_buffer(res_ptr, 4) || !drg_host_out_buffer(out_ptr, out_cap)) {
+    return DRG_IO_OOB;
+  }
+  slot = drg_fs_lookup_slot(dir_handle);
+  if (slot == NULL || !slot->is_dir || slot->dir == NULL) {
+    drg_fs_zero_res(res_ptr, 4);
+    return DRG_IO_BADF;
+  }
+  if (slot->pending_len > 0) {
+    if (slot->pending_len > out_cap) {
+      drg_fs_zero_res(res_ptr, 4);
+      return DRG_IO_RANGE;
+    }
+    memcpy(&drg_mem[(size_t)out_ptr], slot->pending_name, (size_t)slot->pending_len);
+    drg_fs_write_i32_le(res_ptr, slot->pending_len);
+    slot->pending_len = 0;
+    return DRG_IO_OK;
+  }
+  while (1) {
+    struct dirent *ent;
+    errno = 0;
+    ent = readdir(slot->dir);
+    if (ent == NULL) {
+      if (errno != 0) {
+        drg_fs_zero_res(res_ptr, 4);
+        return drg_fs_map_errno(errno);
+      }
+      drg_fs_write_i32_le(res_ptr, 0);
+      return DRG_IO_OK;
+    }
+    if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+      continue;
+    }
+    name = ent->d_name;
+    nlen = strlen(name);
+    if (nlen > (size_t)DRG_HOST_PATH_MAX) {
+      drg_fs_zero_res(res_ptr, 4);
+      return DRG_IO_NAMETOOLONG;
+    }
+    if (nlen > (size_t)out_cap) {
+      memcpy(slot->pending_name, name, nlen);
+      slot->pending_name[nlen] = '\0';
+      slot->pending_len = (int32_t)nlen;
+      drg_fs_zero_res(res_ptr, 4);
+      return DRG_IO_RANGE;
+    }
+    if (nlen > 0u) {
+      memcpy(&drg_mem[(size_t)out_ptr], name, nlen);
+    }
+    drg_fs_write_i32_le(res_ptr, (int32_t)nlen);
+    return DRG_IO_OK;
+  }
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_fs_rename(int32_t old_ptr, int32_t old_len,
+                                                     int32_t new_ptr, int32_t new_len) {
+  char old_path[DRG_HOST_PATH_MAX + 1];
+  char new_path[DRG_HOST_PATH_MAX + 1];
+  struct stat old_st;
+  struct stat new_st;
+  int32_t err;
+  if (!drg_host_out_buffer(old_ptr, old_len) || !drg_host_out_buffer(new_ptr, new_len)) {
+    return DRG_IO_OOB;
+  }
+  err = drg_fs_copy_path(old_ptr, old_len, old_path);
+  if (err != DRG_IO_OK) {
+    return err;
+  }
+  err = drg_fs_copy_path(new_ptr, new_len, new_path);
+  if (err != DRG_IO_OK) {
+    return err;
+  }
+  errno = 0;
+  if (stat(old_path, &old_st) != 0) {
+    return drg_fs_map_errno(errno);
+  }
+  errno = 0;
+  if (stat(new_path, &new_st) == 0 && S_ISDIR(new_st.st_mode)) {
+    return DRG_IO_EXISTS;
+  }
+  errno = 0;
+  if (rename(old_path, new_path) != 0) {
+    return drg_fs_map_errno(errno);
+  }
+  return DRG_IO_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_fs_remove(int32_t path_ptr, int32_t path_len,
+                                                     int32_t flags) {
+  char path[DRG_HOST_PATH_MAX + 1];
+  struct stat st;
+  int32_t err;
+  if (!drg_host_out_buffer(path_ptr, path_len)) {
+    return DRG_IO_OOB;
+  }
+  err = drg_fs_copy_path(path_ptr, path_len, path);
+  if (err != DRG_IO_OK) {
+    return err;
+  }
+  if (flags == DRG_FS_RM_RECURSIVE) {
+    return drg_fs_remove_recursive_posix(path, 0);
+  }
+  if (flags != DRG_FS_RM_FILE) {
+    return DRG_IO_INVAL;
+  }
+  errno = 0;
+  if (stat(path, &st) != 0) {
+    return drg_fs_map_errno(errno);
+  }
+  errno = 0;
+  if (S_ISDIR(st.st_mode)) {
+    if (rmdir(path) != 0) {
+      return drg_fs_map_errno(errno);
+    }
+    return DRG_IO_OK;
+  }
+  if (unlink(path) != 0) {
+    return drg_fs_map_errno(errno);
+  }
+  return DRG_IO_OK;
+}
+
+#else /* _WIN32 */
+
+DRG_MAYBE_UNUSED static inline int32_t drg_fs_map_win32_error(DWORD err) {
+  if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+    return DRG_IO_NOTFOUND;
+  }
+  if (err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS) {
+    return DRG_IO_EXISTS;
+  }
+  if (err == ERROR_ACCESS_DENIED || err == ERROR_SHARING_VIOLATION ||
+      err == ERROR_PRIVILEGE_NOT_HELD) {
+    return DRG_IO_DENIED;
+  }
+  if (err == ERROR_INVALID_HANDLE) {
+    return DRG_IO_BADF;
+  }
+  if (err == ERROR_INVALID_PARAMETER || err == ERROR_INVALID_NAME) {
+    return DRG_IO_INVAL;
+  }
+  if (err == ERROR_DISK_FULL || err == ERROR_HANDLE_DISK_FULL) {
+    return DRG_IO_NOSPC;
+  }
+  if (err == ERROR_SEEK || err == ERROR_NEGATIVE_SEEK) {
+    return DRG_IO_RANGE;
+  }
+  if (err == ERROR_DIRECTORY) {
+    return DRG_IO_NOTDIR;
+  }
+  if (err == ERROR_DIR_NOT_EMPTY) {
+    return DRG_IO_NOTEMPTY;
+  }
+  if (err == ERROR_FILENAME_EXCED_RANGE) {
+    return DRG_IO_NAMETOOLONG;
+  }
+  if (err == ERROR_TOO_MANY_OPEN_FILES) {
+    return DRG_IO_TOOMANY;
+  }
+  if (err == ERROR_NOT_SUPPORTED || err == ERROR_INVALID_FUNCTION ||
+      err == ERROR_CALL_NOT_IMPLEMENTED) {
+    return DRG_IO_UNSUPPORTED;
+  }
+  if (err == ERROR_BUSY || err == ERROR_LOCK_VIOLATION) {
+    return DRG_IO_BUSY;
+  }
+  if (err == ERROR_NOT_SAME_DEVICE) {
+    return DRG_IO_XDEV;
+  }
+  if (err == ERROR_NO_UNICODE_TRANSLATION) {
+    return DRG_IO_UTF8;
+  }
+  return DRG_IO_IO;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_fs_utf8_to_wide(const char *src, int32_t len,
+                                                           wchar_t *dst, int dst_cap) {
+  int n;
+  n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, src, (int)len, dst, dst_cap - 1);
+  if (n <= 0) {
+    DWORD err = GetLastError();
+    if (err == ERROR_INSUFFICIENT_BUFFER) {
+      return DRG_IO_NAMETOOLONG;
+    }
+    return DRG_IO_UTF8;
+  }
+  dst[n] = L'\0';
+  return DRG_IO_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_fs_remove_recursive_win32(const wchar_t *wpath,
+                                                                     int depth) {
+  DWORD attrs;
+  wchar_t pattern[DRG_HOST_PATH_MAX + 4];
+  wchar_t child[DRG_HOST_PATH_MAX + 1];
+  size_t plen;
+  WIN32_FIND_DATAW fdata;
+  HANDLE hfind;
+  int32_t rc;
+  if (depth > 128) {
+    return DRG_IO_NAMETOOLONG;
+  }
+  attrs = GetFileAttributesW(wpath);
+  if (attrs == INVALID_FILE_ATTRIBUTES) {
+    return drg_fs_map_win32_error(GetLastError());
+  }
+  if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+    if (!DeleteFileW(wpath)) {
+      return drg_fs_map_win32_error(GetLastError());
+    }
+    return DRG_IO_OK;
+  }
+  plen = wcslen(wpath);
+  if (plen + 2u > (size_t)DRG_HOST_PATH_MAX) {
+    return DRG_IO_NAMETOOLONG;
+  }
+  memcpy(pattern, wpath, plen * sizeof(wchar_t));
+  if (plen > 0u && wpath[plen - 1u] != L'\\' && wpath[plen - 1u] != L'/') {
+    pattern[plen] = L'\\';
+    pattern[plen + 1u] = L'*';
+    pattern[plen + 2u] = L'\0';
+  } else {
+    pattern[plen] = L'*';
+    pattern[plen + 1u] = L'\0';
+  }
+  hfind = FindFirstFileW(pattern, &fdata);
+  if (hfind == INVALID_HANDLE_VALUE) {
+    DWORD err = GetLastError();
+    if (err != ERROR_FILE_NOT_FOUND) {
+      return drg_fs_map_win32_error(err);
+    }
+  } else {
+    do {
+      size_t nlen;
+      if (wcscmp(fdata.cFileName, L".") == 0 || wcscmp(fdata.cFileName, L"..") == 0) {
+        continue;
+      }
+      nlen = wcslen(fdata.cFileName);
+      if (plen + 1u + nlen > (size_t)DRG_HOST_PATH_MAX) {
+        FindClose(hfind);
+        return DRG_IO_NAMETOOLONG;
+      }
+      memcpy(child, wpath, plen * sizeof(wchar_t));
+      if (plen > 0u && wpath[plen - 1u] != L'\\' && wpath[plen - 1u] != L'/') {
+        child[plen] = L'\\';
+        memcpy(child + plen + 1u, fdata.cFileName, nlen * sizeof(wchar_t));
+        child[plen + 1u + nlen] = L'\0';
+      } else {
+        memcpy(child + plen, fdata.cFileName, nlen * sizeof(wchar_t));
+        child[plen + nlen] = L'\0';
+      }
+      rc = drg_fs_remove_recursive_win32(child, depth + 1);
+      if (rc != DRG_IO_OK) {
+        FindClose(hfind);
+        return rc;
+      }
+    } while (FindNextFileW(hfind, &fdata));
+    FindClose(hfind);
+  }
+  if (!RemoveDirectoryW(wpath)) {
+    return drg_fs_map_win32_error(GetLastError());
+  }
+  return DRG_IO_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_fs_open(int32_t path_ptr, int32_t path_len,
+                                                   int32_t flags, int32_t res_ptr) {
+  char path[DRG_HOST_PATH_MAX + 1];
+  wchar_t wpath[DRG_HOST_PATH_MAX + 1];
+  int32_t err;
+  uint32_t slot_idx = 0u;
+  drg_fs_slot *slot;
+  if (!drg_host_out_buffer(res_ptr, 4) || !drg_host_out_buffer(path_ptr, path_len)) {
+    return DRG_IO_OOB;
+  }
+  err = drg_fs_copy_path(path_ptr, path_len, path);
+  if (err != DRG_IO_OK) {
+    drg_fs_zero_res(res_ptr, 4);
+    return err;
+  }
+  err = drg_fs_validate_open_flags(flags);
+  if (err != DRG_IO_OK) {
+    drg_fs_zero_res(res_ptr, 4);
+    return err;
+  }
+  err = drg_fs_utf8_to_wide(path, path_len, wpath, DRG_HOST_PATH_MAX + 1);
+  if (err != DRG_IO_OK) {
+    drg_fs_zero_res(res_ptr, 4);
+    return err;
+  }
+  if (!drg_fs_alloc_slot(&slot_idx)) {
+    drg_fs_zero_res(res_ptr, 4);
+    return DRG_IO_TOOMANY;
+  }
+  slot = &drg_fs_table[slot_idx];
+  if ((flags & DRG_FS_O_DIRECTORY) != 0) {
+    DWORD attrs = GetFileAttributesW(wpath);
+    wchar_t pattern[DRG_HOST_PATH_MAX + 4];
+    size_t plen = wcslen(wpath);
+    HANDLE hfind;
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+      drg_fs_zero_res(res_ptr, 4);
+      return drg_fs_map_win32_error(GetLastError());
+    }
+    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+      drg_fs_zero_res(res_ptr, 4);
+      return DRG_IO_NOTDIR;
+    }
+    if (plen + 2u > (size_t)DRG_HOST_PATH_MAX) {
+      drg_fs_zero_res(res_ptr, 4);
+      return DRG_IO_NAMETOOLONG;
+    }
+    memcpy(pattern, wpath, plen * sizeof(wchar_t));
+    if (plen > 0u && wpath[plen - 1u] != L'\\' && wpath[plen - 1u] != L'/') {
+      pattern[plen] = L'\\';
+      pattern[plen + 1u] = L'*';
+      pattern[plen + 2u] = L'\0';
+    } else {
+      pattern[plen] = L'*';
+      pattern[plen + 1u] = L'\0';
+    }
+    hfind = FindFirstFileW(pattern, &slot->win_find_data);
+    if (hfind == INVALID_HANDLE_VALUE) {
+      DWORD werr = GetLastError();
+      if (werr != ERROR_FILE_NOT_FOUND) {
+        drg_fs_zero_res(res_ptr, 4);
+        return drg_fs_map_win32_error(werr);
+      }
+      slot->win_first_pending = 0;
+    } else {
+      slot->win_first_pending = 1;
+    }
+    slot->in_use = 1u;
+    slot->is_dir = 1u;
+    slot->flags = flags;
+    slot->handle = hfind;
+    slot->pending_len = 0;
+    drg_fs_write_i32_le(res_ptr, drg_fs_make_handle(slot_idx, slot->gen));
+    return DRG_IO_OK;
+  }
+  {
+    DWORD access = 0;
+    DWORD creation = OPEN_EXISTING;
+    HANDLE h;
+    if ((flags & DRG_FS_O_READ) != 0) {
+      access |= GENERIC_READ;
+    }
+    if ((flags & DRG_FS_O_WRITE) != 0) {
+      if ((flags & DRG_FS_O_APPEND) != 0 && (flags & DRG_FS_O_READ) == 0) {
+        access |= FILE_APPEND_DATA;
+      } else {
+        access |= GENERIC_WRITE;
+      }
+    }
+    if ((flags & DRG_FS_O_CREATE) != 0 && (flags & DRG_FS_O_EXCLUSIVE) != 0) {
+      creation = CREATE_NEW;
+    } else if ((flags & DRG_FS_O_CREATE) != 0 && (flags & DRG_FS_O_TRUNCATE) != 0) {
+      creation = CREATE_ALWAYS;
+    } else if ((flags & DRG_FS_O_CREATE) != 0) {
+      creation = OPEN_ALWAYS;
+    } else if ((flags & DRG_FS_O_TRUNCATE) != 0) {
+      creation = TRUNCATE_EXISTING;
+    }
+    h = CreateFileW(wpath, access, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, creation,
+                    FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+      drg_fs_zero_res(res_ptr, 4);
+      return drg_fs_map_win32_error(GetLastError());
+    }
+    slot->in_use = 1u;
+    slot->is_dir = 0u;
+    slot->flags = flags;
+    slot->handle = h;
+    slot->win_first_pending = 0;
+    slot->pending_len = 0;
+    drg_fs_write_i32_le(res_ptr, drg_fs_make_handle(slot_idx, slot->gen));
+    return DRG_IO_OK;
+  }
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_fs_read(int32_t handle, int32_t out_ptr,
+                                                   int32_t out_cap, int32_t res_ptr) {
+  HANDLE h;
+  DWORD got = 0;
+  if (!drg_host_out_buffer(res_ptr, 4) || !drg_host_out_buffer(out_ptr, out_cap)) {
+    return DRG_IO_OOB;
+  }
+  if (handle == DRG_FS_STDIN) {
+    h = GetStdHandle(STD_INPUT_HANDLE);
+    if (h == INVALID_HANDLE_VALUE || h == NULL) {
+      drg_fs_zero_res(res_ptr, 4);
+      return DRG_IO_BADF;
+    }
+  } else if (handle == DRG_FS_STDOUT || handle == DRG_FS_STDERR) {
+    drg_fs_zero_res(res_ptr, 4);
+    return DRG_IO_BADF;
+  } else {
+    drg_fs_slot *slot = drg_fs_lookup_slot(handle);
+    if (slot == NULL || slot->is_dir || (slot->flags & DRG_FS_O_READ) == 0) {
+      drg_fs_zero_res(res_ptr, 4);
+      return DRG_IO_BADF;
+    }
+    h = slot->handle;
+  }
+  if (out_cap == 0) {
+    drg_fs_write_i32_le(res_ptr, 0);
+    return DRG_IO_OK;
+  }
+  if (!ReadFile(h, &drg_mem[(size_t)out_ptr], (DWORD)out_cap, &got, NULL)) {
+    drg_fs_zero_res(res_ptr, 4);
+    return drg_fs_map_win32_error(GetLastError());
+  }
+  drg_fs_write_i32_le(res_ptr, (int32_t)got);
+  return DRG_IO_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_fs_write(int32_t handle, int32_t data_ptr,
+                                                    int32_t data_len, int32_t res_ptr) {
+  HANDLE h;
+  DWORD put = 0;
+  if (!drg_host_out_buffer(res_ptr, 4) || !drg_host_out_buffer(data_ptr, data_len)) {
+    return DRG_IO_OOB;
+  }
+  if (handle == DRG_FS_STDOUT || handle == DRG_FS_STDERR) {
+    FILE *stream = (handle == DRG_FS_STDOUT) ? stdout : stderr;
+    fflush(stream);
+    h = GetStdHandle(handle == DRG_FS_STDOUT ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE);
+    if (h == INVALID_HANDLE_VALUE || h == NULL) {
+      drg_fs_zero_res(res_ptr, 4);
+      return DRG_IO_BADF;
+    }
+  } else if (handle == DRG_FS_STDIN) {
+    drg_fs_zero_res(res_ptr, 4);
+    return DRG_IO_BADF;
+  } else {
+    drg_fs_slot *slot = drg_fs_lookup_slot(handle);
+    if (slot == NULL || slot->is_dir || (slot->flags & DRG_FS_O_WRITE) == 0) {
+      drg_fs_zero_res(res_ptr, 4);
+      return DRG_IO_BADF;
+    }
+    h = slot->handle;
+    if ((slot->flags & DRG_FS_O_APPEND) != 0 && (slot->flags & DRG_FS_O_READ) != 0) {
+      LARGE_INTEGER zero;
+      zero.QuadPart = 0;
+      if (!SetFilePointerEx(h, zero, NULL, FILE_END)) {
+        drg_fs_zero_res(res_ptr, 4);
+        return drg_fs_map_win32_error(GetLastError());
+      }
+    }
+  }
+  if (data_len == 0) {
+    drg_fs_write_i32_le(res_ptr, 0);
+    return DRG_IO_OK;
+  }
+  if (!WriteFile(h, &drg_mem[(size_t)data_ptr], (DWORD)data_len, &put, NULL)) {
+    drg_fs_zero_res(res_ptr, 4);
+    return drg_fs_map_win32_error(GetLastError());
+  }
+  drg_fs_write_i32_le(res_ptr, (int32_t)put);
+  return DRG_IO_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_fs_seek(int32_t handle, int32_t offset,
+                                                   int32_t whence, int32_t res_ptr) {
+  drg_fs_slot *slot;
+  LARGE_INTEGER zero;
+  LARGE_INTEGER base;
+  LARGE_INTEGER target;
+  LARGE_INTEGER cur;
+  zero.QuadPart = 0;
+  if (!drg_host_out_buffer(res_ptr, 4)) {
+    return DRG_IO_OOB;
+  }
+  if (drg_fs_is_std(handle)) {
+    drg_fs_zero_res(res_ptr, 4);
+    return DRG_IO_RANGE;
+  }
+  slot = drg_fs_lookup_slot(handle);
+  if (slot == NULL || slot->is_dir) {
+    drg_fs_zero_res(res_ptr, 4);
+    return DRG_IO_BADF;
+  }
+  if (whence == DRG_FS_SEEK_SET) {
+    base.QuadPart = 0;
+  } else if (whence == DRG_FS_SEEK_CUR) {
+    if (!SetFilePointerEx(slot->handle, zero, &base, FILE_CURRENT)) {
+      drg_fs_zero_res(res_ptr, 4);
+      return drg_fs_map_win32_error(GetLastError());
+    }
+  } else if (whence == DRG_FS_SEEK_END) {
+    if (!SetFilePointerEx(slot->handle, zero, &base, FILE_END)) {
+      drg_fs_zero_res(res_ptr, 4);
+      return drg_fs_map_win32_error(GetLastError());
+    }
+  } else {
+    drg_fs_zero_res(res_ptr, 4);
+    return DRG_IO_INVAL;
+  }
+  if ((int64_t)base.QuadPart + (int64_t)offset < 0 ||
+      (int64_t)base.QuadPart + (int64_t)offset > (int64_t)INT32_MAX) {
+    drg_fs_zero_res(res_ptr, 4);
+    return DRG_IO_RANGE;
+  }
+  target.QuadPart = (LONGLONG)((int64_t)base.QuadPart + (int64_t)offset);
+  if (!SetFilePointerEx(slot->handle, target, &cur, FILE_BEGIN)) {
+    drg_fs_zero_res(res_ptr, 4);
+    return drg_fs_map_win32_error(GetLastError());
+  }
+  drg_fs_write_i32_le(res_ptr, (int32_t)cur.QuadPart);
+  return DRG_IO_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_fs_flush(int32_t handle) {
+  drg_fs_slot *slot;
+  if (handle == DRG_FS_STDIN) {
+    return DRG_IO_OK;
+  }
+  if (handle == DRG_FS_STDOUT) {
+    fflush(stdout);
+    return DRG_IO_OK;
+  }
+  if (handle == DRG_FS_STDERR) {
+    fflush(stderr);
+    return DRG_IO_OK;
+  }
+  slot = drg_fs_lookup_slot(handle);
+  if (slot == NULL || slot->is_dir) {
+    return DRG_IO_BADF;
+  }
+  if ((slot->flags & DRG_FS_O_WRITE) == 0) {
+    return DRG_IO_OK;
+  }
+  if (!FlushFileBuffers(slot->handle)) {
+    return drg_fs_map_win32_error(GetLastError());
+  }
+  return DRG_IO_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_fs_close(int32_t handle) {
+  drg_fs_slot *slot;
+  int ok = 1;
+  DWORD err = 0;
+  if (drg_fs_is_std(handle)) {
+    return DRG_IO_BADF;
+  }
+  slot = drg_fs_lookup_slot(handle);
+  if (slot == NULL) {
+    return DRG_IO_BADF;
+  }
+  if (slot->is_dir) {
+    if (slot->handle != INVALID_HANDLE_VALUE) {
+      if (!FindClose(slot->handle)) {
+        ok = 0;
+        err = GetLastError();
+      }
+    }
+    slot->handle = INVALID_HANDLE_VALUE;
+    slot->win_first_pending = 0;
+  } else {
+    if (!CloseHandle(slot->handle)) {
+      ok = 0;
+      err = GetLastError();
+    }
+    slot->handle = INVALID_HANDLE_VALUE;
+  }
+  slot->in_use = 0u;
+  slot->is_dir = 0u;
+  slot->flags = 0;
+  slot->pending_len = 0;
+  slot->gen = (slot->gen + 1u) & DRG_FS_GEN_MASK;
+  if (!ok) {
+    return drg_fs_map_win32_error(err);
+  }
+  return DRG_IO_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_fs_stat(int32_t path_ptr, int32_t path_len,
+                                                   int32_t res_ptr) {
+  char path[DRG_HOST_PATH_MAX + 1];
+  wchar_t wpath[DRG_HOST_PATH_MAX + 1];
+  WIN32_FILE_ATTRIBUTE_DATA info;
+  int32_t err;
+  int32_t kind;
+  uint64_t size;
+  int32_t mode;
+  uint64_t ticks;
+  uint64_t mtime;
+  if (!drg_host_out_buffer(res_ptr, 24) || !drg_host_out_buffer(path_ptr, path_len)) {
+    return DRG_IO_OOB;
+  }
+  err = drg_fs_copy_path(path_ptr, path_len, path);
+  if (err != DRG_IO_OK) {
+    drg_fs_zero_res(res_ptr, 24);
+    return err;
+  }
+  err = drg_fs_utf8_to_wide(path, path_len, wpath, DRG_HOST_PATH_MAX + 1);
+  if (err != DRG_IO_OK) {
+    drg_fs_zero_res(res_ptr, 24);
+    return err;
+  }
+  if (!GetFileAttributesExW(wpath, GetFileExInfoStandard, &info)) {
+    drg_fs_zero_res(res_ptr, 24);
+    return drg_fs_map_win32_error(GetLastError());
+  }
+  kind = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0
+             ? DRG_FS_KIND_DIR
+             : DRG_FS_KIND_FILE;
+  size = ((uint64_t)info.nFileSizeHigh << 32) | (uint64_t)info.nFileSizeLow;
+  mode = DRG_FS_MODE_READ;
+  if ((info.dwFileAttributes & FILE_ATTRIBUTE_READONLY) == 0) {
+    mode |= DRG_FS_MODE_WRITE;
+  }
+  ticks = ((uint64_t)info.ftLastWriteTime.dwHighDateTime << 32) |
+          (uint64_t)info.ftLastWriteTime.dwLowDateTime;
+  if (ticks >= UINT64_C(116444736000000000)) {
+    mtime = (ticks - UINT64_C(116444736000000000)) / UINT64_C(10000000);
+  } else {
+    mtime = UINT64_C(0);
+  }
+  drg_fs_write_i32_le(res_ptr + 0, kind);
+  drg_fs_write_i32_le(res_ptr + 4, (int32_t)(uint32_t)(size & UINT64_C(0xFFFFFFFF)));
+  drg_fs_write_i32_le(res_ptr + 8, (int32_t)(uint32_t)(size >> 32));
+  drg_fs_write_i32_le(res_ptr + 12, mode);
+  drg_fs_write_i32_le(res_ptr + 16, (int32_t)(uint32_t)(mtime & UINT64_C(0xFFFFFFFF)));
+  drg_fs_write_i32_le(res_ptr + 20, (int32_t)(uint32_t)(mtime >> 32));
+  return DRG_IO_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_fs_mkdir(int32_t path_ptr, int32_t path_len,
+                                                    int32_t mode) {
+  char path[DRG_HOST_PATH_MAX + 1];
+  wchar_t wpath[DRG_HOST_PATH_MAX + 1];
+  int32_t err;
+  (void)mode;
+  if (!drg_host_out_buffer(path_ptr, path_len)) {
+    return DRG_IO_OOB;
+  }
+  err = drg_fs_copy_path(path_ptr, path_len, path);
+  if (err != DRG_IO_OK) {
+    return err;
+  }
+  err = drg_fs_utf8_to_wide(path, path_len, wpath, DRG_HOST_PATH_MAX + 1);
+  if (err != DRG_IO_OK) {
+    return err;
+  }
+  if (!CreateDirectoryW(wpath, NULL)) {
+    return drg_fs_map_win32_error(GetLastError());
+  }
+  return DRG_IO_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_fs_readdir(int32_t dir_handle, int32_t out_ptr,
+                                                      int32_t out_cap, int32_t res_ptr) {
+  drg_fs_slot *slot;
+  char name_buf[DRG_HOST_PATH_MAX + 1];
+  int nlen;
+  if (!drg_host_out_buffer(res_ptr, 4) || !drg_host_out_buffer(out_ptr, out_cap)) {
+    return DRG_IO_OOB;
+  }
+  slot = drg_fs_lookup_slot(dir_handle);
+  if (slot == NULL || !slot->is_dir) {
+    drg_fs_zero_res(res_ptr, 4);
+    return DRG_IO_BADF;
+  }
+  if (slot->pending_len > 0) {
+    if (slot->pending_len > out_cap) {
+      drg_fs_zero_res(res_ptr, 4);
+      return DRG_IO_RANGE;
+    }
+    memcpy(&drg_mem[(size_t)out_ptr], slot->pending_name, (size_t)slot->pending_len);
+    drg_fs_write_i32_le(res_ptr, slot->pending_len);
+    slot->pending_len = 0;
+    return DRG_IO_OK;
+  }
+  if (slot->handle == INVALID_HANDLE_VALUE) {
+    drg_fs_write_i32_le(res_ptr, 0);
+    return DRG_IO_OK;
+  }
+  while (1) {
+    if (slot->win_first_pending) {
+      slot->win_first_pending = 0;
+    } else if (!FindNextFileW(slot->handle, &slot->win_find_data)) {
+      DWORD werr = GetLastError();
+      if (werr == ERROR_NO_MORE_FILES) {
+        drg_fs_write_i32_le(res_ptr, 0);
+        return DRG_IO_OK;
+      }
+      drg_fs_zero_res(res_ptr, 4);
+      return drg_fs_map_win32_error(werr);
+    }
+    if (wcscmp(slot->win_find_data.cFileName, L".") == 0 ||
+        wcscmp(slot->win_find_data.cFileName, L"..") == 0) {
+      continue;
+    }
+    nlen = WideCharToMultiByte(CP_UTF8, 0, slot->win_find_data.cFileName, -1,
+                               name_buf, DRG_HOST_PATH_MAX + 1, NULL, NULL);
+    if (nlen <= 0) {
+      drg_fs_zero_res(res_ptr, 4);
+      return DRG_IO_UTF8;
+    }
+    nlen -= 1;
+    if (nlen > out_cap) {
+      memcpy(slot->pending_name, name_buf, (size_t)nlen);
+      slot->pending_name[nlen] = '\0';
+      slot->pending_len = (int32_t)nlen;
+      drg_fs_zero_res(res_ptr, 4);
+      return DRG_IO_RANGE;
+    }
+    if (nlen > 0) {
+      memcpy(&drg_mem[(size_t)out_ptr], name_buf, (size_t)nlen);
+    }
+    drg_fs_write_i32_le(res_ptr, (int32_t)nlen);
+    return DRG_IO_OK;
+  }
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_fs_rename(int32_t old_ptr, int32_t old_len,
+                                                     int32_t new_ptr, int32_t new_len) {
+  char old_path[DRG_HOST_PATH_MAX + 1];
+  char new_path[DRG_HOST_PATH_MAX + 1];
+  wchar_t wold[DRG_HOST_PATH_MAX + 1];
+  wchar_t wnew[DRG_HOST_PATH_MAX + 1];
+  DWORD old_attrs;
+  DWORD new_attrs;
+  int32_t err;
+  if (!drg_host_out_buffer(old_ptr, old_len) || !drg_host_out_buffer(new_ptr, new_len)) {
+    return DRG_IO_OOB;
+  }
+  err = drg_fs_copy_path(old_ptr, old_len, old_path);
+  if (err != DRG_IO_OK) {
+    return err;
+  }
+  err = drg_fs_copy_path(new_ptr, new_len, new_path);
+  if (err != DRG_IO_OK) {
+    return err;
+  }
+  err = drg_fs_utf8_to_wide(old_path, old_len, wold, DRG_HOST_PATH_MAX + 1);
+  if (err != DRG_IO_OK) {
+    return err;
+  }
+  err = drg_fs_utf8_to_wide(new_path, new_len, wnew, DRG_HOST_PATH_MAX + 1);
+  if (err != DRG_IO_OK) {
+    return err;
+  }
+  old_attrs = GetFileAttributesW(wold);
+  if (old_attrs == INVALID_FILE_ATTRIBUTES) {
+    return drg_fs_map_win32_error(GetLastError());
+  }
+  new_attrs = GetFileAttributesW(wnew);
+  if (new_attrs != INVALID_FILE_ATTRIBUTES &&
+      (new_attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+    return DRG_IO_EXISTS;
+  }
+  if (!MoveFileExW(wold, wnew, MOVEFILE_REPLACE_EXISTING)) {
+    return drg_fs_map_win32_error(GetLastError());
+  }
+  return DRG_IO_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_fs_remove(int32_t path_ptr, int32_t path_len,
+                                                     int32_t flags) {
+  char path[DRG_HOST_PATH_MAX + 1];
+  wchar_t wpath[DRG_HOST_PATH_MAX + 1];
+  DWORD attrs;
+  int32_t err;
+  if (!drg_host_out_buffer(path_ptr, path_len)) {
+    return DRG_IO_OOB;
+  }
+  err = drg_fs_copy_path(path_ptr, path_len, path);
+  if (err != DRG_IO_OK) {
+    return err;
+  }
+  err = drg_fs_utf8_to_wide(path, path_len, wpath, DRG_HOST_PATH_MAX + 1);
+  if (err != DRG_IO_OK) {
+    return err;
+  }
+  if (flags == DRG_FS_RM_RECURSIVE) {
+    return drg_fs_remove_recursive_win32(wpath, 0);
+  }
+  if (flags != DRG_FS_RM_FILE) {
+    return DRG_IO_INVAL;
+  }
+  attrs = GetFileAttributesW(wpath);
+  if (attrs == INVALID_FILE_ATTRIBUTES) {
+    return drg_fs_map_win32_error(GetLastError());
+  }
+  if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+    if (!RemoveDirectoryW(wpath)) {
+      return drg_fs_map_win32_error(GetLastError());
+    }
+    return DRG_IO_OK;
+  }
+  if (!DeleteFileW(wpath)) {
+    return drg_fs_map_win32_error(GetLastError());
+  }
+  return DRG_IO_OK;
+}
+
+#endif /* _WIN32 */
+
+/* Close every live handle in ascending slot order after flushing writable handles.
+ * Invoked by drg_proc_exit per docs/FS_IO.md section 3.4. */
+DRG_MAYBE_UNUSED static inline void drg_fs_close_all(void) {
+  uint32_t i;
+  for (i = DRG_FS_FIRST_HANDLE; i < DRG_FS_MAX_HANDLES; i += 1u) {
+    if (drg_fs_table[i].in_use && !drg_fs_table[i].is_dir &&
+        (drg_fs_table[i].flags & DRG_FS_O_WRITE) != 0) {
+      drg_fs_flush(drg_fs_make_handle(i, drg_fs_table[i].gen));
+    }
+  }
+  for (i = DRG_FS_FIRST_HANDLE; i < DRG_FS_MAX_HANDLES; i += 1u) {
+    if (drg_fs_table[i].in_use) {
+      drg_fs_close(drg_fs_make_handle(i, drg_fs_table[i].gen));
+    }
+  }
 }
 
 /* ---------------------------------------------------------------------------------------

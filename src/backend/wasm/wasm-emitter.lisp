@@ -702,10 +702,13 @@
   (cdr (first (second entry))))
 
 (defparameter *wasm-host-memory-builtins*
-  '("fs-read-file" "fs-write-file" "env-get-arg" "env-get-var")
-  "The fs and env host shims of issue #75 that read or write a byte buffer in linear
-   memory, so the host keeps a reference to the memory of the module. env-argc is absent
-   from this list because it carries no pointer and touches no buffer.")
+  '("fs-read-file" "fs-write-file" "env-get-arg" "env-get-var"
+    "fs-open" "fs-read" "fs-write" "fs-seek" "fs-stat"
+    "fs-mkdir" "fs-readdir" "fs-rename" "fs-remove")
+  "The fs and env host shims of issues #75 and #184 that read or write a byte buffer in
+   linear memory, so the host keeps a reference to the memory of the module. env-argc,
+   fs-flush, and fs-close are absent from this list because they carry no pointer and touch
+   no buffer.")
 
 (defun wasm-io-export-memory-p (io-imports)
   "True when the module uses print-str, whose host import reads the bytes of a str from

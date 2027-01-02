@@ -1,0 +1,14 @@
+;; Negative conformance fixture: a pure function calls fs-open (#184).
+;; The checker must reject the module with DRG-E3004.
+(ir-module example/fs-pure
+  (version "0.1")
+  (fns
+    (ir-fn bad
+      (params (p i32) (l i32) (flags i32) (res i32))
+      (ret i32)
+      (effects pure)
+      (locals (r i32))
+      (body
+        (let r i32 (fs-open p l flags res))
+        (return r))))
+  (exports (bad)))

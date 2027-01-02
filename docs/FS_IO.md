@@ -2,24 +2,23 @@
 
 | Field | Value |
 | --- | --- |
-| Status | **Planned (#184), not yet implemented on `main`** |
+| Status | **Implemented (#184)** |
 | Version | 0.1 |
 | License | `AGPL-3.0-or-later` |
 | Related issues | #184 (this document), #75 (whole-file `fs` shims, implemented), #181 (`unsafe` capability and blocks), #179 (`defer` scope cleanup), #186 (async file I/O follow-up) |
 | Provenance | Cleanroom, original work. No third-party source, tables, or runtime code. |
 | Depends on | [CAPABILITIES.md](CAPABILITIES.md), [ABI.md](ABI.md), [BACKEND_NATIVE.md](BACKEND_NATIVE.md), [BACKEND_WASM.md](BACKEND_WASM.md), [DIAGNOSTICS.md](DIAGNOSTICS.md), [SPEC.md](SPEC.md), [CORE_IR.md](CORE_IR.md) |
-| Implementation state | Planned. `main` ships exactly two whole-file shims, `fs-read-file` and `fs-write-file` of issue #75. No descriptor, no directory handle, no `io-error` enum, and no WASI mapping exists. |
+| Implementation state | Implemented on the compiler frontend, Core IR checker, surface lowerer, C99 runtime header (`include/drogen_rt.h`, POSIX and Win32), and WebAssembly backend (`env.fs_*` imports). The 11 streaming built-ins (`fs-open`, `fs-read`, `fs-write`, `fs-seek`, `fs-flush`, `fs-close`, `fs-stat`, `fs-mkdir`, `fs-readdir`, `fs-rename`, `fs-remove`) reuse the `fs` capability tag and `DRG-E3004`/`DRG-E4001` diagnostics, and keep the shipped #75 shims (`fs-read-file`, `fs-write-file`) unchanged. WASI Preview 1 and Preview 2 adapters remain host-embedding mappings specified in sections 6.3 and 6.4. |
 
-This document specifies the follow-up work of issue #184: expanding the whole-file `fs`
-surface of issue #75 into a full, capability gated, streaming file descriptor and directory
-I/O surface that behaves identically on the C99 backend (POSIX and Win32) and on WASI
-Preview 1 and Preview 2.
+This document specifies the design and implementation of issue #184: expanding the whole-file
+`fs` surface of issue #75 into a full, capability gated, streaming file descriptor and
+directory I/O surface across the C99 backend (POSIX and Win32) and the WebAssembly `env.*`
+import boundary (with WASI Preview 1 and Preview 2 host mappings).
 
-Nothing here describes shipped behaviour. [CAPABILITIES.md](CAPABILITIES.md) stays the
-normative record of the `fs` and `env` shims on `main`, and every name, flag, code, and
-argument list below is normative only for the planned scope this document defines. A form
-that is not spelled here is not part of the surface, and a program that uses one is
-`DRG-E4001` until the tracking issues land.
+[CAPABILITIES.md](CAPABILITIES.md) stays the normative record of the shipped #75 `fs` and `env`
+shims (`fs-read-file`, `fs-write-file`, `env-argc`, `env-get-arg`, `env-get-var`). A form that
+is not spelled here or in [CAPABILITIES.md](CAPABILITIES.md) is not part of the surface and is
+rejected with `DRG-E4001`.
 
 ## 1. Purpose and Scope
 

@@ -1044,15 +1044,26 @@
   (not (null (c99-io-entry name))))
 
 (defparameter *c99-host-builtins*
-  '(;; Core IR name, include/drogen_rt.h helper, argument count (issue #75)
+  '(;; Core IR name, include/drogen_rt.h helper, argument count (issues #75 and #184)
     ("fs-read-file" "drg_fs_read_file" 4)
     ("fs-write-file" "drg_fs_write_file" 4)
+    ("fs-open" "drg_fs_open" 4)
+    ("fs-read" "drg_fs_read" 4)
+    ("fs-write" "drg_fs_write" 4)
+    ("fs-seek" "drg_fs_seek" 4)
+    ("fs-flush" "drg_fs_flush" 1)
+    ("fs-close" "drg_fs_close" 1)
+    ("fs-stat" "drg_fs_stat" 3)
+    ("fs-mkdir" "drg_fs_mkdir" 3)
+    ("fs-readdir" "drg_fs_readdir" 4)
+    ("fs-rename" "drg_fs_rename" 4)
+    ("fs-remove" "drg_fs_remove" 3)
     ("env-argc" "drg_env_argc" 0)
     ("env-get-arg" "drg_env_get_arg" 3)
     ("env-get-var" "drg_env_get_var" 4))
-  "The capability gated fs and env host shims of issue #75: the Core IR name, the
-  include/drogen_rt.h helper each one reaches, and the number of i32 word arguments it
-  takes. Every one of them returns an i32 byte count, or -1 when the host operation failed.")
+  "The capability gated fs and env host shims of issues #75 and #184: the Core IR name,
+  the include/drogen_rt.h helper each one reaches, and the number of i32 word arguments it
+  takes.")
 
 (defun c99-host-entry (name)
   "The *c99-host-builtins* entry of name, or nil."

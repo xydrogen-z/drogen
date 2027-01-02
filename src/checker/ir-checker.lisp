@@ -1096,6 +1096,40 @@
     ("fs-write-file"
      (("path-ptr" . "i32") ("path-len" . "i32") ("data-ptr" . "i32") ("data-len" . "i32"))
      "i32" "fs_write_file" ("i32" "i32" "i32" "i32") "fs")
+    ;; streaming file descriptor and directory I/O shims (issue #184, docs/FS_IO.md)
+    ("fs-open"
+     (("path-ptr" . "i32") ("path-len" . "i32") ("flags" . "i32") ("res-ptr" . "i32"))
+     "i32" "fs_open" ("i32" "i32" "i32" "i32") ("fs" "alloc"))
+    ("fs-read"
+     (("handle" . "i32") ("out-ptr" . "i32") ("out-cap" . "i32") ("res-ptr" . "i32"))
+     "i32" "fs_read" ("i32" "i32" "i32" "i32") ("fs" "alloc"))
+    ("fs-write"
+     (("handle" . "i32") ("data-ptr" . "i32") ("data-len" . "i32") ("res-ptr" . "i32"))
+     "i32" "fs_write" ("i32" "i32" "i32" "i32") ("fs" "alloc"))
+    ("fs-seek"
+     (("handle" . "i32") ("offset" . "i32") ("whence" . "i32") ("res-ptr" . "i32"))
+     "i32" "fs_seek" ("i32" "i32" "i32" "i32") ("fs" "alloc"))
+    ("fs-flush"
+     (("handle" . "i32"))
+     "i32" "fs_flush" ("i32") "fs")
+    ("fs-close"
+     (("handle" . "i32"))
+     "i32" "fs_close" ("i32") "fs")
+    ("fs-stat"
+     (("path-ptr" . "i32") ("path-len" . "i32") ("res-ptr" . "i32"))
+     "i32" "fs_stat" ("i32" "i32" "i32") ("fs" "alloc"))
+    ("fs-mkdir"
+     (("path-ptr" . "i32") ("path-len" . "i32") ("mode" . "i32"))
+     "i32" "fs_mkdir" ("i32" "i32" "i32") ("fs" "alloc"))
+    ("fs-readdir"
+     (("dir-handle" . "i32") ("out-ptr" . "i32") ("out-cap" . "i32") ("res-ptr" . "i32"))
+     "i32" "fs_readdir" ("i32" "i32" "i32" "i32") ("fs" "alloc"))
+    ("fs-rename"
+     (("old-ptr" . "i32") ("old-len" . "i32") ("new-ptr" . "i32") ("new-len" . "i32"))
+     "i32" "fs_rename" ("i32" "i32" "i32" "i32") ("fs" "alloc"))
+    ("fs-remove"
+     (("path-ptr" . "i32") ("path-len" . "i32") ("flags" . "i32"))
+     "i32" "fs_remove" ("i32" "i32" "i32") ("fs" "alloc"))
     ("env-argc" () "i32" "env_argc" () "env")
     ("env-get-arg"
      (("index" . "i32") ("out-ptr" . "i32") ("out-cap" . "i32"))
@@ -1103,10 +1137,11 @@
     ("env-get-var"
      (("name-ptr" . "i32") ("name-len" . "i32") ("out-ptr" . "i32") ("out-cap" . "i32"))
      "i32" "env_get_var" ("i32" "i32" "i32" "i32") "env"))
-  "The capability gated fs and env host shims of issue #75, keyed by Core IR name.
-   Every entry is (name parameters return-type wasm-import-field wasm-parameter-types
-   effect), so the checked signature, the WebAssembly import, and the C99 helper of one
-   shim always agree.")
+  "The capability gated fs and env host shims of issues #75 and #184, keyed by Core IR
+   name. Every entry is (name parameters return-type wasm-import-field wasm-parameter-types
+   effect), where effect is either one effect tag string or a list of effect tag strings,
+   so the checked signature, the WebAssembly import, and the C99 helper of one shim
+   always agree.")
 
 (defun ir-host-builtin-p (name)
   "True when name is one of the capability gated fs or env host shims."
@@ -1118,15 +1153,20 @@
   (and (stringp name) (assoc name *ir-host-builtins* :test #'string=)))
 
 (defun ir-host-builtin-effect (entry)
-  "The effect tag a *ir-host-builtins* entry requires on its caller."
+  "The effect tag (or list of effect tags) a *ir-host-builtins* entry requires."
   (sixth entry))
+
+(defun ir-host-builtin-effects (entry)
+  "The list of effect tags a *ir-host-builtins* entry requires on its caller."
+  (let ((eff (ir-host-builtin-effect entry)))
+    (if (listp eff) eff (list eff))))
 
 (defun ir-host-builtin-signature (entry)
   "The built-in signature of one *ir-host-builtins* entry."
   (make-ir-signature :name (first entry)
                      :params (second entry)
                      :ret (third entry)
-                     :effects (list (ir-host-builtin-effect entry))
+                     :effects (ir-host-builtin-effects entry)
                      :import-p t))
 
 (defparameter *ir-capability-builtins*

@@ -1,0 +1,38 @@
+;; Positive conformance fixture: all 11 capability gated fd and directory I/O shims (#184).
+(ir-module example/fs-io
+  (version "0.1")
+  (imports)
+  (globals)
+  (types)
+  (fns
+    (ir-fn exercise-all
+      (params (p i32) (l i32) (p2 i32) (l2 i32) (buf i32) (cap i32) (res i32))
+      (ret i32)
+      (effects fs alloc)
+      (locals (e0 i32) (h i32) (e1 i32) (e2 i32) (e3 i32) (e4 i32) (e5 i32)
+              (e6 i32) (e7 i32) (e8 i32) (e9 i32) (e10 i32))
+      (body
+        (let e0 i32 (fs-open p l 11i32 res))
+        (let h i32 (mem-load-i32 res))
+        (let e1 i32 (fs-write h buf cap res))
+        (let e2 i32 (fs-seek h 0i32 0i32 res))
+        (let e3 i32 (fs-read h buf cap res))
+        (let e4 i32 (fs-flush h))
+        (let e5 i32 (fs-close h))
+        (let e6 i32 (fs-stat p l res))
+        (let e7 i32 (fs-mkdir p l 7i32))
+        (let e8 i32 (fs-readdir h buf cap res))
+        (let e9 i32 (fs-rename p l p2 l2))
+        (let e10 i32 (fs-remove p l 0i32))
+        (return e0)))
+    (ir-fn close-only
+      (params (h i32))
+      (ret i32)
+      (effects fs)
+      (locals (r i32) (r2 i32))
+      (body
+        (let r i32 (fs-flush h))
+        (let r2 i32 (fs-close h))
+        (return r2))))
+  (exports (exercise-all (capability fs))
+           (close-only (capability fs))))

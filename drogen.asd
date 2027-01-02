@@ -134,6 +134,8 @@
                (:file "tests/bindgen-tests")
                ;; extended FFI: structs, pointers, views, and callbacks (#182)
                (:file "tests/ffi-ext-tests")
+               ;; capability gated POSIX/Win32 fd and directory I/O (#184)
+               (:file "tests/fs-io-tests")
                (:file "tests/suite"))
   :perform (test-op (o s)
              (uiop:symbol-call :drogen/tests :run)))
