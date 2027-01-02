@@ -29,6 +29,7 @@
                   (run-assoc-fn-tests)
                   (run-comptime-tests)
                   (run-sourcemap-tests)
+                  (run-stack-aggregates-tests)
                   (run-lint-tests)
                   (run-doc-tests)
                   (run-bindgen-tests))))

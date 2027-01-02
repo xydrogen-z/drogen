@@ -813,14 +813,17 @@
 
 (defparameter *ssa-read-heads*
   '("load" "field-get" "array-get" "tag-get" "global-get"
-    "ptr-read" "bytes-get" "slice-get" "enum-tag" "enum-payload")
+    "ptr-read" "bytes-get" "slice-get" "enum-tag" "enum-payload"
+    "stack-field-get" "stack-array-get")
   "The Core IR instructions that read memory, per docs/SSA_OPTIMIZER.md section 3.5.")
 
 (defparameter *ssa-write-heads*
-  '("store" "field-set" "array-set" "global-set" "ptr-write" "enum-set")
+  '("store" "field-set" "array-set" "global-set" "ptr-write" "enum-set"
+    "stack-field-set" "stack-array-set" "stack-copy")
   "The Core IR instructions that write memory, per docs/SSA_OPTIMIZER.md section 3.5.")
 
-(defparameter *ssa-alloc-heads* '("alloc" "region-push" "region-pop" "closure-make")
+(defparameter *ssa-alloc-heads* '("alloc" "region-push" "region-pop" "closure-make"
+                                  "stack-alloc")
   "The Core IR instructions that allocate.")
 
 (defparameter *ssa-barrier-heads*
@@ -832,7 +835,7 @@
 (defparameter *ssa-callee-first-heads*
   '("call" "call-indirect" "binop" "unop" "global-get" "global-set"
     "struct-size" "array-size" "array-len" "enum-size" "alloc" "fn-ref"
-    "addr-of")
+    "addr-of" "stack-alloc")
   "The instruction heads whose first operand slot names a callee or a type instead of a
    value, so that the operator and element extraction skips it.")
 

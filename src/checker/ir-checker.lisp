@@ -2057,6 +2057,18 @@
        (values (ir-check-array-get node scope labels sig) scope))
       ((string= head "array-set")
        (values (ir-check-array-set node scope labels sig) scope))
+      ((string= head "stack-alloc")
+       (values (ir-check-stack-alloc node) scope))
+      ((string= head "stack-copy")
+       (values (ir-check-stack-copy node scope sig) scope))
+      ((string= head "stack-field-get")
+       (values (ir-check-stack-field-get node scope sig) scope))
+      ((string= head "stack-field-set")
+       (values (ir-check-stack-field-set node scope sig) scope))
+      ((string= head "stack-array-get")
+       (values (ir-check-stack-array-get node scope sig) scope))
+      ((string= head "stack-array-set")
+       (values (ir-check-stack-array-set node scope sig) scope))
       ((string= head "str-len") (values (ir-check-str-len node scope sig) scope))
       ((string= head "bytes-len") (values (ir-check-bytes-len node scope sig) scope))
       ((string= head "bytes-get") (values (ir-check-bytes-get node scope labels sig) scope))
@@ -2793,11 +2805,13 @@
          (inline (and (null entry) (ir-type-fields type-node))))
     (cdr (assoc field (or (and entry (cdr entry)) inline) :test #'string=))))
 
-(defun ir-check-field-access (node scope sig)
+(defun ir-check-field-access (node scope sig &key (require-alloc t))
   "Validate the pointer, the owning type, and the field label shared by field-get and
    field-set, and return the canonical type of the accessed field.
-   A field access reads or writes linear memory, so it requires the alloc effect of
-   docs/CORE_IR.md section 5 exactly like a mem-load or a mem-store primitive."
+   An arena field access reads or writes linear memory, so it requires the alloc effect of
+   docs/CORE_IR.md section 5 exactly like a mem-load or a mem-store primitive. The stack
+   field access of issue #170 reaches the same offset inside the shadow stack frame of the
+   current function, so REQUIRE-ALLOC is nil there and the check is otherwise identical."
   (let* ((kids (ir-children node))
          (pointer (second kids))
          (type-node (third kids))
@@ -2805,7 +2819,8 @@
          (pointer-type (and pointer (ir-atom-type pointer scope sig)))
          (field (ir-symbol-name field-node))
          (declared (and field (ir-field-lookup type-node field))))
-    (ir-require-effect "alloc" (ir-span node) sig (ir-head node))
+    (when require-alloc
+      (ir-require-effect "alloc" (ir-span node) sig (ir-head node)))
     (when (and pointer-type (not (string= pointer-type "i32")))
       (ir-diag "DRG-E3003" (ir-span pointer)
                :expected "i32"
@@ -2987,6 +3002,199 @@
        (ir-require-effect "alloc" (ir-span node) sig "array-set")
        (ir-check-array-operands node scope sig :store)))
     "unit"))
+
+;;; -------------------------------------------------------------------------------------
+;;; Stack-allocated aggregates (issue #170)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; A stack aggregate is a struct or a fixed-size array that lives in the shadow stack
+;;; frame of the function that created it instead of in the arena of docs/CORE_IR.md
+;;; section 3.5. The frame is the caller owned region of docs/ABI.md section 5.2, so
+;;; building, reading, writing, copying, passing, and returning one of these values needs
+;;; no alloc effect and no heap byte at all. Six instructions address a stack aggregate:
+;;;
+;;;   (stack-alloc Type)                    -> i32  ! (pure)
+;;;   (stack-field-get ptr Type field)      -> T    ! (pure)
+;;;   (stack-field-set ptr Type field val)  -> unit ! (pure)
+;;;   (stack-array-get ptr Type idx)        -> T    ! (pure), traps when idx is out of range
+;;;   (stack-array-set ptr Type idx val)    -> unit ! (pure), traps when idx is out of range
+;;;   (stack-copy dst src Type)             -> unit ! (pure)
+;;;
+;;; The layout of the aggregate is the one of docs/ABI.md section 4.1 for a struct and
+;;; section 4.2 for a fixed-size array, read through the same helpers the arena allocated
+;;; instructions use, so the two kinds of aggregate can never disagree about a byte. What
+;;; changes is where the bytes live: the address a stack-alloc yields points into the
+;;; shadow stack frame of the current function rather than into the bump arena.
+
+(defun ir-stack-aggregate-layout (type-node &optional fields-table arrays-table)
+  "The (values kind size align) of one stack aggregate type node, or (values nil nil nil).
+   KIND is :struct or :array, SIZE is the byte size including padding, and ALIGN is the
+   natural alignment of docs/ABI.md sections 4.1 and 4.2. A type node that names neither a
+   struct nor a fixed-size array, including a scalar or a declared enum, yields nil so the
+   caller reports a diagnostic."
+  (let ((fields (ir-struct-fields-for type-node fields-table)))
+    (if fields
+        (multiple-value-bind (entries total align) (ir-struct-layout fields)
+          (if (and entries total (> total 0))
+              (values :struct total align)
+              (values nil nil nil)))
+        (let ((decl (ir-array-decl-for type-node arrays-table)))
+          (if (null decl)
+              (values nil nil nil)
+              (multiple-value-bind (stride align total)
+                  (ir-array-layout (car decl) (cdr decl))
+                (if (and stride total (> total 0))
+                    (values :array total align)
+                    (values nil nil nil))))))))
+
+(defun ir-check-stack-aggregate-type (node type-node context)
+  "Report DRG-E3001 when TYPE-NODE does not name a stack aggregate, and return the kind."
+  (multiple-value-bind (kind size align) (ir-stack-aggregate-layout type-node)
+    (declare (ignore size align))
+    (unless kind
+      (ir-diag "DRG-E3001" (ir-span (or type-node node))
+               :expected "a declared struct or fixed-size array type"
+               :found (ir-describe type-node)
+               :message (format nil "~A does not name a stack aggregate." context)
+               :repair-hint "declare it with (types (ir-type Name (struct ...) (layout ...))) or (ir-type Name (array T N) (layout ...))"))
+    kind))
+
+(defun ir-check-stack-address (node scope sig operand what)
+  "Report DRG-E3003 when the OPERAND of a stack instruction is not an i32 address."
+  (let ((type (and operand (ir-atom-type operand scope sig))))
+    (when (and type (not (string= type "i32")))
+      (ir-diag "DRG-E3003" (ir-span operand)
+               :expected "i32"
+               :found type
+               :message (format nil "The ~A of ~A must have type i32."
+                                what (ir-head node))
+               :repair-hint "pass the address a stack-alloc yields"))
+    type))
+
+(defun ir-check-stack-alloc (node)
+  "Check (stack-alloc Type) and return the i32 type of the frame address it yields.
+   The instruction reserves a fresh zero-filled slot of the declared struct or fixed-size
+   array type in the shadow stack frame of the enclosing function, so it needs no effect
+   at all: a function that only builds, reads, writes, and copies stack aggregates stays
+   pure."
+  (let* ((kids (ir-children node))
+         (type-node (second kids)))
+    (cond
+      ((/= (length kids) 2)
+       (ir-diag "DRG-E3002" (ir-span node)
+                :expected "(stack-alloc Type)"
+                :found (format nil "~D operands" (1- (length kids)))
+                :message "A stack-alloc instruction takes exactly one aggregate type name."
+                :repair-hint "write (stack-alloc point)"))
+      (t (ir-check-stack-aggregate-type node type-node "The stack-alloc operand")))
+    "i32"))
+
+(defun ir-check-stack-copy (node scope sig)
+  "Check (stack-copy dst src Type) and return unit.
+   The copy transfers the full byte range of the declared aggregate from the source slot to
+   the destination slot, which is the value semantics of docs/ABI.md section 5.2: the two
+   slots hold identical bytes afterwards, padding included."
+  (let* ((kids (ir-children node))
+         (destination (second kids))
+         (source (third kids))
+         (type-node (fourth kids)))
+    (cond
+      ((/= (length kids) 4)
+       (ir-diag "DRG-E3002" (ir-span node)
+                :expected "(stack-copy dst src Type)"
+                :found (format nil "~D operands" (1- (length kids)))
+                :message "A stack-copy instruction takes exactly three operands."
+                :repair-hint "write (stack-copy dst src point)"))
+      (t
+       (ir-check-stack-address node scope sig destination "destination")
+       (ir-check-stack-address node scope sig source "source")
+       (ir-check-stack-aggregate-type node type-node "The stack-copy operand")))
+    "unit"))
+
+(defun ir-check-stack-field-get (node scope sig)
+  "Check (stack-field-get pointer Type field) and return the type of the field.
+   A stack field access reaches the same deterministic offset of docs/ABI.md section 4.1 a
+   field-get reaches, but it addresses the shadow stack frame, so it needs no effect."
+  (or (ir-check-field-access node scope sig :require-alloc nil) "unit"))
+
+(defun ir-check-stack-field-set (node scope sig)
+  "Check (stack-field-set pointer Type field value) and return unit."
+  (let* ((declared (ir-check-field-access node scope sig :require-alloc nil))
+         (value (nth 4 (ir-children node)))
+         (value-type (and value (ir-atom-type value scope sig))))
+    (when (and declared value-type (not (string= declared value-type)))
+      (ir-diag "DRG-E3003" (ir-span value)
+               :expected declared
+               :found value-type
+               :message (format nil "The stored value has type ~A where the field type is ~A."
+                                value-type declared)
+               :repair-hint (format nil "store a ~A value" declared)))
+    "unit"))
+
+(defun ir-check-stack-array-get (node scope sig)
+  "Check (stack-array-get ptr Name idx) and return the element type of the array.
+   The index is bounds checked exactly like the arena allocated array-get, and the access
+   needs no effect because it addresses the shadow stack frame."
+  (let ((kids (ir-children node)))
+    (cond
+      ((/= (length kids) 4)
+       (ir-diag "DRG-E3002" (ir-span node)
+                :expected "(stack-array-get ptr Name idx)"
+                :found (format nil "~D operands" (1- (length kids)))
+                :message "A stack-array-get instruction takes exactly three operands."
+                :repair-hint "write (stack-array-get ptr Vec4 idx)")
+       "unit")
+      (t (or (ir-check-array-operands node scope sig :load) "unit")))))
+
+(defun ir-check-stack-array-set (node scope sig)
+  "Check (stack-array-set ptr Name idx val) and return unit."
+  (let ((kids (ir-children node)))
+    (cond
+      ((/= (length kids) 5)
+       (ir-diag "DRG-E3002" (ir-span node)
+                :expected "(stack-array-set ptr Name idx val)"
+                :found (format nil "~D operands" (1- (length kids)))
+                :message "A stack-array-set instruction takes exactly four operands."
+                :repair-hint "write (stack-array-set ptr Vec4 idx value)"))
+      (t (ir-check-array-operands node scope sig :store)))
+    "unit"))
+
+;;; -------------------------------------------------------------------------------------
+;;; Shadow stack frame layout (issue #170)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; The sites of one function body are laid out in one deterministic frame: a
+;;; (stack-alloc Type) site is aligned up to the natural alignment of its type, takes
+;;; size-of(Type) bytes, and the frame size is the total rounded up to eight. Both backends
+;;; and the checker read the same offsets from this one helper, so a frame address means
+;;; the same byte on either backend.
+
+(defun ir-stack-frame-layout (body-nodes &optional fields-table arrays-table)
+  "The shadow stack frame layout of the stack-alloc sites of one function body.
+   Returns (values total offsets), where total is the frame byte size rounded up to eight
+   and offsets is an eq hash table mapping each stack-alloc node to its byte offset in the
+   frame. Sites are laid out in source order, each one aligned up to the natural alignment
+   of its type, so the layout is a pure function of the body text."
+  (let ((cursor 0)
+        (max-align 1)
+        (offsets (make-hash-table :test #'eq)))
+    (labels ((walk (node)
+               (when (ir-node-list-p node)
+                 (let ((head (ir-head node))
+                       (kids (ir-children node)))
+                   (when (and head (string= head "stack-alloc"))
+                     (multiple-value-bind (kind size align)
+                         (ir-stack-aggregate-layout (second kids) fields-table arrays-table)
+                       (declare (ignore kind))
+                       (when (and size (> size 0))
+                         (let* ((capped (min align *ir-max-align*))
+                                (at (ir-align-up cursor capped)))
+                           (setf (gethash node offsets) at)
+                           (setf cursor (+ at size))
+                           (setf max-align (max max-align capped))))))
+                   (dolist (kid kids) (walk kid))))))
+      (dolist (node body-nodes) (walk node)))
+    (values (ir-align-up cursor 8) offsets)))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; View primitives (issue #67)

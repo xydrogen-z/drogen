@@ -7,7 +7,7 @@
 | License | `AGPL-3.0-or-later` |
 | Provenance | Cleanroom, original work. No third-party source, compiler tables, or emitter tables. |
 | Issue | #68 (Specify deterministic memory layout and ABI) |
-| Implementation state | Implemented for every feature of section 0.1; section 0.2 is the exhaustive list of what is still planned. The scalar carriers, the io hooks `print-i32`, `print-str`, `print-i64`, `print-f64`, and `proc-exit`, the fs and env host shims `fs-read-file`, `fs-write-file`, `env-argc`, `env-get-arg`, and `env-get-var` of [CAPABILITIES.md](CAPABILITIES.md), the 64 KiB linear memory primitives, the deterministic arena, the C99 identifier escaping, the `drg_trap` path, the struct layout of section 4.1 with its `field-get`, `field-set`, and `struct-size` instructions, the fixed-size array layout of section 4.2 with its `array-get`, `array-set`, `array-size`, and `array-len` instructions, and the tagged union layout of section 4.3 with its `enum-set`, `enum-is`, `enum-payload`, `enum-size`, `enum-tag`, and exhaustive `match` instructions, and the fat pointer view layout of section 5 with its static data region and the `str-len`, `bytes-len`, `bytes-get`, `slice-len`, and `slice-get` primitives of issue #67 exist today. Multi-module linking is done at compile time by flattening the import graph into one Core IR module with `<module>__<name>` mangled names (`src/modules/loader.lisp`, issue #69), so no cross-module Wasm import exists. Aggregate **values** as function operands and aggregate passing (section 6.5) remain planned. |
+| Implementation state | Implemented for every feature of section 0.1; section 0.2 is the exhaustive list of what is still planned. The stack-allocated aggregates of section 5.2 are implemented in both backends, so a pure function can build and pass a small struct or fixed-size array with no `alloc` effect and no arena byte. The scalar carriers, the io hooks `print-i32`, `print-str`, `print-i64`, `print-f64`, and `proc-exit`, the fs and env host shims `fs-read-file`, `fs-write-file`, `env-argc`, `env-get-arg`, and `env-get-var` of [CAPABILITIES.md](CAPABILITIES.md), the 64 KiB linear memory primitives, the deterministic arena, the C99 identifier escaping, the `drg_trap` path, the struct layout of section 4.1 with its `field-get`, `field-set`, and `struct-size` instructions, the fixed-size array layout of section 4.2 with its `array-get`, `array-set`, `array-size`, and `array-len` instructions, and the tagged union layout of section 4.3 with its `enum-set`, `enum-is`, `enum-payload`, `enum-size`, `enum-tag`, and exhaustive `match` instructions, and the fat pointer view layout of section 5 with its static data region and the `str-len`, `bytes-len`, `bytes-get`, `slice-len`, and `slice-get` primitives of issue #67 exist today. Multi-module linking is done at compile time by flattening the import graph into one Core IR module with `<module>__<name>` mangled names (`src/modules/loader.lisp`, issue #69), so no cross-module Wasm import exists. Aggregate **values** as function operands and aggregate passing (section 6.5) remain planned. |
 | Depends on | `docs/CORE_IR.md`, `docs/BACKEND_WASM.md`, `docs/BACKEND_NATIVE.md` |
 
 This document is the normative application binary interface of Drogen. It fixes how every
@@ -41,13 +41,14 @@ of both backends and covered by the test suite, or it is planned and refused.
 | Fixed-size array layout of section 4.2 with `array-get`, `array-set`, `array-size`, and `array-len` (issue #62) | Implemented (v0.1) | Implemented (v0.1) | section 4.2, `docs/CORE_IR.md` section 4.5.2 |
 | Tagged union layout of section 4.3 with `enum-set`, `enum-is`, `enum-payload`, `enum-size`, `enum-tag`, and the exhaustive `match` (issue #63) | Implemented (v0.1) | Implemented (v0.1) | section 4.3, `docs/CORE_IR.md` section 4.5.3 |
 | Fat pointer views `str`, `bytes`, `slice<T>` of section 5 with the static data region and the `str-len`, `bytes-len`, `bytes-get`, `slice-len`, and `slice-get` primitives (issue #67) | Implemented (v0.1) | Implemented (v0.1) | section 5, `docs/BACKEND_WASM.md` |
+| Stack-allocated structs and fixed-size arrays of section 5.2 with the `stack-alloc`, `stack-field-get`, `stack-field-set`, `stack-array-get`, `stack-array-set`, and `stack-copy` instructions (issue #170) | Implemented | Implemented | section 5.2, `docs/CORE_IR.md` section 4.5.5 |
 
 ### 0.2 Planned target ABI
 
 | Feature | State | Refusal today |
 | --- | --- | --- |
-| Aggregate values as operands, and `tuple`, `opt`, `res` (a fixed-size array, a struct, and an enum of scalar payloads are addressed only through the instructions of section 0.1) | Planned (sections 4 and 5) | `DRG-E4001` |
-| Fat pointer passing and aggregate passing rules | Planned (section 6.5) | `DRG-E4001` |
+| Aggregate values as operands, and `tuple`, `opt`, `res` (a fixed-size array, a struct, and an enum of scalar payloads are addressed only through the instructions of section 0.1) | Planned (sections 4, 5, and 5.3) | `DRG-E4001` |
+| Fat pointer passing and aggregate passing rules beyond the two conventions of section 6.5 | Planned (section 6.5) | `DRG-E4001` |
 | Multi-module imports are resolved at compile time, not through a Wasm import (section 6.3) | Implemented (issue #69) | n/a |
 | Arena and region allocation beyond the implemented bump arena, and the `region-push` and `region-pop` instructions | Planned (sections 3.3 and 4) | `DRG-E4001` |
 | Capability namespaces beyond `io`, `fs`, and `env` | Planned (section 7.2) | `DRG-E4001` |
@@ -444,40 +445,80 @@ Storage rule of the MVP:
   frees, so the slot outlives the form that created it. Because the promotion allocates,
   `(addr-of place)` carries the `alloc` effect on its caller.
 
-## 5.2 Stack-Allocated Aggregates: Structs and Fixed-Size Arrays (Planned, #170)
+## 5.2 Stack-Allocated Aggregates: Structs and Fixed-Size Arrays (Implemented, #170)
 
-**Planned (#170), not implemented on `main` yet.** Both backends refuse stack-allocated
-aggregates with `DRG-E4001` until issue #170 lands. This section is the normative target
-the implementation MUST satisfy.
+**Implemented in both backends.** Six Core IR instructions of
+[CORE_IR.md](CORE_IR.md) section 4.5.5 address a struct of section 4.1 or a fixed-size
+array of section 4.2 through the shadow stack frame of the enclosing function:
 
-Scope:
+| Core IR | Signature | Meaning |
+| --- | --- | --- |
+| `(stack-alloc Type)` | `() -> i32` | reserves one zero-filled frame slot of `Type` and yields its address |
+| `(stack-field-get ptr Type field)` | `(i32) -> field-type` | reads one field at the offset of section 4.1 |
+| `(stack-field-set ptr Type field value)` | `(i32) -> unit` | writes one field at the offset of section 4.1 |
+| `(stack-array-get ptr Type idx)` | `(i32 i32) -> element-type` | bounds-checked read, trapping when `idx < 0` or `idx >= N` |
+| `(stack-array-set ptr Type idx value)` | `(i32 i32) -> unit` | bounds-checked write, trapping the same way |
+| `(stack-copy dst src Type)` | `(i32 i32) -> unit` | copies the whole value of `Type` from `src` to `dst` |
 
-- Zero-heap value structs and fixed-size arrays. These aggregates do not require the arena
-  bump allocator and do not carry the `alloc` effect.
-- Layout reuses the `struct` rules of section 4.1 and the fixed-size array rules of section 4.2:
-  the same `size` and `align` values apply, including alignment padding and zero-filled
-  padding bytes.
-- Value semantics: assignment copies the full byte range, including padding, and two equal
-  values have identical byte ranges.
+None of the six carries an effect, so the `alloc` effect is not needed anywhere: a
+function that only builds, reads, writes, copies, and passes stack aggregates stays
+`pure`. The layout of the aggregate itself is unchanged, so a stack aggregate and an arena
+aggregate of the same type have the same size, the same alignment, and the same field
+offsets.
 
-WebAssembly (MVP) shadow stack:
+The shadow stack:
 
-- Each function frame reserves a region aligned down from the stack top by `align` of the
-  aggregate, sized to `size` of the aggregate. The frame is restored on every function exit,
-  including trap paths, so no aggregate storage escapes the call.
-- Caller-allocated return slot (`sret`): an aggregate larger than one scalar word is returned
-  through a caller-provided slot whose address is passed as a hidden leading parameter. The
-  callee writes the full byte range into the slot before returning.
-- Single-scalar packing is optional and only when documented deterministically: an aggregate
-  whose size and alignment are both at most one scalar word MAY be returned in a single
-  scalar register, and the choice MUST be recorded in this document before use.
+- The shadow stack is the region at the top of the first 64 KiB page and it grows down.
+  The byte address `DRG_STACK_TOP` of 65536 is the initial value of the stack pointer of the
+  module; the frame pointer is eight byte aligned after every reservation, and every frame
+  byte lies inside the page the Memory section of section 3.1 declares.
+- A function frame holds every `(stack-alloc Type)` site of its body, in source order, each
+  one aligned up to the natural alignment of its type, and its size is the total rounded up
+  to eight. The frame address of a site is the frame base plus that fixed offset, so the
+  offsets of one function are a pure function of its body text.
+- The frame is reserved once on entry and released on every exit, so a return always leaves
+  the stack pointer where the caller left it. A trap ends the whole computation of section
+  6.6 and therefore needs no release.
+- The shadow stack shares the first page with the arena of section 3.3: the arena grows up
+  from the heap base and the stack grows down from the top of the page. A module that uses
+  both MUST keep the sum of its arena use and its deepest frame inside the page; the region
+  map of section 3.3 is where the separated regions of a later version are planned.
 
-C99 backend:
+Value semantics:
 
-- Automatic C99 struct and array local variables are passed and returned by value under
-  strict `-std=c99 -Wall -Wextra -Werror`.
-- No aliasing or undefined-behavior assumptions are made; equality with the WebAssembly
-  shadow-stack semantics is deterministic.
+- A `stack-copy` transfers the layout of the type, one transfer per struct field or per
+  array element, so a copied value keeps the padding of its source. Padding is always zero
+  by invariant 2, so two equal values have identical byte ranges.
+- Passing an aggregate by value is passing the `i32` address of a frame slot that holds the
+  value, exactly like section 6.5. A caller that wants the callee to own its own copy
+  reserves a second slot and fills it with `stack-copy` first.
+- Returning an aggregate by value uses the sret rule of section 6.5: the caller reserves the
+  destination slot, passes its address as the leading `i32` parameter, and the callee writes
+  the value into it with `stack-copy`. The call returns `unit` and the caller reads its own
+  slot. No aggregate is ever returned in a register, so there is no single-scalar packing
+  case to document.
+- A frame address MUST NOT escape the call that created it. The v0.1 subset does not check
+  the rule statically, so a program that stores a frame address where a later call can read
+  it is invalid.
+
+| | WebAssembly backend | C99 backend |
+| --- | --- | --- |
+| Frame storage | a mutable `i32` global holding the stack pointer, initialized to `DRG_STACK_TOP`; the prologue subtracts the frame size and rounds down to eight, the epilogue adds it back | the `drg_stack_pointer` of `include/drogen_rt.h`, reserved with `drg_stack_enter`, released with `drg_stack_leave`, and addressed with `drg_stack_addr` |
+| Field and element transfer | the same `*ir-memory-ops*` load and store opcodes the arena instructions use, at the same offsets | the same `drg_mem_load_<suffix>` and `drg_mem_store_<suffix>` helpers the arena instructions use, at the same offsets |
+| Value copy | one load and one store per field or element, in index order | one load and one store per field or element, in index order |
+| Host aggregate types | none | none: invariant 5 holds, so the generated unit declares no C struct and no C array type |
+
+The two backends therefore agree on every byte of a shadow stack frame, and neither of them
+reaches an arena helper for a stack aggregate. The C99 emission is strict C99 under
+`-std=c99 -Wall -Wextra -Werror`, and no aliasing or undefined-behaviour assumption is made
+anywhere in it.
+
+## 5.3 Planned Aggregate Operands
+
+Aggregate **values** as operands, and the `tuple`, `opt`, and `res` types as operands,
+remain planned: a fixed-size array, a struct, and an enum of scalar payloads are addressed
+only through the instructions of section 0.1 and, for the shadow stack, of section 5.2.
+Aggregate passing rules beyond the two conventions of section 6.5 are planned as well.
 
 ## 6. Function Calling Convention and Name Mangling
 

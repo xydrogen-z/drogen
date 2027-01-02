@@ -107,6 +107,14 @@
   "The stack of enclosing (loop [(var T init) ...] body ...) headers of the function being
   emitted, innermost first. Each entry is the ((name . type) ...) alist of one header.")
 
+(defvar *c99-stack-offsets* nil
+  "An eq hash table mapping every (stack-alloc Type) node of the function being emitted to
+  its byte offset inside that function's shadow stack frame of issue #170.")
+
+(defvar *c99-stack-frame-size* 0
+  "The byte size of the shadow stack frame of the function being emitted, rounded up to
+  eight, or zero when the function reserves no stack aggregate.")
+
 (defstruct c99-function
   (name "" :type string)
   (node nil)
@@ -309,6 +317,9 @@
       ((string= head "field-get") (c99-field-access-expression node :load))
       ((string= head "struct-size") (c99-struct-size-text node))
       ((string= head "array-get") (c99-array-access-expression node :load))
+      ((string= head "stack-alloc") (c99-stack-alloc-expression node))
+      ((string= head "stack-field-get") (c99-field-access-expression node :load))
+      ((string= head "stack-array-get") (c99-array-access-expression node :load))
       ((member head '("array-size" "array-len") :test #'string=)
        (c99-array-const-text node head))
       ((member head '("enum-size" "enum-tag") :test #'string=)
@@ -1278,6 +1289,83 @@
         (t (format nil "~D" (if (string= head "array-len") length total)))))))
 
 ;;; -------------------------------------------------------------------------------------
+;;; Stack aggregate lowering (issue #170)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; A stack aggregate lives in the shadow stack frame of docs/ABI.md section 5.2, which the
+;;; runtime header keeps in the drg_stack_pointer of include/drogen_rt.h. The frame
+;;; reservation of the function prologue subtracts the frame size from that pointer and
+;;; rounds it down to eight, so the pointer itself is the frame base and a stack-alloc site
+;;; is one drg_i32_add of its deterministic offset. No C aggregate type is declared
+;;; anywhere: the generated unit keeps the byte oriented model of docs/ABI.md invariant 5
+;;; and transfers a field, an element, or a whole value through the very same
+;;; drg_mem_load_<suffix> and drg_mem_store_<suffix> helpers the arena reaches, so the two
+;;; backends agree about every byte of the shadow stack.
+
+(defun c99-stack-alloc-expression (node)
+  "The C99 expression text of (stack-alloc Type): the frame address of its slot."
+  (let ((offset (and *c99-stack-offsets* (gethash node *c99-stack-offsets*))))
+    (cond
+      ((null offset)
+       (c99-fail (ir-span node)
+                 (format nil "the stack aggregate ~A"
+                         (or (ir-symbol-name (second (ir-children node))) "in this position")))
+       "0")
+      (t (format nil "drg_stack_addr(~D)" offset)))))
+
+(defun c99-stack-copy-line (entry destination source indent)
+  "The C99 line of one field or element transfer of a stack copy, or nil."
+  (let* ((field-type (second entry))
+         (offset (third entry))
+         (load (ir-field-memory-op field-type :load))
+         (store (ir-field-memory-op field-type :store)))
+    (when (and load store)
+      (let ((source-address (format nil "drg_i32_add(~A, ~D)"
+                                    (c99-expression source) offset))
+            (destination-address (format nil "drg_i32_add(~A, ~D)"
+                                         (c99-expression destination) offset)))
+        (format nil "~A~A(~A, ~A(~A));"
+                indent
+                (c99-memory-helper-name (first store))
+                destination-address
+                (c99-memory-helper-name (first load))
+                source-address)))))
+
+(defun c99-stack-copy-lines (node level)
+  "The C99 statement lines of (stack-copy dst src type).
+   The copy walks the scalar layout of the type: one field per field of a struct, one
+   element per element of a fixed-size array. Both slots start zero filled, so the padding
+   bytes of the source are zero and the destination keeps the same padding, which is the
+   value semantics of docs/ABI.md section 5.2."
+  (let* ((kids (ir-children node))
+         (destination (second kids))
+         (source (third kids))
+         (type-node (fourth kids))
+         (indent (c99-indent level))
+         (fields (ir-struct-fields-for type-node *c99-types*))
+         (lines '()))
+    (cond
+      (fields
+       (multiple-value-bind (entries total align) (ir-struct-layout fields)
+         (declare (ignore total align))
+         (dolist (entry entries)
+           (let ((line (c99-stack-copy-line entry destination source indent)))
+             (when line (push line lines))))))
+      (t
+       (multiple-value-bind (element length stride align total)
+           (ir-array-info type-node *c99-arrays*)
+         (declare (ignore align))
+         (if (null total)
+             (c99-fail (ir-span node)
+                       (format nil "the stack aggregate ~A"
+                               (or (ir-symbol-name type-node) "in this position")))
+             (dotimes (index length)
+               (let ((line (c99-stack-copy-line (list nil element (* index stride))
+                                                destination source indent)))
+                 (when line (push line lines))))))))
+    (nreverse lines)))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Enum lowering (issue #63)
 ;;; -------------------------------------------------------------------------------------
 ;;;
@@ -1745,6 +1833,17 @@
             (list (format nil "~A~A;" indent (c99-array-access-expression node :store))))
            ((string= head "array-get")
             (list (format nil "~A(void)(~A);" indent (c99-array-access-expression node :load))))
+           ((string= head "stack-field-set")
+            (list (format nil "~A~A;" indent (c99-field-access-expression node :store))))
+           ((string= head "stack-field-get")
+            (list (format nil "~A(void)(~A);" indent (c99-field-access-expression node :load))))
+           ((string= head "stack-array-set")
+            (list (format nil "~A~A;" indent (c99-array-access-expression node :store))))
+           ((string= head "stack-array-get")
+            (list (format nil "~A(void)(~A);" indent (c99-array-access-expression node :load))))
+           ((string= head "stack-alloc")
+            (list (format nil "~A(void)(~A);" indent (c99-stack-alloc-expression node))))
+           ((string= head "stack-copy") (c99-stack-copy-lines node level))
            ((member head '("array-size" "array-len") :test #'string=)
             (list (format nil "~A(void)(~A);" indent (c99-array-const-text node head))))
            ((member head '("enum-size" "enum-tag") :test #'string=)
@@ -1832,6 +1931,14 @@
                (c99-body-lines (rest rest) level)))
       (t (c99-binding-lines node level)))))
 
+(defun c99-stack-leave-lines (level)
+  "The frame release of one function exit, or no line when the frame is empty.
+   A trap ends the whole computation through drg_trap, so every other exit releases the
+   frame here and a caller always finds the stack pointer where it left it."
+  (if (> *c99-stack-frame-size* 0)
+      (list (format nil "~Adrg_stack_leave(~D);" (c99-indent level) *c99-stack-frame-size*))
+      '()))
+
 (defun c99-return-lines (node level)
   "The C99 return statement of one return instruction."
   (let ((indent (c99-indent level))
@@ -1845,10 +1952,12 @@
              (c99-fail (ir-span node) "a return without a value")
              '())))
       (unit-p
-       (list (format nil "~A(void)(~A);" indent (c99-expression value-node))
-             (format nil "~Areturn;" indent)))
+       (append (c99-stack-leave-lines level)
+               (list (format nil "~A(void)(~A);" indent (c99-expression value-node))
+                     (format nil "~Areturn;" indent))))
       (t
-       (list (format nil "~Areturn ~A;" indent (c99-expression value-node)))))))
+       (append (c99-stack-leave-lines level)
+               (list (format nil "~Areturn ~A;" indent (c99-expression value-node))))))))
 
 (defun c99-arm-lines (node level)
   "The C99 statement lines of one arm of an if form."
@@ -2349,8 +2458,14 @@
         (*c99-local-types* (append (c99-function-params fn)
                                    (c99-function-locals fn)))
         (*c99-current-return* (c99-function-return-type fn)))
+    (multiple-value-bind (frame-size offsets)
+        (ir-stack-frame-layout (c99-function-body-nodes fn) *c99-types* *c99-arrays*)
+      (setf *c99-stack-frame-size* frame-size)
+      (setf *c99-stack-offsets* offsets))
     (when *c99-data-blob*
       (push "  drg_data_init();" lines))
+    (when (> *c99-stack-frame-size* 0)
+      (push (format nil "  drg_stack_enter(~D);" *c99-stack-frame-size*) lines))
     (dolist (binding declarations)
       (unless (c99-param-declared-p fn (car binding))
         (push (format nil "  ~A ~A = 0;"
@@ -2361,6 +2476,8 @@
       (push (format nil "  (void)~A;" (c99-variable (car binding))) lines))
     (dolist (line (c99-body-lines (c99-function-body-nodes fn) 1))
       (push line lines))
+    (when (> *c99-stack-frame-size* 0)
+      (push (format nil "  drg_stack_leave(~D);" *c99-stack-frame-size*) lines))
     (push (if (string= (c99-function-return-type fn) "unit")
               "  return;"
               "  return 0;")

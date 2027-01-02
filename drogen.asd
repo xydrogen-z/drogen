@@ -111,6 +111,7 @@
                (:file "tests/assoc-fn-tests")
                (:file "tests/comptime-tests")
                (:file "tests/sourcemap-tests")
+               (:file "tests/stack-aggregates-tests")
                (:file "tests/lint-tests")
                (:file "tests/doc-tests")
                (:file "tests/stdlib-alloc-tests")

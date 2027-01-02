@@ -467,6 +467,18 @@
   "True when the module being emitted calls an arena primitive of issue #66, so it needs
   the Global section and the Memory section of the bump allocator.")
 
+(defvar *wasm-stack-used* nil
+  "True when the module being emitted uses one of the stack aggregate instructions of
+  issue #170, so it needs the shadow stack pointer global of docs/ABI.md section 5.2.")
+
+(defvar *wasm-stack-offsets* nil
+  "An eq hash table mapping every (stack-alloc Type) node of the function being emitted
+  to its byte offset inside that function's shadow stack frame.")
+
+(defvar *wasm-stack-frame-size* 0
+  "The byte size of the shadow stack frame of the function being emitted, rounded up to
+  eight, or zero when the function reserves no stack aggregate.")
+
 (defvar *wasm-arena-alloc-index* nil
   "The function index of the internal alloc-bytes helper, or nil when the module never
   calls alloc-bytes.")
@@ -678,6 +690,14 @@
 (defparameter *wasm-heap-base* 8
   "The initial value of the bump pointer has to be the null sentinel of docs/ABI.md.")
 
+(defparameter *wasm-stack-top* 65536
+  "The initial value of the shadow stack pointer of issue #170: the first byte past the
+  first 64 KiB page of docs/ABI.md section 3.1, so a frame reservation subtracts from it
+  and every frame byte stays inside the page the Memory section declares.")
+
+(defparameter *wasm-stack-global-name* "__drg_stack_pointer"
+  "The WAT name of the shadow stack pointer global of issue #170.")
+
 (defparameter *wasm-mem-size* 65536
   "The byte size of one 64 KiB page of linear memory.")
 
@@ -765,6 +785,21 @@
   (or (wasm-module-uses-allocator-p node)
       (wasm-module-calls-p node *wasm-arena-mark-name*)
       (wasm-module-calls-p node *wasm-arena-reset-name*)))
+
+(defparameter *wasm-stack-heads*
+  '("stack-alloc" "stack-field-get" "stack-field-set" "stack-array-get" "stack-array-set"
+    "stack-copy")
+  "The stack aggregate instruction heads of issue #170.")
+
+(defun wasm-module-uses-stack-p (node)
+  "True when any function of the module node uses a stack aggregate instruction of issue
+   #170, so the module needs the shadow stack pointer global and the Memory section."
+  (some (lambda (head) (wasm-module-calls-p node head)) *wasm-stack-heads*))
+
+(defun wasm-stack-global-index ()
+  "The global index of the shadow stack pointer of issue #170: zero when the module emits
+   no arena bump pointer and one when it does, because the bump pointer keeps index zero."
+  (if *wasm-arena-used* 1 0))
 
 (defun wasm-node-references-io-p (node name)
   "True when node is or contains a reference to the io primitive called name."
@@ -1184,6 +1219,9 @@
       ((string= head "field-get") (wasm-lower-field-access node :load))
       ((string= head "struct-size") (wasm-lower-struct-size node))
       ((string= head "array-get") (wasm-lower-array-access node :load))
+      ((string= head "stack-alloc") (wasm-stack-alloc-instructions node))
+      ((string= head "stack-field-get") (wasm-lower-field-access node :load))
+      ((string= head "stack-array-get") (wasm-lower-array-access node :load))
       ((member head '("array-size" "array-len") :test #'string=)
        (wasm-lower-array-const node head))
       ((member head '("enum-size" "enum-tag") :test #'string=)
@@ -1398,6 +1436,141 @@
                             (or (ir-symbol-name type-node) "in this position")))
          '())
         (t (list (list "i32.const" (if (string= head "array-len") length total))))))))
+
+;;; -------------------------------------------------------------------------------------
+;;; Stack aggregate lowering (issue #170)
+;;; -------------------------------------------------------------------------------------
+;;;
+;;; A stack aggregate lives in the shadow stack frame of docs/ABI.md section 5.2, which is
+;;; the region the module's stack pointer global points at: the frame reservation of the
+;;; function prologue subtracts the frame size from the pointer, so the pointer itself is
+;;; the frame base and a stack-alloc site is one i32.add of its deterministic offset. The
+;;; field, array, and copy instructions then reach the very same offsets and the very same
+;;; mem-load and mem-store opcodes the arena allocated instructions reach, so a byte on the
+;;; shadow stack and a byte in the arena are transferred identically.
+
+(defun wasm-stack-alloc-instructions (node)
+  "Lower (stack-alloc Type) to the i32 address of its slot in the shadow stack frame."
+  (let ((offset (and *wasm-stack-offsets* (gethash node *wasm-stack-offsets*))))
+    (cond
+      ((null offset)
+       (wasm-fail (ir-span node)
+                  (format nil "the stack aggregate ~A"
+                          (or (ir-symbol-name (second (ir-children node))) "in this position")))
+       '())
+      (t
+       (setf *wasm-memory-used* t)
+       (list (list "global.get" (wasm-stack-global-index))
+             (list "i32.const" offset)
+             (list "i32.add"))))))
+
+(defun wasm-stack-field-copy-instructions (entries destination source)
+  "One load and one store per struct field ENTRY, in declaration order."
+  (let ((instructions '()))
+    (dolist (entry entries)
+      (let* ((field-type (second entry))
+             (offset (third entry))
+             (load (ir-field-memory-op field-type :load))
+             (store (ir-field-memory-op field-type :store)))
+        (when (and load store)
+          (setf instructions
+                (append instructions
+                        (wasm-lower-atom destination "i32")
+                        (list (list "i32.const" offset)
+                              (list "i32.add"))
+                        (wasm-lower-atom source "i32")
+                        (list (list "i32.const" offset)
+                              (list "i32.add")
+                              (list (ir-memory-op-wasm-mnemonic load)
+                                    (ir-memory-op-wasm-align load))
+                              (list (ir-memory-op-wasm-mnemonic store)
+                                    (ir-memory-op-wasm-align store))))))))
+    instructions))
+
+(defun wasm-stack-element-copy-instructions (element length stride destination source)
+  "One load and one store per element of a fixed-size array, in index order."
+  (let ((load (ir-array-memory-op element :load))
+        (store (ir-array-memory-op element :store))
+        (instructions '()))
+    (if (or (null load) (null store))
+        instructions
+        (progn
+          (dotimes (index length)
+            (let ((offset (* index stride)))
+              (setf instructions
+                    (append instructions
+                            (wasm-lower-atom destination "i32")
+                            (list (list "i32.const" offset)
+                                  (list "i32.add"))
+                            (wasm-lower-atom source "i32")
+                            (list (list "i32.const" offset)
+                                  (list "i32.add")
+                                  (list (ir-memory-op-wasm-mnemonic load)
+                                        (ir-memory-op-wasm-align load))
+                                  (list (ir-memory-op-wasm-mnemonic store)
+                                        (ir-memory-op-wasm-align store)))))))
+          instructions))))
+
+(defun wasm-stack-copy-instructions (node)
+  "Lower (stack-copy dst src type) to the full byte range transfer of one aggregate.
+   The transfer walks the scalar layout of the type: one field per field of a struct, one
+   element per element of a fixed-size array. Both slots start zero filled, so the padding
+   bytes of the source are zero and the destination keeps the same padding, which is the
+   value semantics of docs/ABI.md section 5.2 without any bulk copy instruction."
+  (let* ((kids (ir-children node))
+         (destination (second kids))
+         (source (third kids))
+         (type-node (fourth kids))
+         (fields (ir-struct-fields-for type-node *wasm-types*)))
+    (cond
+      (fields
+       (multiple-value-bind (entries total align) (ir-struct-layout fields)
+         (declare (ignore total align))
+         (setf *wasm-memory-used* t)
+         (wasm-stack-field-copy-instructions entries destination source)))
+      (t
+       (multiple-value-bind (element length stride align total)
+           (ir-array-info type-node *wasm-arrays*)
+         (declare (ignore align))
+         (cond
+           ((null total)
+            (wasm-fail (ir-span node)
+                       (format nil "the stack aggregate ~A"
+                               (or (ir-symbol-name type-node) "in this position")))
+            '())
+           (t
+            (setf *wasm-memory-used* t)
+            (wasm-stack-element-copy-instructions element length stride
+                                                  destination source))))))))
+
+(defun wasm-stack-frame-enter-instructions (frame-size)
+  "The shadow stack frame reservation of one function prologue."
+  (list (list "global.get" (wasm-stack-global-index))
+        (list "i32.const" frame-size)
+        (list "i32.sub")
+        (list "i32.const" -8)
+        (list "i32.and")
+        (list "global.set" (wasm-stack-global-index))))
+
+(defun wasm-stack-frame-leave-instructions (frame-size)
+  "The shadow stack frame release of one function exit."
+  (list (list "global.get" (wasm-stack-global-index))
+        (list "i32.const" frame-size)
+        (list "i32.add")
+        (list "global.set" (wasm-stack-global-index))))
+
+(defun wasm-instrument-stack-frame (instructions frame-size)
+  "Release the frame of FRAME-SIZE on every exit of the instruction list.
+   A WebAssembly return leaves the function directly, so every return of the list is
+   preceded by the release, and a unit body that falls off its end gets one at the end.
+   A trap ends the whole computation, so no release is needed there."
+  (let ((result '())
+        (leave (wasm-stack-frame-leave-instructions frame-size)))
+    (dolist (instruction instructions)
+      (when (equal (first instruction) "return")
+        (setf result (append result leave)))
+      (setf result (append result (list instruction))))
+    (append result leave)))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Enum lowering (issue #63)
@@ -2603,6 +2776,17 @@
           (append (wasm-lower-field-access node :load) (list (list "drop"))))
          ((string= head "field-set")
           (wasm-lower-field-access node :store))
+         ((string= head "stack-field-set")
+          (wasm-lower-field-access node :store))
+         ((string= head "stack-array-set")
+          (wasm-lower-array-access node :store))
+         ((string= head "stack-field-get")
+          (append (wasm-lower-field-access node :load) (list (list "drop"))))
+         ((string= head "stack-array-get")
+          (append (wasm-lower-array-access node :load) (list (list "drop"))))
+         ((string= head "stack-alloc")
+          (append (wasm-stack-alloc-instructions node) (list (list "drop"))))
+         ((string= head "stack-copy") (wasm-stack-copy-instructions node))
          ((string= head "struct-size")
           (append (wasm-lower-struct-size node) (list (list "drop"))))
          ((string= head "array-set")
@@ -2981,10 +3165,18 @@
         (*wasm-temp-types* nil)
         (*wasm-temp-base* (length (wasm-local-table fn)))
         (*wasm-current-return* (wasm-function-return-type fn)))
-    (setf (wasm-function-instructions fn)
-          (wasm-guard-fallthrough
-           (wasm-lower-body (wasm-function-body-nodes fn))
-           (wasm-function-return-type fn)))
+    (multiple-value-bind (frame-size offsets)
+        (ir-stack-frame-layout (wasm-function-body-nodes fn) *wasm-types* *wasm-arrays*)
+      (setf *wasm-stack-frame-size* frame-size)
+      (setf *wasm-stack-offsets* offsets)
+      (setf (wasm-function-instructions fn)
+            (let ((body (wasm-guard-fallthrough
+                         (wasm-lower-body (wasm-function-body-nodes fn))
+                         (wasm-function-return-type fn))))
+              (if (zerop frame-size)
+                  body
+                  (append (wasm-stack-frame-enter-instructions frame-size)
+                          (wasm-instrument-stack-frame body frame-size))))))
     (setf (wasm-function-temp-count fn) *wasm-temp-count*)
     (setf (wasm-function-temp-types fn) (reverse *wasm-temp-types*)))
   fn)
@@ -3142,17 +3334,27 @@
   "The Global section payload of issue #89.
    When ARENA-P is true the first entry is the mutable i32 global holding the arena bump
    pointer of issue #66, initialized to the null sentinel base of docs/ABI.md, so its
-   index stays zero and every arena instruction keeps naming it. The module level globals
-   follow in declaration order: an immutable def-const is a mut=0 entry whose initializer
-   is its literal, and a mutable def-global is a mut=1 one."
+   index stays zero and every arena instruction keeps naming it. The mutable i32 global of
+   the shadow stack pointer of issue #170 follows when the module uses a stack aggregate,
+   initialized to the top of the first page so a frame reservation subtracts from it. The
+   module level globals follow in declaration order: an immutable def-const is a mut=0
+   entry whose initializer is its literal, and a mutable def-global is a mut=1 one."
   (let ((payload (wasm-buffer 16))
-        (count (length globals)))
-    (wasm-append-bytes payload (encode-u32-leb128 (+ count (if arena-p 1 0))))
+        (count (length globals))
+        (stack-p *wasm-stack-used*))
+    (wasm-append-bytes payload (encode-u32-leb128 (+ count (if arena-p 1 0)
+                                                    (if stack-p 1 0))))
     (when arena-p
       (wasm-push-byte payload (wasm-value-type "i32"))
       (wasm-push-byte payload #x01)
       (wasm-push-byte payload (cdr (assoc "i32.const" *wasm-opcodes* :test #'string=)))
       (wasm-append-bytes payload (encode-s32-leb128 *wasm-heap-base*))
+      (wasm-push-byte payload (cdr (assoc "end" *wasm-opcodes* :test #'string=))))
+    (when stack-p
+      (wasm-push-byte payload (wasm-value-type "i32"))
+      (wasm-push-byte payload #x01)
+      (wasm-push-byte payload (cdr (assoc "i32.const" *wasm-opcodes* :test #'string=)))
+      (wasm-append-bytes payload (encode-s32-leb128 *wasm-stack-top*))
       (wasm-push-byte payload (cdr (assoc "end" *wasm-opcodes* :test #'string=))))
     (dolist (entry globals)
       (let ((type (wasm-global-type entry)))
@@ -3220,7 +3422,8 @@
             (setf *wasm-extern-defs* (wasm-module-extern-defs node))
             (setf *wasm-extern-imports* (wasm-module-extern-imports node *wasm-extern-defs*))
             (setf *wasm-arena-used* (wasm-module-uses-arena-p node))
-            (when (or *wasm-arena-used* *wasm-data-blob*)
+            (setf *wasm-stack-used* (wasm-module-uses-stack-p node))
+            (when (or *wasm-arena-used* *wasm-stack-used* *wasm-data-blob*)
               (setf *wasm-memory-used* t))
             ;; An fs or env buffer shim hands the host a byte range of the linear memory, so
             ;; the module needs the Memory section and the memory export even when it
@@ -3228,7 +3431,8 @@
             (when (wasm-io-export-memory-p *wasm-io-imports*)
               (setf *wasm-memory-used* t))
             (setf *wasm-globals* (wasm-collect-globals members
-                                                      (if *wasm-arena-used* 1 0)))
+                                                      (+ (if *wasm-arena-used* 1 0)
+                                                         (if *wasm-stack-used* 1 0))))
             (setf *wasm-types* (wasm-collect-types members))
             (setf *wasm-arrays* (wasm-collect-arrays members))
             (setf *wasm-enums* (wasm-collect-enums members))
@@ -3547,7 +3751,7 @@
       (wasm-append-bytes out (encode-section 4 (wasm-table-section))))
     (when memory
       (wasm-append-bytes out (encode-section 5 (wasm-memory-section))))
-    (when (or arena globals)
+    (when (or arena globals *wasm-stack-used*)
       (let ((*wasm-heap-base* (if data (+ 8 (length data)) 8)))
         (wasm-append-bytes out (encode-section 6 (wasm-global-section arena globals)))))
     (when (or exports memory-export)
@@ -3613,11 +3817,15 @@
   "The WAT name of the global at INDEX, or nil when no global takes that index.
    The arena bump pointer keeps index zero, and the module level globals follow it in
    declaration order."
-  (if (= index *wasm-arena-global-index*)
-      (and *wasm-arena-used* *wasm-arena-global-name*)
-      (let* ((entry (find index *wasm-globals* :key (lambda (pair)
-                                                      (wasm-global-index (cdr pair))))))
-        (and entry (wasm-global-name (cdr entry))))))
+  (cond
+    ((and *wasm-stack-used* (= index (wasm-stack-global-index)))
+     *wasm-stack-global-name*)
+    ((= index *wasm-arena-global-index*)
+     (and *wasm-arena-used* *wasm-arena-global-name*))
+    (t
+     (let* ((entry (find index *wasm-globals* :key (lambda (pair)
+                                                     (wasm-global-index (cdr pair))))))
+       (and entry (wasm-global-name (cdr entry)))))))
 
 (defun wasm-wat-id (name)
   "A WebAssembly text identifier for a Core IR name."
@@ -3798,6 +4006,11 @@
       (push (format nil "  (global $~A (mut i32) (i32.const ~D))"
                     (wasm-wat-id *wasm-arena-global-name*)
                     *wasm-heap-base*)
+            lines))
+    (when *wasm-stack-used*
+      (push (format nil "  (global $~A (mut i32) (i32.const ~D))"
+                    (wasm-wat-id *wasm-stack-global-name*)
+                    *wasm-stack-top*)
             lines))
     (dolist (entry globals)
       (push (format nil "  (global $~A (~A~A) (~A ~A))"

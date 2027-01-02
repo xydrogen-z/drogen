@@ -708,6 +708,59 @@ itself, so their effects join `N(f)` of the enclosing function. The section is a
 lexical scope of the try holds a deferred expression, so a module that uses no defer lowers
 exactly as it did before issue #179.
 
+#### 4.5.5 Stack aggregates with value semantics (issue #170)
+
+A stack aggregate is a struct of section 4.5.1 or a fixed-size array of section 4.5.2 that
+lives in the shadow stack frame of the function that created it instead of in the bump
+arena. Its layout is the declared one of [ABI.md](ABI.md) sections 4.1 and 4.2, so a stack
+aggregate and an arena aggregate of the same type have the same size, the same alignment,
+and the same field offsets. What changes is where the bytes live: a stack aggregate is
+reserved by one instruction at the head of the enclosing function body and released when
+that function returns, so no arena byte and no `alloc` effect is involved anywhere.
+
+| Instruction | Result | Effect | Notes |
+| --- | --- | --- | --- |
+| `(stack-alloc Type)` | `i32` | none | Reserves one zero-filled frame slot of the declared struct or fixed-size array type and yields its address. |
+| `(stack-field-get ptr Type field)` | the declared type of `field` | none | The offset of `field` in `Type` of section 4.5.1. |
+| `(stack-field-set ptr Type field value)` | `unit` | none | `value` MUST have the declared type of `field`. |
+| `(stack-array-get ptr Type idx)` | the element type of `Type` | none | Traps when `idx < 0` or `idx >= N`. |
+| `(stack-array-set ptr Type idx value)` | `unit` | none | Traps when `idx < 0` or `idx >= N`. |
+| `(stack-copy dst src Type)` | `unit` | none | Copies the whole value of `Type` from `src` to `dst`. |
+
+The frame layout is a pure function of the body text: the `(stack-alloc Type)` sites of one
+function are laid out in source order, each one aligned up from the cursor to the natural
+alignment of its type, and the frame size is the total rounded up to eight. So the address a
+`stack-alloc` yields is `frame-base + offset`, where the offset is fixed at check time and
+the frame base is reserved once per call. A site therefore has the same address for the
+whole call, and two sites of one function never overlap.
+
+Value semantics follow from the frame:
+
+- The copy of `(stack-copy dst src Type)` transfers the layout of `Type`: one transfer per
+  field of a struct and one per element of a fixed-size array. Both slots start zero filled,
+  so the padding bytes of the source are zero and the destination keeps the same padding,
+  which means two equal values always have identical byte ranges.
+- A parameter of an aggregate type carries the `i32` address of a frame slot holding the
+  value, exactly like any other aggregate of section 6.5. Passing a value by copy means
+  passing a fresh slot the caller filled with `stack-copy`, so a callee that writes its
+  parameter never changes the value of its caller.
+- A return by value follows the sret rule of section 6.5: the caller reserves the
+  destination slot with `(stack-alloc Type)`, passes its address as the leading `i32`
+  parameter, and the callee writes the value into it with `stack-copy` of its own frame
+  slot. The call then returns `unit` and the caller reads its own slot.
+- The `i32` address MUST NOT escape the call that created it. A frame is released on every
+  return of the frame owner, so a value stored somewhere a callee can still read after that
+  return is a dangling address. No static check enforces the rule in the v0.1 subset; the
+  lowering of the frame itself is deterministic, so a program that respects the rule
+  behaves identically on both backends.
+
+Every instruction of the table needs no effect, so a function that only builds, reads,
+writes, copies, and passes stack aggregates stays `pure`. An operand count error is
+`DRG-E3002`, an operand that is not `i32` where an address is required is `DRG-E3003`, and
+a type name that is neither a declared struct nor a declared fixed-size array is
+`DRG-E3001`. The byte level consequences, including the frame region and the stack pointer,
+are specified in [ABI.md](ABI.md) section 5.2.
+
 ### 4.6 Structured control flow and terminators
 
 Control flow is structured and matches WebAssembly block semantics, so a backend can copy
@@ -792,6 +845,8 @@ the nesting without building a control flow graph first.
 | `field-get`, `field-set`, `tag-get` | `field-get` and `tag-get` bind one, `field-set` none | `field-get` and `field-set` report `alloc` (section 4.5.1); `tag-get` reports none |
 | `array-get`, `array-set` | `array-get` binds one, `array-set` none | `array-get` and `array-set` report `alloc` (section 4.5.2) |
 | `struct-size`, `array-size`, `array-len` | one temporary | none |
+| `stack-alloc` | one temporary | none |
+| `stack-field-get`, `stack-field-set`, `stack-array-get`, `stack-array-set`, `stack-copy` | `stack-field-get` and `stack-array-get` bind one, the others none | none (section 4.5.5) |
 | `if`, `block`, `loop` | none | union of the effects of their arms |
 | `return` | none | union of the effects of the returned expression that produced the atom |
 | `br`, `br-if`, `unreachable` | none | `unreachable` reports `panic`; the others report none |
