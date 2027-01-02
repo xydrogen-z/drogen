@@ -136,6 +136,8 @@
                (:file "tests/ffi-ext-tests")
                ;; capability gated POSIX/Win32 fd and directory I/O (#184)
                (:file "tests/fs-io-tests")
+               ;; capability gated TCP/UDP sockets and polling (#185)
+               (:file "tests/net-io-tests")
                (:file "tests/suite"))
   :perform (test-op (o s)
              (uiop:symbol-call :drogen/tests :run)))

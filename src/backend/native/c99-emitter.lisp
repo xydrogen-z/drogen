@@ -1060,10 +1060,21 @@
     ("fs-remove" "drg_fs_remove" 3)
     ("env-argc" "drg_env_argc" 0)
     ("env-get-arg" "drg_env_get_arg" 3)
-    ("env-get-var" "drg_env_get_var" 4))
-  "The capability gated fs and env host shims of issues #75 and #184: the Core IR name,
-  the include/drogen_rt.h helper each one reaches, and the number of i32 word arguments it
-  takes.")
+    ("env-get-var" "drg_env_get_var" 4)
+    ;; capability gated TCP/UDP sockets and polling (issue #185, docs/NET_IO.md)
+    ("tcp-listen" "drg_net_tcp_listen" 3)
+    ("tcp-accept" "drg_net_tcp_accept" 3)
+    ("tcp-connect" "drg_net_tcp_connect" 2)
+    ("sock-read" "drg_net_sock_read" 4)
+    ("sock-write" "drg_net_sock_write" 4)
+    ("udp-bind" "drg_net_udp_bind" 2)
+    ("udp-send" "drg_net_udp_send" 5)
+    ("udp-recv" "drg_net_udp_recv" 5)
+    ("sock-close" "drg_net_sock_close" 1)
+    ("poll" "drg_net_poll" 5))
+  "The capability gated fs, env, and net host shims of issues #75, #184, and #185: the
+  Core IR name, the include/drogen_rt.h helper each one reaches, and the number of i32 word
+  arguments it takes.")
 
 (defun c99-host-entry (name)
   "The *c99-host-builtins* entry of name, or nil."

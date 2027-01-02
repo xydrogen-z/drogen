@@ -701,14 +701,22 @@
   "The single Core IR parameter type of one *ir-io-builtins* entry."
   (cdr (first (second entry))))
 
+(defvar *wasm-net-imports-enabled* nil
+  "When true, the WebAssembly backend emits env.net_* imports for referenced net
+   primitives. Defaults to nil (default-deny per docs/NET_IO.md section 7): any module
+   referencing a net primitive is refused at build time with DRG-E4001 naming the first
+   net primitive in source order.")
+
 (defparameter *wasm-host-memory-builtins*
   '("fs-read-file" "fs-write-file" "env-get-arg" "env-get-var"
     "fs-open" "fs-read" "fs-write" "fs-seek" "fs-stat"
-    "fs-mkdir" "fs-readdir" "fs-rename" "fs-remove")
-  "The fs and env host shims of issues #75 and #184 that read or write a byte buffer in
-   linear memory, so the host keeps a reference to the memory of the module. env-argc,
-   fs-flush, and fs-close are absent from this list because they carry no pointer and touch
-   no buffer.")
+    "fs-mkdir" "fs-readdir" "fs-rename" "fs-remove"
+    "tcp-listen" "tcp-accept" "tcp-connect" "sock-read" "sock-write"
+    "udp-bind" "udp-send" "udp-recv" "poll")
+  "The fs, env, and net host shims of issues #75, #184, and #185 that read or write a byte
+   buffer in linear memory, so the host keeps a reference to the memory of the module.
+   env-argc, fs-flush, fs-close, and sock-close are absent from this list because they
+   carry no pointer and touch no buffer.")
 
 (defun wasm-io-export-memory-p (io-imports)
   "True when the module uses print-str, whose host import reads the bytes of a str from
@@ -886,6 +894,54 @@
     ((ir-node-list-p node)
      (some (lambda (kid) (wasm-node-references-io-p kid name)) (ir-children node)))
     (t nil)))
+
+(defun wasm-first-net-reference-in-expr (node)
+  "Walk one Core IR expression in left-to-right source order and return
+   (values name ast-node) for the first call to a net primitive of issue #185, or
+   (values nil nil) when none is present."
+  (when (and node (ast-node-p node) (ir-node-list-p node))
+    (let* ((kids (ir-children node))
+           (head (ir-head node)))
+      (cond
+        ((and head (string= head "call") (second kids))
+         (let ((target (ir-symbol-name (second kids))))
+           (when (ir-net-builtin-p target)
+             (return-from wasm-first-net-reference-in-expr
+               (values target (second kids)))))
+         (dolist (arg (cddr kids))
+           (multiple-value-bind (name hit) (wasm-first-net-reference-in-expr arg)
+             (when name
+               (return-from wasm-first-net-reference-in-expr (values name hit))))))
+        ((and head (member head '("let" "const") :test #'string=))
+         ;; (let name type init) or (let name type init body...)
+         (dolist (sub (cdddr kids))
+           (multiple-value-bind (name hit) (wasm-first-net-reference-in-expr sub)
+             (when name
+               (return-from wasm-first-net-reference-in-expr (values name hit))))))
+        ((ir-net-builtin-p head)
+         (return-from wasm-first-net-reference-in-expr (values head node)))
+        (t
+         (dolist (kid (rest kids))
+           (multiple-value-bind (name hit) (wasm-first-net-reference-in-expr kid)
+             (when name
+               (return-from wasm-first-net-reference-in-expr (values name hit)))))))))
+  (values nil nil))
+
+(defun wasm-first-net-reference (fns-node)
+  "Walk every (ir-fn ...) body of fns-node in source order and return
+   (values name ast-node) for the first net primitive call of issue #185, or
+   (values nil nil) when no function references a net primitive."
+  (when (and fns-node (ast-node-p fns-node) (ir-node-list-p fns-node))
+    (dolist (fn-node (rest (ir-children fns-node)))
+      (when (and (ir-node-list-p fn-node)
+                 (equal "ir-fn" (ir-head fn-node)))
+        (let ((body (ir-member (cddr (ir-children fn-node)) "body")))
+          (when body
+            (dolist (stmt (rest (ir-children body)))
+              (multiple-value-bind (name hit) (wasm-first-net-reference-in-expr stmt)
+                (when name
+                  (return-from wasm-first-net-reference (values name hit))))))))))
+  (values nil nil))
 
 (defun wasm-module-io-imports (node)
   "The *ir-capability-builtins* entries the module node actually references, in table order.
@@ -3640,6 +3696,18 @@
                    :repair-hint "remove the imports member or inline the imported function"))
       (let* ((fns-node (ir-member members "fns"))
              (literals (if fns-node (ir-collect-data-literals fns-node) '())))
+        (when (and (not *wasm-net-imports-enabled*) fns-node)
+          (multiple-value-bind (net-name net-node) (wasm-first-net-reference fns-node)
+            (when net-name
+              (wasm-diag "DRG-E4001" (ir-span net-node)
+                         :expected "a target with registered net host imports"
+                         :found net-name
+                         :message (format nil
+                                          "The WebAssembly target provides no socket host imports; ~A requires the env.net_* host namespace."
+                                          net-name)
+                         :repair-hint "build for the C99 target with -DDRG_ENABLE_NET, or register env.net_* host imports in the embedding")
+              (return-from wasm-compile-module
+                (values nil nil nil *wasm-diagnostics* *wasm-memory-used* nil nil nil nil nil)))))
         (multiple-value-bind (entries blob heap-base) (ir-data-layout literals)
           (setf *wasm-data-entries* entries)
           (setf *wasm-data-blob* (if (plusp (length blob)) blob nil))

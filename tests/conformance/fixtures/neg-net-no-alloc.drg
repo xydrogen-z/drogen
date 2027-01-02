@@ -1,0 +1,14 @@
+;; Negative conformance fixture: a net-only function calls sock-read without alloc (#185).
+;; The checker must reject the module with DRG-E3004.
+(ir-module example/net-no-alloc
+  (version "0.1")
+  (fns
+    (ir-fn bad
+      (params (sock i32) (out i32) (cap i32) (res i32))
+      (ret i32)
+      (effects net)
+      (locals (r i32))
+      (body
+        (let r i32 (sock-read sock out cap res))
+        (return r))))
+  (exports (bad)))

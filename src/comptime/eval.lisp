@@ -470,6 +470,8 @@
     "fs-read-file" "fs-write-file" "env-argc" "env-get-arg" "env-get-var"
     "fs-open" "fs-read" "fs-write" "fs-seek" "fs-flush" "fs-close"
     "fs-stat" "fs-mkdir" "fs-readdir" "fs-rename" "fs-remove"
+    "tcp-listen" "tcp-accept" "tcp-connect" "sock-read" "sock-write"
+    "udp-bind" "udp-send" "udp-recv" "sock-close" "poll"
     "closure" "closure-call" "defer" "try" "unsafe" "return"
     "mem-load-i32" "mem-store-i32" "mem-load-i64" "mem-store-i64"
     "mem-load-u32" "mem-store-u32" "mem-load-u64" "mem-store-u64"

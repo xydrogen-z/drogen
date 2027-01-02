@@ -1,0 +1,56 @@
+;; net_io_demo.drg: capability gated TCP/UDP sockets and polling conformance demo (#185).
+;;
+;; Exercises all 10 Core IR built-ins specified in docs/NET_IO.md on the C99 backend
+;; (include/drogen_rt.h POSIX + Winsock2, gated by -DDRG_ENABLE_NET).
+;; Building this module for the default Wasm target fails closed with DRG-E4001.
+
+(module net-io-demo
+  (version "0.1")
+  (exports op-tcp-listen op-tcp-accept op-tcp-connect
+           op-sock-read op-sock-write
+           op-udp-bind op-udp-send op-udp-recv
+           op-sock-close op-poll
+           mem-alloc mem-put-byte mem-get-byte mem-get-i32)
+  (imports)
+
+  (def-fn op-tcp-listen ((addr i32) (backlog i32) (res i32)) -> i32 ! (net alloc)
+    (tcp-listen addr backlog res))
+
+  (def-fn op-tcp-accept ((listener i32) (res i32) (addr i32)) -> i32 ! (net alloc)
+    (tcp-accept listener res addr))
+
+  (def-fn op-tcp-connect ((addr i32) (res i32)) -> i32 ! (net alloc)
+    (tcp-connect addr res))
+
+  (def-fn op-sock-read ((sock i32) (out i32) (cap i32) (res i32)) -> i32 ! (net alloc)
+    (sock-read sock out cap res))
+
+  (def-fn op-sock-write ((sock i32) (data i32) (len i32) (res i32)) -> i32 ! (net alloc)
+    (sock-write sock data len res))
+
+  (def-fn op-udp-bind ((addr i32) (res i32)) -> i32 ! (net alloc)
+    (udp-bind addr res))
+
+  (def-fn op-udp-send ((sock i32) (addr i32) (data i32) (len i32) (res i32)) -> i32 ! (net alloc)
+    (udp-send sock addr data len res))
+
+  (def-fn op-udp-recv ((sock i32) (out i32) (cap i32) (res i32) (addr i32)) -> i32 ! (net alloc)
+    (udp-recv sock out cap res addr))
+
+  (def-fn op-sock-close ((sock i32)) -> i32 ! (net)
+    (sock-close sock))
+
+  (def-fn op-poll ((entries i32) (count i32) (timeout-ms i32) (results i32) (out-count i32)) -> i32 ! (net alloc)
+    (poll entries count timeout-ms results out-count))
+
+  (def-fn mem-alloc ((n i32)) -> i32 ! (alloc)
+    (alloc-bytes n))
+
+  (def-fn mem-put-byte ((addr i32) (val u32)) -> unit ! (alloc)
+    (mem-store-u8 addr val))
+
+  (def-fn mem-get-byte ((addr i32)) -> u32 ! (alloc)
+    (mem-load-u8 addr))
+
+  (def-fn mem-get-i32 ((addr i32)) -> i32 ! (alloc)
+    (mem-load-i32 addr)))

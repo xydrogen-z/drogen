@@ -528,6 +528,33 @@ jobs:
             --eval '(drogen:main (list "build" "tests/conformance/fs_io/fs_io_demo.drg" "--target" "c" "-o" "/tmp/fs_io_demo.c"))'
           gcc -std=c99 -Wall -Wextra -Werror -Iinclude -c /tmp/fs_io_demo.c -o /tmp/fs_io_demo.o
           rm -f /tmp/fs_io_demo.o
+      - name: Compile the net_io_demo conformance program (#185)
+        run: |
+          set -euo pipefail
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "check" "tests/conformance/net_io/net_io_demo.drg"))'
+          if sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "build" "tests/conformance/net_io/net_io_demo.drg" "--target" "wasm" "-o" "/tmp/net_io_demo.wasm"))'; then
+            echo "ERROR: expected Wasm default-deny exit 1" >&2
+            exit 1
+          else
+            rc=$?
+            test "$rc" -eq 1 || { echo "ERROR: expected exit 1, got $rc" >&2; exit 1; }
+          fi
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "build" "tests/conformance/net_io/net_io_demo.drg" "--target" "c" "-o" "/tmp/net_io_demo.c"))'
+          gcc -std=c99 -Wall -Wextra -Werror -DDRG_ENABLE_NET -Iinclude -c /tmp/net_io_demo.c -o /tmp/net_io_demo_on.o
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -c /tmp/net_io_demo.c -o /tmp/net_io_demo_off.o
+          rm -f /tmp/net_io_demo_on.o /tmp/net_io_demo_off.o /tmp/net_io_demo.wasm
       - name: Compile the FFI conformance program
         run: |
           set -euo pipefail
@@ -848,6 +875,13 @@ jobs:
           set -euo pipefail
           gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_UNIT='"/tmp/fs_io_demo.c"' tests/conformance/fs_io/run_fs_io_c99.c -o /tmp/run_fs_io_c99
           (cd /tmp && /tmp/run_fs_io_c99)
+      - name: Execute the emitted net_io_demo C99 unit (#185)
+        run: |
+          set -euo pipefail
+          gcc -std=c99 -Wall -Wextra -Werror -DDRG_ENABLE_NET -Iinclude -DDRG_UNIT='"/tmp/net_io_demo.c"' tests/conformance/net_io/run_net_io_c99.c -o /tmp/run_net_io_on
+          /tmp/run_net_io_on
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_UNIT='"/tmp/net_io_demo.c"' tests/conformance/net_io/run_net_io_c99.c -o /tmp/run_net_io_off
+          /tmp/run_net_io_off
       - name: Execute the emitted ffi_demo Wasm module
         run: |
           set -euo pipefail
@@ -1113,6 +1147,7 @@ jobs:
           rm -f /tmp/run_fs_env_demo_c99 /tmp/drg.tmp
           rm -f /tmp/fs_io_demo.wasm /tmp/fs_io_demo.c /tmp/fs_io_demo.o /tmp/run_fs_io_c99
           rm -rf /tmp/drg_fs_io_test_root /tmp/drg_fs_io_wasm_root
+          rm -f /tmp/net_io_demo.wasm /tmp/net_io_demo.c /tmp/net_io_demo_on.o /tmp/net_io_demo_off.o /tmp/run_net_io_on /tmp/run_net_io_off
           rm -f /tmp/run_pos_add /tmp/run_pos_branch /tmp/run_pos_call
           rm -f /tmp/run_math_utils_c99 /tmp/run_loops_c99 /tmp/run_float_math_c99
           rm -f /tmp/run_bitwise_ops_c99 /tmp/run_casts_c99

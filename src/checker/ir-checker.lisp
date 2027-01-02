@@ -126,10 +126,10 @@
   '("unit" "bool" "i32" "i64" "u32" "u64" "f32" "f64" "str" "bytes"))
 
 (defparameter *ir-effect-tags*
-  '("pure" "alloc" "io" "ffi" "panic" "fs" "env" "unsafe")
+  '("pure" "alloc" "io" "ffi" "panic" "fs" "env" "unsafe" "net")
   "The effect tags of docs/CAPABILITIES.md. The table grows by appending, so the canonical
    order of the tags a program already names never changes. The unsafe tag of issue #181 is
-   appended at rank 7, after the tags of issue #75.")
+   appended at rank 7, and the net tag of issue #185 is appended at rank 8.")
 
 (defparameter *ir-extern-abi-types*
   '("i32" "i64" "u32" "u64" "f32" "f64" "bool" "unit")
@@ -258,10 +258,10 @@
 ;;; text, (fn (T...) R (effects ...)), so two function types are equal exactly when their
 ;;; canonical texts are equal and the diagnostics always print the same form.
 
-(defparameter *ir-fn-effect-order* '("pure" "alloc" "io" "ffi" "panic" "fs" "env" "unsafe")
+(defparameter *ir-fn-effect-order* '("pure" "alloc" "io" "ffi" "panic" "fs" "env" "unsafe" "net")
   "The canonical effect tag order inside one function type. The unsafe tag of issue #181
-   is last, at rank 7, so the rendered type of a set that names no unsafe tag is the same
-   string it was before the extension.")
+   is at rank 7 and the net tag of issue #185 is last at rank 8, so the rendered type of
+   a set that names neither tag is the same string it was before the extension.")
 
 (defun ir-split-type-tokens (text)
   "Split TEXT at spaces whose parenthesis depth is zero."
@@ -730,13 +730,13 @@
                     :expected "an effect tag"
                     :found (ir-describe tag)
                     :message "An effect set entry must be a bare effect tag."
-                    :repair-hint "write one of pure, alloc, io, ffi, panic, fs, env, unsafe"))
+                    :repair-hint "write one of pure, alloc, io, ffi, panic, fs, env, unsafe, net"))
           ((not (member name *ir-effect-tags* :test #'string=))
            (ir-diag "DRG-E3004" (ir-span tag)
                     :expected *ir-effect-tags*
                     :found name
                     :message (format nil "Unknown effect tag ~A." name)
-                    :repair-hint "write one of pure, alloc, io, ffi, panic, fs, env, unsafe"))
+                    :repair-hint "write one of pure, alloc, io, ffi, panic, fs, env, unsafe, net"))
           ((member name names :test #'string=)
            (ir-diag "DRG-E3004" (ir-span tag)
                     :expected "a distinct effect tag"
@@ -1136,12 +1136,53 @@
      "i32" "env_get_arg" ("i32" "i32" "i32") "env")
     ("env-get-var"
      (("name-ptr" . "i32") ("name-len" . "i32") ("out-ptr" . "i32") ("out-cap" . "i32"))
-     "i32" "env_get_var" ("i32" "i32" "i32" "i32") "env"))
-  "The capability gated fs and env host shims of issues #75 and #184, keyed by Core IR
-   name. Every entry is (name parameters return-type wasm-import-field wasm-parameter-types
-   effect), where effect is either one effect tag string or a list of effect tag strings,
-   so the checked signature, the WebAssembly import, and the C99 helper of one shim
-   always agree.")
+     "i32" "env_get_var" ("i32" "i32" "i32" "i32") "env")
+    ;; capability gated TCP/UDP sockets and polling (issue #185, docs/NET_IO.md)
+    ("tcp-listen"
+     (("addr-ptr" . "i32") ("backlog" . "i32") ("res-ptr" . "i32"))
+     "i32" "net_tcp_listen" ("i32" "i32" "i32") ("net" "alloc"))
+    ("tcp-accept"
+     (("listener" . "i32") ("res-ptr" . "i32") ("addr-ptr" . "i32"))
+     "i32" "net_tcp_accept" ("i32" "i32" "i32") ("net" "alloc"))
+    ("tcp-connect"
+     (("addr-ptr" . "i32") ("res-ptr" . "i32"))
+     "i32" "net_tcp_connect" ("i32" "i32") ("net" "alloc"))
+    ("sock-read"
+     (("sock" . "i32") ("out-ptr" . "i32") ("out-cap" . "i32") ("res-ptr" . "i32"))
+     "i32" "net_sock_read" ("i32" "i32" "i32" "i32") ("net" "alloc"))
+    ("sock-write"
+     (("sock" . "i32") ("data-ptr" . "i32") ("data-len" . "i32") ("res-ptr" . "i32"))
+     "i32" "net_sock_write" ("i32" "i32" "i32" "i32") ("net" "alloc"))
+    ("udp-bind"
+     (("addr-ptr" . "i32") ("res-ptr" . "i32"))
+     "i32" "net_udp_bind" ("i32" "i32") ("net" "alloc"))
+    ("udp-send"
+     (("sock" . "i32") ("addr-ptr" . "i32") ("data-ptr" . "i32") ("data-len" . "i32") ("res-ptr" . "i32"))
+     "i32" "net_udp_send" ("i32" "i32" "i32" "i32" "i32") ("net" "alloc"))
+    ("udp-recv"
+     (("sock" . "i32") ("out-ptr" . "i32") ("out-cap" . "i32") ("res-ptr" . "i32") ("addr-ptr" . "i32"))
+     "i32" "net_udp_recv" ("i32" "i32" "i32" "i32" "i32") ("net" "alloc"))
+    ("sock-close"
+     (("sock" . "i32"))
+     "i32" "net_sock_close" ("i32") "net")
+    ("poll"
+     (("entries-ptr" . "i32") ("entry-count" . "i32") ("timeout-ms" . "i32") ("results-ptr" . "i32") ("count-ptr" . "i32"))
+     "i32" "net_poll" ("i32" "i32" "i32" "i32" "i32") ("net" "alloc")))
+  "The capability gated fs, env, and net host shims of issues #75, #184, and #185, keyed
+   by Core IR name. Every entry is (name parameters return-type wasm-import-field
+   wasm-parameter-types effect), where effect is either one effect tag string or a list of
+   effect tag strings, so the checked signature, the WebAssembly import, and the C99 helper
+   of one shim always agree.")
+
+(defparameter *ir-net-builtin-names*
+  '("tcp-listen" "tcp-accept" "tcp-connect" "sock-read" "sock-write"
+    "udp-bind" "udp-send" "udp-recv" "sock-close" "poll")
+  "The capability gated TCP/UDP socket and polling built-in names of issue #185.")
+
+(defun ir-net-builtin-p (name)
+  "True when name is one of the capability gated net host shims of issue #185."
+  (and (stringp name)
+       (not (null (member name *ir-net-builtin-names* :test #'string=)))))
 
 (defun ir-host-builtin-p (name)
   "True when name is one of the capability gated fs or env host shims."

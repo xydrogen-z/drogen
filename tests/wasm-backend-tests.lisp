@@ -331,7 +331,7 @@
             (globals)
             (types)
             (fns
-              (ir-fn poll
+              (ir-fn poll-port
                 (params (enabled bool))
                 (ret i32)
                 (effects pure)
@@ -339,7 +339,7 @@
                 (body
                   (let %t0 (call drogen/read-port 1))
                   (return %t0))))
-            (exports (poll)))))
+            (exports (poll-port)))))
     (multiple-value-bind (bytes diagnostics) (wasm-emit pure-calls-io)
       (expect-true "wasm io violation: no bytes emitted" (null bytes))
       (expect-true "wasm io violation: diagnostics reported" (> (length diagnostics) 0))
