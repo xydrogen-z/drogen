@@ -34,6 +34,10 @@ static void drg_check(int line, const char *label, int32_t actual, int32_t expec
   }
 }
 
+#define CHECK(label, actual, expected) drg_check(__LINE__, (label), (actual), (expected))
+
+#if defined(DRG_ENABLE_THREADS)
+
 static void drg_check_i64(int line, const char *label, int64_t actual, int64_t expected) {
   drg_test_assertions += 1;
   if (actual != expected) {
@@ -43,10 +47,7 @@ static void drg_check_i64(int line, const char *label, int64_t actual, int64_t e
   }
 }
 
-#define CHECK(label, actual, expected) drg_check(__LINE__, (label), (actual), (expected))
 #define CHECK_I64(label, actual, expected) drg_check_i64(__LINE__, (label), (actual), (expected))
-
-#if defined(DRG_ENABLE_THREADS)
 
 static int32_t g_stress_a32 = 0;
 static int32_t g_stress_mtx = 0;
