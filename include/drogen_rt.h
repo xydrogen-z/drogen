@@ -27,7 +27,7 @@
 #endif
 
 /* Expose POSIX.1-2008 declarations (open, read, write, lseek, fsync, close, stat,
- * opendir, readdir, closedir, mkdir, rename, unlink, rmdir, fileno) under strict
+ * opendir, readdir, closedir, mkdir, rename, unlink, rmdir) under strict
  * -std=c99 compilation on POSIX hosts. Must appear before the first system header. */
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
@@ -899,11 +899,7 @@ DRG_MAYBE_UNUSED static inline int32_t drg_fs_read(int32_t handle, int32_t out_p
     return DRG_IO_OOB;
   }
   if (handle == DRG_FS_STDIN) {
-    fd = fileno(stdin);
-    if (fd < 0) {
-      drg_fs_zero_res(res_ptr, 4);
-      return DRG_IO_BADF;
-    }
+    fd = STDIN_FILENO;
   } else if (handle == DRG_FS_STDOUT || handle == DRG_FS_STDERR) {
     drg_fs_zero_res(res_ptr, 4);
     return DRG_IO_BADF;
@@ -941,11 +937,7 @@ DRG_MAYBE_UNUSED static inline int32_t drg_fs_write(int32_t handle, int32_t data
   if (handle == DRG_FS_STDOUT || handle == DRG_FS_STDERR) {
     FILE *stream = (handle == DRG_FS_STDOUT) ? stdout : stderr;
     fflush(stream);
-    fd = fileno(stream);
-    if (fd < 0) {
-      drg_fs_zero_res(res_ptr, 4);
-      return DRG_IO_BADF;
-    }
+    fd = (handle == DRG_FS_STDOUT) ? STDOUT_FILENO : STDERR_FILENO;
   } else if (handle == DRG_FS_STDIN) {
     drg_fs_zero_res(res_ptr, 4);
     return DRG_IO_BADF;
