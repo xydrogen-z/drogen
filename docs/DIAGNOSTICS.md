@@ -513,6 +513,7 @@ about the subsystem.
 | `DRG-E3004` | `undeclared-effect` | Call requires an effect that the enclosing declaration does not declare. |
 | `DRG-E3005` | `non-exhaustive-match` | `match` does not cover every value of the scrutinee type. |
 | `DRG-E3006` | `invalid-recur-target` | `recur` does not target an enclosing recurrable loop or function. |
+| `DRG-E3017` | `generic-recursive-layout` | A generic `def-enum` variant payload or `def-struct` field directly carries the declaration's own instantiation at the identical type-argument vector, so its layout does not terminate (stage `generics`, docs/GENERICS.md sections 4.2 and 7.2). |
 
 ### 4.4 Backend (`stage`: `backend-wasm` or `backend-native`)
 
@@ -553,8 +554,9 @@ The monomorphization pass of `src/generics.lisp` emits its diagnostics with the 
 
 | Code | Condition |
 | --- | --- |
-| `DRG-E3002` | A generic instantiation names a number of type arguments other than the number of type parameters of the declaration. |
-| `DRG-E3003` | A generic declaration is malformed, declares a repeated type parameter, or redeclares a name; a type argument list is empty or holds a non symbol; a type argument is not a concrete type name of the module; or an instantiation names a declaration that is not generic. |
+| `DRG-E3002` | A generic `def-fn`, `def-struct`, or `def-enum` instantiation names a number of type arguments other than the number of type parameters of the declaration. |
+| `DRG-E3003` | A generic declaration is malformed, declares a repeated, uppercase, reserved, scalar, or already declared type parameter, or redeclares a name; a type argument list is empty or holds a non symbol; a type argument is not a concrete type name of the module; an instantiation names a declaration that is not generic; or two arms of one `match` name different instantiations of the same generic enum. |
+| `DRG-E3017` | A generic `def-enum` variant payload or `def-struct` field references the declaration's own instantiation at the identical type-argument vector, so the layout does not terminate. Coverage of an instantiated enum stays `DRG-E3005`, emitted by the lowerer and checker. |
 
 ### 4.6.2 Header bindgen (`stage`: `bindgen`)
 
@@ -632,6 +634,7 @@ function of each occurrence. Reserved codes are tracked by issue.
 | `DRG-E3004` | `undeclared-effect` | Implemented | `src/checker/ir-checker.lisp`: `ir-parse-effects`, `ir-require-effect`, `ir-parse-import`, `ir-check-export`, `ir-check-call-effects`, `ir-check-global-set`; `src/lower/lower.lisp`: `lower-unsafe-expr`, `lower-build-ir-fn`; `src/traits.lisp`: `traits-register-impl-member`, `traits-check-effect-call` | `tests/checker-tests.lisp`: `test-checker-undeclared-io-effect`, `test-checker-undeclared-alloc-effect`, `test-checker-memory-primitives`, `test-checker-numeric-conversions`, `test-checker-print-i32-effect`, `test-checker-globals`; `tests/lower-tests.lisp`: `lt-check-unsafe`; `tests/wasm-backend-tests.lisp`: `test-wasm-rejects-invalid-ir`; `tests/traits-tests.lisp`: `tr-check-mismatched-effects`, `tr-check-bounded-effect-mismatch`; `tests/ownership-tests.lisp`: `own-check-missing-disposal-effect`; fixture `tests/conformance/fixtures/neg-pure-io.expected` |
 | `DRG-E3005` | `non-exhaustive-match` | Implemented | `src/checker/ir-checker.lisp`: `ir-check-match`, `ir-check-match-coverage` | `tests/checker-tests.lisp`: `test-checker-enum-access` |
 | `DRG-E3006` | `invalid-recur-target` | Implemented | `src/checker/ir-checker.lisp`: `ir-check-br`, `ir-check-labelled`, `ir-check-recur` | `tests/checker-tests.lisp`: `test-checker-loop-recur`, `test-checker-invalid-branch-label` |
+| `DRG-E3017` | `generic-recursive-layout` | Implemented | `src/generics.lisp`: `generics-check-template-recursive-layout` | `tests/generics-tests.lisp`: `gt-check-enum-negatives` |
 | `DRG-E4001` | `unsupported-ir-node` | Implemented | `src/backend/wasm/wasm-emitter.lisp`: `wasm-fail`, `wasm-type-fail`, `wasm-compile-module` and lowering helpers; `src/backend/native/c99-emitter.lisp`: `c99-fail`, `c99-type-fail`, `emit-c99-source` and lowering helpers; `src/lower/lower.lisp`: `lower-diag`; `src/cli.lisp`: `cli-form-count-diagnostic` | `tests/lower-tests.lisp`: `lt-check-unsupported`, `lt-check-recur-outside-loop`; `tests/wasm-backend-tests.lisp`: `test-wasm-rejects-invalid-ir` |
 | `DRG-E4002` | `linear-memory-error` | Reserved | None yet (a linear memory overflow traps at runtime through `drg_trap` or Wasm `unreachable`, it does not raise this code) | None yet |
 | `DRG-E4003` | `determinism-verification-failure` | Reserved | None yet (reproducible builds of #99 are verified by the CI job, which exits non-zero rather than emitting this code) | None yet |
@@ -661,10 +664,10 @@ function of each occurrence. Reserved codes are tracked by issue.
 | `DRG-E8004` | `impl-self-convention` | Implemented | `src/assoc-fn.lisp`: `assoc-check-self-convention` | `tests/assoc-fn-tests.lisp`: `af-check-self-convention` |
 | `DRG-E8005` | `associated-generic-mismatch` | Implemented | `src/assoc-fn.lisp`: `assoc-instance-mismatch`, `assoc-request-instantiation` | `tests/assoc-fn-tests.lisp`: `af-check-generic-mismatch` |
 
-Forty four codes are registered: one unspecified default, six reader, three expander, six
-IR and checker, three backend, eight packaging, six multi-module loader, six header
-bindgen, and five associated function. Forty two are implemented and covered; two
-(`DRG-E4002` and `DRG-E4003`) are
+Forty five codes are registered: one unspecified default, six reader, three expander, six
+IR and checker, one generics layout code, three backend, eight packaging, six multi-module
+loader, six header bindgen, and five associated function. Forty three are implemented and
+covered; two (`DRG-E4002` and `DRG-E4003`) are
 reserved. The one registered warning code, `DRG-W7001`, is a note of the header bindgen
 stage and never fails a command on its own. The coverage audit is checked in both directions: every code literal that
 appears in `src/` appears in this matrix, and every row marked `Implemented` names an

@@ -495,6 +495,287 @@
           (ignore-errors (delete-file file)))))))
 
 ;;; -------------------------------------------------------------------------------------
+;;; Generic def-enum monomorphization (issue #177 Stage 1)
+;;; -------------------------------------------------------------------------------------
+
+(defun gt-enum-source ()
+  "A generic maybe enum instantiated at i32 and i64, each matched exhaustively. The
+   generic enum is exported too, so the exports rewrite is exercised: a type export is
+   dropped from the Core IR export list while the function exports survive."
+  (gt-source
+   "(module gt/generic-enum"
+   "  (version \"0.1\")"
+   "  (exports maybe some-i32 none-i32 some-i64)"
+   "  (imports)"
+   "  (def-enum maybe [t]"
+   "    (nothing)"
+   "    (just t))"
+   "  (def-fn some-i32 ((n i32)) -> i32 ! (alloc)"
+   "    (let [(p i32 (alloc-bytes (enum-size (maybe [i32]))))"
+   "          (w unit (enum-set p (maybe [i32]) just n))]"
+   "      (match p (maybe [i32])"
+   "        (nothing 0i32)"
+   "        (just v v))))"
+   "  (def-fn none-i32 () -> i32 ! (alloc)"
+   "    (let [(p i32 (alloc-bytes (enum-size (maybe [i32]))))"
+   "          (w unit (enum-set p (maybe [i32]) nothing))]"
+   "      (match p (maybe [i32])"
+   "        (nothing 7i32)"
+   "        (just v v))))"
+   "  (def-fn some-i64 ((n i64)) -> i64 ! (alloc)"
+   "    (let [(p i32 (alloc-bytes (enum-size (maybe [i64]))))"
+   "          (w unit (enum-set p (maybe [i64]) just n))]"
+   "      (match p (maybe [i64])"
+   "        (nothing 0i64)"
+   "        (just v v)))))"))
+
+(defun gt-enum-node-values (wasm-bytes)
+  "Run the three exported enum entry points of GT-ENUM-SOURCE on WASM-BYTES with node and
+   return their newline separated report, or nil when node is absent."
+  (let* ((directory (uiop:temporary-directory))
+         (wasm-path (merge-pathnames "drogen-gt-enum.wasm" directory))
+         (driver (merge-pathnames "drogen-gt-enum-driver.mjs" directory)))
+    (with-open-file (stream wasm-path :direction :output
+                                     :element-type '(unsigned-byte 8)
+                                     :if-exists :supersede
+                                     :if-does-not-exist :create)
+      (write-sequence wasm-bytes stream))
+    (with-open-file (stream driver :direction :output
+                                   :external-format :utf-8
+                                   :if-exists :supersede
+                                   :if-does-not-exist :create)
+      (format stream
+              "import fs from 'node:fs';~%~
+               const bytes = fs.readFileSync(~S);~%~
+               const { instance } = await WebAssembly.instantiate(bytes, {});~%~
+               const e = instance.exports;~%~
+               console.log(e['some-i32'](42));~%~
+               console.log(e['none-i32']());~%~
+               console.log(String(e['some-i64'](5000000000n)));~%"
+              (namestring wasm-path)))
+    (unwind-protect
+         (gt-normalize-newlines
+          (uiop:run-program (list "node" (namestring driver))
+                            :output :string
+                            :error-output :string
+                            :ignore-error-status t))
+      (dolist (file (list wasm-path driver))
+        (when (probe-file file)
+          (ignore-errors (delete-file file)))))))
+
+(defun gt-check-enums ()
+  "Generic maybe [t] instantiated at i32 and i64 monomorphizes, lowers, checks, emits
+   Wasm and C99, and the Wasm values match the expected tag/payload behaviour."
+  (let ((source (gt-enum-source))
+        (expected (format nil "42~%7~%5000000000~%")))
+    (multiple-value-bind (text diagnostics) (gt-monomorphized source)
+      (expect-equal "genum: monomorphization reports no diagnostic"
+                    0 (length diagnostics))
+      (expect-true "genum: the program is produced" (not (null text)))
+      (when text
+        (expect-equal "genum: maybe__i32 emitted once"
+                      1 (gt-count "(def-enum maybe__i32 (nothing) (just i32))" text))
+        (expect-equal "genum: maybe__i64 emitted once"
+                      1 (gt-count "(def-enum maybe__i64 (nothing) (just i64))" text))
+        (expect-true "genum: the generic enum template is stripped"
+                     (null (search "(def-enum maybe [" text)))
+        (expect-true "genum: no generic type argument survives on maybe"
+                     (null (search "(maybe [" text)))
+        (expect-equal "genum: the exported generic enum entry is rewritten away"
+                      1 (gt-count "(exports some-i32 none-i32 some-i64)" text))))
+    (multiple-value-bind (ir lower-diags) (drogen:lower-source source)
+      (expect-equal "genum: lowers without diagnostics" 0 (length lower-diags))
+      (expect-true "genum: produces Core IR" (not (null ir)))
+      (when ir
+        (multiple-value-bind (ok check-diags) (drogen:check-ir-module ir)
+          (expect-true "genum: checks cleanly" (and ok (null check-diags))))
+        (multiple-value-bind (wasm wasm-diags) (drogen:emit-wasm-module ir)
+          (expect-equal "genum: wasm emits without diagnostics" 0 (length wasm-diags))
+          (expect-true "genum: wasm bytes are produced" (not (null wasm)))
+          (multiple-value-bind (again again-diags) (drogen:emit-wasm-module ir)
+            (declare (ignore again-diags))
+            (expect-true "genum: wasm emission is deterministic"
+                         (equalp wasm again)))
+          (when wasm
+            (if (not (cli-test-program-on-path-p "node"))
+                (expect-true "genum: wasm execution skipped without node" t)
+                (expect-equal "genum: the wasm enum values are correct"
+                              expected (gt-enum-node-values wasm)))))
+        (multiple-value-bind (c-src c-diags) (drogen:emit-c99-module ir)
+          (expect-equal "genum: c99 emits without diagnostics" 0 (length c-diags))
+          (expect-true "genum: c99 source is produced" (and c-src (search "drg_fn_some" c-src))))))))
+
+(defun gt-check-enum-nested ()
+  "A nested type argument (maybe [(pair [i32 i64])]) mangles section 6.1 style to
+   maybe__pair__i32_i64 and the inner pair specialization is emitted."
+  (let ((source
+         (gt-source
+          "(module gt/enum-nested"
+          "  (version \"0.1\")"
+          "  (exports use)"
+          "  (imports)"
+          "  (def-struct pair [a b]"
+          "    (first a)"
+          "    (second b))"
+          "  (def-enum maybe [t]"
+          "    (nothing)"
+          "    (just t))"
+          "  (def-fn use ((m (maybe [(pair [i32 i64])]))) -> i32 ! (pure)"
+          "    0i32))")))
+    (multiple-value-bind (text diagnostics) (gt-monomorphized source)
+      (expect-equal "genum-nested: reports no diagnostic" 0 (length diagnostics))
+      (expect-true "genum-nested: program produced" (not (null text)))
+      (when text
+        (expect-equal "genum-nested: inner pair specialization emitted"
+                      1 (gt-count "(def-struct pair__i32_i64 (first i32) (second i64))" text))
+        (expect-equal "genum-nested: nested enum mangle is emitted once"
+                      1 (gt-count
+                         "(def-enum maybe__pair__i32_i64 (nothing) (just pair__i32_i64))"
+                         text))))))
+
+(defun gt-check-enum-type-positions ()
+  "An enum instantiation is rewritten in every type position the surface grammar allows:
+   a parameter, a return type, a let binding, a def-struct field, and another def-enum
+   variant payload. The pass is surface to surface; the v0.1 lowerer separately requires
+   scalar field/payload/parameter types, exactly as it does for a hand-written enum."
+  (let ((source
+         (gt-source
+          "(module ctx (version \"0.1\") (exports f) (imports)"
+          "(def-enum maybe [t] (nothing) (just t))"
+          "(def-struct wrap (m (maybe [i32])))"
+          "(def-enum outer (mk (maybe [i64])))"
+          "(def-fn idm ((m (maybe [i32]))) -> (maybe [i32]) ! (alloc)"
+          "  (let [(y (maybe [i32]) m)] y))"
+          "(def-fn f ((n i32)) -> i32 ! (pure) n)"
+          ")")))
+    (multiple-value-bind (text diagnostics) (gt-monomorphized source)
+      (expect-equal "genum-pos: reports no generics diagnostic" 0 (length diagnostics))
+      (expect-true "genum-pos: program produced" (not (null text)))
+      (when text
+        (expect-true "genum-pos: enum specialization emitted"
+                     (search "(def-enum maybe__i32 (nothing) (just i32))" text))
+        (expect-true "genum-pos: def-struct field type rewritten"
+                     (search "(def-struct wrap (m maybe__i32))" text))
+        (expect-true "genum-pos: def-enum payload type rewritten"
+                     (search "(def-enum outer (mk maybe__i64))" text))
+        (expect-true "genum-pos: parameter type rewritten"
+                     (search "((m maybe__i32))" text))
+        (expect-true "genum-pos: return type rewritten"
+                     (search ") -> maybe__i32 ! (alloc)" text))
+        (expect-true "genum-pos: let binding type rewritten"
+                     (search "[(y maybe__i32 m)]" text))))))
+
+(defun gt-first-generic-code (source)
+  "The first generics-stage diagnostic code of SOURCE, or nil when it monomorphizes."
+  (multiple-value-bind (text diagnostics) (gt-monomorphized source)
+    (declare (ignore text))
+    (first (gt-codes diagnostics))))
+
+(defun gt-enum-lower-check-codes (source)
+  "Every diagnostic code the lowerer and then the checker produce for SOURCE."
+  (multiple-value-bind (ir lower-diags) (drogen:lower-source source)
+    (let ((codes (gt-codes lower-diags)))
+      (if ir
+          (multiple-value-bind (ok check-diags) (drogen:check-ir-module ir)
+            (declare (ignore ok))
+            (append codes (gt-codes check-diags)))
+          codes))))
+
+(defun gt-check-enum-negatives ()
+  "Every Stage 1 generic-enum rejection keeps its stable code."
+  (expect-equal "genum-neg: wrong enum arity is DRG-E3002"
+                "DRG-E3002"
+                (gt-first-generic-code
+                 (gt-source
+                  "(module neg (version \"0.1\") (exports f) (imports)"
+                  "  (def-enum maybe [t] (nothing) (just t))"
+                  "  (def-fn f () -> i32 ! (alloc)"
+                  "    (enum-size (maybe [i32 i64]))))")))
+  (expect-equal "genum-neg: repeated type parameter is DRG-E3003"
+                "DRG-E3003"
+                (gt-first-generic-code
+                 (gt-source
+                  "(module neg (version \"0.1\") (exports) (imports)"
+                  "  (def-enum dup [t t] (a) (b t)))")))
+  ;; The reader already refuses an uppercase symbol (DRG-E1004); the generics lowercase
+  ;; rule itself is pinned directly so the Stage 1 validation stays explicit.
+  (expect-true "genum-neg: the lowercase parameter rule accepts t and rejects T"
+               (and (drogen::generics-lowercase-name-p "t")
+                    (not (drogen::generics-lowercase-name-p "T"))))
+  (expect-equal "genum-neg: reserved type parameter is DRG-E3003"
+                "DRG-E3003"
+                (gt-first-generic-code
+                 (gt-source
+                  "(module neg (version \"0.1\") (exports) (imports)"
+                  "  (def-enum reserved [match] (a) (b match)))")))
+  (expect-equal "genum-neg: scalar type parameter is DRG-E3003"
+                "DRG-E3003"
+                (gt-first-generic-code
+                 (gt-source
+                  "(module neg (version \"0.1\") (exports) (imports)"
+                  "  (def-enum scalar [i32] (a) (b i32)))")))
+  (expect-equal "genum-neg: parameter reusing an existing declaration is DRG-E3003"
+                "DRG-E3003"
+                (gt-first-generic-code
+                 (gt-source
+                  "(module neg (version \"0.1\") (exports f) (imports)"
+                  "  (def-enum color (red) (blue))"
+                  "  (def-enum holder [color] (one color))"
+                  "  (def-fn f () -> i32 ! (pure) 0i32))")))
+  (expect-equal "genum-neg: recursive self instantiation is DRG-E3017"
+                "DRG-E3017"
+                (gt-first-generic-code
+                 (gt-source
+                  "(module neg (version \"0.1\") (exports f) (imports)"
+                  "  (def-enum bad [t] (leaf) (node (bad [t])))"
+                  "  (def-fn f () -> i32 ! (pure) 0i32))")))
+  (expect-equal "genum-neg: conflicting match arm instantiations are DRG-E3003"
+                "DRG-E3003"
+                (gt-first-generic-code
+                 (gt-source
+                  "(module neg (version \"0.1\") (exports f) (imports)"
+                  "  (def-enum maybe [t] (nothing) (just t))"
+                  "  (def-fn f ((m i32)) -> i32 ! (alloc)"
+                  "    (match m (maybe [i32])"
+                  "      ((maybe [i32]) 0i32)"
+                  "      ((maybe [i64]) 1i32))))")))
+  (let ((codes
+         (gt-enum-lower-check-codes
+          (gt-source
+           "(module neg (version \"0.1\") (exports f) (imports)"
+           "  (def-enum maybe [t] (nothing) (just t))"
+           "  (def-fn f () -> i32 ! (alloc)"
+           "    (let [(m i32 (alloc-bytes (enum-size (maybe [i32]))))]"
+           "      (match m (maybe [i32])"
+           "        (just v v)))))"))))
+    (expect-true "genum-neg: a non-exhaustive instantiated enum match is DRG-E3005"
+                 (not (null (member "DRG-E3005" codes :test #'string=))))))
+
+(defun gt-check-plain-enum-untouched ()
+  "A module with an ordinary non-generic def-enum comes back node for node, so Stage 1
+   keeps every module without a generic def-enum byte identical."
+  (let* ((source
+          (gt-source
+           "(module gt/plain-enum"
+           "  (version \"0.1\")"
+           "  (exports area)"
+           "  (imports)"
+           "  (def-enum shape (empty) (square i32))"
+           "  (def-fn area ((p i32) (n i32)) -> i32 ! (alloc)"
+           "    (let [(u unit (enum-set p shape square n))]"
+           "      (match p shape"
+           "        (empty 0i32)"
+           "        (square v v))))"))
+         (nodes (drogen:read-source source)))
+    (multiple-value-bind (monomorphic diagnostics)
+        (drogen:monomorphize-module nodes)
+      (expect-equal "genum-plain: reports no diagnostic" 0 (length diagnostics))
+      (expect-true "genum-plain: the exact node list is returned" (eq nodes monomorphic))
+      (expect-equal "genum-plain: printing is unchanged"
+                    (drogen:print-program nodes)
+                    (drogen:print-program monomorphic)))))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Entry point
 ;;; -------------------------------------------------------------------------------------
 
@@ -505,6 +786,11 @@
     (gt-check-dedup)
     (gt-check-order)
     (gt-check-structs)
+    (gt-check-enums)
+    (gt-check-enum-nested)
+    (gt-check-enum-type-positions)
+    (gt-check-enum-negatives)
+    (gt-check-plain-enum-untouched)
     (gt-check-rejections)
     (gt-check-type-mismatch)
     (gt-check-untouched)
