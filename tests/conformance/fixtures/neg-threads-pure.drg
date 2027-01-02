@@ -1,0 +1,14 @@
+;; Negative conformance fixture: a pure function calls mutex-lock (#188).
+;; The checker must reject the module with DRG-E3004.
+(ir-module example/threads-pure
+  (version "0.1")
+  (fns
+    (ir-fn bad
+      (params (m i32))
+      (ret i32)
+      (effects pure)
+      (locals (r i32))
+      (body
+        (let r i32 (mutex-lock m))
+        (return r))))
+  (exports (bad)))

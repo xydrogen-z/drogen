@@ -513,6 +513,11 @@ about the subsystem.
 | `DRG-E3004` | `undeclared-effect` | Call requires an effect that the enclosing declaration does not declare. |
 | `DRG-E3005` | `non-exhaustive-match` | `match` does not cover every value of the scrutinee type. |
 | `DRG-E3006` | `invalid-recur-target` | `recur` does not target an enclosing recurrable loop or function. |
+| `DRG-E3020` | `non-send-capture` | A value of class neither crosses the `thread-spawn` boundary or is captured by a closure reachable from a thread entry. |
+| `DRG-E3021` | `non-send-address` | A value with linear-memory address provenance is passed as the `arg` operand of `thread-spawn`. |
+| `DRG-E3022` | `unguarded-shared-global` | A thread-reachable function accesses a mutable global without holding its guard, or nests `with-lock` on an already-held mutex. |
+| `DRG-E3023` | `non-shareable-guard` | A guarded global carries a non-shareable or owning payload, or names a guard that is not an `i32` mutex handle global. |
+| `DRG-E3024` | `bad-thread-entry` | The entry operand of `thread-spawn` is not a literal `i32` index inside the module's `(thread-entries ...)` table. |
 
 ### 4.4 Backend (`stage`: `backend-wasm` or `backend-native`)
 
@@ -645,6 +650,11 @@ function of each occurrence. Reserved codes are tracked by issue.
 | `DRG-E3014` | `generic-type-variable-unbound` | Implemented | `src/generics.lisp`: `generics-validate-type-arg`, `generics-check-unbound-type-param-use` | `tests/generics-ext-tests.lisp`: `gext-check-bounds-and-collisions` |
 | `DRG-E3015` | `generic-boundary-arity` | Implemented | `src/generics.lisp`: `generics-request`; `src/modules/loader.lisp`: `link-handle-generic-site` | `tests/generics-ext-tests.lisp`: `gext-check-cross-module-negatives` |
 | `DRG-E3017` | `generic-recursive-layout` | Implemented | `src/generics.lisp`: `generics-check-template-recursive-layout`, `generics-check-specialized-recursive-layout` | `tests/generics-ext-tests.lisp`: `gext-check-enum-negatives` |
+| `DRG-E3020` | `non-send-capture` | Implemented | `src/checker/ir-checker.lisp`: `ir-check-thread-spawn-safety`, `ir-check-closure-make` | `tests/threads-tests.lisp`: `threads-test-safety-diagnostics`; fixture `tests/conformance/fixtures/neg-threads-non-send-capture.expected` |
+| `DRG-E3021` | `non-send-address` | Implemented | `src/checker/ir-checker.lisp`: `ir-check-thread-spawn-safety` | `tests/threads-tests.lisp`: `threads-test-safety-diagnostics`; fixture `tests/conformance/fixtures/neg-threads-non-send-address.expected` |
+| `DRG-E3022` | `unguarded-shared-global` | Implemented | `src/checker/ir-checker.lisp`: `ir-check-global-guard`, `ir-check-with-lock` | `tests/threads-tests.lisp`: `threads-test-safety-diagnostics`; fixture `tests/conformance/fixtures/neg-threads-unguarded-global.expected` |
+| `DRG-E3023` | `non-shareable-guard` | Implemented | `src/checker/ir-checker.lisp`: `ir-validate-guarded-globals` | `tests/threads-tests.lisp`: `threads-test-safety-diagnostics`; fixture `tests/conformance/fixtures/neg-threads-non-shareable-guard.expected` |
+| `DRG-E3024` | `bad-thread-entry` | Implemented | `src/checker/ir-checker.lisp`: `ir-check-thread-spawn-safety` | `tests/threads-tests.lisp`: `threads-test-safety-diagnostics`; fixture `tests/conformance/fixtures/neg-threads-bad-entry.expected` |
 | `DRG-E4001` | `unsupported-ir-node` | Implemented | `src/backend/wasm/wasm-emitter.lisp`: `wasm-fail`, `wasm-type-fail`, `wasm-compile-module` and lowering helpers; `src/backend/native/c99-emitter.lisp`: `c99-fail`, `c99-type-fail`, `emit-c99-source` and lowering helpers; `src/lower/lower.lisp`: `lower-diag`; `src/cli.lisp`: `cli-form-count-diagnostic` | `tests/lower-tests.lisp`: `lt-check-unsupported`, `lt-check-recur-outside-loop`; `tests/wasm-backend-tests.lisp`: `test-wasm-rejects-invalid-ir` |
 | `DRG-E4002` | `linear-memory-error` | Reserved | None yet (a linear memory overflow traps at runtime through `drg_trap` or Wasm `unreachable`, it does not raise this code) | None yet |
 | `DRG-E4003` | `determinism-verification-failure` | Reserved | None yet (reproducible builds of #99 are verified by the CI job, which exits non-zero rather than emitting this code) | None yet |
@@ -674,9 +684,9 @@ function of each occurrence. Reserved codes are tracked by issue.
 | `DRG-E8004` | `impl-self-convention` | Implemented | `src/assoc-fn.lisp`: `assoc-check-self-convention` | `tests/assoc-fn-tests.lisp`: `af-check-self-convention` |
 | `DRG-E8005` | `associated-generic-mismatch` | Implemented | `src/assoc-fn.lisp`: `assoc-instance-mismatch`, `assoc-request-instantiation` | `tests/assoc-fn-tests.lisp`: `af-check-generic-mismatch` |
 
-Forty four codes are registered: one unspecified default, six reader, three expander, six
+Forty nine codes are registered: one unspecified default, six reader, three expander, eleven
 IR and checker, three backend, eight packaging, six multi-module loader, six header
-bindgen, and five associated function. Forty two are implemented and covered; two
+bindgen, and five associated function. Forty seven are implemented and covered; two
 (`DRG-E4002` and `DRG-E4003`) are
 reserved. The one registered warning code, `DRG-W7001`, is a note of the header bindgen
 stage and never fails a command on its own. The coverage audit is checked in both directions: every code literal that

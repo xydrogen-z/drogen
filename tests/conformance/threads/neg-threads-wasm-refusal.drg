@@ -1,0 +1,15 @@
+;; Negative Wasm refusal fixture: default-deny refuses thread-yield with DRG-E4001 (#188).
+;; Valid Core IR for drogen check; lives outside tests/conformance/fixtures/ because
+;; validate_diagnostics.py runs drogen check on that directory.
+(ir-module example/threads-wasm-refusal
+  (version "0.1")
+  (fns
+    (ir-fn run
+      (params)
+      (ret i32)
+      (effects threads)
+      (locals (r i32))
+      (body
+        (let r i32 (thread-yield))
+        (return r))))
+  (exports (run)))

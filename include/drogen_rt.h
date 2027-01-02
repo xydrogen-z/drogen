@@ -47,7 +47,7 @@
 #undef _WIN32_WINNT
 #define _WIN32_WINNT 0x0602
 #endif
-#elif defined(DRG_ENABLE_NET)
+#elif defined(DRG_ENABLE_NET) || defined(DRG_ENABLE_THREADS)
 #if !defined(_WIN32_WINNT) || (_WIN32_WINNT < 0x0600)
 #undef _WIN32_WINNT
 #define _WIN32_WINNT 0x0600
@@ -77,13 +77,17 @@
 #include <netinet/in.h>
 #include <poll.h>
 #endif
-#if defined(DRG_ENABLE_NET) || defined(DRG_ENABLE_OS)
+#if defined(DRG_ENABLE_NET) || defined(DRG_ENABLE_OS) || defined(DRG_ENABLE_THREADS)
 #include <time.h>
 #endif
 #if defined(DRG_ENABLE_OS)
 #include <signal.h>
 #include <sys/wait.h>
 #include <spawn.h>
+#endif
+#if defined(DRG_ENABLE_THREADS)
+#include <pthread.h>
+#include <sched.h>
 #endif
 #endif
 
@@ -375,11 +379,13 @@ DRG_MAYBE_UNUSED static inline void drg_print_f64(double v) {
   printf("%.6f\n", v);
 }
 
+DRG_MAYBE_UNUSED static inline void drg_threads_close_all(void);
 DRG_MAYBE_UNUSED static inline void drg_os_close_all(void);
 DRG_MAYBE_UNUSED static inline void drg_fs_close_all(void);
 DRG_MAYBE_UNUSED static inline void drg_net_close_all(void);
 
 DRG_MAYBE_UNUSED static inline void drg_proc_exit(int32_t code) {
+  drg_threads_close_all();
   drg_os_close_all();
   drg_fs_close_all();
   drg_net_close_all();
@@ -4973,6 +4979,1616 @@ DRG_MAYBE_UNUSED static inline void drg_os_close_all(void) {
 }
 
 #endif /* defined(DRG_ENABLE_OS) */
+
+/* ---------------------------------------------------------------------------------------
+ * Capability gated OS threads, atomics, mutexes, and condvars (issue #188, docs/THREADS.md)
+ *
+ * When DRG_ENABLE_THREADS is not defined, no thread header is included and every helper
+ * compiles to a DRG_MAYBE_UNUSED static inline stub returning DRG_TH_NOT_SUPPORTED (and
+ * zeroing any in-bounds result cell). When DRG_ENABLE_THREADS is defined, POSIX
+ * (pthread.h, sched.h, time.h) or Win32 (CreateThread, SRWLOCK, CONDITION_VARIABLE,
+ * GetCurrentThreadId) primitives back four fixed static tables: 64 atomic cells, 32
+ * mutexes, 32 condition variables, and 16 threads.
+ *
+ * Atomic implementation selection order (docs/THREADS.md section 6.4):
+ *   1. C11 <stdatomic.h> when __STDC_VERSION__ >= 201112L and !defined(__STDC_NO_ATOMICS__)
+ *   2. Compiler __atomic_* builtins with explicit memory ordering (GCC / Clang under -std=c99)
+ *   3. Per-cell host mutex-serialized sequentially consistent fallback (never plain load/store)
+ * ------------------------------------------------------------------------------------- */
+
+#define DRG_ATOMIC_MAX_CELLS     64u
+#define DRG_MUTEX_MAX_HANDLES    32u
+#define DRG_CONDVAR_MAX_HANDLES  32u
+#define DRG_THREAD_MAX_HANDLES   16u
+
+#define DRG_MEM_RELAXED          0
+#define DRG_MEM_ACQUIRE          1
+#define DRG_MEM_RELEASE          2
+#define DRG_MEM_ACQ_REL          3
+#define DRG_MEM_SEQ_CST          4
+
+#define DRG_CONDVAR_WAIT_MAX_NS  ((int64_t)3600000000000LL)
+#define DRG_THREAD_STACK_BYTES   262144u
+
+/* thread-err enum (docs/THREADS.md section 3.5) */
+#define DRG_TH_OK                0
+#define DRG_TH_BAD_HANDLE        1
+#define DRG_TH_INVALID_ARG       2
+#define DRG_TH_OOB               3
+#define DRG_TH_RESOURCE_LIMIT    4
+#define DRG_TH_NOT_SUPPORTED     5
+#define DRG_TH_PERMISSION_DENIED 6
+#define DRG_TH_NOT_OWNER         7
+#define DRG_TH_DEADLOCK          8
+#define DRG_TH_BUSY              9
+#define DRG_TH_INTERRUPTED       10
+#define DRG_TH_WOULD_BLOCK       11
+#define DRG_TH_IO_ERROR          12
+#define DRG_TH_UNKNOWN           13
+
+typedef int32_t (*drg_thread_dispatch_fn)(int32_t entry, int32_t arg);
+
+DRG_MAYBE_UNUSED static inline void drg_th_write_i32_le(int32_t ptr, int32_t val) {
+  uint32_t u = (uint32_t)val;
+  drg_mem[(size_t)ptr + 0u] = (uint8_t)(u & 0xFFu);
+  drg_mem[(size_t)ptr + 1u] = (uint8_t)((u >> 8) & 0xFFu);
+  drg_mem[(size_t)ptr + 2u] = (uint8_t)((u >> 16) & 0xFFu);
+  drg_mem[(size_t)ptr + 3u] = (uint8_t)((u >> 24) & 0xFFu);
+}
+
+DRG_MAYBE_UNUSED static inline void drg_th_write_i64_le(int32_t ptr, int64_t val) {
+  uint64_t u = (uint64_t)val;
+  drg_th_write_i32_le(ptr, (int32_t)(u & 0xFFFFFFFFu));
+  drg_th_write_i32_le(ptr + 4, (int32_t)((u >> 32) & 0xFFFFFFFFu));
+}
+
+DRG_MAYBE_UNUSED static inline void drg_th_zero_res(int32_t res_ptr, int32_t width) {
+  if (width > 0 && drg_host_out_buffer(res_ptr, width)) {
+    memset(&drg_mem[(size_t)res_ptr], 0, (size_t)width);
+  }
+}
+
+#if !defined(DRG_ENABLE_THREADS)
+
+DRG_MAYBE_UNUSED static inline const char *drg_threads_atomic_impl(void) {
+  return "disabled";
+}
+DRG_MAYBE_UNUSED static inline void drg_thread_set_dispatch(drg_thread_dispatch_fn fn) {
+  (void)fn;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_atomic_i32_new(int32_t init, int32_t res_ptr) {
+  (void)init; drg_th_zero_res(res_ptr, 4); return DRG_TH_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_atomic_i32_load(int32_t cell, int32_t order,
+                                                           int32_t res_ptr) {
+  (void)cell; (void)order; drg_th_zero_res(res_ptr, 4); return DRG_TH_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_atomic_i32_store(int32_t cell, int32_t val,
+                                                            int32_t order) {
+  (void)cell; (void)val; (void)order; return DRG_TH_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_atomic_i32_add(int32_t cell, int32_t delta,
+                                                          int32_t order, int32_t res_ptr) {
+  (void)cell; (void)delta; (void)order; drg_th_zero_res(res_ptr, 4); return DRG_TH_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_atomic_i32_cas(int32_t cell, int32_t expected,
+                                                          int32_t desired, int32_t ok_order,
+                                                          int32_t fail_order, int32_t res_ptr) {
+  (void)cell; (void)expected; (void)desired; (void)ok_order; (void)fail_order;
+  drg_th_zero_res(res_ptr, 4);
+  return DRG_TH_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_atomic_i64_new(int64_t init, int32_t res_ptr) {
+  (void)init; drg_th_zero_res(res_ptr, 4); return DRG_TH_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_atomic_i64_load(int32_t cell, int32_t order,
+                                                           int32_t res_ptr) {
+  (void)cell; (void)order; drg_th_zero_res(res_ptr, 8); return DRG_TH_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_atomic_i64_store(int32_t cell, int64_t val,
+                                                            int32_t order) {
+  (void)cell; (void)val; (void)order; return DRG_TH_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_atomic_i64_add(int32_t cell, int64_t delta,
+                                                          int32_t order, int32_t res_ptr) {
+  (void)cell; (void)delta; (void)order; drg_th_zero_res(res_ptr, 8); return DRG_TH_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_atomic_i64_cas(int32_t cell, int64_t expected,
+                                                          int64_t desired, int32_t ok_order,
+                                                          int32_t fail_order, int32_t res_ptr) {
+  (void)cell; (void)expected; (void)desired; (void)ok_order; (void)fail_order;
+  drg_th_zero_res(res_ptr, 8);
+  return DRG_TH_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_mutex_new(int32_t res_ptr) {
+  drg_th_zero_res(res_ptr, 4); return DRG_TH_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_mutex_lock(int32_t mutex) {
+  (void)mutex; return DRG_TH_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_mutex_try_lock(int32_t mutex, int32_t res_ptr) {
+  (void)mutex; drg_th_zero_res(res_ptr, 4); return DRG_TH_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_mutex_unlock(int32_t mutex) {
+  (void)mutex; return DRG_TH_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_mutex_close(int32_t mutex) {
+  (void)mutex; return DRG_TH_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_condvar_new(int32_t res_ptr) {
+  drg_th_zero_res(res_ptr, 4); return DRG_TH_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_condvar_wait(int32_t cv, int32_t mutex,
+                                                        int32_t res_ptr) {
+  (void)cv; (void)mutex; drg_th_zero_res(res_ptr, 4); return DRG_TH_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_condvar_wait_timeout_ns(int32_t cv, int32_t mutex,
+                                                                   int64_t timeout_ns,
+                                                                   int32_t res_ptr) {
+  (void)cv; (void)mutex; (void)timeout_ns; drg_th_zero_res(res_ptr, 4);
+  return DRG_TH_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_condvar_signal(int32_t cv) {
+  (void)cv; return DRG_TH_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_condvar_broadcast(int32_t cv) {
+  (void)cv; return DRG_TH_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_condvar_close(int32_t cv) {
+  (void)cv; return DRG_TH_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_thread_spawn(int32_t entry, int32_t arg,
+                                                        int32_t res_ptr) {
+  (void)entry; (void)arg; drg_th_zero_res(res_ptr, 4); return DRG_TH_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_thread_join(int32_t thread, int32_t res_ptr) {
+  (void)thread; drg_th_zero_res(res_ptr, 4); return DRG_TH_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_thread_yield(void) {
+  return DRG_TH_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline void drg_threads_close_all(void) {}
+
+#else /* defined(DRG_ENABLE_THREADS) */
+
+#if defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L) && !defined(__STDC_NO_ATOMICS__)
+#include <stdatomic.h>
+#define DRG_ATOMIC_IMPL_C11 1
+#elif defined(__GNUC__) || defined(__clang__)
+#define DRG_ATOMIC_IMPL_BUILTINS 1
+#else
+#define DRG_ATOMIC_IMPL_MUTEX 1
+#endif
+
+DRG_MAYBE_UNUSED static inline const char *drg_threads_atomic_impl(void) {
+#if defined(DRG_ATOMIC_IMPL_C11)
+  return "c11-stdatomic";
+#elif defined(DRG_ATOMIC_IMPL_BUILTINS)
+  return "compiler-builtins";
+#else
+  return "mutex-fallback";
+#endif
+}
+
+/* Handle encoding masks: slot 1..MAX, generation starts at 0 so first handle is 1. */
+#define DRG_TH_ATOMIC_SLOT_MASK  0x7Fu
+#define DRG_TH_ATOMIC_GEN_SHIFT  7u
+#define DRG_TH_ATOMIC_GEN_MASK   0x00FFFFFFu
+
+#define DRG_TH_MUTEX_SLOT_MASK   0x3Fu
+#define DRG_TH_MUTEX_GEN_SHIFT   6u
+#define DRG_TH_MUTEX_GEN_MASK    0x01FFFFFFu
+
+#define DRG_TH_CV_SLOT_MASK      0x3Fu
+#define DRG_TH_CV_GEN_SHIFT      6u
+#define DRG_TH_CV_GEN_MASK       0x01FFFFFFu
+
+#define DRG_TH_THREAD_SLOT_MASK  0x1Fu
+#define DRG_TH_THREAD_GEN_SHIFT  5u
+#define DRG_TH_THREAD_GEN_MASK   0x03FFFFFFu
+
+#if !defined(_WIN32)
+typedef pthread_t drg_th_id_t;
+DRG_MAYBE_UNUSED static inline drg_th_id_t drg_th_self(void) { return pthread_self(); }
+DRG_MAYBE_UNUSED static inline int drg_th_id_eq(drg_th_id_t a, drg_th_id_t b) {
+  return pthread_equal(a, b);
+}
+DRG_MAYBE_UNUSED static pthread_mutex_t drg_th_table_lock = PTHREAD_MUTEX_INITIALIZER;
+DRG_MAYBE_UNUSED static inline void drg_th_global_lock(void) {
+  (void)pthread_mutex_lock(&drg_th_table_lock);
+}
+DRG_MAYBE_UNUSED static inline void drg_th_global_unlock(void) {
+  (void)pthread_mutex_unlock(&drg_th_table_lock);
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_th_map_posix_err(int err) {
+  if (err == 0) {
+    return DRG_TH_OK;
+  }
+  if (err == EINVAL) {
+    return DRG_TH_INVALID_ARG;
+  }
+  if (err == EPERM || err == EACCES) {
+    return DRG_TH_PERMISSION_DENIED;
+  }
+  if (err == EDEADLK) {
+    return DRG_TH_DEADLOCK;
+  }
+  if (err == EBUSY) {
+    return DRG_TH_BUSY;
+  }
+  if (err == EAGAIN || err == ENOMEM) {
+    return DRG_TH_RESOURCE_LIMIT;
+  }
+  if (err == ESRCH) {
+    return DRG_TH_BAD_HANDLE;
+  }
+  if (err == EINTR) {
+    return DRG_TH_INTERRUPTED;
+  }
+  if (err == ETIMEDOUT) {
+    return DRG_TH_WOULD_BLOCK;
+  }
+#if defined(EWOULDBLOCK) && (EWOULDBLOCK != EAGAIN)
+  if (err == EWOULDBLOCK) {
+    return DRG_TH_WOULD_BLOCK;
+  }
+#endif
+  if (err == ENOSYS) {
+    return DRG_TH_NOT_SUPPORTED;
+  }
+#if defined(ENOTSUP)
+  if (err == ENOTSUP) {
+    return DRG_TH_NOT_SUPPORTED;
+  }
+#endif
+#if defined(EOPNOTSUPP) && (!defined(ENOTSUP) || (EOPNOTSUPP != ENOTSUP))
+  if (err == EOPNOTSUPP) {
+    return DRG_TH_NOT_SUPPORTED;
+  }
+#endif
+  return DRG_TH_IO_ERROR;
+}
+#else /* defined(_WIN32) */
+typedef DWORD drg_th_id_t;
+DRG_MAYBE_UNUSED static inline drg_th_id_t drg_th_self(void) { return GetCurrentThreadId(); }
+DRG_MAYBE_UNUSED static inline int drg_th_id_eq(drg_th_id_t a, drg_th_id_t b) {
+  return a == b;
+}
+DRG_MAYBE_UNUSED static SRWLOCK drg_th_table_lock = SRWLOCK_INIT;
+DRG_MAYBE_UNUSED static inline void drg_th_global_lock(void) {
+  AcquireSRWLockExclusive(&drg_th_table_lock);
+}
+DRG_MAYBE_UNUSED static inline void drg_th_global_unlock(void) {
+  ReleaseSRWLockExclusive(&drg_th_table_lock);
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_th_map_win32_err(DWORD err) {
+  if (err == ERROR_SUCCESS) {
+    return DRG_TH_OK;
+  }
+  if (err == ERROR_INVALID_PARAMETER || err == ERROR_INVALID_NAME) {
+    return DRG_TH_INVALID_ARG;
+  }
+  if (err == ERROR_ACCESS_DENIED || err == ERROR_PRIVILEGE_NOT_HELD) {
+    return DRG_TH_PERMISSION_DENIED;
+  }
+  if (err == ERROR_NOT_ENOUGH_MEMORY || err == ERROR_OUTOFMEMORY ||
+      err == ERROR_NOT_ENOUGH_QUOTA) {
+    return DRG_TH_RESOURCE_LIMIT;
+  }
+  if (err == ERROR_BUSY || err == ERROR_SHARING_VIOLATION) {
+    return DRG_TH_BUSY;
+  }
+  if (err == ERROR_INVALID_HANDLE) {
+    return DRG_TH_BAD_HANDLE;
+  }
+  if (err == ERROR_TIMEOUT || err == ERROR_SEM_TIMEOUT) {
+    return DRG_TH_WOULD_BLOCK;
+  }
+  if (err == ERROR_NOT_SUPPORTED || err == ERROR_CALL_NOT_IMPLEMENTED) {
+    return DRG_TH_NOT_SUPPORTED;
+  }
+  if (err == ERROR_GEN_FAILURE) {
+    return DRG_TH_IO_ERROR;
+  }
+  return DRG_TH_IO_ERROR;
+}
+#endif /* !defined(_WIN32) */
+
+/* Memory ordering validation helpers (docs/THREADS.md section 3.2). */
+DRG_MAYBE_UNUSED static inline int drg_th_valid_load_order(int32_t order) {
+  return order == DRG_MEM_RELAXED || order == DRG_MEM_ACQUIRE || order == DRG_MEM_SEQ_CST;
+}
+
+DRG_MAYBE_UNUSED static inline int drg_th_valid_store_order(int32_t order) {
+  return order == DRG_MEM_RELAXED || order == DRG_MEM_RELEASE || order == DRG_MEM_SEQ_CST;
+}
+
+DRG_MAYBE_UNUSED static inline int drg_th_valid_rmw_order(int32_t order) {
+  return order >= DRG_MEM_RELAXED && order <= DRG_MEM_SEQ_CST;
+}
+
+DRG_MAYBE_UNUSED static inline int drg_th_order_rank(int32_t order) {
+  if (order == DRG_MEM_RELAXED) { return 0; }
+  if (order == DRG_MEM_ACQUIRE || order == DRG_MEM_RELEASE) { return 1; }
+  if (order == DRG_MEM_ACQ_REL) { return 2; }
+  return 3;
+}
+
+DRG_MAYBE_UNUSED static inline int drg_th_valid_cas_orders(int32_t ok_order, int32_t fail_order) {
+  if (!drg_th_valid_rmw_order(ok_order)) { return 0; }
+  if (!drg_th_valid_load_order(fail_order)) { return 0; }
+  if (drg_th_order_rank(fail_order) > drg_th_order_rank(ok_order)) { return 0; }
+  return 1;
+}
+
+#if defined(DRG_ATOMIC_IMPL_C11)
+DRG_MAYBE_UNUSED static inline memory_order drg_th_c11_order(int32_t order) {
+  if (order == DRG_MEM_RELAXED) { return memory_order_relaxed; }
+  if (order == DRG_MEM_ACQUIRE) { return memory_order_acquire; }
+  if (order == DRG_MEM_RELEASE) { return memory_order_release; }
+  if (order == DRG_MEM_ACQ_REL) { return memory_order_acq_rel; }
+  return memory_order_seq_cst;
+}
+#elif defined(DRG_ATOMIC_IMPL_BUILTINS)
+DRG_MAYBE_UNUSED static inline int drg_th_builtin_order(int32_t order) {
+  if (order == DRG_MEM_RELAXED) { return __ATOMIC_RELAXED; }
+  if (order == DRG_MEM_ACQUIRE) { return __ATOMIC_ACQUIRE; }
+  if (order == DRG_MEM_RELEASE) { return __ATOMIC_RELEASE; }
+  if (order == DRG_MEM_ACQ_REL) { return __ATOMIC_ACQ_REL; }
+  return __ATOMIC_SEQ_CST;
+}
+#endif
+
+/* Atomic cell table (64 slots, 1..64, never closed while module lives). */
+typedef struct drg_atomic_cell {
+  uint32_t gen;
+  uint8_t in_use;
+  uint8_t is_i64;
+#if defined(DRG_ATOMIC_IMPL_C11)
+  atomic_int v32;
+  atomic_llong v64;
+#elif defined(DRG_ATOMIC_IMPL_BUILTINS)
+  int32_t v32;
+  int64_t v64;
+#else
+#if !defined(_WIN32)
+  pthread_mutex_t lock;
+#else
+  SRWLOCK lock;
+#endif
+  int32_t v32;
+  int64_t v64;
+#endif
+} drg_atomic_cell;
+
+DRG_MAYBE_UNUSED static drg_atomic_cell drg_atomic_table[DRG_ATOMIC_MAX_CELLS + 1u];
+
+DRG_MAYBE_UNUSED static inline drg_atomic_cell *drg_th_lookup_atomic(int32_t word, uint8_t want_i64) {
+  uint32_t slot;
+  uint32_t gen;
+  if (word <= 0) {
+    return NULL;
+  }
+  slot = (uint32_t)word & DRG_TH_ATOMIC_SLOT_MASK;
+  gen = ((uint32_t)word >> DRG_TH_ATOMIC_GEN_SHIFT) & DRG_TH_ATOMIC_GEN_MASK;
+  if (slot < 1u || slot > DRG_ATOMIC_MAX_CELLS) {
+    return NULL;
+  }
+  if (!drg_atomic_table[slot].in_use || drg_atomic_table[slot].gen != gen ||
+      drg_atomic_table[slot].is_i64 != want_i64) {
+    return NULL;
+  }
+  return &drg_atomic_table[slot];
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_atomic_i32_new(int32_t init, int32_t res_ptr) {
+  uint32_t i;
+  int32_t handle = 0;
+  if (!drg_host_out_buffer(res_ptr, 4)) {
+    return DRG_TH_OOB;
+  }
+  drg_th_global_lock();
+  for (i = 1u; i <= DRG_ATOMIC_MAX_CELLS; i += 1u) {
+    if (!drg_atomic_table[i].in_use) {
+      drg_atomic_table[i].in_use = 1u;
+      drg_atomic_table[i].is_i64 = 0u;
+#if defined(DRG_ATOMIC_IMPL_C11)
+      atomic_init(&drg_atomic_table[i].v32, (int)init);
+#elif defined(DRG_ATOMIC_IMPL_BUILTINS)
+      __atomic_store_n(&drg_atomic_table[i].v32, init, __ATOMIC_SEQ_CST);
+#else
+#if !defined(_WIN32)
+      (void)pthread_mutex_init(&drg_atomic_table[i].lock, NULL);
+#else
+      InitializeSRWLock(&drg_atomic_table[i].lock);
+#endif
+      drg_atomic_table[i].v32 = init;
+#endif
+      handle = (int32_t)(((drg_atomic_table[i].gen & DRG_TH_ATOMIC_GEN_MASK) << DRG_TH_ATOMIC_GEN_SHIFT) | i);
+      break;
+    }
+  }
+  drg_th_global_unlock();
+  if (handle == 0) {
+    drg_th_zero_res(res_ptr, 4);
+    return DRG_TH_RESOURCE_LIMIT;
+  }
+  drg_th_write_i32_le(res_ptr, handle);
+  return DRG_TH_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_atomic_i32_load(int32_t cell_word, int32_t order,
+                                                           int32_t res_ptr) {
+  drg_atomic_cell *cell;
+  int32_t val;
+  if (!drg_host_out_buffer(res_ptr, 4)) {
+    return DRG_TH_OOB;
+  }
+  if (!drg_th_valid_load_order(order)) {
+    drg_th_zero_res(res_ptr, 4);
+    return DRG_TH_INVALID_ARG;
+  }
+  drg_th_global_lock();
+  cell = drg_th_lookup_atomic(cell_word, 0u);
+  drg_th_global_unlock();
+  if (cell == NULL) {
+    drg_th_zero_res(res_ptr, 4);
+    return DRG_TH_BAD_HANDLE;
+  }
+#if defined(DRG_ATOMIC_IMPL_C11)
+  val = (int32_t)atomic_load_explicit(&cell->v32, drg_th_c11_order(order));
+#elif defined(DRG_ATOMIC_IMPL_BUILTINS)
+  val = __atomic_load_n(&cell->v32, drg_th_builtin_order(order));
+#else
+#if !defined(_WIN32)
+  (void)pthread_mutex_lock(&cell->lock);
+  val = cell->v32;
+  (void)pthread_mutex_unlock(&cell->lock);
+#else
+  AcquireSRWLockExclusive(&cell->lock);
+  val = cell->v32;
+  ReleaseSRWLockExclusive(&cell->lock);
+#endif
+#endif
+  drg_th_write_i32_le(res_ptr, val);
+  return DRG_TH_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_atomic_i32_store(int32_t cell_word, int32_t val,
+                                                            int32_t order) {
+  drg_atomic_cell *cell;
+  if (!drg_th_valid_store_order(order)) {
+    return DRG_TH_INVALID_ARG;
+  }
+  drg_th_global_lock();
+  cell = drg_th_lookup_atomic(cell_word, 0u);
+  drg_th_global_unlock();
+  if (cell == NULL) {
+    return DRG_TH_BAD_HANDLE;
+  }
+#if defined(DRG_ATOMIC_IMPL_C11)
+  atomic_store_explicit(&cell->v32, (int)val, drg_th_c11_order(order));
+#elif defined(DRG_ATOMIC_IMPL_BUILTINS)
+  __atomic_store_n(&cell->v32, val, drg_th_builtin_order(order));
+#else
+#if !defined(_WIN32)
+  (void)pthread_mutex_lock(&cell->lock);
+  cell->v32 = val;
+  (void)pthread_mutex_unlock(&cell->lock);
+#else
+  AcquireSRWLockExclusive(&cell->lock);
+  cell->v32 = val;
+  ReleaseSRWLockExclusive(&cell->lock);
+#endif
+#endif
+  return DRG_TH_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_atomic_i32_add(int32_t cell_word, int32_t delta,
+                                                          int32_t order, int32_t res_ptr) {
+  drg_atomic_cell *cell;
+  int32_t prev;
+  if (!drg_host_out_buffer(res_ptr, 4)) {
+    return DRG_TH_OOB;
+  }
+  if (!drg_th_valid_rmw_order(order)) {
+    drg_th_zero_res(res_ptr, 4);
+    return DRG_TH_INVALID_ARG;
+  }
+  drg_th_global_lock();
+  cell = drg_th_lookup_atomic(cell_word, 0u);
+  drg_th_global_unlock();
+  if (cell == NULL) {
+    drg_th_zero_res(res_ptr, 4);
+    return DRG_TH_BAD_HANDLE;
+  }
+#if defined(DRG_ATOMIC_IMPL_C11)
+  prev = (int32_t)atomic_fetch_add_explicit(&cell->v32, (int)delta, drg_th_c11_order(order));
+#elif defined(DRG_ATOMIC_IMPL_BUILTINS)
+  prev = __atomic_fetch_add(&cell->v32, delta, drg_th_builtin_order(order));
+#else
+#if !defined(_WIN32)
+  (void)pthread_mutex_lock(&cell->lock);
+  prev = cell->v32;
+  cell->v32 = (int32_t)((uint32_t)prev + (uint32_t)delta);
+  (void)pthread_mutex_unlock(&cell->lock);
+#else
+  AcquireSRWLockExclusive(&cell->lock);
+  prev = cell->v32;
+  cell->v32 = (int32_t)((uint32_t)prev + (uint32_t)delta);
+  ReleaseSRWLockExclusive(&cell->lock);
+#endif
+#endif
+  drg_th_write_i32_le(res_ptr, prev);
+  return DRG_TH_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_atomic_i32_cas(int32_t cell_word, int32_t expected,
+                                                          int32_t desired, int32_t ok_order,
+                                                          int32_t fail_order, int32_t res_ptr) {
+  drg_atomic_cell *cell;
+  int32_t obs = expected;
+  if (!drg_host_out_buffer(res_ptr, 4)) {
+    return DRG_TH_OOB;
+  }
+  if (!drg_th_valid_cas_orders(ok_order, fail_order)) {
+    drg_th_zero_res(res_ptr, 4);
+    return DRG_TH_INVALID_ARG;
+  }
+  drg_th_global_lock();
+  cell = drg_th_lookup_atomic(cell_word, 0u);
+  drg_th_global_unlock();
+  if (cell == NULL) {
+    drg_th_zero_res(res_ptr, 4);
+    return DRG_TH_BAD_HANDLE;
+  }
+  /* Upgrade release+acquire to acq-rel so C11/builtin CAS stays strictly valid. */
+  if (ok_order == DRG_MEM_RELEASE && fail_order == DRG_MEM_ACQUIRE) {
+    ok_order = DRG_MEM_ACQ_REL;
+  }
+#if defined(DRG_ATOMIC_IMPL_C11)
+  {
+    int exp_c = (int)expected;
+    (void)atomic_compare_exchange_strong_explicit(&cell->v32, &exp_c, (int)desired,
+                                                  drg_th_c11_order(ok_order),
+                                                  drg_th_c11_order(fail_order));
+    obs = (int32_t)exp_c;
+  }
+#elif defined(DRG_ATOMIC_IMPL_BUILTINS)
+  (void)__atomic_compare_exchange_n(&cell->v32, &obs, desired, 0,
+                                    drg_th_builtin_order(ok_order),
+                                    drg_th_builtin_order(fail_order));
+#else
+#if !defined(_WIN32)
+  (void)pthread_mutex_lock(&cell->lock);
+  obs = cell->v32;
+  if (obs == expected) {
+    cell->v32 = desired;
+  }
+  (void)pthread_mutex_unlock(&cell->lock);
+#else
+  AcquireSRWLockExclusive(&cell->lock);
+  obs = cell->v32;
+  if (obs == expected) {
+    cell->v32 = desired;
+  }
+  ReleaseSRWLockExclusive(&cell->lock);
+#endif
+#endif
+  drg_th_write_i32_le(res_ptr, obs);
+  return DRG_TH_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_atomic_i64_new(int64_t init, int32_t res_ptr) {
+  uint32_t i;
+  int32_t handle = 0;
+  if (!drg_host_out_buffer(res_ptr, 4)) {
+    return DRG_TH_OOB;
+  }
+  drg_th_global_lock();
+  for (i = 1u; i <= DRG_ATOMIC_MAX_CELLS; i += 1u) {
+    if (!drg_atomic_table[i].in_use) {
+      drg_atomic_table[i].in_use = 1u;
+      drg_atomic_table[i].is_i64 = 1u;
+#if defined(DRG_ATOMIC_IMPL_C11)
+      atomic_init(&drg_atomic_table[i].v64, (long long)init);
+#elif defined(DRG_ATOMIC_IMPL_BUILTINS)
+      __atomic_store_n(&drg_atomic_table[i].v64, init, __ATOMIC_SEQ_CST);
+#else
+#if !defined(_WIN32)
+      (void)pthread_mutex_init(&drg_atomic_table[i].lock, NULL);
+#else
+      InitializeSRWLock(&drg_atomic_table[i].lock);
+#endif
+      drg_atomic_table[i].v64 = init;
+#endif
+      handle = (int32_t)(((drg_atomic_table[i].gen & DRG_TH_ATOMIC_GEN_MASK) << DRG_TH_ATOMIC_GEN_SHIFT) | i);
+      break;
+    }
+  }
+  drg_th_global_unlock();
+  if (handle == 0) {
+    drg_th_zero_res(res_ptr, 4);
+    return DRG_TH_RESOURCE_LIMIT;
+  }
+  drg_th_write_i32_le(res_ptr, handle);
+  return DRG_TH_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_atomic_i64_load(int32_t cell_word, int32_t order,
+                                                           int32_t res_ptr) {
+  drg_atomic_cell *cell;
+  int64_t val;
+  if (!drg_host_out_buffer(res_ptr, 8)) {
+    return DRG_TH_OOB;
+  }
+  if (!drg_th_valid_load_order(order)) {
+    drg_th_zero_res(res_ptr, 8);
+    return DRG_TH_INVALID_ARG;
+  }
+  drg_th_global_lock();
+  cell = drg_th_lookup_atomic(cell_word, 1u);
+  drg_th_global_unlock();
+  if (cell == NULL) {
+    drg_th_zero_res(res_ptr, 8);
+    return DRG_TH_BAD_HANDLE;
+  }
+#if defined(DRG_ATOMIC_IMPL_C11)
+  val = (int64_t)atomic_load_explicit(&cell->v64, drg_th_c11_order(order));
+#elif defined(DRG_ATOMIC_IMPL_BUILTINS)
+  val = __atomic_load_n(&cell->v64, drg_th_builtin_order(order));
+#else
+#if !defined(_WIN32)
+  (void)pthread_mutex_lock(&cell->lock);
+  val = cell->v64;
+  (void)pthread_mutex_unlock(&cell->lock);
+#else
+  AcquireSRWLockExclusive(&cell->lock);
+  val = cell->v64;
+  ReleaseSRWLockExclusive(&cell->lock);
+#endif
+#endif
+  drg_th_write_i64_le(res_ptr, val);
+  return DRG_TH_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_atomic_i64_store(int32_t cell_word, int64_t val,
+                                                            int32_t order) {
+  drg_atomic_cell *cell;
+  if (!drg_th_valid_store_order(order)) {
+    return DRG_TH_INVALID_ARG;
+  }
+  drg_th_global_lock();
+  cell = drg_th_lookup_atomic(cell_word, 1u);
+  drg_th_global_unlock();
+  if (cell == NULL) {
+    return DRG_TH_BAD_HANDLE;
+  }
+#if defined(DRG_ATOMIC_IMPL_C11)
+  atomic_store_explicit(&cell->v64, (long long)val, drg_th_c11_order(order));
+#elif defined(DRG_ATOMIC_IMPL_BUILTINS)
+  __atomic_store_n(&cell->v64, val, drg_th_builtin_order(order));
+#else
+#if !defined(_WIN32)
+  (void)pthread_mutex_lock(&cell->lock);
+  cell->v64 = val;
+  (void)pthread_mutex_unlock(&cell->lock);
+#else
+  AcquireSRWLockExclusive(&cell->lock);
+  cell->v64 = val;
+  ReleaseSRWLockExclusive(&cell->lock);
+#endif
+#endif
+  return DRG_TH_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_atomic_i64_add(int32_t cell_word, int64_t delta,
+                                                          int32_t order, int32_t res_ptr) {
+  drg_atomic_cell *cell;
+  int64_t prev;
+  if (!drg_host_out_buffer(res_ptr, 8)) {
+    return DRG_TH_OOB;
+  }
+  if (!drg_th_valid_rmw_order(order)) {
+    drg_th_zero_res(res_ptr, 8);
+    return DRG_TH_INVALID_ARG;
+  }
+  drg_th_global_lock();
+  cell = drg_th_lookup_atomic(cell_word, 1u);
+  drg_th_global_unlock();
+  if (cell == NULL) {
+    drg_th_zero_res(res_ptr, 8);
+    return DRG_TH_BAD_HANDLE;
+  }
+#if defined(DRG_ATOMIC_IMPL_C11)
+  prev = (int64_t)atomic_fetch_add_explicit(&cell->v64, (long long)delta, drg_th_c11_order(order));
+#elif defined(DRG_ATOMIC_IMPL_BUILTINS)
+  prev = __atomic_fetch_add(&cell->v64, delta, drg_th_builtin_order(order));
+#else
+#if !defined(_WIN32)
+  (void)pthread_mutex_lock(&cell->lock);
+  prev = cell->v64;
+  cell->v64 = (int64_t)((uint64_t)prev + (uint64_t)delta);
+  (void)pthread_mutex_unlock(&cell->lock);
+#else
+  AcquireSRWLockExclusive(&cell->lock);
+  prev = cell->v64;
+  cell->v64 = (int64_t)((uint64_t)prev + (uint64_t)delta);
+  ReleaseSRWLockExclusive(&cell->lock);
+#endif
+#endif
+  drg_th_write_i64_le(res_ptr, prev);
+  return DRG_TH_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_atomic_i64_cas(int32_t cell_word, int64_t expected,
+                                                          int64_t desired, int32_t ok_order,
+                                                          int32_t fail_order, int32_t res_ptr) {
+  drg_atomic_cell *cell;
+  int64_t obs = expected;
+  if (!drg_host_out_buffer(res_ptr, 8)) {
+    return DRG_TH_OOB;
+  }
+  if (!drg_th_valid_cas_orders(ok_order, fail_order)) {
+    drg_th_zero_res(res_ptr, 8);
+    return DRG_TH_INVALID_ARG;
+  }
+  drg_th_global_lock();
+  cell = drg_th_lookup_atomic(cell_word, 1u);
+  drg_th_global_unlock();
+  if (cell == NULL) {
+    drg_th_zero_res(res_ptr, 8);
+    return DRG_TH_BAD_HANDLE;
+  }
+  if (ok_order == DRG_MEM_RELEASE && fail_order == DRG_MEM_ACQUIRE) {
+    ok_order = DRG_MEM_ACQ_REL;
+  }
+#if defined(DRG_ATOMIC_IMPL_C11)
+  {
+    long long exp_c = (long long)expected;
+    (void)atomic_compare_exchange_strong_explicit(&cell->v64, &exp_c, (long long)desired,
+                                                  drg_th_c11_order(ok_order),
+                                                  drg_th_c11_order(fail_order));
+    obs = (int64_t)exp_c;
+  }
+#elif defined(DRG_ATOMIC_IMPL_BUILTINS)
+  (void)__atomic_compare_exchange_n(&cell->v64, &obs, desired, 0,
+                                    drg_th_builtin_order(ok_order),
+                                    drg_th_builtin_order(fail_order));
+#else
+#if !defined(_WIN32)
+  (void)pthread_mutex_lock(&cell->lock);
+  obs = cell->v64;
+  if (obs == expected) {
+    cell->v64 = desired;
+  }
+  (void)pthread_mutex_unlock(&cell->lock);
+#else
+  AcquireSRWLockExclusive(&cell->lock);
+  obs = cell->v64;
+  if (obs == expected) {
+    cell->v64 = desired;
+  }
+  ReleaseSRWLockExclusive(&cell->lock);
+#endif
+#endif
+  drg_th_write_i64_le(res_ptr, obs);
+  return DRG_TH_OK;
+}
+
+/* Mutex handle table (32 slots, 1..32). */
+typedef struct drg_mutex_slot {
+  uint32_t gen;
+  uint8_t in_use;
+  uint8_t has_owner;
+  uint32_t waiters;
+  drg_th_id_t owner;
+#if !defined(_WIN32)
+  pthread_mutex_t lock;
+#else
+  SRWLOCK lock;
+#endif
+} drg_mutex_slot;
+
+DRG_MAYBE_UNUSED static drg_mutex_slot drg_mutex_table[DRG_MUTEX_MAX_HANDLES + 1u];
+
+DRG_MAYBE_UNUSED static inline drg_mutex_slot *drg_th_lookup_mutex(int32_t word) {
+  uint32_t slot;
+  uint32_t gen;
+  if (word <= 0) {
+    return NULL;
+  }
+  slot = (uint32_t)word & DRG_TH_MUTEX_SLOT_MASK;
+  gen = ((uint32_t)word >> DRG_TH_MUTEX_GEN_SHIFT) & DRG_TH_MUTEX_GEN_MASK;
+  if (slot < 1u || slot > DRG_MUTEX_MAX_HANDLES) {
+    return NULL;
+  }
+  if (!drg_mutex_table[slot].in_use || drg_mutex_table[slot].gen != gen) {
+    return NULL;
+  }
+  return &drg_mutex_table[slot];
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_mutex_new(int32_t res_ptr) {
+  uint32_t i;
+  int32_t handle = 0;
+  int32_t err = DRG_TH_OK;
+  if (!drg_host_out_buffer(res_ptr, 4)) {
+    return DRG_TH_OOB;
+  }
+  drg_th_global_lock();
+  for (i = 1u; i <= DRG_MUTEX_MAX_HANDLES; i += 1u) {
+    if (!drg_mutex_table[i].in_use) {
+#if !defined(_WIN32)
+      int rc = pthread_mutex_init(&drg_mutex_table[i].lock, NULL);
+      if (rc != 0) {
+        err = drg_th_map_posix_err(rc);
+        break;
+      }
+#else
+      InitializeSRWLock(&drg_mutex_table[i].lock);
+#endif
+      drg_mutex_table[i].in_use = 1u;
+      drg_mutex_table[i].has_owner = 0u;
+      drg_mutex_table[i].waiters = 0u;
+      handle = (int32_t)(((drg_mutex_table[i].gen & DRG_TH_MUTEX_GEN_MASK) << DRG_TH_MUTEX_GEN_SHIFT) | i);
+      break;
+    }
+  }
+  drg_th_global_unlock();
+  if (err != DRG_TH_OK) {
+    drg_th_zero_res(res_ptr, 4);
+    return err;
+  }
+  if (handle == 0) {
+    drg_th_zero_res(res_ptr, 4);
+    return DRG_TH_RESOURCE_LIMIT;
+  }
+  drg_th_write_i32_le(res_ptr, handle);
+  return DRG_TH_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_mutex_lock(int32_t mutex) {
+  drg_mutex_slot *slot;
+  drg_th_id_t self = drg_th_self();
+#if !defined(_WIN32)
+  int rc;
+#endif
+  drg_th_global_lock();
+  slot = drg_th_lookup_mutex(mutex);
+  if (slot == NULL) {
+    drg_th_global_unlock();
+    return DRG_TH_BAD_HANDLE;
+  }
+  if (slot->has_owner && drg_th_id_eq(slot->owner, self)) {
+    drg_th_global_unlock();
+    return DRG_TH_DEADLOCK;
+  }
+  slot->waiters += 1u;
+  drg_th_global_unlock();
+#if !defined(_WIN32)
+  do {
+    rc = pthread_mutex_lock(&slot->lock);
+  } while (rc == EINTR);
+  drg_th_global_lock();
+  slot->waiters -= 1u;
+  if (rc != 0) {
+    drg_th_global_unlock();
+    return drg_th_map_posix_err(rc);
+  }
+#else
+  AcquireSRWLockExclusive(&slot->lock);
+  drg_th_global_lock();
+  slot->waiters -= 1u;
+#endif
+  slot->has_owner = 1u;
+  slot->owner = self;
+  drg_th_global_unlock();
+  return DRG_TH_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_mutex_try_lock(int32_t mutex, int32_t res_ptr) {
+  drg_mutex_slot *slot;
+  drg_th_id_t self = drg_th_self();
+  int acquired = 0;
+  if (!drg_host_out_buffer(res_ptr, 4)) {
+    return DRG_TH_OOB;
+  }
+  drg_th_global_lock();
+  slot = drg_th_lookup_mutex(mutex);
+  if (slot == NULL) {
+    drg_th_global_unlock();
+    drg_th_zero_res(res_ptr, 4);
+    return DRG_TH_BAD_HANDLE;
+  }
+  if (slot->has_owner && drg_th_id_eq(slot->owner, self)) {
+    drg_th_global_unlock();
+    drg_th_zero_res(res_ptr, 4);
+    return DRG_TH_DEADLOCK;
+  }
+#if !defined(_WIN32)
+  {
+    int rc = pthread_mutex_trylock(&slot->lock);
+    if (rc == 0) {
+      acquired = 1;
+    } else if (rc != EBUSY) {
+      drg_th_global_unlock();
+      drg_th_zero_res(res_ptr, 4);
+      return drg_th_map_posix_err(rc);
+    }
+  }
+#else
+  if (TryAcquireSRWLockExclusive(&slot->lock) != 0) {
+    acquired = 1;
+  }
+#endif
+  if (acquired) {
+    slot->has_owner = 1u;
+    slot->owner = self;
+  }
+  drg_th_global_unlock();
+  drg_th_write_i32_le(res_ptr, acquired ? 1 : 0);
+  return DRG_TH_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_mutex_unlock(int32_t mutex) {
+  drg_mutex_slot *slot;
+  drg_th_id_t self = drg_th_self();
+#if !defined(_WIN32)
+  int rc;
+#endif
+  drg_th_global_lock();
+  slot = drg_th_lookup_mutex(mutex);
+  if (slot == NULL) {
+    drg_th_global_unlock();
+    return DRG_TH_BAD_HANDLE;
+  }
+  if (!slot->has_owner || !drg_th_id_eq(slot->owner, self)) {
+    drg_th_global_unlock();
+    return DRG_TH_NOT_OWNER;
+  }
+  slot->has_owner = 0u;
+#if !defined(_WIN32)
+  rc = pthread_mutex_unlock(&slot->lock);
+  drg_th_global_unlock();
+  return drg_th_map_posix_err(rc);
+#else
+  ReleaseSRWLockExclusive(&slot->lock);
+  drg_th_global_unlock();
+  return DRG_TH_OK;
+#endif
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_mutex_close(int32_t mutex) {
+  drg_mutex_slot *slot;
+#if !defined(_WIN32)
+  int rc;
+#endif
+  drg_th_global_lock();
+  slot = drg_th_lookup_mutex(mutex);
+  if (slot == NULL) {
+    drg_th_global_unlock();
+    return DRG_TH_BAD_HANDLE;
+  }
+  if (slot->has_owner || slot->waiters > 0u) {
+    drg_th_global_unlock();
+    return DRG_TH_BUSY;
+  }
+#if !defined(_WIN32)
+  rc = pthread_mutex_destroy(&slot->lock);
+  if (rc != 0) {
+    drg_th_global_unlock();
+    return drg_th_map_posix_err(rc);
+  }
+#endif
+  slot->in_use = 0u;
+  slot->gen = (slot->gen + 1u) & DRG_TH_MUTEX_GEN_MASK;
+  drg_th_global_unlock();
+  return DRG_TH_OK;
+}
+
+/* Condition variable handle table (32 slots, 1..32). */
+typedef struct drg_condvar_slot {
+  uint32_t gen;
+  uint8_t in_use;
+  uint32_t waiters;
+#if !defined(_WIN32)
+  pthread_cond_t cond;
+#else
+  CONDITION_VARIABLE cond;
+#endif
+} drg_condvar_slot;
+
+DRG_MAYBE_UNUSED static drg_condvar_slot drg_condvar_table[DRG_CONDVAR_MAX_HANDLES + 1u];
+
+DRG_MAYBE_UNUSED static inline drg_condvar_slot *drg_th_lookup_cv(int32_t word) {
+  uint32_t slot;
+  uint32_t gen;
+  if (word <= 0) {
+    return NULL;
+  }
+  slot = (uint32_t)word & DRG_TH_CV_SLOT_MASK;
+  gen = ((uint32_t)word >> DRG_TH_CV_GEN_SHIFT) & DRG_TH_CV_GEN_MASK;
+  if (slot < 1u || slot > DRG_CONDVAR_MAX_HANDLES) {
+    return NULL;
+  }
+  if (!drg_condvar_table[slot].in_use || drg_condvar_table[slot].gen != gen) {
+    return NULL;
+  }
+  return &drg_condvar_table[slot];
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_condvar_new(int32_t res_ptr) {
+  uint32_t i;
+  int32_t handle = 0;
+  int32_t err = DRG_TH_OK;
+  if (!drg_host_out_buffer(res_ptr, 4)) {
+    return DRG_TH_OOB;
+  }
+  drg_th_global_lock();
+  for (i = 1u; i <= DRG_CONDVAR_MAX_HANDLES; i += 1u) {
+    if (!drg_condvar_table[i].in_use) {
+#if !defined(_WIN32)
+      pthread_condattr_t attr;
+      int rc = pthread_condattr_init(&attr);
+      if (rc != 0) {
+        err = drg_th_map_posix_err(rc);
+        break;
+      }
+#if defined(CLOCK_MONOTONIC) && !defined(__APPLE__)
+      (void)pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+#endif
+      rc = pthread_cond_init(&drg_condvar_table[i].cond, &attr);
+      (void)pthread_condattr_destroy(&attr);
+      if (rc != 0) {
+        err = drg_th_map_posix_err(rc);
+        break;
+      }
+#else
+      InitializeConditionVariable(&drg_condvar_table[i].cond);
+#endif
+      drg_condvar_table[i].in_use = 1u;
+      drg_condvar_table[i].waiters = 0u;
+      handle = (int32_t)(((drg_condvar_table[i].gen & DRG_TH_CV_GEN_MASK) << DRG_TH_CV_GEN_SHIFT) | i);
+      break;
+    }
+  }
+  drg_th_global_unlock();
+  if (err != DRG_TH_OK) {
+    drg_th_zero_res(res_ptr, 4);
+    return err;
+  }
+  if (handle == 0) {
+    drg_th_zero_res(res_ptr, 4);
+    return DRG_TH_RESOURCE_LIMIT;
+  }
+  drg_th_write_i32_le(res_ptr, handle);
+  return DRG_TH_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_condvar_wait(int32_t cv_word, int32_t mtx_word,
+                                                        int32_t res_ptr) {
+  drg_condvar_slot *cv;
+  drg_mutex_slot *mtx;
+  drg_th_id_t self = drg_th_self();
+  int32_t err = DRG_TH_OK;
+#if !defined(_WIN32)
+  int rc;
+#endif
+  if (!drg_host_out_buffer(res_ptr, 4)) {
+    return DRG_TH_OOB;
+  }
+  drg_th_global_lock();
+  cv = drg_th_lookup_cv(cv_word);
+  mtx = drg_th_lookup_mutex(mtx_word);
+  if (cv == NULL || mtx == NULL) {
+    drg_th_global_unlock();
+    drg_th_zero_res(res_ptr, 4);
+    return DRG_TH_BAD_HANDLE;
+  }
+  if (!mtx->has_owner || !drg_th_id_eq(mtx->owner, self)) {
+    drg_th_global_unlock();
+    drg_th_zero_res(res_ptr, 4);
+    return DRG_TH_NOT_OWNER;
+  }
+  cv->waiters += 1u;
+  mtx->waiters += 1u;
+  mtx->has_owner = 0u;
+  drg_th_global_unlock();
+#if !defined(_WIN32)
+  do {
+    rc = pthread_cond_wait(&cv->cond, &mtx->lock);
+  } while (rc == EINTR);
+  if (rc != 0) {
+    err = drg_th_map_posix_err(rc);
+  }
+#else
+  if (!SleepConditionVariableSRW(&cv->cond, &mtx->lock, INFINITE, 0)) {
+    err = drg_th_map_win32_err(GetLastError());
+  }
+#endif
+  drg_th_global_lock();
+  cv->waiters -= 1u;
+  mtx->waiters -= 1u;
+  mtx->has_owner = 1u;
+  mtx->owner = self;
+  drg_th_global_unlock();
+  if (err != DRG_TH_OK) {
+    drg_th_zero_res(res_ptr, 4);
+    return err;
+  }
+  drg_th_write_i32_le(res_ptr, 1);
+  return DRG_TH_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_condvar_wait_timeout_ns(int32_t cv_word,
+                                                                   int32_t mtx_word,
+                                                                   int64_t timeout_ns,
+                                                                   int32_t res_ptr) {
+  drg_condvar_slot *cv;
+  drg_mutex_slot *mtx;
+  drg_th_id_t self = drg_th_self();
+  int32_t err = DRG_TH_OK;
+  int woken = 1;
+  if (!drg_host_out_buffer(res_ptr, 4)) {
+    return DRG_TH_OOB;
+  }
+  if (timeout_ns < 0 || timeout_ns > DRG_CONDVAR_WAIT_MAX_NS) {
+    drg_th_zero_res(res_ptr, 4);
+    return DRG_TH_INVALID_ARG;
+  }
+  drg_th_global_lock();
+  cv = drg_th_lookup_cv(cv_word);
+  mtx = drg_th_lookup_mutex(mtx_word);
+  if (cv == NULL || mtx == NULL) {
+    drg_th_global_unlock();
+    drg_th_zero_res(res_ptr, 4);
+    return DRG_TH_BAD_HANDLE;
+  }
+  if (!mtx->has_owner || !drg_th_id_eq(mtx->owner, self)) {
+    drg_th_global_unlock();
+    drg_th_zero_res(res_ptr, 4);
+    return DRG_TH_NOT_OWNER;
+  }
+  cv->waiters += 1u;
+  mtx->waiters += 1u;
+  mtx->has_owner = 0u;
+  drg_th_global_unlock();
+#if !defined(_WIN32)
+  {
+    struct timespec deadline;
+    int64_t add_sec;
+    int64_t add_nsec;
+    int64_t total_nsec;
+    int rc;
+#if defined(CLOCK_MONOTONIC) && !defined(__APPLE__)
+    (void)clock_gettime(CLOCK_MONOTONIC, &deadline);
+#else
+    (void)clock_gettime(CLOCK_REALTIME, &deadline);
+#endif
+    add_sec = timeout_ns / 1000000000LL;
+    add_nsec = timeout_ns % 1000000000LL;
+    total_nsec = (int64_t)deadline.tv_nsec + add_nsec;
+    deadline.tv_sec += (time_t)add_sec;
+    if (total_nsec >= 1000000000LL) {
+      deadline.tv_sec += (time_t)1;
+      total_nsec -= 1000000000LL;
+    }
+    deadline.tv_nsec = (long)total_nsec;
+    do {
+      rc = pthread_cond_timedwait(&cv->cond, &mtx->lock, &deadline);
+    } while (rc == EINTR);
+    if (rc == ETIMEDOUT) {
+      woken = 0;
+    } else if (rc != 0) {
+      err = drg_th_map_posix_err(rc);
+    }
+  }
+#else
+  {
+    DWORD ms = (DWORD)((timeout_ns + 999999LL) / 1000000LL);
+    if (!SleepConditionVariableSRW(&cv->cond, &mtx->lock, ms, 0)) {
+      DWORD werr = GetLastError();
+      if (werr == ERROR_TIMEOUT) {
+        woken = 0;
+      } else {
+        err = drg_th_map_win32_err(werr);
+      }
+    }
+  }
+#endif
+  drg_th_global_lock();
+  cv->waiters -= 1u;
+  mtx->waiters -= 1u;
+  mtx->has_owner = 1u;
+  mtx->owner = self;
+  drg_th_global_unlock();
+  if (err != DRG_TH_OK) {
+    drg_th_zero_res(res_ptr, 4);
+    return err;
+  }
+  drg_th_write_i32_le(res_ptr, woken ? 1 : 0);
+  return DRG_TH_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_condvar_signal(int32_t cv_word) {
+  drg_condvar_slot *cv;
+#if !defined(_WIN32)
+  int rc;
+#endif
+  drg_th_global_lock();
+  cv = drg_th_lookup_cv(cv_word);
+  if (cv == NULL) {
+    drg_th_global_unlock();
+    return DRG_TH_BAD_HANDLE;
+  }
+#if !defined(_WIN32)
+  rc = pthread_cond_signal(&cv->cond);
+  drg_th_global_unlock();
+  return drg_th_map_posix_err(rc);
+#else
+  WakeConditionVariable(&cv->cond);
+  drg_th_global_unlock();
+  return DRG_TH_OK;
+#endif
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_condvar_broadcast(int32_t cv_word) {
+  drg_condvar_slot *cv;
+#if !defined(_WIN32)
+  int rc;
+#endif
+  drg_th_global_lock();
+  cv = drg_th_lookup_cv(cv_word);
+  if (cv == NULL) {
+    drg_th_global_unlock();
+    return DRG_TH_BAD_HANDLE;
+  }
+#if !defined(_WIN32)
+  rc = pthread_cond_broadcast(&cv->cond);
+  drg_th_global_unlock();
+  return drg_th_map_posix_err(rc);
+#else
+  WakeAllConditionVariable(&cv->cond);
+  drg_th_global_unlock();
+  return DRG_TH_OK;
+#endif
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_condvar_close(int32_t cv_word) {
+  drg_condvar_slot *cv;
+#if !defined(_WIN32)
+  int rc;
+#endif
+  drg_th_global_lock();
+  cv = drg_th_lookup_cv(cv_word);
+  if (cv == NULL) {
+    drg_th_global_unlock();
+    return DRG_TH_BAD_HANDLE;
+  }
+  if (cv->waiters > 0u) {
+    drg_th_global_unlock();
+    return DRG_TH_BUSY;
+  }
+#if !defined(_WIN32)
+  rc = pthread_cond_destroy(&cv->cond);
+  if (rc != 0) {
+    drg_th_global_unlock();
+    return drg_th_map_posix_err(rc);
+  }
+#endif
+  cv->in_use = 0u;
+  cv->gen = (cv->gen + 1u) & DRG_TH_CV_GEN_MASK;
+  drg_th_global_unlock();
+  return DRG_TH_OK;
+}
+
+/* Thread handle table (16 slots, 1..16). */
+typedef struct drg_thread_slot {
+  uint32_t gen;
+  uint8_t in_use;
+  uint8_t running;
+  uint8_t joined;
+  uint8_t joining;
+  int32_t entry;
+  int32_t arg;
+  int32_t result;
+  drg_thread_dispatch_fn dispatch;
+#if !defined(_WIN32)
+  pthread_t tid;
+#else
+  HANDLE handle;
+  DWORD win_tid;
+#endif
+} drg_thread_slot;
+
+DRG_MAYBE_UNUSED static drg_thread_slot drg_thread_table[DRG_THREAD_MAX_HANDLES + 1u];
+DRG_MAYBE_UNUSED static drg_thread_dispatch_fn drg_th_dispatch_cb = NULL;
+
+DRG_MAYBE_UNUSED static inline void drg_thread_set_dispatch(drg_thread_dispatch_fn fn) {
+  drg_th_global_lock();
+  drg_th_dispatch_cb = fn;
+  drg_th_global_unlock();
+}
+
+DRG_MAYBE_UNUSED static inline drg_thread_slot *drg_th_lookup_thread(int32_t word) {
+  uint32_t slot;
+  uint32_t gen;
+  if (word <= 0) {
+    return NULL;
+  }
+  slot = (uint32_t)word & DRG_TH_THREAD_SLOT_MASK;
+  gen = ((uint32_t)word >> DRG_TH_THREAD_GEN_SHIFT) & DRG_TH_THREAD_GEN_MASK;
+  if (slot < 1u || slot > DRG_THREAD_MAX_HANDLES) {
+    return NULL;
+  }
+  if (!drg_thread_table[slot].in_use || drg_thread_table[slot].gen != gen) {
+    return NULL;
+  }
+  return &drg_thread_table[slot];
+}
+
+#if !defined(_WIN32)
+DRG_MAYBE_UNUSED static void *drg_th_posix_entry(void *param) {
+  drg_thread_slot *slot = (drg_thread_slot *)param;
+  int32_t res = slot->dispatch(slot->entry, slot->arg);
+  drg_th_global_lock();
+  slot->result = res;
+  drg_th_global_unlock();
+  return NULL;
+}
+#else
+DRG_MAYBE_UNUSED static DWORD WINAPI drg_th_win32_entry(LPVOID param) {
+  drg_thread_slot *slot = (drg_thread_slot *)param;
+  int32_t res = slot->dispatch(slot->entry, slot->arg);
+  drg_th_global_lock();
+  slot->result = res;
+  drg_th_global_unlock();
+  return 0u;
+}
+#endif
+
+DRG_MAYBE_UNUSED static inline int32_t drg_thread_spawn(int32_t entry, int32_t arg,
+                                                        int32_t res_ptr) {
+  uint32_t i;
+  int32_t handle = 0;
+  int32_t err = DRG_TH_OK;
+  if (!drg_host_out_buffer(res_ptr, 4)) {
+    return DRG_TH_OOB;
+  }
+  if (entry < 0) {
+    drg_th_zero_res(res_ptr, 4);
+    return DRG_TH_INVALID_ARG;
+  }
+  drg_th_global_lock();
+  if (drg_th_dispatch_cb == NULL) {
+    drg_th_global_unlock();
+    drg_th_zero_res(res_ptr, 4);
+    return DRG_TH_INVALID_ARG;
+  }
+  for (i = 1u; i <= DRG_THREAD_MAX_HANDLES; i += 1u) {
+    if (!drg_thread_table[i].in_use) {
+      drg_thread_slot *slot = &drg_thread_table[i];
+      slot->in_use = 1u;
+      slot->running = 1u;
+      slot->joined = 0u;
+      slot->joining = 0u;
+      slot->entry = entry;
+      slot->arg = arg;
+      slot->result = 0;
+      slot->dispatch = drg_th_dispatch_cb;
+#if !defined(_WIN32)
+      {
+        pthread_attr_t attr;
+        int rc = pthread_attr_init(&attr);
+        if (rc == 0) {
+          (void)pthread_attr_setstacksize(&attr, (size_t)DRG_THREAD_STACK_BYTES);
+          rc = pthread_create(&slot->tid, &attr, drg_th_posix_entry, (void *)slot);
+          (void)pthread_attr_destroy(&attr);
+        }
+        if (rc != 0) {
+          slot->in_use = 0u;
+          slot->running = 0u;
+          slot->gen = (slot->gen + 1u) & DRG_TH_THREAD_GEN_MASK;
+          err = drg_th_map_posix_err(rc);
+          break;
+        }
+      }
+#else
+      slot->handle = CreateThread(NULL, (SIZE_T)DRG_THREAD_STACK_BYTES,
+                                  drg_th_win32_entry, (LPVOID)slot, 0u, &slot->win_tid);
+      if (slot->handle == NULL) {
+        DWORD werr = GetLastError();
+        slot->in_use = 0u;
+        slot->running = 0u;
+        slot->gen = (slot->gen + 1u) & DRG_TH_THREAD_GEN_MASK;
+        err = drg_th_map_win32_err(werr);
+        break;
+      }
+#endif
+      handle = (int32_t)(((slot->gen & DRG_TH_THREAD_GEN_MASK) << DRG_TH_THREAD_GEN_SHIFT) | i);
+      break;
+    }
+  }
+  drg_th_global_unlock();
+  if (err != DRG_TH_OK) {
+    drg_th_zero_res(res_ptr, 4);
+    return err;
+  }
+  if (handle == 0) {
+    drg_th_zero_res(res_ptr, 4);
+    return DRG_TH_RESOURCE_LIMIT;
+  }
+  drg_th_write_i32_le(res_ptr, handle);
+  return DRG_TH_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_thread_join(int32_t thread_word, int32_t res_ptr) {
+  drg_thread_slot *slot;
+  drg_th_id_t self = drg_th_self();
+  int32_t res = 0;
+  int32_t err = DRG_TH_OK;
+#if !defined(_WIN32)
+  pthread_t tid;
+#else
+  HANDLE h;
+#endif
+  if (!drg_host_out_buffer(res_ptr, 4)) {
+    return DRG_TH_OOB;
+  }
+  drg_th_global_lock();
+  slot = drg_th_lookup_thread(thread_word);
+  if (slot == NULL) {
+    drg_th_global_unlock();
+    drg_th_zero_res(res_ptr, 4);
+    return DRG_TH_BAD_HANDLE;
+  }
+  if (slot->joined) {
+    res = slot->result;
+    drg_th_global_unlock();
+    drg_th_write_i32_le(res_ptr, res);
+    return DRG_TH_OK;
+  }
+#if !defined(_WIN32)
+  if (drg_th_id_eq(slot->tid, self)) {
+    drg_th_global_unlock();
+    drg_th_zero_res(res_ptr, 4);
+    return DRG_TH_DEADLOCK;
+  }
+#else
+  if (drg_th_id_eq(slot->win_tid, self)) {
+    drg_th_global_unlock();
+    drg_th_zero_res(res_ptr, 4);
+    return DRG_TH_DEADLOCK;
+  }
+#endif
+  if (slot->joining) {
+    drg_th_global_unlock();
+    drg_th_zero_res(res_ptr, 4);
+    return DRG_TH_BUSY;
+  }
+  slot->joining = 1u;
+#if !defined(_WIN32)
+  tid = slot->tid;
+#else
+  h = slot->handle;
+#endif
+  drg_th_global_unlock();
+#if !defined(_WIN32)
+  {
+    int rc = pthread_join(tid, NULL);
+    if (rc != 0) {
+      err = drg_th_map_posix_err(rc);
+    }
+  }
+#else
+  {
+    DWORD wr = WaitForSingleObject(h, INFINITE);
+    if (wr != WAIT_OBJECT_0) {
+      err = drg_th_map_win32_err(GetLastError());
+    } else {
+      (void)CloseHandle(h);
+    }
+  }
+#endif
+  drg_th_global_lock();
+  slot->joining = 0u;
+  if (err != DRG_TH_OK) {
+    drg_th_global_unlock();
+    drg_th_zero_res(res_ptr, 4);
+    return err;
+  }
+  slot->running = 0u;
+  slot->joined = 1u;
+  res = slot->result;
+  drg_th_global_unlock();
+  drg_th_write_i32_le(res_ptr, res);
+  return DRG_TH_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_thread_yield(void) {
+#if !defined(_WIN32)
+  (void)sched_yield();
+#else
+  (void)SwitchToThread();
+#endif
+  return DRG_TH_OK;
+}
+
+/* Deterministic module-exit cleanup order (docs/THREADS.md section 3.9 point 3):
+ * 1. Join unjoined threads in ascending handle order.
+ * 2. Close live mutexes in ascending handle order.
+ * 3. Close live condition variables in ascending handle order.
+ * 4. Reset atomic cells in ascending slot order. */
+DRG_MAYBE_UNUSED static inline void drg_threads_close_all(void) {
+  uint32_t i;
+  for (i = 1u; i <= DRG_THREAD_MAX_HANDLES; i += 1u) {
+    int need_join = 0;
+#if !defined(_WIN32)
+    pthread_t tid;
+    memset(&tid, 0, sizeof tid);
+#else
+    HANDLE h = NULL;
+#endif
+    drg_th_global_lock();
+    if (drg_thread_table[i].in_use && !drg_thread_table[i].joined &&
+        !drg_thread_table[i].joining) {
+#if !defined(_WIN32)
+      if (!drg_th_id_eq(drg_thread_table[i].tid, drg_th_self())) {
+        tid = drg_thread_table[i].tid;
+        drg_thread_table[i].joining = 1u;
+        need_join = 1;
+      }
+#else
+      if (!drg_th_id_eq(drg_thread_table[i].win_tid, drg_th_self())) {
+        h = drg_thread_table[i].handle;
+        drg_thread_table[i].joining = 1u;
+        need_join = 1;
+      }
+#endif
+    }
+    drg_th_global_unlock();
+    if (need_join) {
+#if !defined(_WIN32)
+      (void)pthread_join(tid, NULL);
+#else
+      if (WaitForSingleObject(h, INFINITE) == WAIT_OBJECT_0) {
+        (void)CloseHandle(h);
+      }
+#endif
+      drg_th_global_lock();
+      drg_thread_table[i].joining = 0u;
+      drg_thread_table[i].running = 0u;
+      drg_thread_table[i].joined = 1u;
+      drg_th_global_unlock();
+    }
+  }
+  for (i = 1u; i <= DRG_MUTEX_MAX_HANDLES; i += 1u) {
+    if (drg_mutex_table[i].in_use) {
+      int32_t h = (int32_t)(((drg_mutex_table[i].gen & DRG_TH_MUTEX_GEN_MASK) << DRG_TH_MUTEX_GEN_SHIFT) | i);
+      (void)drg_mutex_close(h);
+    }
+  }
+  for (i = 1u; i <= DRG_CONDVAR_MAX_HANDLES; i += 1u) {
+    if (drg_condvar_table[i].in_use) {
+      int32_t h = (int32_t)(((drg_condvar_table[i].gen & DRG_TH_CV_GEN_MASK) << DRG_TH_CV_GEN_SHIFT) | i);
+      (void)drg_condvar_close(h);
+    }
+  }
+  drg_th_global_lock();
+  for (i = 1u; i <= DRG_ATOMIC_MAX_CELLS; i += 1u) {
+    if (drg_atomic_table[i].in_use) {
+#if defined(DRG_ATOMIC_IMPL_MUTEX) && !defined(_WIN32)
+      (void)pthread_mutex_destroy(&drg_atomic_table[i].lock);
+#endif
+      drg_atomic_table[i].in_use = 0u;
+      drg_atomic_table[i].gen = (drg_atomic_table[i].gen + 1u) & DRG_TH_ATOMIC_GEN_MASK;
+    }
+  }
+  drg_th_global_unlock();
+}
+
+#endif /* defined(DRG_ENABLE_THREADS) */
 
 /* ---------------------------------------------------------------------------------------
  * Wrapping two's complement arithmetic

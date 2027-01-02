@@ -1,0 +1,16 @@
+;; Negative conformance fixture: guarded global names a non-i32 guard global (#188).
+;; The checker must reject the module with DRG-E3023.
+(ir-module example/threads-non-shareable-guard
+  (version "0.1")
+  (globals
+    (global bad-lock f64 (init f64 0.0f64))
+    (global shared i32 (init i32 0i32) (mut) (guard bad-lock)))
+  (fns
+    (ir-fn run
+      (params)
+      (ret i32)
+      (effects pure)
+      (locals)
+      (body
+        (return 0i32))))
+  (exports (run)))

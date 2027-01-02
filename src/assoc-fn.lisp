@@ -68,7 +68,7 @@
     "fn" "tuple" "struct" "enum" "slice" "array" "opt" "res"
     "impl" "self"
     "unit" "bool" "i32" "i64" "u32" "u64" "f32" "f64" "str" "bytes"
-    "macro" "mac" "closure" "pure" "alloc" "io" "ffi" "panic" "fs" "env" "unsafe" "net" "clock" "proc")
+    "macro" "mac" "closure" "pure" "alloc" "io" "ffi" "panic" "fs" "env" "unsafe" "net" "clock" "proc" "threads")
   "The symbols a member of an impl declaration MUST NOT be named with. It is the reserved
    table of docs/SPEC.md section 4.1 plus the two symbols this facility reserves, impl and
    self, and the effect tag names.")

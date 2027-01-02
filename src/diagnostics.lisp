@@ -71,5 +71,15 @@
                            (diagnostic-message diag))
                    (write-string "drogen error" stream))))))
 
+;;; Registered thread-safety diagnostic codes (issue #188, docs/THREADS.md section 4.7).
+
+(defparameter *threads-diagnostic-codes*
+  '(("DRG-E3020" . "non-send-capture")
+    ("DRG-E3021" . "non-send-address")
+    ("DRG-E3022" . "unguarded-shared-global")
+    ("DRG-E3023" . "non-shareable-guard")
+    ("DRG-E3024" . "bad-thread-entry"))
+  "The five static thread-safety diagnostic codes registered for issue #188.")
+
 (defun signal-diagnostic (&rest args)
   (error 'drogen-error :diag (apply #'make-diagnostic args)))

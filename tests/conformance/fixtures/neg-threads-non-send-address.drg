@@ -1,0 +1,23 @@
+;; Negative conformance fixture: passing an address from alloc-bytes to thread-spawn (#188).
+;; The checker must reject the module with DRG-E3021.
+(ir-module example/threads-non-send-address
+  (version "0.1")
+  (fns
+    (ir-fn worker
+      (params (arg i32))
+      (ret i32)
+      (effects pure)
+      (locals)
+      (body
+        (return arg)))
+    (ir-fn bad
+      (params (res i32))
+      (ret i32)
+      (effects alloc threads)
+      (locals (p i32) (r i32))
+      (body
+        (let p i32 (alloc-bytes 16i32))
+        (let r i32 (thread-spawn 0i32 p res))
+        (return r))))
+  (exports (bad))
+  (thread-entries (worker)))

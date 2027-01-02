@@ -123,6 +123,12 @@
 (defvar *c99-current-return* "unit"
   "The declared Core IR return type of the function that is currently being emitted.")
 
+(defvar *c99-thread-entries* nil
+  "Ordered list of thread entry function names from (thread-entries ...) (#188).")
+
+(defvar *c99-active-locks* nil
+  "Stack of C99 mutex temp variable names held by enclosing (with-lock ...) regions (#188).")
+
 (defvar *c99-loop-context* nil
   "The stack of enclosing (loop [(var T init) ...] body ...) headers of the function being
   emitted, innermost first. Each entry is the ((name . type) ...) alist of one header.")
@@ -1085,10 +1091,35 @@
     ("proc-stderr" "drg_proc_stderr" 2)
     ("signal-watch" "drg_signal_watch" 1)
     ("signal-poll" "drg_signal_poll" 3)
-    ("signal-unwatch" "drg_signal_unwatch" 1))
-  "The capability gated fs, env, net, clock, and proc host shims of issues #75, #184, #185,
-  and #186: the Core IR name, the include/drogen_rt.h helper each one reaches, and the
-  number of word arguments it takes.")
+    ("signal-unwatch" "drg_signal_unwatch" 1)
+    ;; capability gated OS threads, atomics, mutexes, and condvars (issue #188, docs/THREADS.md)
+    ("atomic-i32-new" "drg_atomic_i32_new" 2)
+    ("atomic-i32-load" "drg_atomic_i32_load" 3)
+    ("atomic-i32-store" "drg_atomic_i32_store" 3)
+    ("atomic-i32-add" "drg_atomic_i32_add" 4)
+    ("atomic-i32-cas" "drg_atomic_i32_cas" 6)
+    ("atomic-i64-new" "drg_atomic_i64_new" 2)
+    ("atomic-i64-load" "drg_atomic_i64_load" 3)
+    ("atomic-i64-store" "drg_atomic_i64_store" 3)
+    ("atomic-i64-add" "drg_atomic_i64_add" 4)
+    ("atomic-i64-cas" "drg_atomic_i64_cas" 6)
+    ("mutex-new" "drg_mutex_new" 1)
+    ("mutex-lock" "drg_mutex_lock" 1)
+    ("mutex-try-lock" "drg_mutex_try_lock" 2)
+    ("mutex-unlock" "drg_mutex_unlock" 1)
+    ("mutex-close" "drg_mutex_close" 1)
+    ("condvar-new" "drg_condvar_new" 1)
+    ("condvar-wait" "drg_condvar_wait" 3)
+    ("condvar-wait-timeout-ns" "drg_condvar_wait_timeout_ns" 4)
+    ("condvar-signal" "drg_condvar_signal" 1)
+    ("condvar-broadcast" "drg_condvar_broadcast" 1)
+    ("condvar-close" "drg_condvar_close" 1)
+    ("thread-spawn" "drg_thread_spawn" 3)
+    ("thread-join" "drg_thread_join" 2)
+    ("thread-yield" "drg_thread_yield" 0))
+  "The capability gated fs, env, net, clock, proc, and threads host shims of issues #75,
+  #184, #185, #186, and #188: the Core IR name, the include/drogen_rt.h helper each one
+  reaches, and the number of word arguments it takes.")
 
 (defun c99-host-entry (name)
   "The *c99-host-builtins* entry of name, or nil."
@@ -2080,6 +2111,7 @@
            ((c99-opt-res-constructor-p head)
             (list (format nil "~A(void)(~A);" indent (c99-opt-res-constructor-text node))))
            ((string= head "try") (c99-try-lines node level))
+           ((string= head "with-lock") (c99-with-lock-lines node level))
            ((c99-arena-builtin-p head)
             (c99-arena-statement-lines head (rest kids) node level))
            ((or (string= head "binop") (string= head "unop")
@@ -2100,6 +2132,64 @@
           (eq :unit (ast-node-kind value-node)))
      '())
     (t (c99-statement-lines value-node level))))
+
+(defun c99-collect-thread-entries (members)
+  "Ordered list of function names declared in (thread-entries (Name ...)) (#188)."
+  (let ((node (ir-member members "thread-entries"))
+        (names '()))
+    (when node
+      (let ((kids (rest (ir-children node))))
+        (when (and (= (length kids) 1) (ir-node-list-p (first kids)))
+          (dolist (entry (ir-children (first kids)))
+            (let ((name (ir-symbol-name entry)))
+              (when name (push name names)))))))
+    (nreverse names)))
+
+(defun c99-thread-dispatch-lines (entries)
+  "Emit the static thread entry dispatch helper for *c99-thread-entries* (#188)."
+  (let ((lines '()))
+    (push "/* Thread entry dispatch table of issue #188 (docs/THREADS.md section 4.2). */" lines)
+    (push "DRG_MAYBE_UNUSED static int32_t drg_thread_dispatch(int32_t entry, int32_t arg) {" lines)
+    (push "  switch (entry) {" lines)
+    (loop for name in entries
+          for idx from 0
+          do (push (format nil "    case ~D: return ~A(arg);" idx (c99-function-id name)) lines))
+    (push "    default: return 0;" lines)
+    (push "  }" lines)
+    (push "}" lines)
+    (nreverse lines)))
+
+(defun c99-with-lock-lines (node level &optional target-var)
+  "Emit a C99 block for (with-lock M expr ...) releasing the mutex on fallthrough and early returns (#188)."
+  (let* ((indent (c99-indent level))
+         (inner-indent (c99-indent (1+ level)))
+         (kids (ir-children node))
+         (lock-node (second kids))
+         (body (cddr kids))
+         (lock-var (c99-fresh-temp))
+         (lock-sym (ir-symbol-name lock-node))
+         (lock-expr (if (and lock-sym
+                             (not (assoc lock-sym *c99-local-types* :test #'string=))
+                             (assoc lock-sym *c99-globals* :test #'string=))
+                        (c99-global-id lock-sym)
+                        (c99-expression lock-node)))
+         (lines '()))
+    (push (format nil "~A{" indent) lines)
+    (push (format nil "~Aint32_t ~A = ~A;" inner-indent lock-var lock-expr) lines)
+    (push (format nil "~A(void)drg_mutex_lock(~A);" inner-indent lock-var) lines)
+    (let ((*c99-active-locks* (cons lock-var *c99-active-locks*)))
+      (when body
+        (dolist (stmt (butlast body))
+          (dolist (line (c99-statement-lines stmt (1+ level)))
+            (push line lines)))
+        (let ((last-expr (car (last body))))
+          (if target-var
+              (push (format nil "~A~A = ~A;" inner-indent target-var (c99-expression last-expr)) lines)
+              (dolist (line (c99-statement-lines last-expr (1+ level)))
+                (push line lines))))))
+    (push (format nil "~A(void)drg_mutex_unlock(~A);" inner-indent lock-var) lines)
+    (push (format nil "~A}" indent) lines)
+    (nreverse lines)))
 
 (defun c99-binding-lines (node level)
   "The C99 assignment line of one (let name type expr) or (name type expr) binding."
@@ -2123,6 +2213,8 @@
       ((equal type "unit") (c99-unit-binding-lines value-node level))
       ((and (ir-node-list-p value-node) (string= (ir-head value-node) "dyn-call"))
        (c99-dyn-call-lines value-node level (c99-variable name)))
+      ((and (ir-node-list-p value-node) (string= (ir-head value-node) "with-lock"))
+       (c99-with-lock-lines value-node level (c99-variable name)))
       (t
        (list (format nil "~A~A = ~A;" indent (c99-variable name)
                      (c99-expression value-node)))))))
@@ -2150,6 +2242,13 @@
       (list (format nil "~Adrg_stack_leave(~D);" (c99-indent level) *c99-stack-frame-size*))
       '()))
 
+(defun c99-unlock-active-lines (level)
+  "Emit LIFO unlock calls for every enclosing (with-lock ...) region before a return."
+  (let ((indent (c99-indent level)))
+    (mapcar (lambda (lock-var)
+              (format nil "~A(void)drg_mutex_unlock(~A);" indent lock-var))
+            *c99-active-locks*)))
+
 (defun c99-return-lines (node level)
   "The C99 return statement of one return instruction."
   (let ((indent (c99-indent level))
@@ -2158,14 +2257,27 @@
     (cond
       ((null value-node)
        (if unit-p
-           (list (format nil "~Areturn;" indent))
+           (append (c99-unlock-active-lines level)
+                   (c99-stack-leave-lines level)
+                   (list (format nil "~Areturn;" indent)))
            (progn
              (c99-fail (ir-span node) "a return without a value")
              '())))
       (unit-p
-       (append (c99-stack-leave-lines level)
-               (list (format nil "~A(void)(~A);" indent (c99-expression value-node))
-                     (format nil "~Areturn;" indent))))
+       (append (list (format nil "~A(void)(~A);" indent (c99-expression value-node)))
+               (c99-unlock-active-lines level)
+               (c99-stack-leave-lines level)
+               (list (format nil "~Areturn;" indent))))
+      (*c99-active-locks*
+       (let ((ret-temp (c99-fresh-temp))
+             (ret-ctype (or (c99-type-name *c99-current-return*) "int32_t")))
+         (append (list (format nil "~A{" indent)
+                       (format nil "~A~A ~A = ~A;" (c99-indent (1+ level))
+                               ret-ctype ret-temp (c99-expression value-node)))
+                 (c99-unlock-active-lines (1+ level))
+                 (c99-stack-leave-lines (1+ level))
+                 (list (format nil "~Areturn ~A;" (c99-indent (1+ level)) ret-temp)
+                       (format nil "~A}" indent)))))
       (t
        (append (c99-stack-leave-lines level)
                (list (format nil "~Areturn ~A;" indent (c99-expression value-node))))))))
@@ -2849,6 +2961,8 @@
               lines)))
     (dolist (binding declarations)
       (push (format nil "  (void)~A;" (c99-variable (car binding))) lines))
+    (when *c99-thread-entries*
+      (push "  drg_thread_set_dispatch(drg_thread_dispatch);" lines))
     (dolist (line (c99-body-lines (c99-function-body-nodes fn) 1))
       (push line lines))
     (when (> *c99-stack-frame-size* 0)
@@ -2943,6 +3057,8 @@
     (when *c99-callback-trampolines*
       (dolist (line (c99-callback-trampoline-decl-lines))
         (push line lines)))
+    (when *c99-thread-entries*
+      (push "DRG_MAYBE_UNUSED static int32_t drg_thread_dispatch(int32_t entry, int32_t arg);" lines))
     (when *c99-dispatch-groups*
       (push "" lines)
       (dolist (line (c99-dispatch-lines))
@@ -2967,6 +3083,10 @@
       (push "" lines)
       (push "/* Static C callback trampolines (#182). */" lines)
       (dolist (line (c99-callback-trampoline-lines))
+        (push line lines)))
+    (when *c99-thread-entries*
+      (push "" lines)
+      (dolist (line (c99-thread-dispatch-lines *c99-thread-entries*))
         (push line lines)))
     (format nil "~{~A~%~}" (nreverse lines))))
 
@@ -3006,13 +3126,16 @@
         (*c99-dyn-vtables* nil)
         (*c99-vtable-offsets* nil)
         (*c99-dyn-make-used* nil)
-        (*c99-current-return* "unit"))
+        (*c99-current-return* "unit")
+        (*c99-thread-entries* nil)
+        (*c99-active-locks* nil))
     (multiple-value-bind (ok check-diagnostics) (check-ir-module node)
       (unless ok
         (return-from emit-c99-module (values nil check-diagnostics))))
     (let* ((members (if (ir-node-list-p node) (cddr (ir-children node)) '()))
            (functions (c99-collect-functions members)))
       (setf *c99-functions* functions)
+      (setf *c99-thread-entries* (c99-collect-thread-entries members))
       (setf *c99-dyn-traits* (ir-collect-traits-from-module node))
       (setf *c99-dyn-vtables* (ir-collect-vtables-from-module node))
       (setf *c99-fn-table* (c99-collect-fn-refs node functions *c99-dyn-vtables*))

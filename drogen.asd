@@ -140,6 +140,8 @@
                (:file "tests/net-io-tests")
                ;; capability gated clocks, timers, process spawning, signals (#186)
                (:file "tests/os-runtime-tests")
+               ;; capability gated OS threads, atomics, mutexes, condvars (#188)
+               (:file "tests/threads-tests")
                (:file "tests/suite"))
   :perform (test-op (o s)
              (uiop:symbol-call :drogen/tests :run)))

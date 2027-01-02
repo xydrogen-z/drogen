@@ -1,0 +1,79 @@
+;; Threads, atomics, mutex, and condvar conformance demo (#188).
+;; Valid Core IR for drogen check and C99 backend; refused on Wasm by default-deny.
+(ir-module example/threads-demo
+  (version "0.1")
+  (globals
+    (global g-mutex i32 (init i32 0i32) (mut))
+    (global g-counter i32 (init i32 0i32) (mut) (guard g-mutex)))
+  (fns
+    (ir-fn worker-add
+      (params (arg i32))
+      (ret i32)
+      (effects alloc threads)
+      (locals (cur i32) (next i32))
+      (body
+        (with-lock (global-get g-mutex)
+          (let cur i32 (global-get g-counter))
+          (let next i32 (i32.add cur arg))
+          (global-set g-counter next))
+        (return arg)))
+    (ir-fn init-mutex
+      (params (res i32))
+      (ret i32)
+      (effects alloc threads)
+      (locals (r i32))
+      (body
+        (let r i32 (mutex-new res))
+        (return r)))
+    (ir-fn set-mutex
+      (params (h i32))
+      (ret i32)
+      (effects alloc)
+      (locals)
+      (body
+        (global-set g-mutex h)
+        (return 0i32)))
+    (ir-fn get-counter
+      (params)
+      (ret i32)
+      (effects alloc threads)
+      (locals (v i32))
+      (body
+        (with-lock (global-get g-mutex)
+          (let v i32 (global-get g-counter))
+          (return v))))
+    (ir-fn reset-counter
+      (params)
+      (ret i32)
+      (effects alloc threads)
+      (locals)
+      (body
+        (with-lock (global-get g-mutex)
+          (global-set g-counter 0i32))
+        (return 0i32)))
+    (ir-fn do-spawn
+      (params (arg i32) (res i32))
+      (ret i32)
+      (effects alloc threads)
+      (locals (r i32))
+      (body
+        (let r i32 (thread-spawn 0i32 arg res))
+        (return r)))
+    (ir-fn do-join
+      (params (th i32) (res i32))
+      (ret i32)
+      (effects alloc threads)
+      (locals (r i32))
+      (body
+        (let r i32 (thread-join th res))
+        (return r)))
+    (ir-fn do-yield
+      (params)
+      (ret i32)
+      (effects threads)
+      (locals (r i32))
+      (body
+        (let r i32 (thread-yield))
+        (return r))))
+  (exports (init-mutex) (set-mutex) (get-counter) (reset-counter) (do-spawn) (do-join) (do-yield))
+  (thread-entries (worker-add)))

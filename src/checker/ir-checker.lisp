@@ -35,6 +35,15 @@
   (borrow-mut ...) type or expression of issue #180. Nil for all other modules so they
   skip the ownership pass completely.")
 
+(defvar *ir-current-thread-reachable-p* nil
+  "True when checking a function reachable from (thread-entries ...) (#188).")
+
+(defvar *ir-held-guards* nil
+  "List of mutex guard global names held by enclosing (with-lock ...) regions (#188).")
+
+(defvar *ir-address-provenance* nil
+  "List of binding names in scope whose provenance is a linear-memory address word (#188).")
+
 (defstruct ir-signature
   (name "" :type string)
   (params '())
@@ -54,6 +63,11 @@
   (fns '())
   (globals '())
   (mutable-globals '())
+  (guarded-globals '())
+  (global-guard-nodes '())
+  (global-decl-nodes '())
+  (thread-entries '())
+  (thread-reachable '())
   (types '())
   (fields '())
   (arrays '())
@@ -126,10 +140,11 @@
   '("unit" "bool" "i32" "i64" "u32" "u64" "f32" "f64" "str" "bytes"))
 
 (defparameter *ir-effect-tags*
-  '("pure" "alloc" "io" "ffi" "panic" "fs" "env" "unsafe" "net" "clock" "proc")
+  '("pure" "alloc" "io" "ffi" "panic" "fs" "env" "unsafe" "net" "clock" "proc" "threads")
   "The effect tags of docs/CAPABILITIES.md. The table grows by appending, so the canonical
    order of the tags a program already names never changes. The unsafe tag of issue #181 is
-   appended at rank 7, and the net tag of issue #185 is appended at rank 8.")
+   appended at rank 7, net of issue #185 at rank 8, clock and proc of issue #186 at ranks 9
+   and 10, and threads of issue #188 at rank 11.")
 
 (defparameter *ir-extern-abi-types*
   '("i32" "i64" "u32" "u64" "f32" "f64" "bool" "unit")
@@ -258,10 +273,12 @@
 ;;; text, (fn (T...) R (effects ...)), so two function types are equal exactly when their
 ;;; canonical texts are equal and the diagnostics always print the same form.
 
-(defparameter *ir-fn-effect-order* '("pure" "alloc" "io" "ffi" "panic" "fs" "env" "unsafe" "net" "clock" "proc")
+(defparameter *ir-fn-effect-order*
+  '("pure" "alloc" "io" "ffi" "panic" "fs" "env" "unsafe" "net" "clock" "proc" "threads")
   "The canonical effect tag order inside one function type. The unsafe tag of issue #181
-   is at rank 7 and the net tag of issue #185 is last at rank 8, so the rendered type of
-   a set that names neither tag is the same string it was before the extension.")
+   is at rank 7, net of issue #185 at rank 8, clock and proc of issue #186 at ranks 9 and
+   10, and threads of issue #188 at rank 11, so the rendered type of a set that names none
+   of these tags is unchanged.")
 
 (defun ir-split-type-tokens (text)
   "Split TEXT at spaces whose parenthesis depth is zero."
@@ -730,13 +747,13 @@
                     :expected "an effect tag"
                     :found (ir-describe tag)
                     :message "An effect set entry must be a bare effect tag."
-                    :repair-hint "write one of pure, alloc, io, ffi, panic, fs, env, unsafe, net, clock, proc"))
+                    :repair-hint "write one of pure, alloc, io, ffi, panic, fs, env, unsafe, net, clock, proc, threads"))
           ((not (member name *ir-effect-tags* :test #'string=))
            (ir-diag "DRG-E3004" (ir-span tag)
                     :expected *ir-effect-tags*
                     :found name
                     :message (format nil "Unknown effect tag ~A." name)
-                    :repair-hint "write one of pure, alloc, io, ffi, panic, fs, env, unsafe, net, clock, proc"))
+                    :repair-hint "write one of pure, alloc, io, ffi, panic, fs, env, unsafe, net, clock, proc, threads"))
           ((member name names :test #'string=)
            (ir-diag "DRG-E3004" (ir-span tag)
                     :expected "a distinct effect tag"
@@ -1208,12 +1225,87 @@
      "i32" "signal_poll" ("i32" "i32" "i32") ("proc" "alloc"))
     ("signal-unwatch"
      (("signal" . "i32"))
-     "i32" "signal_unwatch" ("i32") "proc"))
-  "The capability gated fs, env, net, clock, and proc host shims of issues #75, #184,
-   #185, and #186, keyed by Core IR name. Every entry is (name parameters return-type
-   wasm-import-field wasm-parameter-types effect), where effect is either one effect tag
-   string or a list of effect tag strings, so the checked signature, the WebAssembly
-   import, and the C99 helper of one shim always agree.")
+     "i32" "signal_unwatch" ("i32") "proc")
+    ;; capability gated OS threads, atomics, mutexes, and condvars (issue #188, docs/THREADS.md)
+    ("atomic-i32-new"
+     (("init" . "i32") ("res-ptr" . "i32"))
+     "i32" "atomic_i32_new" ("i32" "i32") ("alloc" "threads"))
+    ("atomic-i32-load"
+     (("cell" . "i32") ("order" . "i32") ("res-ptr" . "i32"))
+     "i32" "atomic_i32_load" ("i32" "i32" "i32") ("alloc" "threads"))
+    ("atomic-i32-store"
+     (("cell" . "i32") ("value" . "i32") ("order" . "i32"))
+     "i32" "atomic_i32_store" ("i32" "i32" "i32") "threads")
+    ("atomic-i32-add"
+     (("cell" . "i32") ("delta" . "i32") ("order" . "i32") ("res-ptr" . "i32"))
+     "i32" "atomic_i32_add" ("i32" "i32" "i32" "i32") ("alloc" "threads"))
+    ("atomic-i32-cas"
+     (("cell" . "i32") ("expected" . "i32") ("desired" . "i32")
+      ("ok-order" . "i32") ("fail-order" . "i32") ("res-ptr" . "i32"))
+     "i32" "atomic_i32_cas" ("i32" "i32" "i32" "i32" "i32" "i32") ("alloc" "threads"))
+    ("atomic-i64-new"
+     (("init" . "i64") ("res-ptr" . "i32"))
+     "i32" "atomic_i64_new" ("i64" "i32") ("alloc" "threads"))
+    ("atomic-i64-load"
+     (("cell" . "i32") ("order" . "i32") ("res-ptr" . "i32"))
+     "i32" "atomic_i64_load" ("i32" "i32" "i32") ("alloc" "threads"))
+    ("atomic-i64-store"
+     (("cell" . "i32") ("value" . "i64") ("order" . "i32"))
+     "i32" "atomic_i64_store" ("i32" "i64" "i32") "threads")
+    ("atomic-i64-add"
+     (("cell" . "i32") ("delta" . "i64") ("order" . "i32") ("res-ptr" . "i32"))
+     "i32" "atomic_i64_add" ("i32" "i64" "i32" "i32") ("alloc" "threads"))
+    ("atomic-i64-cas"
+     (("cell" . "i32") ("expected" . "i64") ("desired" . "i64")
+      ("ok-order" . "i32") ("fail-order" . "i32") ("res-ptr" . "i32"))
+     "i32" "atomic_i64_cas" ("i32" "i64" "i64" "i32" "i32" "i32") ("alloc" "threads"))
+    ("mutex-new"
+     (("res-ptr" . "i32"))
+     "i32" "mutex_new" ("i32") ("alloc" "threads"))
+    ("mutex-lock"
+     (("mutex" . "i32"))
+     "i32" "mutex_lock" ("i32") "threads")
+    ("mutex-try-lock"
+     (("mutex" . "i32") ("res-ptr" . "i32"))
+     "i32" "mutex_try_lock" ("i32" "i32") ("alloc" "threads"))
+    ("mutex-unlock"
+     (("mutex" . "i32"))
+     "i32" "mutex_unlock" ("i32") "threads")
+    ("mutex-close"
+     (("mutex" . "i32"))
+     "i32" "mutex_close" ("i32") "threads")
+    ("condvar-new"
+     (("res-ptr" . "i32"))
+     "i32" "condvar_new" ("i32") ("alloc" "threads"))
+    ("condvar-wait"
+     (("condvar" . "i32") ("mutex" . "i32") ("res-ptr" . "i32"))
+     "i32" "condvar_wait" ("i32" "i32" "i32") ("alloc" "threads"))
+    ("condvar-wait-timeout-ns"
+     (("condvar" . "i32") ("mutex" . "i32") ("timeout-ns" . "i64") ("res-ptr" . "i32"))
+     "i32" "condvar_wait_timeout_ns" ("i32" "i32" "i64" "i32") ("alloc" "threads"))
+    ("condvar-signal"
+     (("condvar" . "i32"))
+     "i32" "condvar_signal" ("i32") "threads")
+    ("condvar-broadcast"
+     (("condvar" . "i32"))
+     "i32" "condvar_broadcast" ("i32") "threads")
+    ("condvar-close"
+     (("condvar" . "i32"))
+     "i32" "condvar_close" ("i32") "threads")
+    ("thread-spawn"
+     (("entry" . "i32") ("arg" . "i32") ("res-ptr" . "i32"))
+     "i32" "thread_spawn" ("i32" "i32" "i32") ("alloc" "threads"))
+    ("thread-join"
+     (("thread" . "i32") ("res-ptr" . "i32"))
+     "i32" "thread_join" ("i32" "i32") ("alloc" "threads"))
+    ("thread-yield"
+     ()
+     "i32" "thread_yield" () "threads"))
+  "The capability gated fs, env, net, clock, proc, and threads host shims of issues #75,
+   #184, #185, #186, and #188, keyed by Core IR name. Every entry is (name parameters
+   return-type wasm-import-field wasm-parameter-types effect), where effect is either one
+   effect tag string or a list of effect tag strings, so the checked signature, the
+   WebAssembly import, and the C99 helper of one shim always agree.")
 
 (defparameter *ir-net-builtin-names*
   '("tcp-listen" "tcp-accept" "tcp-connect" "sock-read" "sock-write"
@@ -1236,6 +1328,20 @@
   "True when name is one of the capability gated clock or proc host shims of issue #186."
   (and (stringp name)
        (not (null (member name *ir-os-builtin-names* :test #'string=)))))
+
+(defparameter *ir-threads-builtin-names*
+  '("atomic-i32-new" "atomic-i32-load" "atomic-i32-store" "atomic-i32-add" "atomic-i32-cas"
+    "atomic-i64-new" "atomic-i64-load" "atomic-i64-store" "atomic-i64-add" "atomic-i64-cas"
+    "mutex-new" "mutex-lock" "mutex-try-lock" "mutex-unlock" "mutex-close"
+    "condvar-new" "condvar-wait" "condvar-wait-timeout-ns"
+    "condvar-signal" "condvar-broadcast" "condvar-close"
+    "thread-spawn" "thread-join" "thread-yield")
+  "The capability gated OS threads, atomics, mutex, and condvar built-in names of issue #188.")
+
+(defun ir-threads-builtin-p (name)
+  "True when name is one of the capability gated threads host shims of issue #188."
+  (and (stringp name)
+       (not (null (member name *ir-threads-builtin-names* :test #'string=)))))
 
 (defun ir-host-builtin-p (name)
   "True when name is one of the capability gated fs or env host shims."
@@ -1497,6 +1603,101 @@
   (and (ir-node-list-p node)
        (equal "mut" (ir-head node))
        (= 1 (length (ir-children node)))))
+
+(defun ir-global-guard-marker-p (node)
+  "True when node is a (guard Name) marker on a mutable global (#188)."
+  (and (ir-node-list-p node)
+       (equal "guard" (ir-head node))))
+
+(defun ir-type-send-class (type-text &optional visited)
+  "Classify TYPE-TEXT per docs/THREADS.md section 4.1:
+   :both (sendable and shareable), :sendable, or :neither."
+  (cond
+    ((null type-text) :neither)
+    ((member type-text visited :test #'string=) :sendable)
+    ((member type-text '("i32" "i64" "u32" "u64" "f32" "f64" "unit" "bool")
+             :test #'string=)
+     :both)
+    ((or (ir-borrow-type-p type-text)
+         (ir-ptr-type-p type-text)
+         (ir-closure-type-p type-text)
+         (ir-dyn-type-p type-text))
+     :neither)
+    (t
+     (let ((seen (cons type-text visited)))
+       (multiple-value-bind (own-kind inner) (ir-ownership-type-parts type-text)
+         (cond
+           ((eq own-kind :own)
+            (if (eq (ir-type-send-class inner seen) :neither) :neither :sendable))
+           ((or (eq own-kind :borrow) (eq own-kind :borrow-mut))
+            :neither)
+           (t
+            (multiple-value-bind (or-kind ok-type err-type) (ir-opt-res-parts type-text)
+              (cond
+                ((eq or-kind :opt)
+                 (if (eq (ir-type-send-class ok-type seen) :neither) :neither :sendable))
+                ((eq or-kind :res)
+                 (if (or (eq (ir-type-send-class ok-type seen) :neither)
+                         (eq (ir-type-send-class err-type seen) :neither))
+                     :neither
+                     :sendable))
+                (t
+                 (let ((slice-el (ir-slice-element-type type-text)))
+                   (cond
+                     (slice-el :neither)
+                     ((assoc type-text (ir-module-env-fields *ir-module-env*) :test #'string=)
+                      (let ((fields (cdr (assoc type-text (ir-module-env-fields *ir-module-env*)
+                                                :test #'string=))))
+                        (if (every (lambda (f)
+                                     (not (eq (ir-type-send-class (cdr f) seen) :neither)))
+                                   fields)
+                            :sendable
+                            :neither)))
+                     ((assoc type-text (ir-module-env-enums *ir-module-env*) :test #'string=)
+                      (let ((variants (cdr (assoc type-text (ir-module-env-enums *ir-module-env*)
+                                                  :test #'string=))))
+                        (if (every (lambda (v)
+                                     (let ((pt (cdr v)))
+                                       (or (null pt)
+                                           (string= pt "unit")
+                                           (not (eq (ir-type-send-class pt seen) :neither)))))
+                                   variants)
+                            :sendable
+                            :neither)))
+                     ((assoc type-text (ir-module-env-arrays *ir-module-env*) :test #'string=)
+                      (let ((el (car (cdr (assoc type-text (ir-module-env-arrays *ir-module-env*)
+                                                 :test #'string=)))))
+                        (if (eq (ir-type-send-class el seen) :neither) :neither :sendable)))
+                     (t :neither)))))))))))))
+
+(defparameter *ir-address-provenance-heads*
+  '("alloc-bytes" "arena-mark" "region-push" "addr-of" "ptr-offset" "ptr-sub")
+  "Core IR instruction heads that produce a linear-memory address word (#188 rule S2).")
+
+(defun ir-expr-address-provenance-p (node)
+  "True when NODE produces or names a value whose provenance is a linear-memory address."
+  (cond
+    ((null node) nil)
+    ((ir-symbol-name node)
+     (not (null (member (ir-symbol-name node) *ir-address-provenance* :test #'string=))))
+    ((ir-node-list-p node)
+     (let ((head (ir-head node))
+           (kids (ir-children node)))
+       (cond
+         ((and head (member head *ir-address-provenance-heads* :test #'string=)) t)
+         ((and head (string= head "raw-cast"))
+          (ir-expr-address-provenance-p (third kids)))
+         (t nil))))
+    (t nil)))
+
+(defun ir-guard-name-of-expr (node)
+  "Extract the global guard name symbol from a (with-lock M ...) lock expression, or nil."
+  (cond
+    ((null node) nil)
+    ((ir-symbol-name node) (ir-symbol-name node))
+    ((and (ir-node-list-p node) (equal "global-get" (ir-head node)))
+     (ir-symbol-name (second (ir-children node))))
+    (t nil)))
 
 (defun ir-extern-symbol-literal (symbol-node name)
   "The C symbol text of a (symbol \"...\") member, or nil when malformed.
@@ -1774,17 +1975,20 @@
         (setf (ir-signature-ret sig) "unit")))))
 
 (defun ir-collect-global (node)
-  "Parse one (global Name T (init ...)) declaration and register it.
+  "Parse one (global Name T (init ...) [(mut)] [(guard G)]) declaration and register it.
    A trailing (mut) marker of issue #89 declares the global mutable, so it may be written
-   by a global-set instruction; a global without it is the immutable constant of
-   docs/CORE_IR.md section 2.2."
+   by a global-set instruction; an optional (guard G) marker of issue #188 attaches the
+   mutex handle global that guards access from thread-reachable functions."
   (let* ((kids (ir-children node))
          (name-node (second kids))
          (name (ir-symbol-name name-node))
          (type-node (third kids))
          (init-node (fourth kids))
          (marker-node (fifth kids))
-         (type (and type-node (ir-type-text type-node))))
+         (guard-node (sixth kids))
+         (type (and type-node (ir-type-text type-node)))
+         (mut-p (and marker-node (ir-global-mutable-marker-p marker-node)))
+         (guard-on-const-p (and marker-node (ir-global-guard-marker-p marker-node))))
     (cond
       ((null name)
        (ir-diag "DRG-E3003" (ir-span node)
@@ -1800,12 +2004,24 @@
                 :found name
                 :message (format nil "The global name ~A is already declared in this module." name)
                 :repair-hint "rename the global or remove the duplicate declaration"))
-      ((and marker-node (not (ir-global-mutable-marker-p marker-node)))
+      (guard-on-const-p
+       (ir-diag "DRG-E3003" (ir-span marker-node)
+                :expected "(mut) before (guard Name)"
+                :found (ir-describe marker-node)
+                :message (format nil "Guarded global ~A must also carry the (mut) marker." name)
+                :repair-hint "write (mut) before (guard Name)"))
+      ((and marker-node (not mut-p))
        (ir-diag "DRG-E3003" (ir-span marker-node)
                 :expected "(mut)"
                 :found (ir-describe marker-node)
                 :message (format nil "The mutability marker of global ~A is malformed." name)
                 :repair-hint "write (mut) after the initializer, or omit it for a constant"))
+      ((and guard-node (not (ir-global-guard-marker-p guard-node)))
+       (ir-diag "DRG-E3003" (ir-span guard-node)
+                :expected "(guard MutexGlobal)"
+                :found (ir-describe guard-node)
+                :message (format nil "The guard marker of global ~A is malformed." name)
+                :repair-hint "write (guard MutexGlobal) after (mut)"))
       (t
        (cond
          ((null init-node)
@@ -1854,8 +2070,21 @@
                                          name value-type type)
                         :repair-hint (format nil "use a ~A literal" type)))))))
        (push (cons name type) (ir-module-env-globals *ir-module-env*))
-       (when (and marker-node (ir-global-mutable-marker-p marker-node))
-         (push name (ir-module-env-mutable-globals *ir-module-env*)))))))
+       (push (cons name node) (ir-module-env-global-decl-nodes *ir-module-env*))
+       (when mut-p
+         (push name (ir-module-env-mutable-globals *ir-module-env*)))
+       (when guard-node
+         (let* ((gkids (ir-children guard-node))
+                (gname (and (= (length gkids) 2) (ir-symbol-name (second gkids)))))
+           (if (null gname)
+               (ir-diag "DRG-E3003" (ir-span guard-node)
+                        :expected "(guard MutexGlobal)"
+                        :found (ir-describe guard-node)
+                        :message (format nil "The guard marker of global ~A must name one mutex global." name)
+                        :repair-hint "write (guard MutexGlobal)")
+               (progn
+                 (push (cons name gname) (ir-module-env-guarded-globals *ir-module-env*))
+                 (push (cons name guard-node) (ir-module-env-global-guard-nodes *ir-module-env*))))))))))
 
 (defun ir-type-fields (type-node)
   "The label and type alist of a struct or enum type node."
@@ -2472,13 +2701,127 @@
           (ir-module-env-globals *ir-module-env*)))
 
 (defun ir-check-fn-body (sig)
-  (let ((*ir-loop-context* nil))
+  (let ((*ir-loop-context* nil)
+        (*ir-current-thread-reachable-p*
+          (not (null (member (ir-signature-name sig)
+                             (ir-module-env-thread-reachable *ir-module-env*)
+                             :test #'string=))))
+        (*ir-held-guards* nil)
+        (*ir-address-provenance* nil))
     (ir-check-sequence (ir-signature-body sig) (ir-fn-scope sig) nil sig)
     (when *ir-ownership-active-p*
       (ir-own-check-fn sig))))
 
+(defun ir-parse-thread-entries (member)
+  "Parse a (thread-entries (Name ...)) module member (#188, docs/THREADS.md section 4.2)."
+  (let ((kids (rest (ir-children member))))
+    (cond
+      ((null kids) nil)
+      ((and (= (length kids) 1) (ir-node-list-p (first kids)))
+       (dolist (entry (ir-children (first kids)))
+         (let ((name (ir-symbol-name entry)))
+           (if name
+               (setf (ir-module-env-thread-entries *ir-module-env*)
+                     (append (ir-module-env-thread-entries *ir-module-env*) (list name)))
+               (ir-diag "DRG-E3003" (ir-span entry)
+                        :expected "a thread entry function name"
+                        :found (ir-describe entry)
+                        :message "Each entry in (thread-entries (...)) must be a function name symbol."
+                        :repair-hint "write (thread-entries (worker))")))))
+      (t
+       (ir-diag "DRG-E3003" (ir-span member)
+                :expected "(thread-entries (Name ...))"
+                :found (ir-describe member)
+                :message "A thread-entries member must wrap entry names in a single list."
+                :repair-hint "write (thread-entries (worker))")))))
+
+(defun ir-validate-thread-entries (entries-nodes)
+  "Validate every function listed in (thread-entries ...) (#188 section 4.2)."
+  (dolist (name (ir-module-env-thread-entries *ir-module-env*))
+    (let ((sig (ir-fn-lookup name))
+          (span (ir-span (first entries-nodes))))
+      (cond
+        ((or (null sig) (ir-signature-import-p sig) (ir-signature-extern-p sig))
+         (ir-diag "DRG-E3003" span
+                  :expected "a def-fn declared in this module"
+                  :found name
+                  :message (format nil "Thread entry ~A is not a function defined in this module." name)
+                  :repair-hint "declare the entry function in (fns ...)"))
+        ((not (and (equal (ir-signature-param-types sig) '("i32"))
+                   (string= (ir-signature-ret sig) "i32")))
+         (ir-diag "DRG-E3003" (ir-span (ir-signature-node sig))
+                  :expected "(fn (i32) i32 (effects ...))"
+                  :found (ir-fn-type-text (ir-signature-param-types sig)
+                                          (ir-signature-ret sig)
+                                          (ir-signature-effects sig))
+                  :message (format nil "Thread entry ~A must take one i32 parameter and return i32." name)
+                  :repair-hint "change the signature to (params (arg i32)) (ret i32)"))))))
+
+(defun ir-validate-guarded-globals ()
+  "Validate every (guard G) declaration (#188 section 4.5, rule S6)."
+  (dolist (entry (nreverse (copy-list (ir-module-env-global-guard-nodes *ir-module-env*))))
+    (let* ((name (car entry))
+           (guard-node (cdr entry))
+           (guard-name (cdr (assoc name (ir-module-env-guarded-globals *ir-module-env*) :test #'string=)))
+           (guard-global (and guard-name
+                              (assoc guard-name (ir-module-env-globals *ir-module-env*) :test #'string=)))
+           (payload-type (cdr (assoc name (ir-module-env-globals *ir-module-env*) :test #'string=)))
+           (decl-node (cdr (assoc name (ir-module-env-global-decl-nodes *ir-module-env*) :test #'string=))))
+      (cond
+        ((or (null guard-global) (not (string= (cdr guard-global) "i32")))
+         (ir-diag "DRG-E3023" (ir-span guard-node)
+                  :expected "a global holding an i32 mutex handle"
+                  :found (if guard-global (cdr guard-global) (or guard-name "undeclared"))
+                  :message (format nil "Guard ~A of global ~A is not a mutex handle global."
+                                   (or guard-name "?") name)
+                  :repair-hint "name a declared i32 global holding a mutex handle"))
+        ((or (ir-own-type-p payload-type)
+             (eq (ir-type-send-class payload-type) :neither))
+         (ir-diag "DRG-E3023" (ir-span decl-node)
+                  :expected "a shareable or sendable non-owning global payload type"
+                  :found payload-type
+                  :message (format nil "Guarded global ~A has non-shareable payload type ~A."
+                                   name payload-type)
+                  :repair-hint "store a scalar, handle word, or copyable aggregate of scalars"))))))
+
+(defun ir-collect-callees-in-expr (node)
+  "Return function names directly referenced by call or fn-ref inside NODE."
+  (let ((names '()))
+    (labels ((walk (n)
+               (when (and n (ast-node-p n) (ir-node-list-p n))
+                 (let ((head (ir-head n))
+                       (kids (ir-children n)))
+                   (cond
+                     ((and head (string= head "call") (second kids))
+                      (let ((target (ir-symbol-name (second kids))))
+                        (when target (push target names)))
+                      (dolist (arg (cddr kids)) (walk arg)))
+                     ((and head (string= head "fn-ref") (second kids))
+                      (let ((target (ir-symbol-name (second kids))))
+                        (when target (push target names))))
+                     (t (dolist (kid (rest kids)) (walk kid))))))))
+      (walk node))
+    names))
+
+(defun ir-compute-thread-reachable ()
+  "Compute the transitive set of functions reachable from (thread-entries ...) (#188)."
+  (let ((worklist (copy-list (ir-module-env-thread-entries *ir-module-env*)))
+        (visited '()))
+    (loop while worklist do
+      (let ((name (pop worklist)))
+        (unless (member name visited :test #'string=)
+          (push name visited)
+          (let ((sig (ir-fn-lookup name)))
+            (when (and sig (not (ir-signature-import-p sig)) (not (ir-signature-extern-p sig)))
+              (dolist (stmt (ir-signature-body sig))
+                (dolist (callee (ir-collect-callees-in-expr stmt))
+                  (unless (member callee visited :test #'string=)
+                    (push callee worklist)))))))))
+    (setf (ir-module-env-thread-reachable *ir-module-env*) visited)))
+
 (defparameter *ir-module-member-heads*
-  '("version" "imports" "externs" "callbacks" "globals" "types" "traits" "vtables" "fns" "exports"))
+  '("version" "imports" "externs" "callbacks" "globals" "types" "traits" "vtables"
+    "fns" "exports" "thread-entries"))
 
 (defun ir-check-member (member)
   "Dispatch one module member. Returns the two values of the member walk."
@@ -2519,6 +2862,9 @@
       ((string= head "exports")
        (dolist (entry (rest (ir-children member))) (ir-check-export entry))
        nil)
+      ((string= head "thread-entries")
+       (ir-parse-thread-entries member)
+       nil)
       (t
        (ir-diag "DRG-E3003" (ir-span member)
                 :expected *ir-module-member-heads*
@@ -2530,10 +2876,13 @@
 (defun ir-check-module-members (members)
   "Walk the module members: register every signature first, then check the bodies."
   (let ((version-seen nil)
-        (fn-names '()))
+        (fn-names '())
+        (thread-entry-nodes '()))
     (dolist (member members)
       (when (equal "version" (ir-head member))
         (setf version-seen t))
+      (when (equal "thread-entries" (ir-head member))
+        (push member thread-entry-nodes))
       (ir-check-member member)
       (when (equal "fns" (ir-head member))
         (dolist (entry (rest (ir-children member)))
@@ -2551,6 +2900,10 @@
       (ir-validate-callback entry))
     (dolist (entry (nreverse (ir-module-env-extern-sigs *ir-module-env*)))
       (ir-validate-extern entry))
+    (ir-validate-guarded-globals)
+    (when thread-entry-nodes
+      (ir-validate-thread-entries (nreverse thread-entry-nodes)))
+    (ir-compute-thread-reachable)
     (dolist (name (remove-duplicates (nreverse fn-names) :test #'string= :from-end t))
       (let ((sig (ir-fn-lookup name)))
         (when (and sig (not (ir-signature-import-p sig)))
@@ -2714,6 +3067,8 @@
       ((string= head "region-pop")
        (ir-require-effect "alloc" (ir-span node) sig "region-pop")
        (values "unit" scope))
+      ((string= head "with-lock")
+       (values (ir-check-with-lock node scope labels sig) scope))
       ((find #\. head)
        (values (ir-check-opcode-form head (rest kids) node scope labels sig) scope))
       (t
@@ -2739,6 +3094,8 @@
                                 name type value-type)
                :repair-hint (format nil "supply a ~A value or declare ~A as ~A"
                                     type name value-type)))
+    (when (ir-expr-address-provenance-p value-node)
+      (pushnew name *ir-address-provenance* :test #'string=))
     (values type (cons (cons name type) scope))))
 
 (defun ir-check-simple-let (node rest scope labels sig)
@@ -2758,6 +3115,8 @@
       ((= (length rest) 2)
        (let* ((value-node (second rest))
               (value-type (ir-expr-type value-node scope labels sig)))
+         (when (ir-expr-address-provenance-p value-node)
+           (pushnew name *ir-address-provenance* :test #'string=))
          (if value-type
              (values value-type (cons (cons name value-type) scope))
              (values nil scope))))
@@ -2799,9 +3158,13 @@
                          :message (format nil "Binding ~A declares type ~A but is initialized with a ~A value."
                                           name declared value-type)
                          :repair-hint (format nil "supply a ~A value" declared)))
+              (when (ir-expr-address-provenance-p value-node)
+                (pushnew name *ir-address-provenance* :test #'string=))
               (setf current (cons (cons name declared) current)))))
           ((= (length kids) 2)
            (when value-type
+             (when (ir-expr-address-provenance-p value-node)
+               (pushnew name *ir-address-provenance* :test #'string=))
              (setf current (cons (cons name value-type) current))))
           (t
            (ir-diag "DRG-E3003" (ir-span binding)
@@ -2997,6 +3360,94 @@
                            :repair-hint (format nil "pass a ~A argument to ~A" expected name)))))))
   nil)
 
+(defun ir-check-thread-spawn-safety (node args scope labels sig)
+  "Check static safety rules of docs/THREADS.md sections 4.2 and 4.3 on thread-spawn.
+   Returns (values arg-rejected-p) where true means DRG-E3020 or DRG-E3021 was emitted
+   for the arg operand so callers do not emit a duplicate DRG-E3003 type mismatch."
+  (declare (ignore node))
+  (let ((entry-node (first args))
+        (arg-node (second args))
+        (entries (ir-module-env-thread-entries *ir-module-env*))
+        (arg-rejected nil))
+    (when entry-node
+      (let* ((is-int (and (ast-node-p entry-node) (eq :int (ast-node-kind entry-node))))
+             (etype (and is-int (getf (ast-node-value entry-node) :type)))
+             (eval (and is-int (getf (ast-node-value entry-node) :value))))
+        (cond
+          ((not (and is-int (string= etype "i32")))
+           (ir-diag "DRG-E3024" (ir-span entry-node)
+                    :expected "a literal i32 thread entry index"
+                    :found (ir-describe entry-node)
+                    :message "The entry operand of thread-spawn must be a literal i32 index into (thread-entries ...)."
+                    :repair-hint "pass a literal i32 index such as 0i32 naming an entry in (thread-entries ...)"))
+          ((or (< eval 0) (>= eval (length entries)))
+           (ir-diag "DRG-E3024" (ir-span entry-node)
+                    :expected (if entries
+                                  (format nil "an entry index in 0..~D" (1- (length entries)))
+                                  "a non-empty (thread-entries ...) member")
+                    :found (format nil "~Di32" eval)
+                    :message (format nil "Thread entry index ~Di32 is outside the module thread-entries table (size ~D)."
+                                     eval (length entries))
+                    :repair-hint "declare the entry function in (thread-entries (...)) and pass its index")))))
+    (when arg-node
+      (cond
+        ((ir-expr-address-provenance-p arg-node)
+         (setf arg-rejected t)
+         (ir-diag "DRG-E3021" (ir-span arg-node)
+                  :expected "a sendable scalar or shareable handle word"
+                  :found "linear-memory address provenance"
+                  :message "A value with linear-memory address provenance cannot cross the thread-spawn boundary."
+                  :repair-hint "pass a scalar or a handle word instead of an address"))
+        (t
+         (let* ((arg-type (ir-expr-type arg-node scope labels sig))
+                (class (and arg-type (ir-type-send-class arg-type))))
+           (when (eq class :neither)
+             (setf arg-rejected t)
+             (ir-diag "DRG-E3020" (ir-span arg-node)
+                      :expected "a sendable value or shareable handle word"
+                      :found arg-type
+                      :message (format nil "Value of non-sendable type ~A cannot cross the thread-spawn boundary."
+                                       arg-type)
+                      :repair-hint "pass a sendable scalar, handle word, or move-only sendable value"))))))
+    arg-rejected))
+
+(defun ir-check-with-lock (node scope labels sig)
+  "Check (with-lock M EXPR ...) (#188 section 4.5)."
+  (ir-require-effect "threads" (ir-span node) sig "with-lock")
+  (let* ((kids (ir-children node))
+         (lock-node (second kids))
+         (body (cddr kids)))
+    (cond
+      ((null lock-node)
+       (ir-diag "DRG-E3002" (ir-span node)
+                :expected "(with-lock mutex-expr expr ...)"
+                :found "no mutex operand"
+                :message "A with-lock form requires a mutex handle expression."
+                :repair-hint "write (with-lock mutex-expr body ...)"))
+      (t
+       (let ((lock-type (ir-expr-type lock-node scope labels sig))
+             (guard-name (ir-guard-name-of-expr lock-node)))
+         (when (and lock-type (not (string= lock-type "i32")))
+           (ir-diag "DRG-E3003" (ir-span lock-node)
+                    :expected "i32"
+                    :found lock-type
+                    :message (format nil "The lock expression of with-lock must have type i32, found ~A."
+                                     lock-type)
+                    :repair-hint "pass an i32 mutex handle word"))
+         (when (and guard-name (member guard-name *ir-held-guards* :test #'string=))
+           (ir-diag "DRG-E3022" (ir-span lock-node)
+                    :expected (format nil "a mutex not already held (held: ~{~A~^, ~})" *ir-held-guards*)
+                    :found guard-name
+                    :message (format nil "Nested with-lock on already-held mutex ~A would deadlock."
+                                     guard-name)
+                    :repair-hint "remove the inner with-lock or acquire a distinct mutex"))
+         (let ((*ir-held-guards* (if guard-name
+                                     (cons guard-name *ir-held-guards*)
+                                     *ir-held-guards*)))
+           (if body
+               (ir-check-sequence body scope labels sig)
+               "unit")))))))
+
 (defun ir-check-builtin-form (name node scope labels sig)
   "Check a bare built-in call such as (print-i32 value).
    The argument count, the argument types, and the required effects are those of the
@@ -3013,8 +3464,23 @@
                 :repair-hint "call a built-in such as print-i32, or declare the callee in (fns ...)")
        nil)
       (t
-       (ir-check-call-arguments name args (ir-signature-param-types callee)
-                                node scope labels sig)
+       (let ((skip-arg-type-p
+               (and (string= name "thread-spawn")
+                    (= (length args) 3)
+                    (ir-check-thread-spawn-safety node args scope labels sig))))
+         (if skip-arg-type-p
+             (progn
+               (ir-expr-type (first args) scope labels sig)
+               (let ((res-type (ir-expr-type (third args) scope labels sig)))
+                 (when (and res-type (not (string= res-type "i32")))
+                   (ir-diag "DRG-E3003" (ir-span (third args))
+                            :expected "i32"
+                            :found res-type
+                            :message (format nil "Argument to thread-spawn has type ~A where i32 is required."
+                                             res-type)
+                            :repair-hint "pass an i32 argument to thread-spawn"))))
+             (ir-check-call-arguments name args (ir-signature-param-types callee)
+                                      node scope labels sig)))
        (ir-check-call-effects name callee (ir-span node) sig)
        (ir-signature-ret callee)))))
 
@@ -3044,8 +3510,23 @@
                                              name))
                nil)
              (progn
-               (ir-check-call-arguments name args (ir-signature-param-types callee)
-                                        node scope labels sig (ir-signature-extern-p callee))
+               (let ((skip-arg-type-p
+                       (and (string= name "thread-spawn")
+                            (= (length args) 3)
+                            (ir-check-thread-spawn-safety node args scope labels sig))))
+                 (if skip-arg-type-p
+                     (progn
+                       (ir-expr-type (first args) scope labels sig)
+                       (let ((res-type (ir-expr-type (third args) scope labels sig)))
+                         (when (and res-type (not (string= res-type "i32")))
+                           (ir-diag "DRG-E3003" (ir-span (third args))
+                                    :expected "i32"
+                                    :found res-type
+                                    :message (format nil "Argument to thread-spawn has type ~A where i32 is required."
+                                                     res-type)
+                                    :repair-hint "pass an i32 argument to thread-spawn"))))
+                     (ir-check-call-arguments name args (ir-signature-param-types callee)
+                                              node scope labels sig (ir-signature-extern-p callee))))
                (ir-check-call-effects name callee (ir-span node) sig)
                (ir-signature-ret callee))))))))
 
@@ -3388,6 +3869,31 @@
                :repair-hint "write (fuel-tick)"))
     "unit"))
 
+(defun ir-check-global-guard (name span &optional write-p)
+  "Check section 4.4/4.5 guard rules for mutable global NAME from a thread-reachable fn.
+   Reading a global that is itself a mutex handle guard of a guarded global is permitted."
+  (when (and *ir-current-thread-reachable-p*
+             (member name (ir-module-env-mutable-globals *ir-module-env*) :test #'string=)
+             (or write-p
+                 (null (rassoc name (ir-module-env-guarded-globals *ir-module-env*)
+                               :test #'string=))))
+    (let ((guard (cdr (assoc name (ir-module-env-guarded-globals *ir-module-env*) :test #'string=))))
+      (cond
+        ((null guard)
+         (ir-diag "DRG-E3022" span
+                  :expected "a guarded global accessed inside (with-lock ...)"
+                  :found (format nil "unguarded mutable global ~A" name)
+                  :message (format nil "Thread-reachable function accesses unguarded mutable global ~A."
+                                   name)
+                  :repair-hint "add (guard MutexGlobal) to the global and access it inside (with-lock MutexGlobal ...)"))
+        ((not (member guard *ir-held-guards* :test #'string=))
+         (ir-diag "DRG-E3022" span
+                  :expected (format nil "holding guard ~A via (with-lock ~A ...)" guard guard)
+                  :found (format nil "guard ~A not held" guard)
+                  :message (format nil "Access to guarded global ~A requires holding mutex ~A in (with-lock ~A ...)."
+                                   name guard guard)
+                  :repair-hint (format nil "wrap the access in (with-lock ~A ...)" guard)))))))
+
 (defun ir-check-global-get (node)
   "Check (global-get Name) and return the declared type of the global."
   (let* ((name-node (second (ir-children node)))
@@ -3410,7 +3916,9 @@
                 :repair-hint (format nil "declare (global ~A type (init type literal)) in (globals ...)"
                                      name))
        nil)
-      (t (cdr entry)))))
+      (t
+       (ir-check-global-guard name (ir-span node))
+       (cdr entry)))))
 
 (defun ir-check-global-set (node scope labels sig)
   "Check (global-set Name value) and return the unit type.
@@ -3453,6 +3961,7 @@
                 :message (format nil "Global ~A is an immutable constant and cannot be written." name)
                 :repair-hint (format nil "declare ~A with the (mut) marker to make it writable" name)))
       (t
+       (ir-check-global-guard name (ir-span node) t)
        (let ((value-type (and value-node (ir-atom-type value-node scope sig))))
          (when (and value-type (not (string= value-type (cdr entry))))
            (ir-diag "DRG-E3003" (ir-span value-node)
@@ -6080,7 +6589,17 @@
                                :found capture-type
                                :message (format nil "The capture operand of the field ~A has type ~A where ~A is required."
                                                 (car field) capture-type (cdr field))
-                               :repair-hint (format nil "capture a ~A value" (cdr field)))))))
+                               :repair-hint (format nil "capture a ~A value" (cdr field))))
+                    (when (and *ir-current-thread-reachable-p*
+                               (or (ir-expr-address-provenance-p capture)
+                                   (and capture-type
+                                        (eq (ir-type-send-class capture-type) :neither))))
+                      (ir-diag "DRG-E3020" (ir-span capture)
+                               :expected "a sendable capture"
+                               :found (or capture-type "address provenance")
+                               :message (format nil "Closure reachable from a thread entry cannot capture non-sendable value of type ~A."
+                                                (or capture-type "address"))
+                               :repair-hint "capture only sendable values or handle words")))))
          closure-type))))
 
 ;;; -------------------------------------------------------------------------------------

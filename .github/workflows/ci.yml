@@ -582,6 +582,33 @@ jobs:
           gcc -std=c99 -Wall -Wextra -Werror -DDRG_ENABLE_OS -Iinclude -c /tmp/os_runtime_demo.c -o /tmp/os_runtime_demo_on.o
           gcc -std=c99 -Wall -Wextra -Werror -Iinclude -c /tmp/os_runtime_demo.c -o /tmp/os_runtime_demo_off.o
           rm -f /tmp/os_runtime_demo_on.o /tmp/os_runtime_demo_off.o /tmp/os_runtime_demo.wasm
+      - name: Compile the threads_demo conformance program (#188)
+        run: |
+          set -euo pipefail
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "check" "tests/conformance/threads/threads_demo.drg"))'
+          if sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "build" "tests/conformance/threads/neg-threads-wasm-refusal.drg" "--target" "wasm" "-o" "/tmp/threads_refusal.wasm"))'; then
+            echo "ERROR: expected Wasm default-deny exit 1" >&2
+            exit 1
+          else
+            rc=$?
+            test "$rc" -eq 1 || { echo "ERROR: expected exit 1, got $rc" >&2; exit 1; }
+          fi
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "build" "tests/conformance/threads/threads_demo.drg" "--target" "c" "-o" "/tmp/threads_demo.c"))'
+          gcc -std=c99 -Wall -Wextra -Werror -DDRG_ENABLE_THREADS -Iinclude -c /tmp/threads_demo.c -o /tmp/threads_demo_on.o
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -c /tmp/threads_demo.c -o /tmp/threads_demo_off.o
+          rm -f /tmp/threads_demo_on.o /tmp/threads_demo_off.o /tmp/threads_refusal.wasm
       - name: Compile the FFI conformance program
         run: |
           set -euo pipefail
@@ -916,6 +943,13 @@ jobs:
           /tmp/run_os_runtime_on
           gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_UNIT='"/tmp/os_runtime_demo.c"' tests/conformance/os_runtime/run_os_runtime_c99.c -o /tmp/run_os_runtime_off
           /tmp/run_os_runtime_off
+      - name: Execute the emitted threads_demo C99 unit (#188)
+        run: |
+          set -euo pipefail
+          gcc -std=c99 -Wall -Wextra -Werror -DDRG_ENABLE_THREADS -Iinclude -DDRG_UNIT='"/tmp/threads_demo.c"' tests/conformance/threads/run_threads_c99.c -lpthread -o /tmp/run_threads_on
+          /tmp/run_threads_on
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_UNIT='"/tmp/threads_demo.c"' tests/conformance/threads/run_threads_c99.c -o /tmp/run_threads_off
+          /tmp/run_threads_off
       - name: Execute the emitted ffi_demo Wasm module
         run: |
           set -euo pipefail
@@ -1183,6 +1217,7 @@ jobs:
           rm -rf /tmp/drg_fs_io_test_root /tmp/drg_fs_io_wasm_root
           rm -f /tmp/net_io_demo.wasm /tmp/net_io_demo.c /tmp/net_io_demo_on.o /tmp/net_io_demo_off.o /tmp/run_net_io_on /tmp/run_net_io_off
           rm -f /tmp/os_runtime_demo.wasm /tmp/os_runtime_demo.c /tmp/os_runtime_demo_on.o /tmp/os_runtime_demo_off.o /tmp/run_os_runtime_on /tmp/run_os_runtime_off
+          rm -f /tmp/threads_refusal.wasm /tmp/threads_demo.c /tmp/threads_demo_on.o /tmp/threads_demo_off.o /tmp/run_threads_on /tmp/run_threads_off
           rm -f /tmp/run_pos_add /tmp/run_pos_branch /tmp/run_pos_call
           rm -f /tmp/run_math_utils_c99 /tmp/run_loops_c99 /tmp/run_float_math_c99
           rm -f /tmp/run_bitwise_ops_c99 /tmp/run_casts_c99

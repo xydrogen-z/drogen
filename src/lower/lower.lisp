@@ -201,12 +201,12 @@
   "The Core IR scalar type names the v0.1 lowering subset understands.")
 
 (defparameter *lower-effect-tags*
-  '("pure" "alloc" "io" "ffi" "panic" "fs" "env" "unsafe" "net" "clock" "proc")
+  '("pure" "alloc" "io" "ffi" "panic" "fs" "env" "unsafe" "net" "clock" "proc" "threads")
   "The effect tags accepted in a surface effect set, the same set as *ir-effect-tags* of the
    checker so a surface function can declare every capability of docs/CAPABILITIES.md. The
-   unsafe tag of issue #181 is at rank 7, net of issue #185 is at rank 8, and clock and proc
-   of issue #186 are at ranks 9 and 10, so the canonical order of the tags a program already
-   names never changes.")
+   unsafe tag of issue #181 is at rank 7, net of issue #185 is at rank 8, clock and proc
+   of issue #186 are at ranks 9 and 10, and threads of issue #188 is at rank 11, so the
+   canonical order of the tags a program already names never changes.")
 
 (defparameter *lower-bool-result-ops*
   '("eq" "ne" "lt" "gt" "le" "ge"
@@ -325,12 +325,37 @@
     ("proc-stderr" "i32" "i32" "i32")
     ("signal-watch" "i32" "i32")
     ("signal-poll" "i32" "i32" "i32" "i32")
-    ("signal-unwatch" "i32" "i32"))
-  "The fs, env, net, clock, and proc host shims of issues #75, #184, #185, and #186 that
-  the surface lowerer recognises by name. A surface module writes them as the checked
-  primitive forms of docs/CAPABILITIES.md, docs/FS_IO.md, docs/NET_IO.md, and
-  docs/OS_RUNTIME.md, and the checker rejects a caller that does not declare the required
-  effect with DRG-E3004.")
+    ("signal-unwatch" "i32" "i32")
+    ;; capability gated OS threads, atomics, mutexes, and condvars (issue #188, docs/THREADS.md)
+    ("atomic-i32-new" "i32" "i32" "i32")
+    ("atomic-i32-load" "i32" "i32" "i32" "i32")
+    ("atomic-i32-store" "i32" "i32" "i32" "i32")
+    ("atomic-i32-add" "i32" "i32" "i32" "i32" "i32")
+    ("atomic-i32-cas" "i32" "i32" "i32" "i32" "i32" "i32" "i32")
+    ("atomic-i64-new" "i32" "i64" "i32")
+    ("atomic-i64-load" "i32" "i32" "i32" "i32")
+    ("atomic-i64-store" "i32" "i32" "i64" "i32")
+    ("atomic-i64-add" "i32" "i32" "i64" "i32" "i32")
+    ("atomic-i64-cas" "i32" "i32" "i64" "i64" "i32" "i32" "i32")
+    ("mutex-new" "i32" "i32")
+    ("mutex-lock" "i32" "i32")
+    ("mutex-try-lock" "i32" "i32" "i32")
+    ("mutex-unlock" "i32" "i32")
+    ("mutex-close" "i32" "i32")
+    ("condvar-new" "i32" "i32")
+    ("condvar-wait" "i32" "i32" "i32" "i32")
+    ("condvar-wait-timeout-ns" "i32" "i32" "i32" "i64" "i32")
+    ("condvar-signal" "i32" "i32")
+    ("condvar-broadcast" "i32" "i32")
+    ("condvar-close" "i32" "i32")
+    ("thread-spawn" "i32" "i32" "i32" "i32")
+    ("thread-join" "i32" "i32" "i32")
+    ("thread-yield" "i32"))
+  "The fs, env, net, clock, proc, and threads host shims of issues #75, #184, #185, #186,
+  and #188 that the surface lowerer recognises by name. A surface module writes them as
+  the checked primitive forms of docs/CAPABILITIES.md, docs/FS_IO.md, docs/NET_IO.md,
+  docs/OS_RUNTIME.md, and docs/THREADS.md, and the checker rejects a caller that does not
+  declare the required effect with DRG-E3004.")
 
 (defparameter *lower-primitives*
   (append *lower-memory-primitives* *lower-arena-primitives* *lower-view-primitives*
@@ -989,6 +1014,71 @@
                    (bound (lower-bind (ast-node-value temp) borrow-type form node)))
               (values (append op-instructions (list bound)) temp borrow-type)))))))))
 
+(defun lower-with-lock-expr (node env)
+  "Lower one surface (with-lock M EXPR ...) form of issue #188 into a Core IR
+   (with-lock M body...) form so the checker enforces DRG-E3022 and the C99 emitter
+   releases the lock on every exit edge."
+  (let* ((kids (node-children node))
+         (lock-node (second kids))
+         (body-nodes (cddr kids)))
+    (cond
+      ((null lock-node)
+       (lower-diag node
+                   :expected "(with-lock mutex expr ...)"
+                   :found "no mutex operand"
+                   :message "A with-lock form requires a mutex handle expression."
+                   :repair-hint "write (with-lock mutex expr ...)"
+                   :code "DRG-E3002")
+       (values '() nil nil))
+      (t
+       (let* ((lock-sym (and (eq :symbol (ast-node-kind lock-node))
+                             (node-symbol-name lock-node)))
+              (lock-const (and lock-sym (lower-const-lookup lock-sym))))
+         (multiple-value-bind (lock-ins lock-atom lock-type)
+             (if lock-const
+                 (values '()
+                         (lower-form (list (lower-sym "global-get" lock-node)
+                                           (lower-sym lock-sym lock-node))
+                                     lock-node)
+                         (second lock-const))
+                 (lower-expr lock-node env))
+           (cond
+             ((null lock-atom) (values lock-ins nil nil))
+             ((and lock-type (not (string= lock-type "i32")))
+              (lower-diag lock-node
+                          :expected "i32"
+                          :found lock-type
+                          :message "The lock expression of with-lock must have type i32."
+                          :repair-hint "pass an i32 mutex handle word"
+                          :code "DRG-E3003")
+              (values lock-ins nil nil))
+             (t
+              (let ((body-ins '())
+                    (last-atom (lower-unit node))
+                    (last-type "unit")
+                    (ok t))
+                (dolist (expr body-nodes)
+                  (multiple-value-bind (eins eatom etype) (lower-expr expr env)
+                    (if (null eatom)
+                        (setf ok nil)
+                        (progn
+                          (setf body-ins (append body-ins eins))
+                          (setf last-atom eatom)
+                          (setf last-type etype)))))
+                (if (not ok)
+                    (values lock-ins nil nil)
+                    (let* ((block-body (append body-ins (list last-atom)))
+                           (wl-form (lower-form (cons (lower-sym "with-lock" node)
+                                                      (cons lock-atom block-body))
+                                                node)))
+                      (if (string= last-type "unit")
+                          (values (append lock-ins (list wl-form)) (lower-unit node) "unit")
+                          (let ((temp (lower-fresh-temp last-type node)))
+                            (values (append lock-ins
+                                            (list (lower-bind (ast-node-value temp)
+                                                              last-type wl-form node)))
+                                    temp last-type))))))))))))))
+
 (defun lower-defer-expr (node env)
   "Lower one surface (defer expr) form of issue #179 into no instructions of its own.
    The instruction sequence of EXPR is registered on the defer frame of the innermost
@@ -1433,6 +1523,7 @@
          ((lower-opt-res-constructor-p head) (lower-opt-or-res-constructor node env))
          ((string= head "try") (lower-try-expr node env))
          ((string= head "defer") (lower-defer-expr node env))
+         ((string= head "with-lock") (lower-with-lock-expr node env))
          ((member head '("borrow" "borrow-mut") :test #'string=)
           (lower-borrow-expr node env head))
          ((string= head "unsafe") (lower-unsafe-expr node env))
@@ -6669,8 +6760,8 @@
     (otherwise nil)))
 
 (defun lower-def-global-record (node)
-  "Parse one (def-const name T value) or (def-global name T value) member into the record
-   (name type mutable member value-node), or nil when it was rejected with a diagnostic."
+  "Parse one (def-const name T value) or (def-global name T value [(guard M)]) member into
+   the record (name type mutable member value-node guard-name), or nil on diagnostic."
   (let* ((kids (node-children node))
          (head (node-symbol-name (first kids)))
          (mutable (equal head "def-global"))
@@ -6678,11 +6769,16 @@
          (name-node (first operands))
          (type-node (second operands))
          (value-node (third operands))
+         (guard-node (fourth operands))
          (name (node-symbol-name name-node))
          (type (lower-type-name type-node))
-         (literal-type (lower-global-literal-type value-node)))
+         (literal-type (lower-global-literal-type value-node))
+         (guard-name nil))
     (cond
-      ((/= (length operands) 3)
+      ((not (or (= (length operands) 3)
+                (and mutable (= (length operands) 4)
+                     (node-list-p guard-node)
+                     (equal "guard" (node-symbol-name (first (node-children guard-node)))))))
        (lower-diag node
                    :expected (format nil "(~A name type literal)" head)
                    :found (format nil "~D operands" (length operands))
@@ -6724,12 +6820,23 @@
                    :repair-hint (format nil "initialize ~A with a ~A literal" name type)
                    :code "DRG-E3003")
        nil)
-      (t (list name type mutable node value-node)))))
+      (t
+       (when guard-node
+         (let ((gkids (node-children guard-node)))
+           (setf guard-name (and (= (length gkids) 2) (node-symbol-name (second gkids))))
+           (when (null guard-name)
+             (lower-diag guard-node
+                         :expected "(guard MutexGlobal)"
+                         :found (lower-describe guard-node)
+                         :message (format nil "The guard marker of ~A must name one mutex global." name)
+                         :repair-hint "write (guard MutexGlobal)"
+                         :code "DRG-E3003")
+             (return-from lower-def-global-record nil))))
+       (list name type mutable node value-node guard-name)))))
 
 (defun lower-global-entry (record source)
-  "The Core IR (global Name T (init T literal)) entry of one surface global RECORD.
-   A def-global record adds the trailing (mut) marker of issue #89."
-  (destructuring-bind (name type mutable member value-node) record
+  "The Core IR (global Name T (init T literal) [(mut)] [(guard M)]) entry of one RECORD."
+  (destructuring-bind (name type mutable member value-node &optional guard-name) record
     (declare (ignore member))
     (let ((entries (list (lower-sym "global" source)
                          (lower-sym name source)
@@ -6738,11 +6845,14 @@
                                            (lower-sym type source)
                                            value-node)
                                      source))))
-      (lower-form (if mutable
-                      (append entries (list (lower-form (list (lower-sym "mut" source))
-                                                        source)))
-                      entries)
-                  source))))
+      (when mutable
+        (setf entries (append entries (list (lower-form (list (lower-sym "mut" source))
+                                                        source)))))
+      (when guard-name
+        (setf entries (append entries (list (lower-form (list (lower-sym "guard" source)
+                                                              (lower-sym guard-name source))
+                                                        source)))))
+      (lower-form entries source))))
 
 (defvar *lower-traits-context-sink* nil
   "When bound to a single-argument function by src/modules/loader.lisp, invoked with
@@ -6768,6 +6878,7 @@
          (members (cddr kids))
          (version-node nil)
          (exports-node nil)
+         (thread-entries-node nil)
          (records '())
          (declarations '())
          (arrays '())
@@ -6894,6 +7005,7 @@
                        :repair-hint "use version, exports, imports, or def-fn"))
           ((string= head "version") (setf version-node member))
           ((string= head "exports") (setf exports-node member))
+          ((string= head "thread-entries") (setf thread-entries-node member))
           ((string= head "imports")
            (when (and (rest (node-children member))
                       (null *lower-import-modules*))
@@ -6968,7 +7080,8 @@
                  (if traits-member (list traits-member) '())
                  (if vtables-member (list vtables-member) '())
                  (list (lower-form (cons (lower-sym "fns" node) fn-nodes) node)
-                       (lower-exports-member exports-node node)))
+                       (lower-exports-member exports-node node))
+                 (if thread-entries-node (list thread-entries-node) '()))
          node)))))
 
 ;;; -------------------------------------------------------------------------------------
