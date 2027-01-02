@@ -201,11 +201,12 @@
   "The Core IR scalar type names the v0.1 lowering subset understands.")
 
 (defparameter *lower-effect-tags*
-  '("pure" "alloc" "io" "ffi" "panic" "fs" "env" "unsafe" "net")
+  '("pure" "alloc" "io" "ffi" "panic" "fs" "env" "unsafe" "net" "clock" "proc")
   "The effect tags accepted in a surface effect set, the same set as *ir-effect-tags* of the
    checker so a surface function can declare every capability of docs/CAPABILITIES.md. The
-   unsafe tag of issue #181 is at rank 7 and the net tag of issue #185 is at rank 8, so the
-   canonical order of the tags a program already names never changes.")
+   unsafe tag of issue #181 is at rank 7, net of issue #185 is at rank 8, and clock and proc
+   of issue #186 are at ranks 9 and 10, so the canonical order of the tags a program already
+   names never changes.")
 
 (defparameter *lower-bool-result-ops*
   '("eq" "ne" "lt" "gt" "le" "ge"
@@ -310,11 +311,26 @@
     ("udp-send" "i32" "i32" "i32" "i32" "i32" "i32")
     ("udp-recv" "i32" "i32" "i32" "i32" "i32" "i32")
     ("sock-close" "i32" "i32")
-    ("poll" "i32" "i32" "i32" "i32" "i32" "i32"))
-  "The fs, env, and net host shims of issues #75, #184, and #185 that the surface lowerer
-  recognises by name. A surface module writes them as the checked primitive forms of
-  docs/CAPABILITIES.md, docs/FS_IO.md, and docs/NET_IO.md, and the checker rejects a
-  caller that does not declare the required effect with DRG-E3004.")
+    ("poll" "i32" "i32" "i32" "i32" "i32" "i32")
+    ;; capability gated clocks, timers, processes, and signals (issue #186, docs/OS_RUNTIME.md)
+    ("clock-monotonic-ns" "i32" "i32")
+    ("clock-wall-utc" "i32" "i32")
+    ("sleep-ns" "i32" "i64")
+    ("proc-spawn" "i32" "i32" "i32" "i32" "i32" "i32" "i32" "i32" "i32")
+    ("proc-wait" "i32" "i32" "i64" "i32")
+    ("proc-kill" "i32" "i32" "i32")
+    ("proc-close" "i32" "i32")
+    ("proc-stdin" "i32" "i32" "i32")
+    ("proc-stdout" "i32" "i32" "i32")
+    ("proc-stderr" "i32" "i32" "i32")
+    ("signal-watch" "i32" "i32")
+    ("signal-poll" "i32" "i32" "i32" "i32")
+    ("signal-unwatch" "i32" "i32"))
+  "The fs, env, net, clock, and proc host shims of issues #75, #184, #185, and #186 that
+  the surface lowerer recognises by name. A surface module writes them as the checked
+  primitive forms of docs/CAPABILITIES.md, docs/FS_IO.md, docs/NET_IO.md, and
+  docs/OS_RUNTIME.md, and the checker rejects a caller that does not declare the required
+  effect with DRG-E3004.")
 
 (defparameter *lower-primitives*
   (append *lower-memory-primitives* *lower-arena-primitives* *lower-view-primitives*

@@ -2,26 +2,24 @@
 
 | Field | Value |
 | --- | --- |
-| Status | **Planned (#186), not yet implemented on `main`** |
+| Status | **Implemented - Refs #186** |
 | Version | 0.1 |
 | License | `AGPL-3.0-or-later` |
-| Related issues | #186 (this document), #184 (streaming `fs` descriptors, planned sibling), #185 (sockets and readiness poll, planned sibling), #181 (`unsafe` capability and blocks), #179 (`defer` scope cleanup), #180 (ownership and move checking), #75 (whole-file `fs` and `env` shims, implemented) |
+| Related issues | #186 (this document), #184 (streaming `fs` descriptors), #185 (sockets and readiness poll), #181 (`unsafe` capability and blocks), #179 (`defer` scope cleanup), #180 (ownership and move checking), #75 (whole-file `fs` and `env` shims, implemented) |
 | Provenance | Cleanroom, original work. No third-party source, tables, or runtime code. |
 | Depends on | [CAPABILITIES.md](CAPABILITIES.md), [ABI.md](ABI.md), [BACKEND_NATIVE.md](BACKEND_NATIVE.md), [BACKEND_WASM.md](BACKEND_WASM.md), [DIAGNOSTICS.md](DIAGNOSTICS.md), [FS_IO.md](FS_IO.md), [NET_IO.md](NET_IO.md), [OWNERSHIP.md](OWNERSHIP.md), [CORE_IR.md](CORE_IR.md), [SPEC.md](SPEC.md) |
-| Implementation state | Planned. `main` ships no clock primitive, no `proc` namespace, no process handle, no signal subscription, no `os-err` enum, and no `clock` or `proc` effect tag. |
+| Implementation state | Implemented: `clock` effect tag at rank 9 and `proc` effect tag at rank 10, 13 Core IR built-ins, `DRG-E3004` gating, `DRG-E7001` comptime rejection, C99 `drg_clock_*` / `drg_sleep_ns` / `drg_proc_*` / `drg_signal_*` shims behind `-DDRG_ENABLE_OS` (POSIX and Win32), Wasm default-deny `DRG-E4001` refusal, and C99 conformance harness. |
 
-This document specifies the work of issue #186: two capability gated namespaces, `clock` and
-`proc`, that give a Drogen program a monotonic clock, a wall clock, one deterministic sleep,
-child process spawning with explicitly declared standard stream dispositions, a portable
-signal subscription that never runs Drogen code inside a host signal handler, and one
-portable `os-err` enum that absorbs the difference between a POSIX `errno` and a Win32
-`GetLastError` value.
+This document specifies and records the work of issue #186: two capability gated namespaces,
+`clock` and `proc`, that give a Drogen program a monotonic clock, a wall clock, one
+deterministic sleep, child process spawning with explicitly declared standard stream
+dispositions, a portable signal subscription that never runs Drogen code inside a host
+signal handler, and one portable `os-err` enum that absorbs the difference between a POSIX
+`errno` and a Win32 `GetLastError` value.
 
-Nothing here describes shipped behaviour. [CAPABILITIES.md](CAPABILITIES.md) stays the
-normative record of the effect lattice and of the `fs` and `env` shims of `main`, and every
-name, code, flag, and argument list below is normative only for the planned scope this
-document defines. A form that is not spelled here is not part of the surface, and a program
-that uses one is `DRG-E4001` until the tracking issues land.
+[CAPABILITIES.md](CAPABILITIES.md) remains the normative record of the earlier effect
+lattice and of the `fs` and `env` shims. A form that is not spelled here is not part of the
+surface, and a program that uses one is `DRG-E4001`.
 
 ## 1. Purpose, Scope, and Non-Goals
 

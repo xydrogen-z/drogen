@@ -42,11 +42,18 @@
 #include <math.h>
 
 #if defined(_WIN32)
-#if defined(DRG_ENABLE_NET)
+#if defined(DRG_ENABLE_OS)
+#if !defined(_WIN32_WINNT) || (_WIN32_WINNT < 0x0602)
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0602
+#endif
+#elif defined(DRG_ENABLE_NET)
 #if !defined(_WIN32_WINNT) || (_WIN32_WINNT < 0x0600)
 #undef _WIN32_WINNT
 #define _WIN32_WINNT 0x0600
 #endif
+#endif
+#if defined(DRG_ENABLE_NET)
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #endif
@@ -55,6 +62,9 @@
 #endif
 #include <windows.h>
 #include <wchar.h>
+#if defined(DRG_ENABLE_OS)
+#include <process.h>
+#endif
 #else
 #include <errno.h>
 #include <fcntl.h>
@@ -66,7 +76,14 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <poll.h>
+#endif
+#if defined(DRG_ENABLE_NET) || defined(DRG_ENABLE_OS)
 #include <time.h>
+#endif
+#if defined(DRG_ENABLE_OS)
+#include <signal.h>
+#include <sys/wait.h>
+#include <spawn.h>
 #endif
 #endif
 
@@ -358,10 +375,12 @@ DRG_MAYBE_UNUSED static inline void drg_print_f64(double v) {
   printf("%.6f\n", v);
 }
 
+DRG_MAYBE_UNUSED static inline void drg_os_close_all(void);
 DRG_MAYBE_UNUSED static inline void drg_fs_close_all(void);
 DRG_MAYBE_UNUSED static inline void drg_net_close_all(void);
 
 DRG_MAYBE_UNUSED static inline void drg_proc_exit(int32_t code) {
+  drg_os_close_all();
   drg_fs_close_all();
   drg_net_close_all();
   exit((int)code);
@@ -3291,6 +3310,1669 @@ DRG_MAYBE_UNUSED static inline void drg_net_close_all(void) {
 }
 
 #endif /* defined(DRG_ENABLE_NET) */
+
+/* ---------------------------------------------------------------------------------------
+ * Capability gated clocks, timers, processes, and signals (issue #186, docs/OS_RUNTIME.md)
+ *
+ * When DRG_ENABLE_OS is not defined, no OS clock/process/signal header is included and
+ * every helper compiles to a one-line stub returning DRG_OS_NOT_SUPPORTED. When
+ * DRG_ENABLE_OS is defined, POSIX (clock_gettime, nanosleep, posix_spawn, waitpid, kill,
+ * sigaction) or Win32 (QueryPerformanceCounter, GetSystemTimePreciseAsFileTime,
+ * CreateProcessW, WaitForSingleObject, TerminateProcess, SetConsoleCtrlHandler) are used
+ * behind a fixed 16-slot generational process handle table and an 8-entry signal flag
+ * array. No shell, no fork, and no Drogen code runs inside any signal handler.
+ * ------------------------------------------------------------------------------------- */
+
+#define DRG_SLEEP_MAX_NS         ((int64_t)3600000000000LL)
+#define DRG_WAIT_MAX_NS          ((int64_t)3600000000000LL)
+#define DRG_PROC_MAX_HANDLES     16u
+#define DRG_PROC_FIRST_HANDLE    1u
+#define DRG_SIGNAL_MAX           8
+
+#define DRG_STDIN_SHIFT          0u
+#define DRG_STDOUT_SHIFT         2u
+#define DRG_STDERR_SHIFT         4u
+#define DRG_STREAM_MASK          3u
+#define DRG_STREAM_NULL          0
+#define DRG_STREAM_PIPE          1
+#define DRG_STREAM_INHERIT       2
+#define DRG_PROC_FLAGS_MASK      0x3Fu
+
+/* exit-status enum (docs/OS_RUNTIME.md section 3.4) */
+#define DRG_EXIT_EXITED          0
+#define DRG_EXIT_SIGNALED        1
+#define DRG_EXIT_TIMED_OUT       2
+#define DRG_EXIT_UNKNOWN         3
+
+/* os-err enum (docs/OS_RUNTIME.md section 3.5) */
+#define DRG_OS_OK                0
+#define DRG_OS_NOT_FOUND         1
+#define DRG_OS_PERMISSION_DENIED 2
+#define DRG_OS_INVALID_ARG       3
+#define DRG_OS_INTERRUPTED       4
+#define DRG_OS_TIMED_OUT         5
+#define DRG_OS_WOULD_BLOCK       6
+#define DRG_OS_BROKEN_PIPE       7
+#define DRG_OS_CHILD_NOT_FOUND   8
+#define DRG_OS_RESOURCE_LIMIT    9
+#define DRG_OS_NOT_SUPPORTED     10
+#define DRG_OS_IO_ERROR          11
+#define DRG_OS_UNKNOWN           12
+#define DRG_OS_BAD_HANDLE        13
+#define DRG_OS_OOB               14
+
+/* portable signal enum (docs/OS_RUNTIME.md section 3.6) */
+#define DRG_SIG_NONE             0
+#define DRG_SIG_INT              1
+#define DRG_SIG_TERM             2
+#define DRG_SIG_HUP              3
+#define DRG_SIG_KILL             4
+#define DRG_SIG_PIPE             5
+#define DRG_SIG_USR1             6
+#define DRG_SIG_USR2             7
+
+#if !defined(DRG_ENABLE_OS)
+
+DRG_MAYBE_UNUSED static inline int32_t drg_clock_monotonic_ns(int32_t res_ptr) {
+  (void)res_ptr; return DRG_OS_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_clock_wall_utc(int32_t res_ptr) {
+  (void)res_ptr; return DRG_OS_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_sleep_ns(int64_t duration) {
+  (void)duration; return DRG_OS_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_proc_spawn(int32_t path_ptr, int32_t path_len,
+                                                      int32_t argv_ptr, int32_t argv_len,
+                                                      int32_t env_ptr, int32_t env_len,
+                                                      int32_t flags, int32_t res_ptr) {
+  (void)path_ptr; (void)path_len; (void)argv_ptr; (void)argv_len;
+  (void)env_ptr; (void)env_len; (void)flags; (void)res_ptr;
+  return DRG_OS_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_proc_wait(int32_t handle, int64_t timeout_ns,
+                                                     int32_t res_ptr) {
+  (void)handle; (void)timeout_ns; (void)res_ptr; return DRG_OS_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_proc_kill(int32_t handle, int32_t sig) {
+  (void)handle; (void)sig; return DRG_OS_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_proc_close(int32_t handle) {
+  (void)handle; return DRG_OS_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_proc_stdin(int32_t handle, int32_t res_ptr) {
+  (void)handle; (void)res_ptr; return DRG_OS_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_proc_stdout(int32_t handle, int32_t res_ptr) {
+  (void)handle; (void)res_ptr; return DRG_OS_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_proc_stderr(int32_t handle, int32_t res_ptr) {
+  (void)handle; (void)res_ptr; return DRG_OS_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_signal_watch(int32_t sig) {
+  (void)sig; return DRG_OS_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_signal_poll(int32_t out_ptr, int32_t out_cap,
+                                                       int32_t count_ptr) {
+  (void)out_ptr; (void)out_cap; (void)count_ptr; return DRG_OS_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline int32_t drg_signal_unwatch(int32_t sig) {
+  (void)sig; return DRG_OS_NOT_SUPPORTED;
+}
+DRG_MAYBE_UNUSED static inline void drg_os_close_all(void) {}
+
+#else /* defined(DRG_ENABLE_OS) */
+
+#define DRG_PROC_SLOT_MASK   0x1Fu
+#define DRG_PROC_GEN_SHIFT   5u
+#define DRG_PROC_GEN_MASK    0x03FFFFFFu
+
+typedef struct drg_proc_slot {
+  uint32_t gen;
+  uint8_t in_use;
+  uint8_t reaped;
+  int32_t exit_tag;
+  int32_t exit_value;
+  uint8_t stream_mode[3];
+  uint8_t pipe_wrapped[3];
+  int32_t pipe_fs_handle[3];
+#if defined(_WIN32)
+  HANDLE proc_handle;
+  DWORD pid;
+  HANDLE pipe_handle[3];
+#else
+  pid_t pid;
+  int pipe_fd[3];
+#endif
+} drg_proc_slot;
+
+DRG_MAYBE_UNUSED static drg_proc_slot drg_proc_table[DRG_PROC_MAX_HANDLES + 1u];
+
+DRG_MAYBE_UNUSED static inline int drg_os_check_range(int32_t ptr, int32_t len) {
+  size_t mem = drg_mem_bytes();
+  if (ptr < 0 || len < 0) {
+    return 0;
+  }
+  if ((size_t)len > mem || (size_t)ptr > mem - (size_t)len) {
+    return 0;
+  }
+  return 1;
+}
+
+DRG_MAYBE_UNUSED static inline void drg_os_write_i32_le(int32_t ptr, int32_t val) {
+  uint32_t u = (uint32_t)val;
+  drg_mem[(size_t)ptr + 0u] = (uint8_t)(u & 0xFFu);
+  drg_mem[(size_t)ptr + 1u] = (uint8_t)((u >> 8) & 0xFFu);
+  drg_mem[(size_t)ptr + 2u] = (uint8_t)((u >> 16) & 0xFFu);
+  drg_mem[(size_t)ptr + 3u] = (uint8_t)((u >> 24) & 0xFFu);
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_os_read_i32_le(int32_t ptr) {
+  uint32_t u = ((uint32_t)drg_mem[(size_t)ptr + 0u])
+             | ((uint32_t)drg_mem[(size_t)ptr + 1u] << 8)
+             | ((uint32_t)drg_mem[(size_t)ptr + 2u] << 16)
+             | ((uint32_t)drg_mem[(size_t)ptr + 3u] << 24);
+  return (int32_t)u;
+}
+
+DRG_MAYBE_UNUSED static inline void drg_os_write_u64_le(int32_t ptr, uint64_t val) {
+  drg_os_write_i32_le(ptr, (int32_t)(val & 0xFFFFFFFFULL));
+  drg_os_write_i32_le(ptr + 4, (int32_t)(val >> 32));
+}
+
+DRG_MAYBE_UNUSED static inline void drg_os_zero_res(int32_t res_ptr, int32_t width) {
+  if (width > 0 && drg_os_check_range(res_ptr, width)) {
+    memset(&drg_mem[(size_t)res_ptr], 0, (size_t)width);
+  }
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_proc_make_handle(uint32_t slot, uint32_t gen) {
+  uint32_t g = (gen == 0u) ? 1u : (gen & DRG_PROC_GEN_MASK);
+  return (int32_t)((g << DRG_PROC_GEN_SHIFT) | (slot & DRG_PROC_SLOT_MASK));
+}
+
+DRG_MAYBE_UNUSED static inline drg_proc_slot *drg_proc_lookup_slot(int32_t word) {
+  uint32_t slot;
+  uint32_t gen;
+  uint32_t expected_gen;
+  if (word <= 0) {
+    return NULL;
+  }
+  slot = (uint32_t)word & DRG_PROC_SLOT_MASK;
+  gen = ((uint32_t)word >> DRG_PROC_GEN_SHIFT) & DRG_PROC_GEN_MASK;
+  if (slot < DRG_PROC_FIRST_HANDLE || slot > DRG_PROC_MAX_HANDLES) {
+    return NULL;
+  }
+  if (!drg_proc_table[slot].in_use) {
+    return NULL;
+  }
+  expected_gen = (drg_proc_table[slot].gen == 0u) ? 1u
+               : (drg_proc_table[slot].gen & DRG_PROC_GEN_MASK);
+  if (expected_gen != gen) {
+    return NULL;
+  }
+  return &drg_proc_table[slot];
+}
+
+DRG_MAYBE_UNUSED static inline int drg_proc_alloc_slot(uint32_t *out_slot) {
+  uint32_t i;
+  for (i = DRG_PROC_FIRST_HANDLE; i <= DRG_PROC_MAX_HANDLES; i += 1u) {
+    if (!drg_proc_table[i].in_use) {
+      if (drg_proc_table[i].gen == 0u) {
+        drg_proc_table[i].gen = 1u;
+      }
+      *out_slot = i;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+DRG_MAYBE_UNUSED static inline int drg_os_has_nul(const uint8_t *buf, int32_t len) {
+  int32_t i;
+  for (i = 0; i < len; i += 1) {
+    if (buf[i] == 0u) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+DRG_MAYBE_UNUSED static inline int drg_os_valid_env_entry(const uint8_t *buf, int32_t len) {
+  int32_t i;
+  if (len <= 1) {
+    return 0;
+  }
+  if (buf[0] == (uint8_t)'=') {
+    return 0;
+  }
+  for (i = 0; i < len; i += 1) {
+    if (buf[i] == 0u) {
+      return 0;
+    }
+    if (buf[i] == (uint8_t)'=') {
+      for (i = i + 1; i < len; i += 1) {
+        if (buf[i] == 0u) {
+          return 0;
+        }
+      }
+      return 1;
+    }
+  }
+  return 0;
+}
+
+DRG_MAYBE_UNUSED static inline int drg_os_validate_spawn_args(int32_t path_ptr, int32_t path_len,
+                                                              int32_t argv_ptr, int32_t argv_len,
+                                                              int32_t env_ptr, int32_t env_len,
+                                                              int32_t flags, int32_t res_ptr) {
+  int32_t i;
+  int32_t argc;
+  int32_t envc;
+  if (!drg_os_check_range(res_ptr, 4)) {
+    return DRG_OS_OOB;
+  }
+  if (!drg_os_check_range(path_ptr, path_len) ||
+      !drg_os_check_range(argv_ptr, argv_len) ||
+      !drg_os_check_range(env_ptr, env_len)) {
+    drg_os_zero_res(res_ptr, 4);
+    return DRG_OS_OOB;
+  }
+  if ((flags & ~DRG_PROC_FLAGS_MASK) != 0) {
+    drg_os_zero_res(res_ptr, 4);
+    return DRG_OS_INVALID_ARG;
+  }
+  for (i = 0; i < 3; i += 1) {
+    uint32_t mode = ((uint32_t)flags >> (uint32_t)(i * 2)) & DRG_STREAM_MASK;
+    if (mode == 3u) {
+      drg_os_zero_res(res_ptr, 4);
+      return DRG_OS_INVALID_ARG;
+    }
+  }
+  if (path_len <= 0 || drg_os_has_nul(&drg_mem[(size_t)path_ptr], path_len)) {
+    drg_os_zero_res(res_ptr, 4);
+    return DRG_OS_INVALID_ARG;
+  }
+  if (argv_len <= 0 || (argv_len % 8) != 0) {
+    drg_os_zero_res(res_ptr, 4);
+    return DRG_OS_INVALID_ARG;
+  }
+  if (env_len < 0 || (env_len % 8) != 0) {
+    drg_os_zero_res(res_ptr, 4);
+    return DRG_OS_INVALID_ARG;
+  }
+  argc = argv_len / 8;
+  for (i = 0; i < argc; i += 1) {
+    int32_t ep = drg_os_read_i32_le(argv_ptr + i * 8);
+    int32_t el = drg_os_read_i32_le(argv_ptr + i * 8 + 4);
+    if (!drg_os_check_range(ep, el)) {
+      drg_os_zero_res(res_ptr, 4);
+      return DRG_OS_OOB;
+    }
+    if (drg_os_has_nul(&drg_mem[(size_t)ep], el)) {
+      drg_os_zero_res(res_ptr, 4);
+      return DRG_OS_INVALID_ARG;
+    }
+  }
+  envc = env_len / 8;
+  for (i = 0; i < envc; i += 1) {
+    int32_t ep = drg_os_read_i32_le(env_ptr + i * 8);
+    int32_t el = drg_os_read_i32_le(env_ptr + i * 8 + 4);
+    if (!drg_os_check_range(ep, el)) {
+      drg_os_zero_res(res_ptr, 4);
+      return DRG_OS_OOB;
+    }
+    if (!drg_os_valid_env_entry(&drg_mem[(size_t)ep], el)) {
+      drg_os_zero_res(res_ptr, 4);
+      return DRG_OS_INVALID_ARG;
+    }
+  }
+  return DRG_OS_OK;
+}
+
+DRG_MAYBE_UNUSED static inline void drg_os_write_exit_record(int32_t res_ptr,
+                                                             int32_t tag,
+                                                             int32_t value) {
+  drg_os_write_i32_le(res_ptr + 0, tag);
+  drg_os_write_i32_le(res_ptr + 4, value);
+  drg_os_write_i32_le(res_ptr + 8, 0);
+}
+
+#if defined(_WIN32)
+
+DRG_MAYBE_UNUSED static volatile LONG drg_os_sig_flags[DRG_SIGNAL_MAX];
+DRG_MAYBE_UNUSED static uint8_t drg_os_sig_watched[DRG_SIGNAL_MAX];
+DRG_MAYBE_UNUSED static int drg_os_ctrl_installed = 0;
+
+DRG_MAYBE_UNUSED static inline uint64_t drg_os_mul_div_u64(uint64_t v, uint64_t numer,
+                                                           uint64_t denom) {
+  uint64_t q = v / denom;
+  uint64_t r = v % denom;
+  uint64_t r_hi;
+  uint64_t r_lo;
+  uint64_t rem = 0u;
+  uint64_t frac = 0u;
+  int bit;
+  if (r == 0u) {
+    return q * numer;
+  }
+  {
+    uint64_t a0 = r & 0xFFFFFFFFULL;
+    uint64_t a1 = r >> 32;
+    uint64_t b0 = numer & 0xFFFFFFFFULL;
+    uint64_t b1 = numer >> 32;
+    uint64_t p00 = a0 * b0;
+    uint64_t p01 = a0 * b1;
+    uint64_t p10 = a1 * b0;
+    uint64_t p11 = a1 * b1;
+    uint64_t mid = (p00 >> 32) + (p01 & 0xFFFFFFFFULL) + (p10 & 0xFFFFFFFFULL);
+    r_lo = (p00 & 0xFFFFFFFFULL) | (mid << 32);
+    r_hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+  }
+  if (r_hi == 0u) {
+    return q * numer + r_lo / denom;
+  }
+  for (bit = 127; bit >= 0; bit -= 1) {
+    uint64_t next_bit = (bit >= 64) ? ((r_hi >> (bit - 64)) & 1ULL)
+                                    : ((r_lo >> bit) & 1ULL);
+    int carry = (rem >> 63) != 0u;
+    rem = (rem << 1) | next_bit;
+    if (carry || rem >= denom) {
+      rem -= denom;
+      if (bit < 64) {
+        frac |= (1ULL << bit);
+      }
+    }
+  }
+  return q * numer + frac;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_os_map_win32_error(DWORD err, int is_wait_or_kill) {
+  switch (err) {
+    case ERROR_FILE_NOT_FOUND:
+    case ERROR_PATH_NOT_FOUND:
+    case ERROR_MOD_NOT_FOUND:
+      return DRG_OS_NOT_FOUND;
+    case ERROR_ACCESS_DENIED:
+    case ERROR_PRIVILEGE_NOT_HELD:
+      return DRG_OS_PERMISSION_DENIED;
+    case ERROR_INVALID_PARAMETER:
+    case ERROR_INVALID_NAME:
+    case ERROR_BAD_EXE_FORMAT:
+    case ERROR_DIRECTORY:
+      return DRG_OS_INVALID_ARG;
+    case ERROR_TIMEOUT:
+    case ERROR_SEM_TIMEOUT:
+      return DRG_OS_TIMED_OUT;
+    case ERROR_BROKEN_PIPE:
+    case ERROR_NO_DATA:
+      return DRG_OS_BROKEN_PIPE;
+    case ERROR_NOT_FOUND:
+      return DRG_OS_CHILD_NOT_FOUND;
+    case ERROR_INVALID_HANDLE:
+      return is_wait_or_kill ? DRG_OS_CHILD_NOT_FOUND : DRG_OS_IO_ERROR;
+    case ERROR_NOT_ENOUGH_MEMORY:
+    case ERROR_OUTOFMEMORY:
+    case ERROR_TOO_MANY_OPEN_FILES:
+    case ERROR_NOT_ENOUGH_QUOTA:
+      return DRG_OS_RESOURCE_LIMIT;
+    case ERROR_NOT_SUPPORTED:
+    case ERROR_INVALID_FUNCTION:
+    case ERROR_CALL_NOT_IMPLEMENTED:
+      return DRG_OS_NOT_SUPPORTED;
+    default:
+      return DRG_OS_IO_ERROR;
+  }
+}
+
+DRG_MAYBE_UNUSED static inline int drg_os_win32_mono_ns(uint64_t *out_ns) {
+  LARGE_INTEGER freq;
+  LARGE_INTEGER counter;
+  if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) {
+    return 0;
+  }
+  if (!QueryPerformanceCounter(&counter) || counter.QuadPart < 0) {
+    return 0;
+  }
+  *out_ns = drg_os_mul_div_u64((uint64_t)counter.QuadPart, 1000000000ULL, (uint64_t)freq.QuadPart);
+  return 1;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_clock_monotonic_ns(int32_t res_ptr) {
+  uint64_t ns = 0u;
+  if (!drg_os_check_range(res_ptr, 8)) {
+    return DRG_OS_OOB;
+  }
+  if (!drg_os_win32_mono_ns(&ns)) {
+    drg_os_zero_res(res_ptr, 8);
+    return DRG_OS_IO_ERROR;
+  }
+  drg_os_write_u64_le(res_ptr, ns);
+  return DRG_OS_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_clock_wall_utc(int32_t res_ptr) {
+  FILETIME ft;
+  uint64_t ticks100ns;
+  const uint64_t epoch_diff = 116444736000000000ULL;
+  int64_t sec;
+  uint32_t nsec;
+  if (!drg_os_check_range(res_ptr, 16)) {
+    return DRG_OS_OOB;
+  }
+  GetSystemTimePreciseAsFileTime(&ft);
+  ticks100ns = ((uint64_t)ft.dwHighDateTime << 32) | (uint64_t)ft.dwLowDateTime;
+  if (ticks100ns >= epoch_diff) {
+    uint64_t unix100 = ticks100ns - epoch_diff;
+    sec = (int64_t)(unix100 / 10000000ULL);
+    nsec = (uint32_t)((unix100 % 10000000ULL) * 100ULL);
+  } else {
+    uint64_t before100 = epoch_diff - ticks100ns;
+    uint64_t bsec = before100 / 10000000ULL;
+    uint64_t brem = before100 % 10000000ULL;
+    if (brem == 0ULL) {
+      sec = -(int64_t)bsec;
+      nsec = 0u;
+    } else {
+      sec = -(int64_t)(bsec + 1ULL);
+      nsec = (uint32_t)((10000000ULL - brem) * 100ULL);
+    }
+  }
+  if (nsec > 999999999u) {
+    drg_os_zero_res(res_ptr, 16);
+    return DRG_OS_IO_ERROR;
+  }
+  drg_os_write_u64_le(res_ptr, (uint64_t)sec);
+  drg_os_write_i32_le(res_ptr + 8, (int32_t)nsec);
+  drg_os_write_i32_le(res_ptr + 12, 0);
+  return DRG_OS_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_sleep_ns(int64_t duration) {
+  uint64_t start_ns = 0u;
+  uint64_t target_ns;
+  if (duration == 0) {
+    return DRG_OS_OK;
+  }
+  if (duration < 0 || duration > DRG_SLEEP_MAX_NS) {
+    return DRG_OS_INVALID_ARG;
+  }
+  if (!drg_os_win32_mono_ns(&start_ns)) {
+    return DRG_OS_IO_ERROR;
+  }
+  target_ns = start_ns + (uint64_t)duration;
+  for (;;) {
+    uint64_t now_ns = 0u;
+    uint64_t rem_ns;
+    DWORD ms;
+    if (!drg_os_win32_mono_ns(&now_ns)) {
+      return DRG_OS_IO_ERROR;
+    }
+    if (now_ns >= target_ns) {
+      return DRG_OS_OK;
+    }
+    rem_ns = target_ns - now_ns;
+    ms = (DWORD)((rem_ns + 999999ULL) / 1000000ULL);
+    if (ms == 0u) {
+      ms = 1u;
+    } else if (ms > 1000000u) {
+      ms = 1000000u;
+    }
+    Sleep(ms);
+  }
+}
+
+DRG_MAYBE_UNUSED static inline int drg_os_utf8_to_wide_alloc(const uint8_t *src, int32_t len,
+                                                             WCHAR **out_w) {
+  int wlen;
+  WCHAR *buf;
+  if (len == 0) {
+    buf = (WCHAR *)calloc(1u, sizeof(WCHAR));
+    if (buf == NULL) {
+      return DRG_OS_RESOURCE_LIMIT;
+    }
+    *out_w = buf;
+    return DRG_OS_OK;
+  }
+  wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)src, len, NULL, 0);
+  if (wlen <= 0) {
+    return DRG_OS_INVALID_ARG;
+  }
+  buf = (WCHAR *)malloc((size_t)(wlen + 1) * sizeof(WCHAR));
+  if (buf == NULL) {
+    return DRG_OS_RESOURCE_LIMIT;
+  }
+  if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)src, len, buf, wlen) <= 0) {
+    free(buf);
+    return DRG_OS_INVALID_ARG;
+  }
+  buf[wlen] = L'\0';
+  *out_w = buf;
+  return DRG_OS_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int drg_os_wbuf_append(WCHAR **buf, size_t *len, size_t *cap,
+                                                      WCHAR ch) {
+  if (*len + 1u >= *cap) {
+    size_t ncap = (*cap == 0u) ? 64u : (*cap * 2u);
+    WCHAR *nbuf = (WCHAR *)realloc(*buf, ncap * sizeof(WCHAR));
+    if (nbuf == NULL) {
+      return 0;
+    }
+    *buf = nbuf;
+    *cap = ncap;
+  }
+  (*buf)[*len] = ch;
+  *len += 1u;
+  (*buf)[*len] = L'\0';
+  return 1;
+}
+
+DRG_MAYBE_UNUSED static inline int drg_os_append_quoted_arg(WCHAR **buf, size_t *len, size_t *cap,
+                                                            const WCHAR *arg) {
+  size_t i;
+  int need_quote = (arg[0] == L'\0');
+  for (i = 0u; arg[i] != L'\0'; i += 1u) {
+    if (arg[i] == L' ' || arg[i] == L'\t' || arg[i] == L'\n' ||
+        arg[i] == L'\v' || arg[i] == L'"') {
+      need_quote = 1;
+      break;
+    }
+  }
+  if (!need_quote) {
+    for (i = 0u; arg[i] != L'\0'; i += 1u) {
+      if (!drg_os_wbuf_append(buf, len, cap, arg[i])) {
+        return 0;
+      }
+    }
+    return 1;
+  }
+  if (!drg_os_wbuf_append(buf, len, cap, L'"')) {
+    return 0;
+  }
+  for (i = 0u; ; i += 1u) {
+    size_t bs = 0u;
+    size_t j;
+    while (arg[i] == L'\\') {
+      i += 1u;
+      bs += 1u;
+    }
+    if (arg[i] == L'\0') {
+      for (j = 0u; j < bs * 2u; j += 1u) {
+        if (!drg_os_wbuf_append(buf, len, cap, L'\\')) {
+          return 0;
+        }
+      }
+      break;
+    } else if (arg[i] == L'"') {
+      for (j = 0u; j < bs * 2u + 1u; j += 1u) {
+        if (!drg_os_wbuf_append(buf, len, cap, L'\\')) {
+          return 0;
+        }
+      }
+      if (!drg_os_wbuf_append(buf, len, cap, L'"')) {
+        return 0;
+      }
+    } else {
+      for (j = 0u; j < bs; j += 1u) {
+        if (!drg_os_wbuf_append(buf, len, cap, L'\\')) {
+          return 0;
+        }
+      }
+      if (!drg_os_wbuf_append(buf, len, cap, arg[i])) {
+        return 0;
+      }
+    }
+  }
+  return drg_os_wbuf_append(buf, len, cap, L'"');
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_proc_spawn(int32_t path_ptr, int32_t path_len,
+                                                      int32_t argv_ptr, int32_t argv_len,
+                                                      int32_t env_ptr, int32_t env_len,
+                                                      int32_t flags, int32_t res_ptr) {
+  int32_t rc;
+  uint32_t slot_idx = 0u;
+  int32_t argc;
+  int32_t envc;
+  int32_t i;
+  WCHAR *wpath = NULL;
+  WCHAR *wcmd = NULL;
+  size_t wcmd_len = 0u;
+  size_t wcmd_cap = 0u;
+  WCHAR *wenv = NULL;
+  size_t wenv_len = 0u;
+  size_t wenv_cap = 0u;
+  HANDLE parent_pipes[3] = { INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE };
+  HANDLE child_handles[3] = { INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE };
+  int own_child[3] = { 0, 0, 0 };
+  uint8_t mode[3];
+  SECURITY_ATTRIBUTES sa;
+  STARTUPINFOW si;
+  PROCESS_INFORMATION pi;
+
+  rc = drg_os_validate_spawn_args(path_ptr, path_len, argv_ptr, argv_len,
+                                  env_ptr, env_len, flags, res_ptr);
+  if (rc != DRG_OS_OK) {
+    return rc;
+  }
+  if (!drg_proc_alloc_slot(&slot_idx)) {
+    drg_os_zero_res(res_ptr, 4);
+    return DRG_OS_RESOURCE_LIMIT;
+  }
+  rc = drg_os_utf8_to_wide_alloc(&drg_mem[(size_t)path_ptr], path_len, &wpath);
+  if (rc != DRG_OS_OK) {
+    drg_os_zero_res(res_ptr, 4);
+    return rc;
+  }
+  argc = argv_len / 8;
+  for (i = 0; i < argc; i += 1) {
+    int32_t ep = drg_os_read_i32_le(argv_ptr + i * 8);
+    int32_t el = drg_os_read_i32_le(argv_ptr + i * 8 + 4);
+    WCHAR *warg = NULL;
+    if (i > 0 && !drg_os_wbuf_append(&wcmd, &wcmd_len, &wcmd_cap, L' ')) {
+      rc = DRG_OS_RESOURCE_LIMIT;
+      goto cleanup_fail;
+    }
+    rc = drg_os_utf8_to_wide_alloc(&drg_mem[(size_t)ep], el, &warg);
+    if (rc != DRG_OS_OK) {
+      goto cleanup_fail;
+    }
+    if (!drg_os_append_quoted_arg(&wcmd, &wcmd_len, &wcmd_cap, warg)) {
+      free(warg);
+      rc = DRG_OS_RESOURCE_LIMIT;
+      goto cleanup_fail;
+    }
+    free(warg);
+  }
+  envc = env_len / 8;
+  for (i = 0; i < envc; i += 1) {
+    int32_t ep = drg_os_read_i32_le(env_ptr + i * 8);
+    int32_t el = drg_os_read_i32_le(env_ptr + i * 8 + 4);
+    WCHAR *we = NULL;
+    size_t k;
+    rc = drg_os_utf8_to_wide_alloc(&drg_mem[(size_t)ep], el, &we);
+    if (rc != DRG_OS_OK) {
+      goto cleanup_fail;
+    }
+    for (k = 0u; we[k] != L'\0'; k += 1u) {
+      if (!drg_os_wbuf_append(&wenv, &wenv_len, &wenv_cap, we[k])) {
+        free(we);
+        rc = DRG_OS_RESOURCE_LIMIT;
+        goto cleanup_fail;
+      }
+    }
+    free(we);
+    if (!drg_os_wbuf_append(&wenv, &wenv_len, &wenv_cap, L'\0')) {
+      rc = DRG_OS_RESOURCE_LIMIT;
+      goto cleanup_fail;
+    }
+  }
+  if (!drg_os_wbuf_append(&wenv, &wenv_len, &wenv_cap, L'\0')) {
+    rc = DRG_OS_RESOURCE_LIMIT;
+    goto cleanup_fail;
+  }
+  if (envc == 0 && !drg_os_wbuf_append(&wenv, &wenv_len, &wenv_cap, L'\0')) {
+    rc = DRG_OS_RESOURCE_LIMIT;
+    goto cleanup_fail;
+  }
+  memset(&sa, 0, sizeof(sa));
+  sa.nLength = sizeof(sa);
+  sa.bInheritHandle = TRUE;
+  for (i = 0; i < 3; i += 1) {
+    mode[i] = (uint8_t)(((uint32_t)flags >> (uint32_t)(i * 2)) & DRG_STREAM_MASK);
+    if (mode[i] == DRG_STREAM_PIPE) {
+      HANDLE rd = INVALID_HANDLE_VALUE;
+      HANDLE wr = INVALID_HANDLE_VALUE;
+      if (!CreatePipe(&rd, &wr, &sa, 0)) {
+        rc = drg_os_map_win32_error(GetLastError(), 0);
+        goto cleanup_fail;
+      }
+      if (i == 0) {
+        SetHandleInformation(wr, HANDLE_FLAG_INHERIT, 0);
+        parent_pipes[i] = wr;
+        child_handles[i] = rd;
+      } else {
+        SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+        parent_pipes[i] = rd;
+        child_handles[i] = wr;
+      }
+      own_child[i] = 1;
+    } else if (mode[i] == DRG_STREAM_NULL) {
+      DWORD access = (i == 0) ? GENERIC_READ : GENERIC_WRITE;
+      HANDLE nh = CreateFileW(L"NUL", access, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+      if (nh == INVALID_HANDLE_VALUE) {
+        rc = drg_os_map_win32_error(GetLastError(), 0);
+        goto cleanup_fail;
+      }
+      child_handles[i] = nh;
+      own_child[i] = 1;
+    } else {
+      DWORD std_id = (i == 0) ? STD_INPUT_HANDLE
+                   : (i == 1) ? STD_OUTPUT_HANDLE
+                   : STD_ERROR_HANDLE;
+      child_handles[i] = GetStdHandle(std_id);
+      own_child[i] = 0;
+    }
+  }
+  memset(&si, 0, sizeof(si));
+  si.cb = sizeof(si);
+  si.dwFlags = STARTF_USESTDHANDLES;
+  si.hStdInput = child_handles[0];
+  si.hStdOutput = child_handles[1];
+  si.hStdError = child_handles[2];
+  memset(&pi, 0, sizeof(pi));
+  if (!CreateProcessW(wpath, wcmd, NULL, NULL, TRUE,
+                      CREATE_UNICODE_ENVIRONMENT | CREATE_NEW_PROCESS_GROUP,
+                      wenv, NULL, &si, &pi)) {
+    rc = drg_os_map_win32_error(GetLastError(), 0);
+    goto cleanup_fail;
+  }
+  CloseHandle(pi.hThread);
+  for (i = 0; i < 3; i += 1) {
+    if (own_child[i] && child_handles[i] != INVALID_HANDLE_VALUE) {
+      CloseHandle(child_handles[i]);
+    }
+  }
+  free(wpath);
+  free(wcmd);
+  free(wenv);
+  {
+    drg_proc_slot *slot = &drg_proc_table[slot_idx];
+    slot->in_use = 1u;
+    slot->reaped = 0u;
+    slot->exit_tag = 0;
+    slot->exit_value = 0;
+    slot->proc_handle = pi.hProcess;
+    slot->pid = pi.dwProcessId;
+    for (i = 0; i < 3; i += 1) {
+      slot->stream_mode[i] = mode[i];
+      slot->pipe_wrapped[i] = 0u;
+      slot->pipe_fs_handle[i] = 0;
+      slot->pipe_handle[i] = parent_pipes[i];
+    }
+    drg_os_write_i32_le(res_ptr, drg_proc_make_handle(slot_idx, slot->gen));
+  }
+  return DRG_OS_OK;
+
+cleanup_fail:
+  for (i = 0; i < 3; i += 1) {
+    if (own_child[i] && child_handles[i] != INVALID_HANDLE_VALUE) {
+      CloseHandle(child_handles[i]);
+    }
+    if (parent_pipes[i] != INVALID_HANDLE_VALUE) {
+      CloseHandle(parent_pipes[i]);
+    }
+  }
+  free(wpath);
+  free(wcmd);
+  free(wenv);
+  drg_os_zero_res(res_ptr, 4);
+  return rc;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_proc_wait(int32_t handle, int64_t timeout_ns,
+                                                     int32_t res_ptr) {
+  drg_proc_slot *slot;
+  uint64_t start_ns = 0u;
+  uint64_t deadline_ns = 0u;
+  if (!drg_os_check_range(res_ptr, 12)) {
+    return DRG_OS_OOB;
+  }
+  slot = drg_proc_lookup_slot(handle);
+  if (slot == NULL) {
+    drg_os_zero_res(res_ptr, 12);
+    return DRG_OS_BAD_HANDLE;
+  }
+  if ((timeout_ns < 0 && timeout_ns != -1) || timeout_ns > DRG_WAIT_MAX_NS) {
+    drg_os_zero_res(res_ptr, 12);
+    return DRG_OS_INVALID_ARG;
+  }
+  if (slot->reaped) {
+    drg_os_write_exit_record(res_ptr, slot->exit_tag, slot->exit_value);
+    return DRG_OS_OK;
+  }
+  if (timeout_ns > 0) {
+    if (!drg_os_win32_mono_ns(&start_ns)) {
+      drg_os_zero_res(res_ptr, 12);
+      return DRG_OS_IO_ERROR;
+    }
+    deadline_ns = start_ns + (uint64_t)timeout_ns;
+  }
+  for (;;) {
+    DWORD wait_ms;
+    DWORD wr;
+    if (timeout_ns == 0) {
+      wait_ms = 0u;
+    } else if (timeout_ns < 0) {
+      wait_ms = 1000u;
+    } else {
+      uint64_t now_ns = 0u;
+      uint64_t rem_ns;
+      if (!drg_os_win32_mono_ns(&now_ns)) {
+        drg_os_zero_res(res_ptr, 12);
+        return DRG_OS_IO_ERROR;
+      }
+      if (now_ns >= deadline_ns) {
+        drg_os_write_exit_record(res_ptr, DRG_EXIT_TIMED_OUT, 0);
+        return DRG_OS_OK;
+      }
+      rem_ns = deadline_ns - now_ns;
+      wait_ms = (DWORD)((rem_ns + 999999ULL) / 1000000ULL);
+      if (wait_ms == 0u) {
+        wait_ms = 1u;
+      } else if (wait_ms > 1000u) {
+        wait_ms = 1000u;
+      }
+    }
+    wr = WaitForSingleObject(slot->proc_handle, wait_ms);
+    if (wr == WAIT_OBJECT_0) {
+      DWORD ec = 0u;
+      if (!GetExitCodeProcess(slot->proc_handle, &ec)) {
+        drg_os_zero_res(res_ptr, 12);
+        return drg_os_map_win32_error(GetLastError(), 1);
+      }
+      slot->reaped = 1u;
+      slot->exit_tag = DRG_EXIT_EXITED;
+      slot->exit_value = (int32_t)(ec & 0xFFu);
+      drg_os_write_exit_record(res_ptr, slot->exit_tag, slot->exit_value);
+      return DRG_OS_OK;
+    }
+    if (wr == WAIT_TIMEOUT) {
+      if (timeout_ns == 0) {
+        drg_os_write_exit_record(res_ptr, DRG_EXIT_TIMED_OUT, 0);
+        return DRG_OS_OK;
+      }
+      if (timeout_ns > 0) {
+        uint64_t now_ns = 0u;
+        if (drg_os_win32_mono_ns(&now_ns) && now_ns >= deadline_ns) {
+          drg_os_write_exit_record(res_ptr, DRG_EXIT_TIMED_OUT, 0);
+          return DRG_OS_OK;
+        }
+      }
+      continue;
+    }
+    drg_os_zero_res(res_ptr, 12);
+    return drg_os_map_win32_error(GetLastError(), 1);
+  }
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_proc_kill(int32_t handle, int32_t sig) {
+  drg_proc_slot *slot = drg_proc_lookup_slot(handle);
+  if (slot == NULL || slot->reaped) {
+    return DRG_OS_BAD_HANDLE;
+  }
+  if (sig < 0 || sig >= DRG_SIGNAL_MAX) {
+    return DRG_OS_INVALID_ARG;
+  }
+  if (sig == DRG_SIG_NONE) {
+    DWORD wr = WaitForSingleObject(slot->proc_handle, 0u);
+    if (wr == WAIT_TIMEOUT) {
+      return DRG_OS_OK;
+    }
+    if (wr == WAIT_OBJECT_0) {
+      return DRG_OS_CHILD_NOT_FOUND;
+    }
+    return drg_os_map_win32_error(GetLastError(), 1);
+  }
+  if (sig == DRG_SIG_KILL) {
+    if (!TerminateProcess(slot->proc_handle, 1u)) {
+      return drg_os_map_win32_error(GetLastError(), 1);
+    }
+    return DRG_OS_OK;
+  }
+  if (sig == DRG_SIG_INT) {
+    if (!GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, slot->pid)) {
+      return drg_os_map_win32_error(GetLastError(), 1);
+    }
+    return DRG_OS_OK;
+  }
+  return DRG_OS_NOT_SUPPORTED;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_proc_close(int32_t handle) {
+  drg_proc_slot *slot = drg_proc_lookup_slot(handle);
+  int i;
+  if (slot == NULL) {
+    return DRG_OS_BAD_HANDLE;
+  }
+  for (i = 0; i < 3; i += 1) {
+    if (!slot->pipe_wrapped[i] && slot->pipe_handle[i] != INVALID_HANDLE_VALUE) {
+      CloseHandle(slot->pipe_handle[i]);
+    }
+    slot->pipe_handle[i] = INVALID_HANDLE_VALUE;
+    slot->pipe_wrapped[i] = 0u;
+    slot->pipe_fs_handle[i] = 0;
+    slot->stream_mode[i] = DRG_STREAM_NULL;
+  }
+  if (slot->proc_handle != NULL && slot->proc_handle != INVALID_HANDLE_VALUE) {
+    CloseHandle(slot->proc_handle);
+    slot->proc_handle = INVALID_HANDLE_VALUE;
+  }
+  slot->in_use = 0u;
+  slot->reaped = 0u;
+  slot->gen = (slot->gen >= DRG_PROC_GEN_MASK) ? 1u : (slot->gen + 1u);
+  return DRG_OS_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_proc_stream_handle(int32_t handle, int stream_idx,
+                                                              int32_t res_ptr) {
+  drg_proc_slot *slot;
+  uint32_t fs_slot = 0u;
+  if (!drg_os_check_range(res_ptr, 4)) {
+    return DRG_OS_OOB;
+  }
+  slot = drg_proc_lookup_slot(handle);
+  if (slot == NULL) {
+    drg_os_zero_res(res_ptr, 4);
+    return DRG_OS_BAD_HANDLE;
+  }
+  if (slot->stream_mode[stream_idx] != DRG_STREAM_PIPE) {
+    drg_os_zero_res(res_ptr, 4);
+    return slot->reaped ? DRG_OS_OK : DRG_OS_INVALID_ARG;
+  }
+  if (slot->pipe_wrapped[stream_idx]) {
+    drg_os_write_i32_le(res_ptr, slot->pipe_fs_handle[stream_idx]);
+    return DRG_OS_OK;
+  }
+  if (!drg_fs_alloc_slot(&fs_slot)) {
+    drg_os_zero_res(res_ptr, 4);
+    return DRG_OS_RESOURCE_LIMIT;
+  }
+  drg_fs_table[fs_slot].in_use = 1u;
+  drg_fs_table[fs_slot].is_dir = 0u;
+  drg_fs_table[fs_slot].flags = (stream_idx == 0) ? DRG_FS_O_WRITE : DRG_FS_O_READ;
+  drg_fs_table[fs_slot].handle = slot->pipe_handle[stream_idx];
+  drg_fs_table[fs_slot].win_first_pending = 0;
+  drg_fs_table[fs_slot].pending_len = 0;
+  slot->pipe_handle[stream_idx] = INVALID_HANDLE_VALUE;
+  slot->pipe_wrapped[stream_idx] = 1u;
+  slot->pipe_fs_handle[stream_idx] = drg_fs_make_handle(fs_slot, drg_fs_table[fs_slot].gen);
+  drg_os_write_i32_le(res_ptr, slot->pipe_fs_handle[stream_idx]);
+  return DRG_OS_OK;
+}
+
+DRG_MAYBE_UNUSED static BOOL WINAPI drg_os_win32_ctrl_handler(DWORD ctrl_type) {
+  int sig = DRG_SIG_NONE;
+  if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT) {
+    sig = DRG_SIG_INT;
+  } else if (ctrl_type == CTRL_LOGOFF_EVENT || ctrl_type == CTRL_SHUTDOWN_EVENT) {
+    sig = DRG_SIG_TERM;
+  } else if (ctrl_type == CTRL_CLOSE_EVENT) {
+    sig = DRG_SIG_HUP;
+  }
+  if (sig != DRG_SIG_NONE && drg_os_sig_watched[sig]) {
+    InterlockedExchange(&drg_os_sig_flags[sig], 1L);
+    return TRUE;
+  }
+  return FALSE;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_signal_watch(int32_t sig) {
+  if (sig <= 0 || sig >= DRG_SIGNAL_MAX || sig == DRG_SIG_KILL) {
+    return DRG_OS_INVALID_ARG;
+  }
+  if (sig == DRG_SIG_PIPE || sig == DRG_SIG_USR1 || sig == DRG_SIG_USR2) {
+    return DRG_OS_NOT_SUPPORTED;
+  }
+  if (!drg_os_ctrl_installed) {
+    if (!SetConsoleCtrlHandler(drg_os_win32_ctrl_handler, TRUE)) {
+      return drg_os_map_win32_error(GetLastError(), 0);
+    }
+    drg_os_ctrl_installed = 1;
+  }
+  drg_os_sig_watched[sig] = 1u;
+  return DRG_OS_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_signal_poll(int32_t out_ptr, int32_t out_cap,
+                                                       int32_t count_ptr) {
+  int32_t written = 0;
+  int32_t i;
+  if (!drg_os_check_range(count_ptr, 4)) {
+    return DRG_OS_OOB;
+  }
+  if (out_cap <= 0) {
+    drg_os_zero_res(count_ptr, 4);
+    return DRG_OS_INVALID_ARG;
+  }
+  if ((size_t)out_cap > drg_mem_bytes() / 4u || !drg_os_check_range(out_ptr, out_cap * 4)) {
+    drg_os_zero_res(count_ptr, 4);
+    return DRG_OS_OOB;
+  }
+  for (i = 1; i < DRG_SIGNAL_MAX && written < out_cap; i += 1) {
+    if (drg_os_sig_watched[i] && InterlockedExchange(&drg_os_sig_flags[i], 0L) != 0L) {
+      drg_os_write_i32_le(out_ptr + written * 4, i);
+      written += 1;
+    }
+  }
+  drg_os_write_i32_le(count_ptr, written);
+  return DRG_OS_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_signal_unwatch(int32_t sig) {
+  if (sig <= 0 || sig >= DRG_SIGNAL_MAX || !drg_os_sig_watched[sig]) {
+    return DRG_OS_INVALID_ARG;
+  }
+  drg_os_sig_watched[sig] = 0u;
+  InterlockedExchange(&drg_os_sig_flags[sig], 0L);
+  return DRG_OS_OK;
+}
+
+#else /* POSIX */
+
+DRG_MAYBE_UNUSED static volatile sig_atomic_t drg_os_sig_flags[DRG_SIGNAL_MAX];
+DRG_MAYBE_UNUSED static uint8_t drg_os_sig_watched[DRG_SIGNAL_MAX];
+
+DRG_MAYBE_UNUSED static inline int32_t drg_os_map_errno(int err, int is_wait_or_kill,
+                                                        int is_spawn) {
+  switch (err) {
+    case ENOENT:
+    case ENXIO:
+      return DRG_OS_NOT_FOUND;
+    case ESRCH:
+      return is_wait_or_kill ? DRG_OS_CHILD_NOT_FOUND : DRG_OS_NOT_FOUND;
+    case EACCES:
+    case EPERM:
+      return DRG_OS_PERMISSION_DENIED;
+    case EINVAL:
+    case EDOM:
+    case ERANGE:
+    case ENOEXEC:
+    case EISDIR:
+      return DRG_OS_INVALID_ARG;
+    case EINTR:
+      return DRG_OS_INTERRUPTED;
+    case ETIMEDOUT:
+      return DRG_OS_TIMED_OUT;
+    case EAGAIN:
+      return is_spawn ? DRG_OS_RESOURCE_LIMIT : DRG_OS_WOULD_BLOCK;
+#if defined(EWOULDBLOCK) && (EWOULDBLOCK != EAGAIN)
+    case EWOULDBLOCK:
+      return DRG_OS_WOULD_BLOCK;
+#endif
+    case EPIPE:
+      return DRG_OS_BROKEN_PIPE;
+    case ECHILD:
+      return DRG_OS_CHILD_NOT_FOUND;
+    case EMFILE:
+    case ENFILE:
+    case ENOMEM:
+    case E2BIG:
+      return DRG_OS_RESOURCE_LIMIT;
+    case ENOSYS:
+    case ENOTSUP:
+#if defined(EOPNOTSUPP) && (EOPNOTSUPP != ENOTSUP)
+    case EOPNOTSUPP:
+#endif
+      return DRG_OS_NOT_SUPPORTED;
+    default:
+      return DRG_OS_IO_ERROR;
+  }
+}
+
+DRG_MAYBE_UNUSED static inline int drg_os_sig_to_posix(int32_t sig) {
+  switch (sig) {
+    case DRG_SIG_INT:  return SIGINT;
+    case DRG_SIG_TERM: return SIGTERM;
+    case DRG_SIG_HUP:  return SIGHUP;
+    case DRG_SIG_KILL: return SIGKILL;
+    case DRG_SIG_PIPE: return SIGPIPE;
+    case DRG_SIG_USR1: return SIGUSR1;
+    case DRG_SIG_USR2: return SIGUSR2;
+    default:           return 0;
+  }
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_os_posix_to_sig(int signo) {
+  if (signo == SIGINT)  return DRG_SIG_INT;
+  if (signo == SIGTERM) return DRG_SIG_TERM;
+  if (signo == SIGHUP)  return DRG_SIG_HUP;
+  if (signo == SIGKILL) return DRG_SIG_KILL;
+  if (signo == SIGPIPE) return DRG_SIG_PIPE;
+  if (signo == SIGUSR1) return DRG_SIG_USR1;
+  if (signo == SIGUSR2) return DRG_SIG_USR2;
+  return DRG_SIG_NONE;
+}
+
+DRG_MAYBE_UNUSED static inline int drg_os_posix_mono_ns(uint64_t *out_ns) {
+  struct timespec ts;
+  errno = 0;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+    return 0;
+  }
+  *out_ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+  return 1;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_clock_monotonic_ns(int32_t res_ptr) {
+  struct timespec ts;
+  uint64_t ns;
+  if (!drg_os_check_range(res_ptr, 8)) {
+    return DRG_OS_OOB;
+  }
+  errno = 0;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+    int err = errno;
+    errno = 0;
+    drg_os_zero_res(res_ptr, 8);
+    return drg_os_map_errno(err, 0, 0);
+  }
+  errno = 0;
+  ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+  drg_os_write_u64_le(res_ptr, ns);
+  return DRG_OS_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_clock_wall_utc(int32_t res_ptr) {
+  struct timespec ts;
+  if (!drg_os_check_range(res_ptr, 16)) {
+    return DRG_OS_OOB;
+  }
+  errno = 0;
+  if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+    int err = errno;
+    errno = 0;
+    drg_os_zero_res(res_ptr, 16);
+    return drg_os_map_errno(err, 0, 0);
+  }
+  errno = 0;
+  if (ts.tv_nsec < 0 || ts.tv_nsec > 999999999L) {
+    drg_os_zero_res(res_ptr, 16);
+    return DRG_OS_IO_ERROR;
+  }
+  drg_os_write_u64_le(res_ptr, (uint64_t)(int64_t)ts.tv_sec);
+  drg_os_write_i32_le(res_ptr + 8, (int32_t)ts.tv_nsec);
+  drg_os_write_i32_le(res_ptr + 12, 0);
+  return DRG_OS_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_sleep_ns(int64_t duration) {
+  struct timespec req;
+  struct timespec rem;
+  if (duration == 0) {
+    return DRG_OS_OK;
+  }
+  if (duration < 0 || duration > DRG_SLEEP_MAX_NS) {
+    return DRG_OS_INVALID_ARG;
+  }
+  req.tv_sec = (time_t)(duration / 1000000000LL);
+  req.tv_nsec = (long)(duration % 1000000000LL);
+  for (;;) {
+    errno = 0;
+    if (nanosleep(&req, &rem) == 0) {
+      errno = 0;
+      return DRG_OS_OK;
+    }
+    if (errno == EINTR) {
+      req = rem;
+      continue;
+    }
+    {
+      int err = errno;
+      errno = 0;
+      return drg_os_map_errno(err, 0, 0);
+    }
+  }
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_proc_spawn(int32_t path_ptr, int32_t path_len,
+                                                      int32_t argv_ptr, int32_t argv_len,
+                                                      int32_t env_ptr, int32_t env_len,
+                                                      int32_t flags, int32_t res_ptr) {
+  int32_t rc;
+  uint32_t slot_idx = 0u;
+  int32_t argc;
+  int32_t envc;
+  int32_t i;
+  char *path_buf = NULL;
+  char **argv_vec = NULL;
+  char **env_vec = NULL;
+  int parent_fds[3] = { -1, -1, -1 };
+  int child_fds[3] = { -1, -1, -1 };
+  uint8_t mode[3];
+  posix_spawn_file_actions_t actions;
+  int actions_init = 0;
+  pid_t pid = -1;
+  int spawn_rc;
+
+  rc = drg_os_validate_spawn_args(path_ptr, path_len, argv_ptr, argv_len,
+                                  env_ptr, env_len, flags, res_ptr);
+  if (rc != DRG_OS_OK) {
+    return rc;
+  }
+  if (!drg_proc_alloc_slot(&slot_idx)) {
+    drg_os_zero_res(res_ptr, 4);
+    return DRG_OS_RESOURCE_LIMIT;
+  }
+  path_buf = (char *)malloc((size_t)path_len + 1u);
+  if (path_buf == NULL) {
+    rc = DRG_OS_RESOURCE_LIMIT;
+    goto cleanup_fail;
+  }
+  memcpy(path_buf, &drg_mem[(size_t)path_ptr], (size_t)path_len);
+  path_buf[(size_t)path_len] = '\0';
+
+  argc = argv_len / 8;
+  argv_vec = (char **)calloc((size_t)argc + 1u, sizeof(char *));
+  if (argv_vec == NULL) {
+    rc = DRG_OS_RESOURCE_LIMIT;
+    goto cleanup_fail;
+  }
+  for (i = 0; i < argc; i += 1) {
+    int32_t ep = drg_os_read_i32_le(argv_ptr + i * 8);
+    int32_t el = drg_os_read_i32_le(argv_ptr + i * 8 + 4);
+    argv_vec[i] = (char *)malloc((size_t)el + 1u);
+    if (argv_vec[i] == NULL) {
+      rc = DRG_OS_RESOURCE_LIMIT;
+      goto cleanup_fail;
+    }
+    if (el > 0) {
+      memcpy(argv_vec[i], &drg_mem[(size_t)ep], (size_t)el);
+    }
+    argv_vec[i][(size_t)el] = '\0';
+  }
+
+  envc = env_len / 8;
+  env_vec = (char **)calloc((size_t)envc + 1u, sizeof(char *));
+  if (env_vec == NULL) {
+    rc = DRG_OS_RESOURCE_LIMIT;
+    goto cleanup_fail;
+  }
+  for (i = 0; i < envc; i += 1) {
+    int32_t ep = drg_os_read_i32_le(env_ptr + i * 8);
+    int32_t el = drg_os_read_i32_le(env_ptr + i * 8 + 4);
+    env_vec[i] = (char *)malloc((size_t)el + 1u);
+    if (env_vec[i] == NULL) {
+      rc = DRG_OS_RESOURCE_LIMIT;
+      goto cleanup_fail;
+    }
+    memcpy(env_vec[i], &drg_mem[(size_t)ep], (size_t)el);
+    env_vec[i][(size_t)el] = '\0';
+  }
+
+  spawn_rc = posix_spawn_file_actions_init(&actions);
+  if (spawn_rc != 0) {
+    rc = drg_os_map_errno(spawn_rc, 0, 1);
+    goto cleanup_fail;
+  }
+  actions_init = 1;
+
+  for (i = 0; i < 3; i += 1) {
+    mode[i] = (uint8_t)(((uint32_t)flags >> (uint32_t)(i * 2)) & DRG_STREAM_MASK);
+    if (mode[i] == DRG_STREAM_NULL) {
+      int oflags = (i == 0) ? O_RDONLY : O_WRONLY;
+      spawn_rc = posix_spawn_file_actions_addopen(&actions, i, "/dev/null", oflags, 0);
+      if (spawn_rc != 0) {
+        rc = drg_os_map_errno(spawn_rc, 0, 1);
+        goto cleanup_fail;
+      }
+    } else if (mode[i] == DRG_STREAM_PIPE) {
+      int pfd[2] = { -1, -1 };
+      errno = 0;
+      if (pipe(pfd) != 0) {
+        int err = errno;
+        errno = 0;
+        rc = drg_os_map_errno(err, 0, 1);
+        goto cleanup_fail;
+      }
+      if (i == 0) {
+        child_fds[i] = pfd[0];
+        parent_fds[i] = pfd[1];
+      } else {
+        child_fds[i] = pfd[1];
+        parent_fds[i] = pfd[0];
+      }
+      spawn_rc = posix_spawn_file_actions_addclose(&actions, parent_fds[i]);
+      if (spawn_rc != 0) {
+        rc = drg_os_map_errno(spawn_rc, 0, 1);
+        goto cleanup_fail;
+      }
+      if (child_fds[i] != i) {
+        spawn_rc = posix_spawn_file_actions_adddup2(&actions, child_fds[i], i);
+        if (spawn_rc != 0) {
+          rc = drg_os_map_errno(spawn_rc, 0, 1);
+          goto cleanup_fail;
+        }
+        spawn_rc = posix_spawn_file_actions_addclose(&actions, child_fds[i]);
+        if (spawn_rc != 0) {
+          rc = drg_os_map_errno(spawn_rc, 0, 1);
+          goto cleanup_fail;
+        }
+      }
+    }
+  }
+
+  errno = 0;
+  spawn_rc = posix_spawn(&pid, path_buf, &actions, NULL, argv_vec, env_vec);
+  errno = 0;
+  posix_spawn_file_actions_destroy(&actions);
+  actions_init = 0;
+  if (spawn_rc != 0) {
+    rc = drg_os_map_errno(spawn_rc, 0, 1);
+    goto cleanup_fail;
+  }
+
+  for (i = 0; i < 3; i += 1) {
+    if (child_fds[i] >= 0) {
+      close(child_fds[i]);
+    }
+  }
+  free(path_buf);
+  for (i = 0; i < argc; i += 1) {
+    free(argv_vec[i]);
+  }
+  free(argv_vec);
+  for (i = 0; i < envc; i += 1) {
+    free(env_vec[i]);
+  }
+  free(env_vec);
+  {
+    drg_proc_slot *slot = &drg_proc_table[slot_idx];
+    slot->in_use = 1u;
+    slot->reaped = 0u;
+    slot->exit_tag = 0;
+    slot->exit_value = 0;
+    slot->pid = pid;
+    for (i = 0; i < 3; i += 1) {
+      slot->stream_mode[i] = mode[i];
+      slot->pipe_wrapped[i] = 0u;
+      slot->pipe_fs_handle[i] = 0;
+      slot->pipe_fd[i] = parent_fds[i];
+    }
+    drg_os_write_i32_le(res_ptr, drg_proc_make_handle(slot_idx, slot->gen));
+  }
+  return DRG_OS_OK;
+
+cleanup_fail:
+  if (actions_init) {
+    posix_spawn_file_actions_destroy(&actions);
+  }
+  for (i = 0; i < 3; i += 1) {
+    if (child_fds[i] >= 0) {
+      close(child_fds[i]);
+    }
+    if (parent_fds[i] >= 0) {
+      close(parent_fds[i]);
+    }
+  }
+  free(path_buf);
+  if (argv_vec != NULL) {
+    for (i = 0; argv_vec[i] != NULL; i += 1) {
+      free(argv_vec[i]);
+    }
+    free(argv_vec);
+  }
+  if (env_vec != NULL) {
+    for (i = 0; env_vec[i] != NULL; i += 1) {
+      free(env_vec[i]);
+    }
+    free(env_vec);
+  }
+  drg_os_zero_res(res_ptr, 4);
+  return rc;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_proc_wait(int32_t handle, int64_t timeout_ns,
+                                                     int32_t res_ptr) {
+  drg_proc_slot *slot;
+  uint64_t start_ns = 0u;
+  uint64_t deadline_ns = 0u;
+  if (!drg_os_check_range(res_ptr, 12)) {
+    return DRG_OS_OOB;
+  }
+  slot = drg_proc_lookup_slot(handle);
+  if (slot == NULL) {
+    drg_os_zero_res(res_ptr, 12);
+    return DRG_OS_BAD_HANDLE;
+  }
+  if ((timeout_ns < 0 && timeout_ns != -1) || timeout_ns > DRG_WAIT_MAX_NS) {
+    drg_os_zero_res(res_ptr, 12);
+    return DRG_OS_INVALID_ARG;
+  }
+  if (slot->reaped) {
+    drg_os_write_exit_record(res_ptr, slot->exit_tag, slot->exit_value);
+    return DRG_OS_OK;
+  }
+  if (timeout_ns > 0) {
+    if (!drg_os_posix_mono_ns(&start_ns)) {
+      drg_os_zero_res(res_ptr, 12);
+      return DRG_OS_IO_ERROR;
+    }
+    deadline_ns = start_ns + (uint64_t)timeout_ns;
+  }
+  for (;;) {
+    int status = 0;
+    pid_t got;
+    errno = 0;
+    got = waitpid(slot->pid, &status, WNOHANG);
+    if (got == slot->pid) {
+      errno = 0;
+      slot->reaped = 1u;
+      if (WIFEXITED(status)) {
+        slot->exit_tag = DRG_EXIT_EXITED;
+        slot->exit_value = (int32_t)(WEXITSTATUS(status) & 0xFF);
+      } else if (WIFSIGNALED(status)) {
+        slot->exit_tag = DRG_EXIT_SIGNALED;
+        slot->exit_value = drg_os_posix_to_sig(WTERMSIG(status));
+      } else {
+        slot->exit_tag = DRG_EXIT_UNKNOWN;
+        slot->exit_value = 0;
+      }
+      drg_os_write_exit_record(res_ptr, slot->exit_tag, slot->exit_value);
+      return DRG_OS_OK;
+    }
+    if (got < 0) {
+      int err = errno;
+      errno = 0;
+      if (err == EINTR) {
+        continue;
+      }
+      drg_os_zero_res(res_ptr, 12);
+      return drg_os_map_errno(err, 1, 0);
+    }
+    errno = 0;
+    if (timeout_ns == 0) {
+      drg_os_write_exit_record(res_ptr, DRG_EXIT_TIMED_OUT, 0);
+      return DRG_OS_OK;
+    }
+    {
+      int64_t slice_ns = 1000000LL;
+      if (timeout_ns > 0) {
+        uint64_t now_ns = 0u;
+        uint64_t rem_ns;
+        if (!drg_os_posix_mono_ns(&now_ns)) {
+          drg_os_zero_res(res_ptr, 12);
+          return DRG_OS_IO_ERROR;
+        }
+        if (now_ns >= deadline_ns) {
+          drg_os_write_exit_record(res_ptr, DRG_EXIT_TIMED_OUT, 0);
+          return DRG_OS_OK;
+        }
+        rem_ns = deadline_ns - now_ns;
+        if (rem_ns < (uint64_t)slice_ns) {
+          slice_ns = (int64_t)rem_ns;
+        }
+      }
+      (void)drg_sleep_ns(slice_ns);
+    }
+  }
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_proc_kill(int32_t handle, int32_t sig) {
+  drg_proc_slot *slot = drg_proc_lookup_slot(handle);
+  int host_sig;
+  if (slot == NULL || slot->reaped) {
+    return DRG_OS_BAD_HANDLE;
+  }
+  if (sig < 0 || sig >= DRG_SIGNAL_MAX) {
+    return DRG_OS_INVALID_ARG;
+  }
+  host_sig = (sig == DRG_SIG_NONE) ? 0 : drg_os_sig_to_posix(sig);
+  errno = 0;
+  if (kill(slot->pid, host_sig) != 0) {
+    int err = errno;
+    errno = 0;
+    return drg_os_map_errno(err, 1, 0);
+  }
+  errno = 0;
+  return DRG_OS_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_proc_close(int32_t handle) {
+  drg_proc_slot *slot = drg_proc_lookup_slot(handle);
+  int i;
+  if (slot == NULL) {
+    return DRG_OS_BAD_HANDLE;
+  }
+  for (i = 0; i < 3; i += 1) {
+    if (!slot->pipe_wrapped[i] && slot->pipe_fd[i] >= 0) {
+      close(slot->pipe_fd[i]);
+    }
+    slot->pipe_fd[i] = -1;
+    slot->pipe_wrapped[i] = 0u;
+    slot->pipe_fs_handle[i] = 0;
+    slot->stream_mode[i] = DRG_STREAM_NULL;
+  }
+  slot->pid = -1;
+  slot->in_use = 0u;
+  slot->reaped = 0u;
+  slot->gen = (slot->gen >= DRG_PROC_GEN_MASK) ? 1u : (slot->gen + 1u);
+  return DRG_OS_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_proc_stream_handle(int32_t handle, int stream_idx,
+                                                              int32_t res_ptr) {
+  drg_proc_slot *slot;
+  uint32_t fs_slot = 0u;
+  if (!drg_os_check_range(res_ptr, 4)) {
+    return DRG_OS_OOB;
+  }
+  slot = drg_proc_lookup_slot(handle);
+  if (slot == NULL) {
+    drg_os_zero_res(res_ptr, 4);
+    return DRG_OS_BAD_HANDLE;
+  }
+  if (slot->stream_mode[stream_idx] != DRG_STREAM_PIPE) {
+    drg_os_zero_res(res_ptr, 4);
+    return slot->reaped ? DRG_OS_OK : DRG_OS_INVALID_ARG;
+  }
+  if (slot->pipe_wrapped[stream_idx]) {
+    drg_os_write_i32_le(res_ptr, slot->pipe_fs_handle[stream_idx]);
+    return DRG_OS_OK;
+  }
+  if (!drg_fs_alloc_slot(&fs_slot)) {
+    drg_os_zero_res(res_ptr, 4);
+    return DRG_OS_RESOURCE_LIMIT;
+  }
+  drg_fs_table[fs_slot].in_use = 1u;
+  drg_fs_table[fs_slot].is_dir = 0u;
+  drg_fs_table[fs_slot].flags = (stream_idx == 0) ? DRG_FS_O_WRITE : DRG_FS_O_READ;
+  drg_fs_table[fs_slot].fd = slot->pipe_fd[stream_idx];
+  drg_fs_table[fs_slot].dir = NULL;
+  drg_fs_table[fs_slot].pending_len = 0;
+  slot->pipe_fd[stream_idx] = -1;
+  slot->pipe_wrapped[stream_idx] = 1u;
+  slot->pipe_fs_handle[stream_idx] = drg_fs_make_handle(fs_slot, drg_fs_table[fs_slot].gen);
+  drg_os_write_i32_le(res_ptr, slot->pipe_fs_handle[stream_idx]);
+  return DRG_OS_OK;
+}
+
+DRG_MAYBE_UNUSED static void drg_os_posix_sig_handler(int signo) {
+  int32_t sig = drg_os_posix_to_sig(signo);
+  if (sig > 0 && sig < DRG_SIGNAL_MAX && drg_os_sig_watched[sig]) {
+    drg_os_sig_flags[sig] = 1;
+  }
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_signal_watch(int32_t sig) {
+  int host_sig;
+  struct sigaction sa;
+  if (sig <= 0 || sig >= DRG_SIGNAL_MAX || sig == DRG_SIG_KILL) {
+    return DRG_OS_INVALID_ARG;
+  }
+  host_sig = drg_os_sig_to_posix(sig);
+  if (host_sig == 0) {
+    return DRG_OS_INVALID_ARG;
+  }
+  if (!drg_os_sig_watched[sig]) {
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = drg_os_posix_sig_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    errno = 0;
+    if (sigaction(host_sig, &sa, NULL) != 0) {
+      int err = errno;
+      errno = 0;
+      return drg_os_map_errno(err, 0, 0);
+    }
+    errno = 0;
+    drg_os_sig_watched[sig] = 1u;
+  }
+  return DRG_OS_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_signal_poll(int32_t out_ptr, int32_t out_cap,
+                                                       int32_t count_ptr) {
+  int32_t written = 0;
+  int32_t i;
+  if (!drg_os_check_range(count_ptr, 4)) {
+    return DRG_OS_OOB;
+  }
+  if (out_cap <= 0) {
+    drg_os_zero_res(count_ptr, 4);
+    return DRG_OS_INVALID_ARG;
+  }
+  if ((size_t)out_cap > drg_mem_bytes() / 4u || !drg_os_check_range(out_ptr, out_cap * 4)) {
+    drg_os_zero_res(count_ptr, 4);
+    return DRG_OS_OOB;
+  }
+  for (i = 1; i < DRG_SIGNAL_MAX && written < out_cap; i += 1) {
+    if (drg_os_sig_watched[i] && drg_os_sig_flags[i] != 0) {
+      drg_os_sig_flags[i] = 0;
+      drg_os_write_i32_le(out_ptr + written * 4, i);
+      written += 1;
+    }
+  }
+  drg_os_write_i32_le(count_ptr, written);
+  return DRG_OS_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_signal_unwatch(int32_t sig) {
+  if (sig <= 0 || sig >= DRG_SIGNAL_MAX || !drg_os_sig_watched[sig]) {
+    return DRG_OS_INVALID_ARG;
+  }
+  drg_os_sig_watched[sig] = 0u;
+  drg_os_sig_flags[sig] = 0;
+  return DRG_OS_OK;
+}
+
+#endif /* defined(_WIN32) */
+
+DRG_MAYBE_UNUSED static inline int32_t drg_proc_stdin(int32_t handle, int32_t res_ptr) {
+  return drg_proc_stream_handle(handle, 0, res_ptr);
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_proc_stdout(int32_t handle, int32_t res_ptr) {
+  return drg_proc_stream_handle(handle, 1, res_ptr);
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_proc_stderr(int32_t handle, int32_t res_ptr) {
+  return drg_proc_stream_handle(handle, 2, res_ptr);
+}
+
+/* Close every live process handle in ascending handle order on proc-exit. */
+DRG_MAYBE_UNUSED static inline void drg_os_close_all(void) {
+  uint32_t i;
+  for (i = DRG_PROC_FIRST_HANDLE; i <= DRG_PROC_MAX_HANDLES; i += 1u) {
+    if (drg_proc_table[i].in_use) {
+      drg_proc_close(drg_proc_make_handle(i, drg_proc_table[i].gen));
+    }
+  }
+}
+
+#endif /* defined(DRG_ENABLE_OS) */
 
 /* ---------------------------------------------------------------------------------------
  * Wrapping two's complement arithmetic

@@ -126,7 +126,7 @@
   '("unit" "bool" "i32" "i64" "u32" "u64" "f32" "f64" "str" "bytes"))
 
 (defparameter *ir-effect-tags*
-  '("pure" "alloc" "io" "ffi" "panic" "fs" "env" "unsafe" "net")
+  '("pure" "alloc" "io" "ffi" "panic" "fs" "env" "unsafe" "net" "clock" "proc")
   "The effect tags of docs/CAPABILITIES.md. The table grows by appending, so the canonical
    order of the tags a program already names never changes. The unsafe tag of issue #181 is
    appended at rank 7, and the net tag of issue #185 is appended at rank 8.")
@@ -258,7 +258,7 @@
 ;;; text, (fn (T...) R (effects ...)), so two function types are equal exactly when their
 ;;; canonical texts are equal and the diagnostics always print the same form.
 
-(defparameter *ir-fn-effect-order* '("pure" "alloc" "io" "ffi" "panic" "fs" "env" "unsafe" "net")
+(defparameter *ir-fn-effect-order* '("pure" "alloc" "io" "ffi" "panic" "fs" "env" "unsafe" "net" "clock" "proc")
   "The canonical effect tag order inside one function type. The unsafe tag of issue #181
    is at rank 7 and the net tag of issue #185 is last at rank 8, so the rendered type of
    a set that names neither tag is the same string it was before the extension.")
@@ -730,13 +730,13 @@
                     :expected "an effect tag"
                     :found (ir-describe tag)
                     :message "An effect set entry must be a bare effect tag."
-                    :repair-hint "write one of pure, alloc, io, ffi, panic, fs, env, unsafe, net"))
+                    :repair-hint "write one of pure, alloc, io, ffi, panic, fs, env, unsafe, net, clock, proc"))
           ((not (member name *ir-effect-tags* :test #'string=))
            (ir-diag "DRG-E3004" (ir-span tag)
                     :expected *ir-effect-tags*
                     :found name
                     :message (format nil "Unknown effect tag ~A." name)
-                    :repair-hint "write one of pure, alloc, io, ffi, panic, fs, env, unsafe, net"))
+                    :repair-hint "write one of pure, alloc, io, ffi, panic, fs, env, unsafe, net, clock, proc"))
           ((member name names :test #'string=)
            (ir-diag "DRG-E3004" (ir-span tag)
                     :expected "a distinct effect tag"
@@ -1167,12 +1167,53 @@
      "i32" "net_sock_close" ("i32") "net")
     ("poll"
      (("entries-ptr" . "i32") ("entry-count" . "i32") ("timeout-ms" . "i32") ("results-ptr" . "i32") ("count-ptr" . "i32"))
-     "i32" "net_poll" ("i32" "i32" "i32" "i32" "i32") ("net" "alloc")))
-  "The capability gated fs, env, and net host shims of issues #75, #184, and #185, keyed
-   by Core IR name. Every entry is (name parameters return-type wasm-import-field
-   wasm-parameter-types effect), where effect is either one effect tag string or a list of
-   effect tag strings, so the checked signature, the WebAssembly import, and the C99 helper
-   of one shim always agree.")
+     "i32" "net_poll" ("i32" "i32" "i32" "i32" "i32") ("net" "alloc"))
+    ;; capability gated clocks, timers, processes, and signals (issue #186, docs/OS_RUNTIME.md)
+    ("clock-monotonic-ns"
+     (("res-ptr" . "i32"))
+     "i32" "clock_monotonic_ns" ("i32") ("clock" "alloc"))
+    ("clock-wall-utc"
+     (("res-ptr" . "i32"))
+     "i32" "clock_wall_utc" ("i32") ("clock" "alloc"))
+    ("sleep-ns"
+     (("duration" . "i64"))
+     "i32" "sleep_ns" ("i64") "clock")
+    ("proc-spawn"
+     (("path-ptr" . "i32") ("path-len" . "i32") ("argv-ptr" . "i32") ("argv-len" . "i32")
+      ("env-ptr" . "i32") ("env-len" . "i32") ("flags" . "i32") ("res-ptr" . "i32"))
+     "i32" "proc_spawn" ("i32" "i32" "i32" "i32" "i32" "i32" "i32" "i32") ("proc" "alloc"))
+    ("proc-wait"
+     (("handle" . "i32") ("timeout-ns" . "i64") ("res-ptr" . "i32"))
+     "i32" "proc_wait" ("i32" "i64" "i32") ("proc" "alloc"))
+    ("proc-kill"
+     (("handle" . "i32") ("signal" . "i32"))
+     "i32" "proc_kill" ("i32" "i32") "proc")
+    ("proc-close"
+     (("handle" . "i32"))
+     "i32" "proc_close" ("i32") "proc")
+    ("proc-stdin"
+     (("handle" . "i32") ("res-ptr" . "i32"))
+     "i32" "proc_stdin" ("i32" "i32") ("proc" "alloc"))
+    ("proc-stdout"
+     (("handle" . "i32") ("res-ptr" . "i32"))
+     "i32" "proc_stdout" ("i32" "i32") ("proc" "alloc"))
+    ("proc-stderr"
+     (("handle" . "i32") ("res-ptr" . "i32"))
+     "i32" "proc_stderr" ("i32" "i32") ("proc" "alloc"))
+    ("signal-watch"
+     (("signal" . "i32"))
+     "i32" "signal_watch" ("i32") "proc")
+    ("signal-poll"
+     (("out-ptr" . "i32") ("out-cap" . "i32") ("count-ptr" . "i32"))
+     "i32" "signal_poll" ("i32" "i32" "i32") ("proc" "alloc"))
+    ("signal-unwatch"
+     (("signal" . "i32"))
+     "i32" "signal_unwatch" ("i32") "proc"))
+  "The capability gated fs, env, net, clock, and proc host shims of issues #75, #184,
+   #185, and #186, keyed by Core IR name. Every entry is (name parameters return-type
+   wasm-import-field wasm-parameter-types effect), where effect is either one effect tag
+   string or a list of effect tag strings, so the checked signature, the WebAssembly
+   import, and the C99 helper of one shim always agree.")
 
 (defparameter *ir-net-builtin-names*
   '("tcp-listen" "tcp-accept" "tcp-connect" "sock-read" "sock-write"
@@ -1183,6 +1224,18 @@
   "True when name is one of the capability gated net host shims of issue #185."
   (and (stringp name)
        (not (null (member name *ir-net-builtin-names* :test #'string=)))))
+
+(defparameter *ir-os-builtin-names*
+  '("clock-monotonic-ns" "clock-wall-utc" "sleep-ns"
+    "proc-spawn" "proc-wait" "proc-kill" "proc-close"
+    "proc-stdin" "proc-stdout" "proc-stderr"
+    "signal-watch" "signal-poll" "signal-unwatch")
+  "The capability gated clock, timer, process, and signal built-in names of issue #186.")
+
+(defun ir-os-builtin-p (name)
+  "True when name is one of the capability gated clock or proc host shims of issue #186."
+  (and (stringp name)
+       (not (null (member name *ir-os-builtin-names* :test #'string=)))))
 
 (defun ir-host-builtin-p (name)
   "True when name is one of the capability gated fs or env host shims."

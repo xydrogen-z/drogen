@@ -707,15 +707,24 @@
    referencing a net primitive is refused at build time with DRG-E4001 naming the first
    net primitive in source order.")
 
+(defvar *wasm-os-imports-enabled* nil
+  "When true, the WebAssembly backend emits env.clock_* / env.proc_* / env.signal_*
+   imports for referenced clock and proc primitives. Defaults to nil (default-deny per
+   docs/OS_RUNTIME.md section 6): any module referencing a clock or proc primitive is
+   refused at build time with DRG-E4001 naming the first primitive in source order.")
+
 (defparameter *wasm-host-memory-builtins*
   '("fs-read-file" "fs-write-file" "env-get-arg" "env-get-var"
     "fs-open" "fs-read" "fs-write" "fs-seek" "fs-stat"
     "fs-mkdir" "fs-readdir" "fs-rename" "fs-remove"
     "tcp-listen" "tcp-accept" "tcp-connect" "sock-read" "sock-write"
-    "udp-bind" "udp-send" "udp-recv" "poll")
-  "The fs, env, and net host shims of issues #75, #184, and #185 that read or write a byte
-   buffer in linear memory, so the host keeps a reference to the memory of the module.
-   env-argc, fs-flush, fs-close, and sock-close are absent from this list because they
+    "udp-bind" "udp-send" "udp-recv" "poll"
+    "clock-monotonic-ns" "clock-wall-utc" "proc-spawn" "proc-wait"
+    "proc-stdin" "proc-stdout" "proc-stderr" "signal-poll")
+  "The fs, env, net, clock, and proc host shims of issues #75, #184, #185, and #186 that
+   read or write a byte buffer in linear memory, so the host keeps a reference to the
+   memory of the module. env-argc, fs-flush, fs-close, sock-close, sleep-ns, proc-kill,
+   proc-close, signal-watch, and signal-unwatch are absent from this list because they
    carry no pointer and touch no buffer.")
 
 (defun wasm-io-export-memory-p (io-imports)
@@ -941,6 +950,53 @@
               (multiple-value-bind (name hit) (wasm-first-net-reference-in-expr stmt)
                 (when name
                   (return-from wasm-first-net-reference (values name hit))))))))))
+  (values nil nil))
+
+(defun wasm-first-os-reference-in-expr (node)
+  "Walk one Core IR expression in left-to-right source order and return
+   (values name ast-node) for the first call to a clock or proc primitive of issue #186,
+   or (values nil nil) when none is present."
+  (when (and node (ast-node-p node) (ir-node-list-p node))
+    (let* ((kids (ir-children node))
+           (head (ir-head node)))
+      (cond
+        ((and head (string= head "call") (second kids))
+         (let ((target (ir-symbol-name (second kids))))
+           (when (ir-os-builtin-p target)
+             (return-from wasm-first-os-reference-in-expr
+               (values target (second kids)))))
+         (dolist (arg (cddr kids))
+           (multiple-value-bind (name hit) (wasm-first-os-reference-in-expr arg)
+             (when name
+               (return-from wasm-first-os-reference-in-expr (values name hit))))))
+        ((and head (member head '("let" "const") :test #'string=))
+         (dolist (sub (cdddr kids))
+           (multiple-value-bind (name hit) (wasm-first-os-reference-in-expr sub)
+             (when name
+               (return-from wasm-first-os-reference-in-expr (values name hit))))))
+        ((ir-os-builtin-p head)
+         (return-from wasm-first-os-reference-in-expr (values head node)))
+        (t
+         (dolist (kid (rest kids))
+           (multiple-value-bind (name hit) (wasm-first-os-reference-in-expr kid)
+             (when name
+               (return-from wasm-first-os-reference-in-expr (values name hit)))))))))
+  (values nil nil))
+
+(defun wasm-first-os-reference (fns-node)
+  "Walk every (ir-fn ...) body of fns-node in source order and return
+   (values name ast-node) for the first clock or proc primitive call of issue #186, or
+   (values nil nil) when no function references one."
+  (when (and fns-node (ast-node-p fns-node) (ir-node-list-p fns-node))
+    (dolist (fn-node (rest (ir-children fns-node)))
+      (when (and (ir-node-list-p fn-node)
+                 (equal "ir-fn" (ir-head fn-node)))
+        (let ((body (ir-member (cddr (ir-children fn-node)) "body")))
+          (when body
+            (dolist (stmt (rest (ir-children body)))
+              (multiple-value-bind (name hit) (wasm-first-os-reference-in-expr stmt)
+                (when name
+                  (return-from wasm-first-os-reference (values name hit))))))))))
   (values nil nil))
 
 (defun wasm-module-io-imports (node)
@@ -3708,6 +3764,23 @@
                          :repair-hint "build for the C99 target with -DDRG_ENABLE_NET, or register env.net_* host imports in the embedding")
               (return-from wasm-compile-module
                 (values nil nil nil *wasm-diagnostics* *wasm-memory-used* nil nil nil nil nil)))))
+        (when (and (not *wasm-os-imports-enabled*) fns-node)
+          (multiple-value-bind (os-name os-node) (wasm-first-os-reference fns-node)
+            (when os-name
+              (let ((ns (if (or (string= os-name "clock-monotonic-ns")
+                                (string= os-name "clock-wall-utc")
+                                (string= os-name "sleep-ns"))
+                            "clock"
+                            "proc")))
+                (wasm-diag "DRG-E4001" (ir-span os-node)
+                           :expected (format nil "a target with registered ~A host imports" ns)
+                           :found os-name
+                           :message (format nil
+                                            "The WebAssembly target provides no ~A host imports; ~A requires the ~A host namespace."
+                                            ns os-name ns)
+                           :repair-hint "build for the C99 target with -DDRG_ENABLE_OS, or register the clock/proc host imports in the embedding"))
+              (return-from wasm-compile-module
+                (values nil nil nil *wasm-diagnostics* *wasm-memory-used* nil nil nil nil nil)))))
         (multiple-value-bind (entries blob heap-base) (ir-data-layout literals)
           (setf *wasm-data-entries* entries)
           (setf *wasm-data-blob* (if (plusp (length blob)) blob nil))
@@ -3895,10 +3968,10 @@
   (ir-host-builtin-p name))
 
 (defun wasm-lower-host-call (name args)
-  "Lower a call to one capability gated fs or env host shim of issue #75 from its
-   arguments. Every argument is one i32 word, so the lowered form is the arguments followed
-   by a call of the import index the used import table assigned the shim. The shim returns
-   an i32 byte count or -1, which the value position keeps and the statement position drops."
+  "Lower a call to one capability gated host shim from its arguments. Each argument is
+   lowered according to its parameter type in *ir-host-builtins* (i32 or i64), followed by
+   a call of the import index the used import table assigned the shim. The shim returns an
+   i32 status or count, which the value position keeps and the statement position drops."
   (let ((entry (ir-host-builtin-entry name))
         (index (wasm-io-import-index-of name)))
     (cond
@@ -3908,9 +3981,12 @@
       (t
        (when (member name *wasm-host-memory-builtins* :test #'string=)
          (setf *wasm-memory-used* t))
-       (let ((instructions '()))
-         (dolist (arg args)
-           (setf instructions (append instructions (wasm-lower-atom arg "i32"))))
+       (let ((ptypes (fifth entry))
+             (instructions '()))
+         (loop for arg in args
+               for ptype in (append ptypes (make-list (max 0 (- (length args) (length ptypes)))
+                                                      :initial-element "i32"))
+               do (setf instructions (append instructions (wasm-lower-atom arg ptype))))
          (append instructions (list (list "call" index))))))))
 
 (defun wasm-import-section (io-imports extern-imports types)

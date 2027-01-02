@@ -1,0 +1,14 @@
+;; Negative conformance fixture: a clock-only function calls proc-spawn (#186).
+;; The checker must reject the module with DRG-E3004.
+(ir-module example/os-proc-from-clock
+  (version "0.1")
+  (fns
+    (ir-fn bad
+      (params (p i32) (pl i32) (a i32) (al i32) (e i32) (el i32) (f i32) (res i32))
+      (ret i32)
+      (effects alloc clock)
+      (locals (r i32))
+      (body
+        (let r i32 (proc-spawn p pl a al e el f res))
+        (return r))))
+  (exports (bad)))
