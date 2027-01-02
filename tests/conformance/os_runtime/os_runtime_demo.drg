@@ -1,0 +1,78 @@
+;; os_runtime_demo.drg: capability gated clocks, timers, process, and signal demo (#186).
+;;
+;; Exercises all 13 Core IR built-ins specified in docs/OS_RUNTIME.md on the C99 backend
+;; (include/drogen_rt.h POSIX + Win32, gated by -DDRG_ENABLE_OS).
+;; Building this module for the default Wasm target fails closed with DRG-E4001.
+
+(module os-runtime-demo
+  (version "0.1")
+  (exports op-clock-monotonic-ns op-clock-wall-utc op-sleep-ns
+           op-proc-spawn op-proc-wait op-proc-kill op-proc-close
+           op-proc-stdin op-proc-stdout op-proc-stderr
+           op-signal-watch op-signal-poll op-signal-unwatch
+           op-fs-read op-fs-write op-fs-close
+           mem-alloc mem-put-byte mem-get-byte mem-get-i32)
+  (imports)
+
+  (def-fn op-clock-monotonic-ns ((res i32)) -> i32 ! (clock alloc)
+    (clock-monotonic-ns res))
+
+  (def-fn op-clock-wall-utc ((res i32)) -> i32 ! (clock alloc)
+    (clock-wall-utc res))
+
+  (def-fn op-sleep-ns ((duration i64)) -> i32 ! (clock)
+    (sleep-ns duration))
+
+  (def-fn op-proc-spawn ((path-ptr i32) (path-len i32)
+                         (argv-ptr i32) (argv-len i32)
+                         (env-ptr i32) (env-len i32)
+                         (flags i32) (res i32)) -> i32 ! (proc alloc)
+    (proc-spawn path-ptr path-len argv-ptr argv-len env-ptr env-len flags res))
+
+  (def-fn op-proc-wait ((handle i32) (timeout-ns i64) (res i32)) -> i32 ! (proc alloc)
+    (proc-wait handle timeout-ns res))
+
+  (def-fn op-proc-kill ((handle i32) (sig i32)) -> i32 ! (proc)
+    (proc-kill handle sig))
+
+  (def-fn op-proc-close ((handle i32)) -> i32 ! (proc)
+    (proc-close handle))
+
+  (def-fn op-proc-stdin ((handle i32) (res i32)) -> i32 ! (proc alloc)
+    (proc-stdin handle res))
+
+  (def-fn op-proc-stdout ((handle i32) (res i32)) -> i32 ! (proc alloc)
+    (proc-stdout handle res))
+
+  (def-fn op-proc-stderr ((handle i32) (res i32)) -> i32 ! (proc alloc)
+    (proc-stderr handle res))
+
+  (def-fn op-signal-watch ((sig i32)) -> i32 ! (proc)
+    (signal-watch sig))
+
+  (def-fn op-signal-poll ((out-ptr i32) (out-cap i32) (count-ptr i32)) -> i32 ! (proc alloc)
+    (signal-poll out-ptr out-cap count-ptr))
+
+  (def-fn op-signal-unwatch ((sig i32)) -> i32 ! (proc)
+    (signal-unwatch sig))
+
+  (def-fn op-fs-read ((handle i32) (out-ptr i32) (out-cap i32) (res i32)) -> i32 ! (fs alloc)
+    (fs-read handle out-ptr out-cap res))
+
+  (def-fn op-fs-write ((handle i32) (data-ptr i32) (data-len i32) (res i32)) -> i32 ! (fs alloc)
+    (fs-write handle data-ptr data-len res))
+
+  (def-fn op-fs-close ((handle i32)) -> i32 ! (fs)
+    (fs-close handle))
+
+  (def-fn mem-alloc ((n i32)) -> i32 ! (alloc)
+    (alloc-bytes n))
+
+  (def-fn mem-put-byte ((addr i32) (val u32)) -> unit ! (alloc)
+    (mem-store-u8 addr val))
+
+  (def-fn mem-get-byte ((addr i32)) -> u32 ! (alloc)
+    (mem-load-u8 addr))
+
+  (def-fn mem-get-i32 ((addr i32)) -> i32 ! (alloc)
+    (mem-load-i32 addr)))

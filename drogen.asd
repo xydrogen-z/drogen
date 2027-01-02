@@ -138,6 +138,8 @@
                (:file "tests/fs-io-tests")
                ;; capability gated TCP/UDP sockets and polling (#185)
                (:file "tests/net-io-tests")
+               ;; capability gated clocks, timers, process spawning, signals (#186)
+               (:file "tests/os-runtime-tests")
                (:file "tests/suite"))
   :perform (test-op (o s)
              (uiop:symbol-call :drogen/tests :run)))

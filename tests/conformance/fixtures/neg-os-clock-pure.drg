@@ -1,0 +1,14 @@
+;; Negative conformance fixture: a pure function calls clock-monotonic-ns (#186).
+;; The checker must reject the module with DRG-E3004.
+(ir-module example/os-clock-pure
+  (version "0.1")
+  (fns
+    (ir-fn bad
+      (params (res i32))
+      (ret i32)
+      (effects pure)
+      (locals (r i32))
+      (body
+        (let r i32 (clock-monotonic-ns res))
+        (return r))))
+  (exports (bad)))

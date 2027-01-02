@@ -1,0 +1,14 @@
+;; Negative conformance fixture: a proc-only function calls sleep-ns (#186).
+;; The checker must reject the module with DRG-E3004.
+(ir-module example/os-sleep-from-proc
+  (version "0.1")
+  (fns
+    (ir-fn bad
+      (params (d i64))
+      (ret i32)
+      (effects proc)
+      (locals (r i32))
+      (body
+        (let r i32 (sleep-ns d))
+        (return r))))
+  (exports (bad)))

@@ -1071,10 +1071,24 @@
     ("udp-send" "drg_net_udp_send" 5)
     ("udp-recv" "drg_net_udp_recv" 5)
     ("sock-close" "drg_net_sock_close" 1)
-    ("poll" "drg_net_poll" 5))
-  "The capability gated fs, env, and net host shims of issues #75, #184, and #185: the
-  Core IR name, the include/drogen_rt.h helper each one reaches, and the number of i32 word
-  arguments it takes.")
+    ("poll" "drg_net_poll" 5)
+    ;; capability gated clocks, timers, processes, and signals (issue #186, docs/OS_RUNTIME.md)
+    ("clock-monotonic-ns" "drg_clock_monotonic_ns" 1)
+    ("clock-wall-utc" "drg_clock_wall_utc" 1)
+    ("sleep-ns" "drg_sleep_ns" 1)
+    ("proc-spawn" "drg_proc_spawn" 8)
+    ("proc-wait" "drg_proc_wait" 3)
+    ("proc-kill" "drg_proc_kill" 2)
+    ("proc-close" "drg_proc_close" 1)
+    ("proc-stdin" "drg_proc_stdin" 2)
+    ("proc-stdout" "drg_proc_stdout" 2)
+    ("proc-stderr" "drg_proc_stderr" 2)
+    ("signal-watch" "drg_signal_watch" 1)
+    ("signal-poll" "drg_signal_poll" 3)
+    ("signal-unwatch" "drg_signal_unwatch" 1))
+  "The capability gated fs, env, net, clock, and proc host shims of issues #75, #184, #185,
+  and #186: the Core IR name, the include/drogen_rt.h helper each one reaches, and the
+  number of word arguments it takes.")
 
 (defun c99-host-entry (name)
   "The *c99-host-builtins* entry of name, or nil."
