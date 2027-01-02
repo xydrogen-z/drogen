@@ -107,6 +107,7 @@ const CASES = [
   ["atom", "foo"],
   ["dotted", "(i32.add x 1i32)"],
   ["qualified", "(mod/fn a)"],
+  ["qualified-three", "(a/b/c a)"],
   ["punct", "(-> !)"],
   ["keyword", "(:a :b-c)"],
   ["bool-unit", "(#t #f #unit)"],
@@ -162,7 +163,8 @@ const CASES = [
   ["err-symbol-trailing-dot", "(foo.)"],
   ["err-symbol-double-dash", "(a--b)"],
   ["err-symbol-double-dot", "(a..b)"],
-  ["err-symbol-two-slashes", "(a/b/c)"],
+  ["err-symbol-three-slashes", "(a/b/c/d)"],
+  ["err-symbol-empty-segment", "(a//b)"],
   ["err-symbol-no-prefix", "(/b)"],
   ["err-symbol-leading-dot", "(.a)"],
 ];

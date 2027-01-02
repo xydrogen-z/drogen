@@ -25,7 +25,7 @@
 ;;   whitespace        space, tab, LF, CR, form feed
 ;;   comments          ";;" to the end of the line; a single ";" is DRG-E1004
 ;;   delimiters        "(" ")" for lists, "[" "]" for bracket lists and byte vectors
-;;   atoms             symbols (lowercase, digits, "_", "-", ".", at most one "/"),
+;;   atoms             symbols (lowercase, digits, "_", "-", ".", at most two "/"),
 ;;                     "->" and "!", keywords ":name", typed integers ("42i32", "-7i64",
 ;;                     "5u32", "9u64"), typed floats ("1.5f64", "2.0f32", "-3.0e-2f64")
 ;;   dispatch          "#t", "#f", "#unit", and "#b[0 1 255]"
@@ -379,16 +379,25 @@
                   ok
                   (recur (i32.add i 1i32) (rd-name-pos-ok ctx start end i)))))))
 
-  ;; valid-symbol-name-p of src/reader/reader.lisp: one optional "/" that splits the text
-  ;; into two valid names.
+  ;; valid-symbol-name-p of src/reader/reader.lisp: one, two, or three valid names joined by
+  ;; at most two qualifier slashes. The two segment form is the module qualified reference
+  ;; mod/fn of docs/SPEC.md section 4.6 and the type qualified reference Type/member of
+  ;; docs/ASSOCIATED_FUNCTIONS.md section 2.5; the three segment form is mod/Type/method.
+  ;; A third slash, and a segment that is not a valid name, such as the empty text after a
+  ;; trailing slash, are rejected.
   (def-fn rd-valid-symbol-name ((ctx i32) (start i32) (end i32)) -> bool ! (alloc)
-    (let [(slash i32 (rd-find-byte ctx start end 47i32))]
-      (if (i32.lt-s slash 0i32)
+    (let [(s1 i32 (rd-find-byte ctx start end 47i32))]
+      (if (i32.lt-s s1 0i32)
           (rd-valid-name ctx start end)
-          (if (i32.ge-s (rd-find-byte ctx (i32.add slash 1i32) end 47i32) 0i32)
-              #f
-              (bool.and (rd-valid-name ctx start slash)
-                        (rd-valid-name ctx (i32.add slash 1i32) end))))))
+          (let [(s2 i32 (rd-find-byte ctx (i32.add s1 1i32) end 47i32))]
+            (if (i32.lt-s s2 0i32)
+                (bool.and (rd-valid-name ctx start s1)
+                          (rd-valid-name ctx (i32.add s1 1i32) end))
+                (if (i32.ge-s (rd-find-byte ctx (i32.add s2 1i32) end 47i32) 0i32)
+                    #f
+                    (bool.and (rd-valid-name ctx start s1)
+                              (bool.and (rd-valid-name ctx (i32.add s1 1i32) s2)
+                                        (rd-valid-name ctx (i32.add s2 1i32) end)))))))))
 
   ;; ------------------------------------------------------------------------------------
   ;; Numeric literal validation (SPEC sections 2.5 and 2.6)
