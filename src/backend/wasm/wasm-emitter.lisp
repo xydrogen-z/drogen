@@ -367,6 +367,10 @@
     ;; to linear memory, exactly like an enum value of issue #63, so their WebAssembly
     ;; value type is i32 and the payload bytes live behind that address.
     ((not (null (nth-value 0 (ir-opt-res-parts type-text)))) #x7F)
+    ;; Ownership wrappers of issue #180 carry zero runtime overhead: their value
+    ;; representation is identical to their wrapped payload type.
+    ((ir-ownership-type-p type-text)
+     (wasm-value-type (ir-ownership-inner-type type-text)))
     ;; A (ptr T) and a (mut-ptr T) value of issue #169 are one i32 byte offset into linear
     ;; memory, which is the rep of docs/ABI.md section 5.1, so their WebAssembly value
     ;; type is i32 whatever the pointee type is.
@@ -1242,6 +1246,8 @@
       ((string= head "ptr-diff") (wasm-lower-ptr-diff node))
       ((string= head "slice-sub") (wasm-lower-slice-sub node))
       ((string= head "raw-cast") (wasm-lower-raw-cast node))
+      ((member head '("borrow" "borrow-mut") :test #'string=)
+       (wasm-lower-atom (second kids) wanted))
       ((string= head "const") (wasm-lower-const node))
       ((string= head "global-get") (wasm-lower-global-get node))
       ((string= head "global-set") (wasm-lower-global-set node))
@@ -2730,6 +2736,7 @@
          ((string= head "unreachable") (list (list "unreachable")))
          ((string= head "trap") (list (list "unreachable")))
          ((string= head "fuel-tick") (wasm-lower-fuel-tick node))
+         ((member head '("scope-enter" "scope-exit") :test #'string=) '())
          ((string= head "call")
           (let ((instructions (wasm-lower-call node))
                 (ret (wasm-call-return-type node)))

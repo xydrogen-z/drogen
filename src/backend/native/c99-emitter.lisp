@@ -175,6 +175,10 @@
     ;; to linear memory, exactly like an enum value of issue #63, so their C99 type is the
     ;; int32_t address the constructors of issue #64 hand back.
     ((not (null (nth-value 0 (ir-opt-res-parts type-text)))) "int32_t")
+    ;; Ownership wrappers of issue #180 carry zero runtime overhead: their C99 type is
+    ;; identical to their wrapped payload type.
+    ((ir-ownership-type-p type-text)
+     (c99-type-name (ir-ownership-inner-type type-text)))
     ;; A (ptr T) and a (mut-ptr T) value of issue #169 are one int32_t byte offset into
     ;; linear memory, which is the rep of docs/ABI.md section 5.1, so their C99 type is
     ;; the int32_t address the pointer helpers take and hand back.
@@ -335,6 +339,8 @@
       ((member head '("ptr-offset" "ptr-sub" "ptr-diff" "slice-sub") :test #'string=)
        (c99-pointer-arith-expression node))
       ((string= head "raw-cast") (c99-raw-cast-expression node))
+      ((member head '("borrow" "borrow-mut") :test #'string=)
+       (c99-expression (second kids)))
       ((c99-opt-res-constructor-p head) (c99-opt-res-constructor-text node))
       ((c99-arena-builtin-p head) (c99-arena-expression head (rest kids) node))
       ((string= head "const") (c99-const-expression node))
@@ -1628,15 +1634,16 @@
 
 (defun c99-tagged-make-helper (payload-type)
   "The include/drogen_rt.h constructor helper of one payload type, or nil."
-  (cond
-    ((string= payload-type "unit") "drg_tagged_make_unit")
-    ((member payload-type '("i32" "bool") :test #'string=) "drg_tagged_make_i32")
-    ((string= payload-type "u32") "drg_tagged_make_u32")
-    ((string= payload-type "i64") "drg_tagged_make_i64")
-    ((string= payload-type "u64") "drg_tagged_make_u64")
-    ((string= payload-type "f32") "drg_tagged_make_f32")
-    ((string= payload-type "f64") "drg_tagged_make_f64")
-    (t nil)))
+  (let ((base (if (stringp payload-type) (ir-unwrap-ownership-type payload-type) payload-type)))
+    (cond
+      ((string= base "unit") "drg_tagged_make_unit")
+      ((member base '("i32" "bool") :test #'string=) "drg_tagged_make_i32")
+      ((string= base "u32") "drg_tagged_make_u32")
+      ((string= base "i64") "drg_tagged_make_i64")
+      ((string= base "u64") "drg_tagged_make_u64")
+      ((string= base "f32") "drg_tagged_make_f32")
+      ((string= base "f64") "drg_tagged_make_f64")
+      (t nil))))
 
 (defun c99-opt-res-constructor-text (node)
   "The C99 expression text of one opt or res constructor.
@@ -1787,6 +1794,7 @@
            ((member head '("unreachable" "trap") :test #'string=)
             (list (format nil "~Adrg_trap(\"unreachable\");" indent)))
            ((string= head "fuel-tick") (c99-fuel-tick-lines node level))
+           ((member head '("scope-enter" "scope-exit") :test #'string=) '())
            ((member head '("then" "else") :test #'string=)
             (c99-body-lines (rest kids) level))
            ((string= head "call")

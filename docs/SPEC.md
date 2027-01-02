@@ -840,6 +840,44 @@ parameter statically. The full specification is [TRAITS.md](TRAITS.md).
   overhead (no vtable, no fat pointer, no indirect dispatch). Modules without traits,
   impls, bounds, or imported trait references pass through unchanged (`eq`).
 
+### 4.13 Linear ownership and borrowing (#180)
+
+**Implemented (issue #180).** Explicit single-owner linear move checking and static
+borrowing are implemented across `src/lower/lower.lisp`, `src/generics.lisp`,
+`src/checker/ir-checker.lisp`, and both backends with zero runtime overhead (no GC, no
+reference count, no runtime borrow checker). Modules without ownership types or borrow
+expressions pass through unchanged (`eq` / byte-identical). The complete specification is
+[OWNERSHIP.md](OWNERSHIP.md).
+
+- **Surface types and expressions.** `(own T)`, `(borrow T)`, `(borrow-mut T)` are added
+  to the type grammar, and `(borrow expr)` and `(borrow-mut expr)` are added to the
+  expression grammar. No undocumented synonyms and no implicit coercions exist among
+  `own`, `borrow`, `borrow-mut`, and plain `T`. Ownership wrappers are preserved through
+  generics monomorphization, `let`, `loop`/`recur`, `match`, `try`, and `defer`.
+- **Single-owner linear/affine semantics.** `(own T)` (and any aggregate, `opt`, or `res`
+  containing `(own T)`) is linear and has at most one live owner binding. Assignment,
+  call arguments, `return`, `global-set`, `closure-make`, `match`, `try`, and `recur`
+  move the value and leave the source dead. Reuse or double move is `DRG-E3003`. Unused
+  owners are disposed at lexical scope exit in reverse declaration order, after inner
+  scopes and LIFO `defer`s. Partial moves out of owned aggregates are rejected with
+  `DRG-E3003`.
+- **Borrowing and the XOR rule.** `(borrow T)` is read-only and copyable with owner
+  provenance. `(borrow-mut T)` is exclusive and non-copyable. Over overlapping live
+  ranges (including nested lexical scopes and reborrows), any number of shared borrows
+  may coexist, or at most one exclusive borrow, never both (`DRG-E3003`). Moving an
+  owner while any borrow of it is live is `DRG-E3003`.
+- **Escape rule.** A borrow MUST NOT outlive its owner. Returning a borrow (directly or
+  wrapped in `res`, `opt`, `own`, aggregates, or closures), storing a borrow in a module
+  global or heap/arena aggregate, capturing a borrow in a closure, or propagating a
+  borrowed error via `try` is rejected with `DRG-E3003`.
+- **Control flow and effects.** `loop`/`recur` moves owned bindings into the next
+  iteration and rejects double moves of outer owners across `recur` (`DRG-E3003`).
+  `match` consumes an owned scrutinee once and rejects matching while borrowed
+  (`DRG-E3003`). `try` moves `ok`/`err` payloads and rejects propagating borrowed error
+  types (`DRG-E3003`). `(defer expr)` may borrow an enclosing owner or move a same- or
+  inner-scope owner, and MUST NOT move an enclosing-scope owner (`DRG-E3003`). Missing
+  effects required by disposal or deferred cleanup are rejected with `DRG-E3004`.
+
 ## 5. Formal EBNF Grammar (v0.1)
 
 Tokens are the categories of Section 2. `Digit`, `Lower` are ASCII classes. `{ x }` is repetition
@@ -876,7 +914,10 @@ matched against whole tokens, not character prefixes.
                     | "(" "slice" type ")"
                     | "(" "array" type int-literal ")"
                     | "(" "opt" type ")"
-                    | "(" "res" type type ")" ;
+                    | "(" "res" type type ")"
+                    | "(" "own" type ")"
+                    | "(" "borrow" type ")"
+                    | "(" "borrow-mut" type ")" ;
 
     primitive       = "unit" | "bool" | "i32" | "i64" | "u32" | "u64"
                     | "f32" | "f64" | "str" | "bytes" ;
@@ -900,6 +941,8 @@ matched against whole tokens, not character prefixes.
                     | "(" "do" expr { expr } ")"
                     | "(" "try" expr param param expr ")"
                     | "(" "defer" expr ")"
+                    | "(" "borrow" expr ")"
+                    | "(" "borrow-mut" expr ")"
                     | "(" symbol { expr } ")" ;
 
     binding-list    = "[" { binding } "]" ;

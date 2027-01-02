@@ -61,7 +61,7 @@
     ;; a bracket list too, as (fn [i32] -> i32 ! (pure)) does, so they never name a
     ;; generic declaration either. The closure type of issue #88 spells its parameters the
     ;; same way.
-    "fn" "closure" "opt" "res" "slice")
+    "fn" "closure" "opt" "res" "slice" "own" "borrow" "borrow-mut")
   "The form heads that never name a generic declaration, so a list headed by one of them
    is never read as an instantiation site even when its second element is a bracket
    list, as the binding list of a let is.")
@@ -151,15 +151,47 @@
                 (flush-current)
                 (values (nreverse params) (nreverse bounds) t nil nil)))))))
 
+(defun generics-ownership-type-arg-p (node)
+  "True when NODE is a surface ownership type argument (own T), (borrow T), or
+   (borrow-mut T) of issue #180."
+  (and (node-list-p node)
+       (eq (ast-node-kind node) :list)
+       (let ((kids (node-children node)))
+         (and (= (length kids) 2)
+              (member (node-symbol-name (first kids))
+                      '("own" "borrow" "borrow-mut") :test #'string=)
+              (or (not (null (node-symbol-name (second kids))))
+                  (generics-ownership-type-arg-p (second kids)))))))
+
+(defun generics-type-arg-mangle (node)
+  "The canonical mangle segment for a type argument node."
+  (cond
+    ((node-symbol-name node) (node-symbol-name node))
+    ((generics-ownership-type-arg-p node)
+     (let ((kids (node-children node)))
+       (format nil "~A_~A"
+               (substitute #\_ #\- (node-symbol-name (first kids)))
+               (generics-type-arg-mangle (second kids)))))
+    (t nil)))
+
+(defun generics-type-arg-base-name (node)
+  "The concrete base type name inside a type argument node (unwrapping ownership)."
+  (cond
+    ((node-symbol-name node) (node-symbol-name node))
+    ((generics-ownership-type-arg-p node)
+     (generics-type-arg-base-name (second (node-children node))))
+    (t nil)))
+
 (defun generics-type-arg-names (bracket)
-  "The (values names ok) of a bracket list of bare type names. OK is false when the node
-   is not a bracket list, when it is empty, or when an element is not a bare symbol."
+  "The (values names ok) of a bracket list of concrete type arguments. OK is false when
+   the node is not a bracket list, when it is empty, or when an element is neither a bare
+   symbol nor an ownership wrapper type argument."
   (if (not (generics-bracket-p bracket))
       (values nil nil)
       (let ((names '())
             (ok t))
         (dolist (child (node-children bracket))
-          (let ((name (node-symbol-name child)))
+          (let ((name (generics-type-arg-mangle child)))
             (if name (push name names) (setf ok nil))))
         (values (nreverse names) (and ok (not (null names)))))))
 
@@ -190,7 +222,8 @@
   (mangled "" :type string)
   (kind :fn)
   (name "" :type string)
-  (type-names '() :type list))
+  (type-names '() :type list)
+  (type-nodes '() :type list))
 
 (defstruct generics-context
   "The state of one monomorphization run."
@@ -298,9 +331,10 @@
     ((null node) node)
     ((eq (ast-node-kind node) :symbol)
      (let ((replacement (cdr (assoc (ast-node-value node) substitutions :test #'string=))))
-       (if replacement
-           (make-ast-node :symbol replacement (ast-node-span node))
-           node)))
+       (cond
+         ((null replacement) node)
+         ((ast-node-p replacement) replacement)
+         (t (make-ast-node :symbol replacement (ast-node-span node))))))
     ((node-list-p node)
      (let* ((children (node-children node))
             ;; a list whose head is a symbol is an operator form, so its head is left
@@ -395,15 +429,18 @@
                         :found (format nil "~D elements" (length children))
                         :message (format nil "The generic struct ~A is instantiated in a type position, which takes no value argument." name)
                         :repair-hint "write the type argument list right after the struct name"))
-        ((notevery (lambda (one) (gethash one (generics-context-type-names context)))
-                   type-names)
+        ((notevery (lambda (arg-node)
+                     (let ((base (generics-type-arg-base-name arg-node)))
+                       (and base (gethash base (generics-context-type-names context)))))
+                   (node-children (second children)))
          (generics-diag (second children) "DRG-E3003"
                         :expected "a concrete scalar or declared struct type name"
                         :found (format nil "the type argument ~A"
                                         (find-if-not (lambda (one)
                                                        (gethash one (generics-context-type-names
                                                                      context)))
-                                                     type-names))
+                                                     (mapcar #'generics-type-arg-base-name
+                                                             (node-children (second children)))))
                         :message (format nil "The type argument of ~A is not a concrete type name of this module." name)
                         :repair-hint "use one of unit, bool, i32, i64, u32, u64, f32, f64, str, bytes, or a declared struct"))
         (t
@@ -417,7 +454,8 @@
                      (make-generics-request :mangled mangled
                                             :kind (if fn-template :fn :struct)
                                             :name name
-                                            :type-names type-names))
+                                            :type-names type-names
+                                            :type-nodes (copy-list (node-children (second children)))))
                (push mangled (generics-context-pending context))))
            (when (generics-context-aborted context)
              (generics-diag node "DRG-E3003"
@@ -442,8 +480,15 @@
   (let* ((template-table (generics-template-pool context (generics-request-kind request)))
          (template (gethash (generics-request-name request) template-table)))
     (when template
-      (let* ((substitutions (mapcar #'cons (generics-template-params template)
-                                    (generics-request-type-names request)))
+      (let* ((type-args (or (generics-request-type-nodes request)
+                            (generics-request-type-names request)))
+             (substitutions (mapcar #'cons (generics-template-params template)
+                                    (mapcar (lambda (arg)
+                                              (if (and (ast-node-p arg)
+                                                       (node-symbol-name arg))
+                                                  (node-symbol-name arg)
+                                                  arg))
+                                            type-args)))
              (mangled (generics-request-mangled request))
              (member (generics-instantiate-node template mangled substitutions)))
         (setf (gethash mangled (generics-context-specializations context)) member)
