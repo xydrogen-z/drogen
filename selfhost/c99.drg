@@ -1,0 +1,1420 @@
+;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; selfhost/c99.drg: cleanroom self-hosted strict C99 emitter (issue #193).
+;;
+;; This is the stage-1 strict C99 emitter of docs/SELF_HOSTING.md and
+;; docs/SELFHOST_COVERAGE.md. It is pure Drogen: a single v0.1 surface module with an
+;; empty import list whose only state lives in linear memory, and it consumes the exact
+;; 40 byte node table of selfhost/reader.drg, the same table selfhost/checker.drg and
+;; selfhost/wasm.drg consume.
+;;
+;; It mirrors the emitter subset of selfhost/wasm.drg one to one: the scalar function
+;; subset of the v0.1 Core IR with params, locals, let, if/else, call, return, and the
+;; typed arithmetic, bitwise, comparison, and boolean operators. The emitted unit is
+;; strict C99 that names the explicit runtime helpers of include/drogen_rt.h instead of
+;; relying on a bare C operator, so every wrapping integer operation, every trapping
+;; division, and every signed right shift has one defined meaning that matches the
+;; WebAssembly semantics of selfhost/wasm.drg.
+;;
+;; Memory layout inside the single 64 KiB page of docs/ABI.md section 3.3:
+;;
+;;   0xD000 - 0xD0FF   emitter context block
+;;   0xC000 - 0xC5FF   function table (48 bytes per function, 32 entries)
+;;
+;; Context cells at 0xD000 (53248):
+;;   +0  nodes       +4  root        +8  src         +12 bound
+;;   +16 fn-count    +20 err code    +24 out pos     +28 out cap
+;;   +32 out base    +40 cur-fn      +44 member scratch (params)
+;;   +48 member scratch (ret)        +52 member scratch (locals)
+;;   +56 member scratch (body)       +60 indent level
+;;
+;; Error codes in the err cell:
+;;   0   still emitting
+;;   1   the output buffer is too small (sh-c99-emit returns -1)
+;;   2   an unsupported or malformed node (sh-c99-emit returns -3)
+;;
+;; Node records (40 bytes, node index times 40 from the node table base), shared with
+;; selfhost/reader.drg:
+;;   +0 kind          +4 span-start   +8 span-end     +12 line     +16 col
+;;   +20 payload-ptr  +24 payload-len +28 first-child +32 next-sibling  (+36 padding)
+;;
+;; The emitted translation unit is deterministic: it starts with one fixed comment line
+;; and the drogen_rt.h include, then one forward declaration per function in source
+;; order, then one definition per function in source order, with parameters, locals, and
+;; statements in source order. Names are mapped onto C identifiers by the fixed escape
+;; table of this module, so no hash table walk, no timestamp, and no host path can reach
+;; the output bytes.
+;;
+;; Exported entry points:
+;;   sh-c99-bind(nodes-ptr, root-head, src-ptr) -> i32   0
+;;   sh-c99-emit(out-ptr, out-cap) -> i32   byte count, or -1 overflow, -2 unbound,
+;;                                          -3 unsupported or malformed node
+;;   sh-c99-peek(addr) -> u32
+;;   sh-c99-poke(addr, b) -> unit
+
+(module selfhost-c99
+  (version "0.1")
+  (exports sh-c99-bind sh-c99-emit sh-c99-peek sh-c99-poke)
+  (imports)
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Context cells at 0xD000 (53248)
+  ;; ------------------------------------------------------------------------------------
+
+  (def-fn c9-get ((off i32)) -> i32 ! (alloc)
+    (mem-load-i32 (i32.add 53248i32 off)))
+
+  (def-fn c9-put ((off i32) (v i32)) -> unit ! (alloc)
+    (mem-store-i32 (i32.add 53248i32 off) v))
+
+  (def-fn sh-c99-bind ((nodes i32) (root i32) (src i32)) -> i32 ! (alloc)
+    (let [(u0 unit (c9-put 0i32 nodes))
+          (u1 unit (c9-put 4i32 root))
+          (u2 unit (c9-put 8i32 src))
+          (u3 unit (c9-put 12i32 1i32))
+          (u4 unit (c9-put 16i32 0i32))
+          (u5 unit (c9-put 20i32 0i32))
+          (u6 unit (c9-put 24i32 0i32))
+          (u7 unit (c9-put 28i32 0i32))
+          (u8 unit (c9-put 32i32 0i32))
+          (u9 unit (c9-put 40i32 -1i32))
+          (ua unit (c9-put 60i32 0i32))]
+      0i32))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Node table accessors
+  ;; ------------------------------------------------------------------------------------
+
+  (def-fn c9-addr ((idx i32)) -> i32 ! (alloc)
+    (i32.add (c9-get 0i32) (i32.mul idx 40i32)))
+
+  (def-fn c9-field ((idx i32) (off i32)) -> i32 ! (alloc)
+    (mem-load-i32 (i32.add (c9-addr idx) off)))
+
+  (def-fn c9-kind ((idx i32)) -> i32 ! (alloc)
+    (c9-field idx 0i32))
+
+  (def-fn c9-pp ((idx i32)) -> i32 ! (alloc)
+    (c9-field idx 20i32))
+
+  (def-fn c9-pl ((idx i32)) -> i32 ! (alloc)
+    (c9-field idx 24i32))
+
+  (def-fn c9-child ((idx i32)) -> i32 ! (alloc)
+    (c9-field idx 28i32))
+
+  (def-fn c9-next ((idx i32)) -> i32 ! (alloc)
+    (c9-field idx 32i32))
+
+  (def-fn c9-pbyte ((ptr i32) (i i32)) -> i32 ! (alloc)
+    (u32.to-i32 (mem-load-u8 (i32.add ptr i))))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Output buffer primitives
+  ;; ------------------------------------------------------------------------------------
+
+  ;; Record an error code unless one is already recorded, and report failure.
+  (def-fn c9-err ((v i32)) -> bool ! (alloc)
+    (if (i32.eq (c9-get 20i32) 0i32)
+        (let [(u unit (c9-put 20i32 v))] #f)
+        #f))
+
+  ;; Write one byte of output. A sticky error turns every later write into a no-op, so
+  ;; the callers of this module never thread a status value.
+  (def-fn c9-b ((b i32)) -> bool ! (alloc)
+    (if (i32.ne (c9-get 20i32) 0i32)
+        #f
+        (let [(p i32 (c9-get 24i32))
+              (cap i32 (c9-get 28i32))]
+          (if (i32.ge-s p cap)
+              (c9-err 1i32)
+              (let [(u unit (mem-store-u8 (i32.add (c9-get 32i32) p) (i32.to-u32 b)))]
+                (let [(u2 unit (c9-put 24i32 (i32.add p 1i32)))]
+                  #t))))))
+
+  ;; Copy the whole payload of one literal byte vector into the output buffer.
+  (def-fn c9-txt ((s bytes)) -> bool ! (alloc)
+    (loop [(i i32 0i32) (n i32 (bytes-len s))]
+      (if (i32.ge-s i n)
+          #t
+          (if (c9-b (u32.to-i32 (bytes-get s i)))
+              (recur (i32.add i 1i32) n)
+              #f))))
+
+  ;; Copy LEN bytes of one payload slice into the output buffer.
+  (def-fn c9-copy ((ptr i32) (len i32)) -> bool ! (alloc)
+    (loop [(i i32 0i32)]
+      (if (i32.ge-s i len)
+          #t
+          (if (c9-b (c9-pbyte ptr i))
+              (recur (i32.add i 1i32))
+              #f))))
+
+  ;; Write the indentation of the current statement level, two spaces per level.
+  (def-fn c9-indent () -> bool ! (alloc)
+    (loop [(i i32 0i32)]
+      (if (i32.ge-s i (i32.mul (c9-get 60i32) 2i32))
+          #t
+          (if (c9-b 32i32)
+              (recur (i32.add i 1i32))
+              #f))))
+
+  ;; End one statement line and indent the next one.
+  (def-fn c9-nl () -> bool ! (alloc)
+    (c9-b 10i32))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Identifiers: the fixed escape table, the same shape the stage0 C99 backend uses
+  ;; ------------------------------------------------------------------------------------
+
+  ;; True for one alphanumeric byte, which is copied verbatim into a C identifier.
+  (def-fn c9-alnum-p ((b i32)) -> bool ! (pure)
+    (if (bool.and (i32.ge-s b 97i32) (i32.le-s b 122i32))
+        #t
+        (if (bool.and (i32.ge-s b 65i32) (i32.le-s b 90i32))
+            #t
+            (bool.and (i32.ge-s b 48i32) (i32.le-s b 57i32)))))
+
+  (def-fn c9-hex-dig ((d i32)) -> bool ! (alloc)
+    (c9-b (if (i32.lt-s d 10i32) (i32.add 48i32 d) (i32.add 87i32 d))))
+
+  ;; One byte of a C identifier: alphanumerics verbatim, everything else as _xNNNN.
+  (def-fn c9-esc-byte ((b i32)) -> bool ! (alloc)
+    (if (c9-alnum-p b)
+        (c9-b b)
+        (if (c9-txt #b[95 120])
+            (if (c9-hex-dig (i32.and (i32.shr-u b 12i32) 15i32))
+                (if (c9-hex-dig (i32.and (i32.shr-u b 8i32) 15i32))
+                    (if (c9-hex-dig (i32.and (i32.shr-u b 4i32) 15i32))
+                        (c9-hex-dig (i32.and b 15i32))
+                        #f)
+                    #f)
+                #f)
+            #f)))
+
+  (def-fn c9-esc-run ((ptr i32) (len i32)) -> bool ! (alloc)
+    (loop [(i i32 0i32)]
+      (if (i32.ge-s i len)
+          #t
+          (if (c9-esc-byte (c9-pbyte ptr i))
+              (recur (i32.add i 1i32))
+              #f))))
+
+  ;; Emit the prefix literal of one identifier and then its escaped payload bytes.
+  (def-fn c9-ident ((txt bytes) (ptr i32) (len i32)) -> bool ! (alloc)
+    (if (c9-txt txt)
+        (c9-esc-run ptr len)
+        #f))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Name comparison over payload slices
+  ;; ------------------------------------------------------------------------------------
+
+  (def-fn c9-seq-eq ((ptr i32) (len i32) (t bytes)) -> bool ! (alloc)
+    (loop [(i i32 0i32)]
+      (if (i32.ne len (bytes-len t))
+          #f
+          (if (i32.ge-s i len)
+              #t
+              (if (i32.ne (c9-pbyte ptr i) (u32.to-i32 (bytes-get t i)))
+                  #f
+                  (recur (i32.add i 1i32)))))))
+
+  (def-fn c9-bytes-eq ((p1 i32) (l1 i32) (p2 i32) (l2 i32)) -> bool ! (alloc)
+    (loop [(i i32 0i32)]
+      (if (i32.ne l1 l2)
+          #f
+          (if (i32.ge-s i l1)
+              #t
+              (if (i32.ne (c9-pbyte p1 i) (c9-pbyte p2 i))
+                  #f
+                  (recur (i32.add i 1i32)))))))
+
+  ;; True when NODE is a symbol node whose payload equals the literal T.
+  (def-fn c9-sym-eq ((node i32) (t bytes)) -> bool ! (alloc)
+    (if (i32.lt-s node 0i32)
+        #f
+        (if (i32.ne (c9-kind node) 3i32)
+            #f
+            (c9-seq-eq (c9-pp node) (c9-pl node) t))))
+
+  (def-fn c9-find-byte ((ptr i32) (len i32) (want i32)) -> i32 ! (alloc)
+    (loop [(i i32 0i32)]
+      (if (i32.ge-s i len)
+          -1i32
+          (if (i32.eq (c9-pbyte ptr i) want)
+              i
+              (recur (i32.add i 1i32))))))
+
+  ;; True when the last two bytes of a payload slice are C0 then C1.
+  (def-fn c9-tail2-p ((ptr i32) (len i32) (c0 i32) (c1 i32)) -> bool ! (alloc)
+    (if (i32.lt-s len 2i32)
+        #f
+        (bool.and (i32.eq (c9-pbyte ptr (i32.sub len 2i32)) c0)
+                  (i32.eq (c9-pbyte ptr (i32.sub len 1i32)) c1))))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Scalar type codes, matching selfhost/wasm.drg
+  ;;   1 unit  2 bool  3 i32  4 i64  5 u32  6 u64  7 f32  8 f64  9 str  10 bytes
+  ;; ------------------------------------------------------------------------------------
+
+  (def-fn c9-slice-code ((ptr i32) (len i32)) -> i32 ! (alloc)
+    (if (c9-seq-eq ptr len #b[105 51 50])
+        3i32
+        (if (c9-seq-eq ptr len #b[105 54 52])
+            4i32
+            (if (c9-seq-eq ptr len #b[117 51 50])
+                5i32
+                (if (c9-seq-eq ptr len #b[117 54 52])
+                    6i32
+                    (if (c9-seq-eq ptr len #b[102 51 50])
+                        7i32
+                        (if (c9-seq-eq ptr len #b[102 54 52])
+                            8i32
+                            (if (c9-seq-eq ptr len #b[98 111 111 108])
+                                2i32
+                                (if (c9-seq-eq ptr len #b[117 110 105 116])
+                                    1i32
+                                    (if (c9-seq-eq ptr len #b[115 116 114])
+                                        9i32
+                                        (if (c9-seq-eq ptr len #b[98 121 116 101 115])
+                                            10i32
+                                            0i32)))))))))))
+
+  (def-fn c9-type-code ((node i32)) -> i32 ! (alloc)
+    (if (bool.or (i32.lt-s node 0i32) (i32.ne (c9-kind node) 3i32))
+        0i32
+        (c9-slice-code (c9-pp node) (c9-pl node))))
+
+  ;; The C99 type of one scalar type code.
+  (def-fn c9-ctype ((code i32)) -> bool ! (alloc)
+    (if (i32.eq code 1i32)
+        (c9-txt #b[118 111 105 100])
+        (if (i32.eq code 2i32)
+            (c9-txt #b[105 110 116 51 50 95 116])
+            (if (i32.eq code 3i32)
+                (c9-txt #b[105 110 116 51 50 95 116])
+                (if (i32.eq code 4i32)
+                    (c9-txt #b[105 110 116 54 52 95 116])
+                    (if (i32.eq code 5i32)
+                        (c9-txt #b[117 105 110 116 51 50 95 116])
+                        (if (i32.eq code 6i32)
+                            (c9-txt #b[117 105 110 116 54 52 95 116])
+                            (if (i32.eq code 7i32)
+                                (c9-txt #b[102 108 111 97 116])
+                                (c9-txt #b[100 111 117 98 108 101])))))))))
+
+  ;; The signed C99 cast type of one integer width: 3 and 5 are 32 bit, 4 and 6 are 64.
+  (def-fn c9-signed-cast ((code i32)) -> bool ! (alloc)
+    (if (i32.eq code 4i32)
+        (c9-txt #b[105 110 116 54 52 95 116])
+        (if (i32.eq code 6i32)
+            (c9-txt #b[105 110 116 54 52 95 116])
+            (c9-txt #b[105 110 116 51 50 95 116]))))
+
+  (def-fn c9-unsigned-cast ((code i32)) -> bool ! (alloc)
+    (if (i32.eq code 4i32)
+        (c9-txt #b[117 105 110 116 54 52 95 116])
+        (if (i32.eq code 6i32)
+            (c9-txt #b[117 105 110 116 54 52 95 116])
+            (c9-txt #b[117 105 110 116 51 50 95 116]))))
+
+  ;; The helper family prefix of one integer width: "i32" or "i64".
+  (def-fn c9-width-name ((code i32)) -> bool ! (alloc)
+    (if (i32.eq code 4i32)
+        (c9-txt #b[105 54 52])
+        (if (i32.eq code 6i32)
+            (c9-txt #b[105 54 52])
+            (c9-txt #b[105 51 50]))))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Function table at 0xC000 (49152), 48 bytes per function
+  ;;   +0 name-ptr  +4 name-len  +8 fn-node  +12 params-node  +16 locals-node
+  ;;   +20 body-node  +24 ret-code  +28 param-count
+  ;; ------------------------------------------------------------------------------------
+
+  (def-fn c9-fn-count () -> i32 ! (alloc)
+    (c9-get 16i32))
+
+  (def-fn c9-cur-fn () -> i32 ! (alloc)
+    (c9-get 40i32))
+
+  (def-fn c9-fn-addr ((idx i32)) -> i32 ! (alloc)
+    (i32.add 49152i32 (i32.mul idx 48i32)))
+
+  (def-fn c9-fn-get ((idx i32) (off i32)) -> i32 ! (alloc)
+    (mem-load-i32 (i32.add (c9-fn-addr idx) off)))
+
+  (def-fn c9-fn-put ((idx i32) (off i32) (v i32)) -> unit ! (alloc)
+    (mem-store-i32 (i32.add (c9-fn-addr idx) off) v))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Module member lookup
+  ;; ------------------------------------------------------------------------------------
+
+  (def-fn c9-member-find ((cur i32) (want bytes)) -> i32 ! (alloc)
+    (loop [(c i32 cur)]
+      (if (i32.lt-s c 0i32)
+          -1i32
+          (if (bool.and (i32.eq (c9-kind c) 1i32)
+                        (c9-sym-eq (c9-child c) want))
+              c
+              (recur (c9-next c))))))
+
+  (def-fn c9-module-member ((want bytes)) -> i32 ! (alloc)
+    (let [(root i32 (c9-get 4i32))]
+      (if (i32.lt-s root 0i32)
+          -1i32
+          (let [(name i32 (c9-next (c9-child root)))]
+            (c9-member-find (c9-next name) want)))))
+
+  (def-fn c9-fn-member-take ((node i32)) -> bool ! (alloc)
+    (if (i32.ne (c9-kind node) 1i32)
+        #t
+        (if (c9-sym-eq (c9-child node) #b[112 97 114 97 109 115])
+            (let [(u0 unit (c9-put 44i32 node))] #t)
+            (if (c9-sym-eq (c9-child node) #b[114 101 116])
+                (let [(u1 unit (c9-put 48i32 node))] #t)
+                (if (c9-sym-eq (c9-child node) #b[108 111 99 97 108 115])
+                    (let [(u2 unit (c9-put 52i32 node))] #t)
+                    (if (c9-sym-eq (c9-child node) #b[98 111 100 121])
+                        (let [(u3 unit (c9-put 56i32 node))] #t)
+                        #t))))))
+
+  (def-fn c9-fn-scan-loop ((cur i32)) -> bool ! (alloc)
+    (loop [(c i32 cur)]
+      (if (i32.lt-s c 0i32)
+          #t
+          (if (c9-fn-member-take c)
+              (recur (c9-next c))
+              #f))))
+
+  ;; Count the entries of one (params ...) or (locals ...) child chain.
+  (def-fn c9-entry-count ((cur i32)) -> i32 ! (alloc)
+    (loop [(c i32 cur) (n i32 0i32)]
+      (if (i32.lt-s c 0i32)
+          n
+          (recur (c9-next c) (i32.add n 1i32)))))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Function collection and validation
+  ;; ------------------------------------------------------------------------------------
+
+  ;; True when one (name type) entry is malformed, false when it is well formed.
+  (def-fn c9-entry-bad ((entry i32)) -> bool ! (alloc)
+    (if (i32.ne (c9-kind entry) 1i32)
+        #t
+        (let [(name i32 (c9-child entry))
+              (ty i32 (c9-next name))]
+          (if (bool.or (i32.lt-s name 0i32) (i32.lt-s ty 0i32))
+              #t
+              (if (i32.ne (c9-kind name) 3i32)
+                  #t
+                  (let [(code i32 (c9-type-code ty))]
+                    (bool.or (i32.lt-s code 2i32) (i32.gt-s code 8i32))))))))
+
+  (def-fn c9-entries-bad-loop ((cur i32)) -> bool ! (alloc)
+    (loop [(c i32 cur)]
+      (if (i32.lt-s c 0i32)
+          #f
+          (if (c9-entry-bad c)
+              #t
+              (recur (c9-next c))))))
+
+  (def-fn c9-add-fn ((fnnode i32)) -> bool ! (alloc)
+    (if (bool.or (i32.ne (c9-kind fnnode) 1i32)
+                 (bool.not (c9-sym-eq (c9-child fnnode) #b[105 114 45 102 110])))
+        (c9-err 2i32)
+        (let [(namenode i32 (c9-next (c9-child fnnode)))]
+          (if (bool.or (i32.lt-s namenode 0i32) (i32.ne (c9-kind namenode) 3i32))
+              (c9-err 2i32)
+              (let [(idx i32 (c9-fn-count))]
+                (if (i32.ge-s idx 32i32)
+                    (c9-err 2i32)
+                    (let [(u0 unit (c9-put 44i32 -1i32))
+                          (u1 unit (c9-put 48i32 -1i32))
+                          (u2 unit (c9-put 52i32 -1i32))
+                          (u3 unit (c9-put 56i32 -1i32))
+                          (scan bool (c9-fn-scan-loop (c9-next namenode)))]
+                      (if (bool.not scan)
+                          (c9-err 2i32)
+                          (let [(pnode i32 (c9-get 44i32))
+                                (rnode i32 (c9-get 48i32))
+                                (lnode i32 (c9-get 52i32))
+                                (bnode i32 (c9-get 56i32))]
+                            (if (bool.or (i32.lt-s pnode 0i32)
+                                         (bool.or (i32.lt-s rnode 0i32)
+                                                  (bool.or (i32.lt-s lnode 0i32)
+                                                           (i32.lt-s bnode 0i32))))
+                                (c9-err 2i32)
+                                (let [(pfirst i32 (c9-next (c9-child pnode)))
+                                      (lfirst i32 (c9-next (c9-child lnode)))
+                                      (retchild i32 (c9-next (c9-child rnode)))]
+                                  (if (bool.or (c9-entries-bad-loop pfirst)
+                                               (c9-entries-bad-loop lfirst))
+                                      (c9-err 2i32)
+                                      (if (i32.lt-s retchild 0i32)
+                                          (c9-err 2i32)
+                                          (let [(retcode i32 (c9-type-code retchild))]
+                                            (if (bool.or (i32.lt-s retcode 1i32)
+                                                         (i32.gt-s retcode 8i32))
+                                                (c9-err 2i32)
+                                                (let [(pc i32 (c9-entry-count pfirst))
+                                                      (u4 unit (c9-fn-put idx 0i32 (c9-pp namenode)))
+                                                      (u5 unit (c9-fn-put idx 4i32 (c9-pl namenode)))
+                                                      (u6 unit (c9-fn-put idx 8i32 fnnode))
+                                                      (u7 unit (c9-fn-put idx 12i32 pnode))
+                                                      (u8 unit (c9-fn-put idx 16i32 lnode))
+                                                      (u9 unit (c9-fn-put idx 20i32 bnode))
+                                                      (ua unit (c9-fn-put idx 24i32 retcode))
+                                                      (ub unit (c9-fn-put idx 28i32 pc))
+                                                      (uc unit (c9-put 16i32 (i32.add idx 1i32)))]
+                                                  #t))))))))))))))))
+
+  (def-fn c9-collect-loop ((cur i32)) -> bool ! (alloc)
+    (loop [(c i32 cur)]
+      (if (i32.lt-s c 0i32)
+          #t
+          (if (c9-add-fn c)
+              (recur (c9-next c))
+              #f))))
+
+  (def-fn c9-fn-find-ptr ((ptr i32) (len i32)) -> i32 ! (alloc)
+    (loop [(i i32 0i32)]
+      (if (i32.ge-s i (c9-fn-count))
+          -1i32
+          (if (bool.and (i32.eq (c9-fn-get i 4i32) len)
+                        (c9-bytes-eq (c9-fn-get i 0i32) len ptr len))
+              i
+              (recur (i32.add i 1i32))))))
+
+  (def-fn c9-fn-find-node ((namenode i32)) -> i32 ! (alloc)
+    (c9-fn-find-ptr (c9-pp namenode) (c9-pl namenode)))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Binding lookup for the function under emission
+  ;; ------------------------------------------------------------------------------------
+
+  (def-fn c9-name-eq-node ((a i32) (b i32)) -> bool ! (alloc)
+    (if (bool.or (i32.lt-s a 0i32) (i32.lt-s b 0i32))
+        #f
+        (c9-bytes-eq (c9-pp a) (c9-pl a) (c9-pp b) (c9-pl b))))
+
+  (def-fn c9-find-entry ((namenode i32) (cur i32)) -> i32 ! (alloc)
+    (loop [(c i32 cur)]
+      (if (i32.lt-s c 0i32)
+          -1i32
+          (if (c9-name-eq-node namenode (c9-child c))
+              (c9-child c)
+              (recur (c9-next c))))))
+
+  ;; The symbol node of the parameter or local that NAMENODE binds, or -1.
+  (def-fn c9-binding ((namenode i32)) -> i32 ! (alloc)
+    (let [(idx i32 (c9-cur-fn))
+          (pfirst i32 (c9-next (c9-child (c9-fn-get idx 12i32))))
+          (r i32 (c9-find-entry namenode pfirst))]
+      (if (i32.ge-s r 0i32)
+          r
+          (c9-find-entry namenode
+                         (c9-next (c9-child (c9-fn-get idx 16i32)))))))
+
+  ;; ------------------------------------------------------------------------------------
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Literals
+  ;; ------------------------------------------------------------------------------------
+
+  ;; The literal type code of one int or float atom, read from its trailing suffix.
+  (def-fn c9-lit-code ((node i32)) -> i32 ! (alloc)
+    (let [(pp i32 (c9-pp node))
+          (pl i32 (c9-pl node))]
+      (if (i32.lt-s pl 3i32)
+          0i32
+          (let [(a i32 (c9-pbyte pp (i32.sub pl 3i32)))
+                (b i32 (c9-pbyte pp (i32.sub pl 2i32)))
+                (c i32 (c9-pbyte pp (i32.sub pl 1i32)))]
+            (if (bool.and (i32.eq a 105i32) (bool.and (i32.eq b 51i32) (i32.eq c 50i32)))
+                3i32
+                (if (bool.and (i32.eq a 105i32) (bool.and (i32.eq b 54i32) (i32.eq c 52i32)))
+                    4i32
+                    (if (bool.and (i32.eq a 117i32) (bool.and (i32.eq b 51i32) (i32.eq c 50i32)))
+                        5i32
+                        (if (bool.and (i32.eq a 117i32) (bool.and (i32.eq b 54i32) (i32.eq c 52i32)))
+                            6i32
+                            (if (bool.and (i32.eq a 102i32) (bool.and (i32.eq b 51i32) (i32.eq c 50i32)))
+                                7i32
+                                (if (bool.and (i32.eq a 102i32) (bool.and (i32.eq b 54i32) (i32.eq c 52i32)))
+                                    8i32
+                                    0i32))))))))))
+
+  ;; Copy the decimal digits of one integer literal, without its type suffix.
+  (def-fn c9-digits ((node i32)) -> bool ! (alloc)
+    (let [(p i32 (c9-pp node))
+          (n i32 (i32.sub (c9-pl node) 3i32))]
+      (c9-copy p n)))
+
+  (def-fn c9-ev-int ((node i32)) -> bool ! (alloc)
+    (let [(code i32 (c9-lit-code node))]
+      (if (bool.or (i32.eq code 3i32) (i32.eq code 5i32))
+          (if (c9-digits node)
+              (if (i32.eq code 5i32) (c9-txt #b[117]) #t)
+              #f)
+          (if (bool.or (i32.eq code 4i32) (i32.eq code 6i32))
+              (if (c9-digits node)
+                  (if (i32.eq code 4i32)
+                      (c9-txt #b[76 76])
+                      (c9-txt #b[85 76 76]))
+                  #f)
+              (c9-err 2i32)))))
+
+  (def-fn c9-ev-bool ((node i32)) -> bool ! (alloc)
+    (c9-b (if (i32.eq (c9-pl node) 1i32) 49i32 48i32)))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Operator vocabulary: the op name after the dot of one typed operator
+  ;; ------------------------------------------------------------------------------------
+
+  ;; True when the payload slice spells C0 C1, optionally followed by -s or -u.
+  (def-fn c9-cmp-p ((ptr i32) (len i32) (c0 i32) (c1 i32)) -> bool ! (alloc)
+    (if (i32.lt-s len 2i32)
+        #f
+        (if (bool.not (bool.and (i32.eq (c9-pbyte ptr 0i32) c0)
+                                (i32.eq (c9-pbyte ptr 1i32) c1)))
+            #f
+            (if (i32.eq len 2i32)
+                #t
+                (if (i32.eq len 4i32)
+                    (if (i32.eq (c9-pbyte ptr 2i32) 45i32)
+                        (bool.or (i32.eq (c9-pbyte ptr 3i32) 115i32)
+                                 (i32.eq (c9-pbyte ptr 3i32) 117i32))
+                        #f)
+                    #f)))))
+
+  ;; True when the payload slice spells C0 C1 C2, optionally followed by -s or -u.
+  (def-fn c9-op3-p ((ptr i32) (len i32) (c0 i32) (c1 i32) (c2 i32)) -> bool ! (alloc)
+    (if (i32.lt-s len 3i32)
+        #f
+        (if (bool.not (bool.and (i32.eq (c9-pbyte ptr 0i32) c0)
+                                (bool.and (i32.eq (c9-pbyte ptr 1i32) c1)
+                                          (i32.eq (c9-pbyte ptr 2i32) c2))))
+            #f
+            (if (i32.eq len 3i32)
+                #t
+                (if (i32.eq len 5i32)
+                    (if (i32.eq (c9-pbyte ptr 3i32) 45i32)
+                        (bool.or (i32.eq (c9-pbyte ptr 4i32) 115i32)
+                                 (i32.eq (c9-pbyte ptr 4i32) 117i32))
+                        #f)
+                    #f)))))
+
+  ;; The op kind of one typed operator name, 0 when the emitter does not know it.
+  (def-fn c9-op-kind ((ptr i32) (len i32)) -> i32 ! (alloc)
+    (if (c9-seq-eq ptr len #b[97 100 100])
+        1i32
+        (if (c9-seq-eq ptr len #b[115 117 98])
+            2i32
+            (if (c9-seq-eq ptr len #b[109 117 108])
+                3i32
+                (if (c9-op3-p ptr len 100i32 105i32 118i32)
+                    4i32
+                    (if (c9-op3-p ptr len 114i32 101i32 109i32)
+                        5i32
+                        (if (c9-seq-eq ptr len #b[97 110 100])
+                            6i32
+                            (if (c9-seq-eq ptr len #b[111 114])
+                                7i32
+                                (if (c9-seq-eq ptr len #b[120 111 114])
+                                    8i32
+                                    (if (c9-seq-eq ptr len #b[115 104 108])
+                                        9i32
+                                        (if (c9-op3-p ptr len 115i32 104i32 114i32)
+                                            11i32
+                                            (if (c9-seq-eq ptr len #b[101 113])
+                                                12i32
+                                                (if (c9-seq-eq ptr len #b[110 101])
+                                                    13i32
+                                                    (if (c9-cmp-p ptr len 108i32 116i32)
+                                                        14i32
+                                                        (if (c9-cmp-p ptr len 108i32 101i32)
+                                                            15i32
+                                                            (if (c9-cmp-p ptr len 103i32 116i32)
+                                                                16i32
+                                                                (if (c9-cmp-p ptr len 103i32 101i32)
+                                                                    17i32
+                                                                    (if (c9-seq-eq ptr len #b[101 113 122])
+                                                                        18i32
+                                                                        (if (c9-seq-eq ptr len #b[110 101 103])
+                                                                            19i32
+                                                                            (if (c9-seq-eq ptr len #b[97 98 115])
+                                                                                20i32
+                                                                                (if (c9-seq-eq ptr len #b[110 111 116])
+                                                                                    21i32
+                                                                                    0i32)))))))))))))))))))))
+
+  ;; A literal shift right with an unsigned operand is not an arithmetic shift, so the
+  ;; shr-u family keeps its own kind and never reaches a drg_*_shr_s helper.
+  (def-fn c9-op-kind-fix ((kind i32) (ptr i32) (len i32)) -> i32 ! (alloc)
+    (if (bool.and (i32.eq kind 11i32)
+                  (c9-tail2-p ptr len 45i32 117i32))
+        10i32
+        kind))
+
+  (def-fn c9-op-uns-p ((pcode i32) (ptr i32) (len i32)) -> bool ! (alloc)
+    (if (bool.or (i32.eq pcode 5i32) (i32.eq pcode 6i32))
+        #t
+        (c9-tail2-p ptr len 45i32 117i32)))
+
+  ;; Copy an op name, mapping the dash of a suffixed op onto an underscore.
+  (def-fn c9-op-underscored ((ptr i32) (len i32)) -> bool ! (alloc)
+    (loop [(i i32 0i32)]
+      (if (i32.ge-s i len)
+          #t
+          (if (c9-b (if (i32.eq (c9-pbyte ptr i) 45i32)
+                        95i32
+                        (c9-pbyte ptr i)))
+              (recur (i32.add i 1i32))
+              #f))))
+
+  ;; True when a bare div, rem, or shr op name needs the explicit signed suffix.
+  (def-fn c9-needs-s ((kind i32) (ptr i32) (len i32)) -> bool ! (alloc)
+    (if (bool.or (i32.eq kind 4i32) (bool.or (i32.eq kind 5i32) (i32.eq kind 11i32)))
+        (i32.lt-s (c9-find-byte ptr len 45i32) 0i32)
+        #f))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Expression emission
+  ;; ------------------------------------------------------------------------------------
+
+  (def-fn c9-ev ((node i32)) -> bool ! (alloc)
+    (if (i32.lt-s node 0i32)
+        (c9-err 2i32)
+        (let [(k i32 (c9-kind node))]
+          (if (i32.eq k 3i32)
+              (c9-ev-symbol node)
+              (if (i32.eq k 7i32)
+                  (c9-ev-int node)
+                  (if (i32.eq k 5i32)
+                      (c9-ev-bool node)
+                      (if (i32.eq k 6i32)
+                          #t
+                          (if (i32.eq k 1i32)
+                              (c9-ev-list node)
+                              (c9-err 2i32)))))))))
+
+  (def-fn c9-ev-symbol ((node i32)) -> bool ! (alloc)
+    (let [(b i32 (c9-binding node))]
+      (if (i32.lt-s b 0i32)
+          (c9-err 2i32)
+          (c9-ident #b[100 114 103 95 118 95] (c9-pp b) (c9-pl b)))))
+
+  (def-fn c9-ev-args ((cur i32) (n i32)) -> bool ! (alloc)
+    (loop [(a i32 cur) (k i32 n)]
+      (if (i32.lt-s a 0i32)
+          #t
+          (if (if (i32.gt-s k 0i32) (c9-txt #b[44 32]) #t)
+              (if (c9-ev a)
+                  (recur (c9-next a) (i32.add k 1i32))
+                  #f)
+              #f))))
+
+  (def-fn c9-ev-call ((node i32)) -> bool ! (alloc)
+    (let [(target i32 (c9-next (c9-child node)))]
+      (if (bool.or (i32.lt-s target 0i32) (i32.ne (c9-kind target) 3i32))
+          (c9-err 2i32)
+          (let [(idx i32 (c9-fn-find-node target))]
+            (if (i32.lt-s idx 0i32)
+                (c9-err 2i32)
+                (if (c9-ident #b[100 114 103 95 102 110 95]
+                              (c9-fn-get idx 0i32) (c9-fn-get idx 4i32))
+                    (if (c9-b 40i32)
+                        (if (c9-ev-args (c9-next target) 0i32)
+                            (c9-b 41i32)
+                            #f)
+                        #f)
+                    #f))))))
+
+  (def-fn c9-ev-list ((node i32)) -> bool ! (alloc)
+    (let [(head i32 (c9-child node))]
+      (if (bool.or (i32.lt-s head 0i32) (i32.ne (c9-kind head) 3i32))
+          (c9-err 2i32)
+          (if (c9-sym-eq head #b[99 97 108 108])
+              (c9-ev-call node)
+              (if (i32.gt-s (c9-find-byte (c9-pp head) (c9-pl head) 46i32) 0i32)
+                  (c9-ev-op head (c9-next head))
+                  (c9-err 2i32))))))
+
+  ;; Emit (A1) OP (A2) for one infix operator of the C expression grammar.
+  (def-fn c9-ev-infix ((a1 i32) (op bytes) (a2 i32)) -> bool ! (alloc)
+    (if (c9-b 40i32)
+        (if (c9-ev a1)
+            (if (c9-b 41i32)
+                (if (c9-txt op)
+                    (if (c9-b 40i32)
+                        (if (c9-ev a2)
+                            (c9-b 41i32)
+                            #f)
+                        #f)
+                    #f)
+                #f)
+            #f)
+        #f))
+
+  ;; Emit ((X) != 0), the normalized 0/1 test of one boolean operand.
+  (def-fn c9-nzparen ((node i32)) -> bool ! (alloc)
+    (if (c9-txt #b[40 40])
+        (if (c9-ev node)
+            (c9-txt #b[41 32 33 61 32 48 41])
+            #f)
+        #f))
+
+  (def-fn c9-ev-bxor ((a1 i32) (a2 i32)) -> bool ! (alloc)
+    (if (c9-txt #b[40 40])
+        (if (c9-nzparen a1)
+            (if (c9-txt #b[32 33 61 32])
+                (if (c9-nzparen a2)
+                    (c9-txt #b[41 41])
+                    #f)
+                #f)
+            #f)
+        #f))
+
+  (def-fn c9-ev-eqz ((a1 i32)) -> bool ! (alloc)
+    (if (c9-txt #b[40 40])
+        (if (c9-ev a1)
+            (c9-txt #b[41 32 61 61 32 48 41])
+            #f)
+        #f))
+
+  (def-fn c9-ev-bool-op ((kind i32) (a1 i32) (a2 i32)) -> bool ! (alloc)
+    (if (i32.eq kind 6i32)
+        (c9-ev-infix a1 #b[32 38 38 32] a2)
+        (if (i32.eq kind 7i32)
+            (c9-ev-infix a1 #b[32 124 124 32] a2)
+            (if (i32.eq kind 8i32)
+                (c9-ev-bxor a1 a2)
+                (if (i32.eq kind 12i32)
+                    (c9-ev-infix a1 #b[32 61 61 32] a2)
+                    (if (i32.eq kind 13i32)
+                        (c9-ev-infix a1 #b[32 33 61 32] a2)
+                        (if (i32.eq kind 21i32)
+                            (c9-ev-eqz a1)
+                            (c9-err 2i32))))))))
+
+  (def-fn c9-ev-fneg ((a1 i32)) -> bool ! (alloc)
+    (if (c9-txt #b[40 45 40])
+        (if (c9-ev a1)
+            (c9-txt #b[41 41])
+            #f)
+        #f))
+
+  (def-fn c9-ev-fabs ((a1 i32)) -> bool ! (alloc)
+    (if (c9-txt #b[40 40])
+        (if (c9-ev a1)
+            (if (c9-txt #b[41 32 60 32 48 32 63 32 45 40])
+                (if (c9-ev a1)
+                    (if (c9-txt #b[41 32 58 32 40])
+                        (if (c9-ev a1)
+                            (c9-txt #b[41 41])
+                            #f)
+                        #f)
+                    #f)
+                #f)
+            #f)
+        #f))
+
+  (def-fn c9-ev-float-op ((kind i32) (a1 i32) (a2 i32)) -> bool ! (alloc)
+    (if (i32.eq kind 1i32)
+        (c9-ev-infix a1 #b[32 43 32] a2)
+        (if (i32.eq kind 2i32)
+            (c9-ev-infix a1 #b[32 45 32] a2)
+            (if (i32.eq kind 3i32)
+                (c9-ev-infix a1 #b[32 42 32] a2)
+                (if (i32.eq kind 4i32)
+                    (c9-ev-infix a1 #b[32 47 32] a2)
+                    (if (i32.eq kind 12i32)
+                        (c9-ev-infix a1 #b[32 61 61 32] a2)
+                        (if (i32.eq kind 13i32)
+                            (c9-ev-infix a1 #b[32 33 61 32] a2)
+                            (if (i32.eq kind 14i32)
+                                (c9-ev-infix a1 #b[32 60 32] a2)
+                                (if (i32.eq kind 15i32)
+                                    (c9-ev-infix a1 #b[32 60 61 32] a2)
+                                    (if (i32.eq kind 16i32)
+                                        (c9-ev-infix a1 #b[32 62 32] a2)
+                                        (if (i32.eq kind 17i32)
+                                            (c9-ev-infix a1 #b[32 62 61 32] a2)
+                                            (if (i32.eq kind 19i32)
+                                                (c9-ev-fneg a1)
+                                                (if (i32.eq kind 20i32)
+                                                    (c9-ev-fabs a1)
+                                                    (c9-err 2i32))))))))))))))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Integer operators
+  ;; ------------------------------------------------------------------------------------
+
+  ;; Emit "(" then the signed cast type of CODE then ")(" so a cast group is opened.
+  (def-fn c9-sopen ((code i32)) -> bool ! (alloc)
+    (if (c9-b 40i32)
+        (if (c9-signed-cast code)
+            (c9-txt #b[41 40])
+            #f)
+        #f))
+
+  ;; Emit "(" then the unsigned cast type of CODE then ")(" so a cast group is opened.
+  (def-fn c9-uopen ((code i32)) -> bool ! (alloc)
+    (if (c9-b 40i32)
+        (if (c9-unsigned-cast code)
+            (c9-txt #b[41 40])
+            #f)
+        #f))
+
+  ;; Emit "((" then the C type of CODE then ")(" so a result cast group is opened.
+  (def-fn c9-pcast-exact ((code i32)) -> bool ! (alloc)
+    (if (c9-txt #b[40 40])
+        (if (c9-ctype code)
+            (c9-txt #b[41 40])
+            #f)
+        #f))
+
+  ;; Emit "(" then one cast group, signed or unsigned, then the operand of a comparison.
+  (def-fn c9-pcast ((code i32) (uns bool)) -> bool ! (alloc)
+    (if (c9-b 40i32)
+        (if uns (c9-uopen code) (c9-sopen code))
+        #f))
+
+  (def-fn c9-cmp-text ((kind i32)) -> bool ! (alloc)
+    (if (i32.eq kind 12i32)
+        (c9-txt #b[32 61 61 32])
+        (if (i32.eq kind 13i32)
+            (c9-txt #b[32 33 61 32])
+            (if (i32.eq kind 14i32)
+                (c9-txt #b[32 60 32])
+                (if (i32.eq kind 15i32)
+                    (c9-txt #b[32 60 61 32])
+                    (if (i32.eq kind 16i32)
+                        (c9-txt #b[32 62 32])
+                        (c9-txt #b[32 62 61 32])))))))
+
+  (def-fn c9-ev-cmp ((pcode i32) (uns bool) (kind i32) (a1 i32) (a2 i32)) -> bool ! (alloc)
+    (if (c9-pcast pcode uns)
+        (if (c9-ev a1)
+            (if (c9-b 41i32)
+                (if (c9-cmp-text kind)
+                    (if (c9-pcast pcode uns)
+                        (if (c9-ev a2)
+                            (c9-txt #b[41 41 41])
+                            #f)
+                        #f)
+                    #f)
+                #f)
+            #f)
+        #f))
+
+  ;; Emit drg_<width>_<opname>(a, b), the wrapping integer helper of include/drogen_rt.h.
+  (def-fn c9-ev-helper ((pcode i32) (kind i32) (opp i32) (opl i32) (a1 i32) (a2 i32)) -> bool ! (alloc)
+    (if (c9-txt #b[100 114 103 95])
+        (if (c9-width-name pcode)
+            (if (c9-b 95i32)
+                (if (c9-op-underscored opp opl)
+                    (if (c9-needs-s kind opp opl)
+                        (if (c9-txt #b[95 115]) (c9-helper-args a1 a2) #f)
+                        (c9-helper-args a1 a2))
+                    #f)
+                #f)
+            #f)
+        #f))
+
+  (def-fn c9-helper-args ((a1 i32) (a2 i32)) -> bool ! (alloc)
+    (if (c9-b 40i32)
+        (if (c9-ev a1)
+            (if (c9-txt #b[44 32])
+                (if (c9-ev a2)
+                    (c9-b 41i32)
+                    #f)
+                #f)
+            #f)
+        #f))
+
+  ;; Emit ((TYPE)((UTYPE)(a) OP (UTYPE)(b))) for one bitwise integer operation.
+  (def-fn c9-ev-bitwise ((pcode i32) (kind i32) (a1 i32) (a2 i32)) -> bool ! (alloc)
+    (if (c9-pcast-exact pcode)
+        (if (c9-uopen pcode)
+            (if (c9-ev a1)
+                (if (c9-b 41i32)
+                    (if (c9-bit-op-text kind)
+                        (if (c9-uopen pcode)
+                            (if (c9-ev a2)
+                                (c9-txt #b[41 41 41])
+                                #f)
+                            #f)
+                        #f)
+                    #f)
+                #f)
+            #f)
+        #f))
+
+  (def-fn c9-bit-op-text ((kind i32)) -> bool ! (alloc)
+    (if (i32.eq kind 6i32)
+        (c9-txt #b[32 38 32])
+        (if (i32.eq kind 7i32)
+            (c9-txt #b[32 124 32])
+            (c9-txt #b[32 94 32]))))
+
+  ;; Emit the shift expression of one shl or shr-u operation, masked to the type width.
+  (def-fn c9-ev-shift ((pcode i32) (kind i32) (a1 i32) (a2 i32)) -> bool ! (alloc)
+    (if (c9-pcast-exact pcode)
+        (if (c9-uopen pcode)
+            (if (c9-ev a1)
+                (if (c9-b 41i32)
+                    (if (c9-txt (if (i32.eq kind 9i32)
+                                    #b[32 60 60 32]
+                                    #b[32 62 62 32]))
+                        (if (c9-b 40i32)
+                            (if (c9-uopen pcode)
+                                (if (c9-ev a2)
+                                    (if (c9-b 41i32)
+                                        (if (c9-txt (if (i32.eq pcode 4i32)
+                                                        #b[32 38 32 54 51 117]
+                                                        (if (i32.eq pcode 6i32)
+                                                            #b[32 38 32 54 51 117]
+                                                            #b[32 38 32 51 49 117])))
+                                            (c9-txt #b[41 41 41])
+                                            #f)
+                                        #f)
+                                    #f)
+                                #f)
+                            #f)
+                        #f)
+                    #f)
+                #f)
+            #f)
+        #f))
+
+  (def-fn c9-ev-neg ((pcode i32) (a1 i32)) -> bool ! (alloc)
+    (if (c9-pcast-exact pcode)
+        (if (c9-txt #b[48 117 32 45 32])
+            (if (c9-uopen pcode)
+                (if (c9-ev a1)
+                    (c9-txt #b[41 41 41])
+                    #f)
+                #f)
+            #f)
+        #f))
+
+  (def-fn c9-ev-abs ((pcode i32) (a1 i32)) -> bool ! (alloc)
+    (if (c9-txt #b[40 40])
+        (if (c9-ev a1)
+            (if (c9-txt #b[41 32 60 32 48 32 63 32])
+                (if (c9-ev-neg pcode a1)
+                    (if (c9-txt #b[32 58 32 40])
+                        (if (c9-ev a1)
+                            (c9-txt #b[41 41])
+                            #f)
+                        #f)
+                    #f)
+                #f)
+            #f)
+        #f))
+
+  (def-fn c9-ev-bin ((pcode i32) (kind i32) (opp i32) (opl i32) (a1 i32) (a2 i32)) -> bool ! (alloc)
+    (if (bool.or (bool.and (i32.ge-s kind 1i32) (i32.le-s kind 5i32))
+                 (i32.eq kind 11i32))
+        (c9-ev-helper pcode kind opp opl a1 a2)
+        (if (bool.and (i32.ge-s kind 6i32) (i32.le-s kind 8i32))
+            (c9-ev-bitwise pcode kind a1 a2)
+            (if (bool.or (i32.eq kind 9i32) (i32.eq kind 10i32))
+                (c9-ev-shift pcode kind a1 a2)
+                (c9-err 2i32)))))
+
+  (def-fn c9-ev-int-op ((pcode i32) (kind i32) (uns bool) (opp i32) (opl i32) (a1 i32) (a2 i32)) -> bool ! (alloc)
+    (if (i32.eq kind 0i32)
+        (c9-err 2i32)
+        (if (i32.eq kind 18i32)
+            (c9-ev-eqz a1)
+            (if (i32.eq kind 19i32)
+                (c9-ev-neg pcode a1)
+                (if (i32.eq kind 20i32)
+                    (c9-ev-abs pcode a1)
+                    (if (bool.and (i32.ge-s kind 12i32) (i32.le-s kind 17i32))
+                        (c9-ev-cmp pcode uns kind a1 a2)
+                        (c9-ev-bin pcode kind opp opl a1 a2)))))))
+
+  (def-fn c9-ev-op ((head i32) (args i32)) -> bool ! (alloc)
+    (let [(pp i32 (c9-pp head))
+          (pl i32 (c9-pl head))
+          (dot i32 (c9-find-byte pp pl 46i32))
+          (pcode i32 (c9-slice-code pp dot))
+          (opp i32 (i32.add pp (i32.add dot 1i32)))
+          (opl i32 (i32.sub (i32.sub pl dot) 1i32))
+          (a1 i32 args)
+          (a2 i32 (c9-next args))
+          (kind i32 (c9-op-kind-fix (c9-op-kind opp opl) opp opl))
+          (uns bool (c9-op-uns-p pcode opp opl))]
+      (if (i32.eq pcode 2i32)
+          (c9-ev-bool-op kind a1 a2)
+          (if (bool.or (i32.eq pcode 7i32) (i32.eq pcode 8i32))
+              (c9-ev-float-op kind a1 a2)
+              (if (bool.or (i32.eq pcode 3i32)
+                           (bool.or (i32.eq pcode 4i32)
+                                    (bool.or (i32.eq pcode 5i32) (i32.eq pcode 6i32))))
+                  (c9-ev-int-op pcode kind uns opp opl a1 a2)
+                  (c9-err 2i32))))))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Statement emission
+  ;; ------------------------------------------------------------------------------------
+
+  (def-fn c9-stmts ((cur i32)) -> bool ! (alloc)
+    (loop [(c i32 cur)]
+      (if (i32.lt-s c 0i32)
+          #t
+          (if (c9-ei c)
+              (recur (c9-next c))
+              #f))))
+
+  (def-fn c9-ei ((node i32)) -> bool ! (alloc)
+    (if (i32.lt-s node 0i32)
+        (c9-err 2i32)
+        (if (c9-indent)
+            (if (i32.eq (c9-kind node) 1i32)
+                (c9-ei-list node)
+                (c9-ei-atom node))
+            #f)))
+
+  (def-fn c9-ei-list ((node i32)) -> bool ! (alloc)
+    (let [(head i32 (c9-child node))]
+      (if (bool.or (i32.lt-s head 0i32) (i32.ne (c9-kind head) 3i32))
+          (c9-err 2i32)
+          (if (c9-sym-eq head #b[108 101 116])
+              (c9-ei-let node)
+              (if (c9-sym-eq head #b[105 102])
+                  (c9-ei-if node)
+                  (if (c9-sym-eq head #b[114 101 116 117 114 110])
+                      (c9-ei-return node)
+                      (if (c9-sym-eq head #b[99 97 108 108])
+                          (c9-ei-call node)
+                          (if (bool.or (c9-sym-eq head #b[117 110 114 101 97 99 104 97 98 108 101])
+                                       (c9-sym-eq head #b[116 114 97 112]))
+                              (c9-ei-trap)
+                              (if (i32.gt-s (c9-find-byte (c9-pp head) (c9-pl head) 46i32) 0i32)
+                                  (c9-ei-op node)
+                                  (c9-err 2i32))))))))))
+
+  (def-fn c9-ei-atom ((node i32)) -> bool ! (alloc)
+    (if (i32.eq (c9-kind node) 6i32)
+        (c9-nl)
+        (if (c9-txt #b[40 118 111 105 100 41 40])
+            (if (c9-ev node)
+                (if (c9-txt #b[41 59])
+                    (c9-nl)
+                    #f)
+                #f)
+            #f)))
+
+  (def-fn c9-ei-trap () -> bool ! (alloc)
+    (if (c9-txt #b[100 114 103 95 116 114 97 112 40 34 117 110 114 101 97 99 104 97 98 108 101 34 41 59])
+        (c9-nl)
+        #f))
+
+  (def-fn c9-ei-let ((node i32)) -> bool ! (alloc)
+    (let [(head i32 (c9-child node))
+          (name i32 (c9-next head))
+          (s2 i32 (c9-next name))]
+      (if (bool.or (i32.lt-s name 0i32) (i32.lt-s s2 0i32))
+          (c9-err 2i32)
+          (let [(s3 i32 (c9-next s2))
+                (val i32 (if (i32.lt-s s3 0i32) s2 s3))
+                (b i32 (c9-binding name))]
+            (if (i32.lt-s b 0i32)
+                (c9-err 2i32)
+                (if (c9-ident #b[100 114 103 95 118 95] (c9-pp b) (c9-pl b))
+                    (if (c9-txt #b[32 61 32])
+                        (if (c9-ev val)
+                            (if (c9-b 59i32)
+                                (c9-nl)
+                                #f)
+                            #f)
+                        #f)
+                    #f))))))
+
+  (def-fn c9-ei-call ((node i32)) -> bool ! (alloc)
+    (if (c9-ev-call node)
+        (if (c9-b 59i32)
+            (c9-nl)
+            #f)
+        #f))
+
+  (def-fn c9-ei-op ((node i32)) -> bool ! (alloc)
+    (if (c9-ev-list node)
+        (if (c9-b 59i32)
+            (c9-nl)
+            #f)
+        #f))
+
+  (def-fn c9-ei-return ((node i32)) -> bool ! (alloc)
+    (let [(head i32 (c9-child node))
+          (val i32 (c9-next head))
+          (ret i32 (c9-fn-get (c9-cur-fn) 24i32))]
+      (if (i32.eq ret 1i32)
+          (if (c9-txt #b[114 101 116 117 114 110 59])
+              (c9-nl)
+              #f)
+          (if (i32.lt-s val 0i32)
+              (c9-err 2i32)
+              (if (c9-txt #b[114 101 116 117 114 110 32])
+                  (if (c9-ev val)
+                      (if (c9-b 59i32)
+                          (c9-nl)
+                          #f)
+                      #f)
+                  #f)))))
+
+  ;; Emit the body of one (then ...) or (else ...) arm at one deeper level.
+  (def-fn c9-arm-body ((arm i32)) -> bool ! (alloc)
+    (if (i32.lt-s arm 0i32)
+        (c9-err 2i32)
+        (let [(lvl i32 (c9-get 60i32))
+              (u unit (c9-put 60i32 (i32.add lvl 1i32)))
+              (r bool (if (i32.eq (c9-kind arm) 1i32)
+                          (if (bool.or (c9-sym-eq (c9-child arm) #b[116 104 101 110])
+                                       (c9-sym-eq (c9-child arm) #b[101 108 115 101]))
+                              (c9-stmts (c9-next (c9-child arm)))
+                              (c9-ei arm))
+                          (c9-ei arm)))
+              (u2 unit (c9-put 60i32 lvl))]
+          r)))
+
+  (def-fn c9-ei-if ((node i32)) -> bool ! (alloc)
+    (let [(head i32 (c9-child node))
+          (condn i32 (c9-next head))
+          (thenn i32 (c9-next condn))
+          (elsen i32 (c9-next thenn))]
+      (if (bool.or (i32.lt-s condn 0i32)
+                   (bool.or (i32.lt-s thenn 0i32) (i32.lt-s elsen 0i32)))
+          (c9-err 2i32)
+          (if (c9-txt #b[105 102 32 40])
+              (if (c9-ev condn)
+                  (if (c9-txt #b[41 32 123])
+                      (if (c9-nl)
+                          (if (c9-arm-body thenn)
+                              (if (c9-indent)
+                                  (if (c9-txt #b[125 32 101 108 115 101 32 123])
+                                      (if (c9-nl)
+                                          (if (c9-arm-body elsen)
+                                              (if (c9-indent)
+                                                  (if (c9-b 125i32)
+                                                      (c9-nl)
+                                                      #f)
+                                                  #f)
+                                              #f)
+                                          #f)
+                                      #f)
+                                  #f)
+                              #f)
+                          #f)
+                      #f)
+                  #f)
+              #f))))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Function declarations and definitions
+  ;; ------------------------------------------------------------------------------------
+
+  (def-fn c9-fn-name ((idx i32)) -> bool ! (alloc)
+    (c9-ident #b[100 114 103 95 102 110 95] (c9-fn-get idx 0i32) (c9-fn-get idx 4i32)))
+
+  (def-fn c9-param-loop ((cur i32) (n i32)) -> bool ! (alloc)
+    (loop [(c i32 cur) (k i32 n)]
+      (if (i32.lt-s c 0i32)
+          #t
+          (if (i32.eq (c9-type-code (c9-next (c9-child c))) 1i32)
+              (recur (c9-next c) k)
+              (if (if (i32.gt-s k 0i32) (c9-txt #b[44 32]) #t)
+                  (if (c9-ctype (c9-type-code (c9-next (c9-child c))))
+                      (if (c9-b 32i32)
+                          (if (c9-ident #b[100 114 103 95 118 95]
+                                        (c9-pp (c9-child c))
+                                        (c9-pl (c9-child c)))
+                              (recur (c9-next c) (i32.add k 1i32))
+                              #f)
+                          #f)
+                      #f)
+                  #f)))))
+
+  (def-fn c9-params ((pnode i32)) -> bool ! (alloc)
+    (let [(first i32 (c9-next (c9-child pnode)))]
+      (if (i32.lt-s first 0i32)
+          (c9-txt #b[118 111 105 100])
+          (c9-param-loop first 0i32))))
+
+  (def-fn c9-local-decls ((cur i32)) -> bool ! (alloc)
+    (loop [(c i32 cur)]
+      (if (i32.lt-s c 0i32)
+          #t
+          (if (i32.eq (c9-type-code (c9-next (c9-child c))) 1i32)
+              (recur (c9-next c))
+              (if (c9-indent)
+                  (if (c9-ctype (c9-type-code (c9-next (c9-child c))))
+                      (if (c9-b 32i32)
+                          (if (c9-ident #b[100 114 103 95 118 95]
+                                        (c9-pp (c9-child c))
+                                        (c9-pl (c9-child c)))
+                              (if (c9-txt #b[32 61 32 48 59])
+                                  (if (c9-nl)
+                                      (recur (c9-next c))
+                                      #f)
+                                  #f)
+                              #f)
+                          #f)
+                      #f)
+                  #f)))))
+
+  ;; Emit one (void) use of every emitted parameter or local, so -Wextra stays quiet.
+  (def-fn c9-void-entries ((cur i32)) -> bool ! (alloc)
+    (loop [(c i32 cur)]
+      (if (i32.lt-s c 0i32)
+          #t
+          (if (i32.eq (c9-type-code (c9-next (c9-child c))) 1i32)
+              (recur (c9-next c))
+              (if (c9-indent)
+                  (if (c9-txt #b[40 118 111 105 100 41])
+                      (if (c9-ident #b[100 114 103 95 118 95]
+                                    (c9-pp (c9-child c))
+                                    (c9-pl (c9-child c)))
+                          (if (c9-b 59i32)
+                              (if (c9-nl)
+                                  (recur (c9-next c))
+                                  #f)
+                              #f)
+                          #f)
+                      #f)
+                  #f)))))
+
+  ;; The closing return of a function: "return;" for unit, "return 0;" otherwise.
+  (def-fn c9-tail ((ret i32)) -> bool ! (alloc)
+    (if (c9-indent)
+        (if (i32.eq ret 1i32)
+            (if (c9-txt #b[114 101 116 117 114 110 59])
+                (c9-nl)
+                #f)
+            (if (c9-txt #b[114 101 116 117 114 110 32 48 59])
+                (c9-nl)
+                #f))
+        #f))
+
+  (def-fn c9-decl-one ((idx i32)) -> bool ! (alloc)
+    (if (c9-ctype (c9-fn-get idx 24i32))
+        (if (c9-b 32i32)
+            (if (c9-fn-name idx)
+                (if (c9-b 40i32)
+                    (if (c9-params (c9-fn-get idx 12i32))
+                        (if (c9-txt #b[41 59])
+                            (c9-nl)
+                            #f)
+                        #f)
+                    #f)
+                #f)
+            #f)
+        #f))
+
+  (def-fn c9-decl-loop ((idx i32)) -> bool ! (alloc)
+    (loop [(i i32 idx)]
+      (if (i32.ge-s i (c9-fn-count))
+          #t
+          (if (c9-decl-one i)
+              (recur (i32.add i 1i32))
+              #f))))
+
+  (def-fn c9-def-one ((idx i32)) -> bool ! (alloc)
+    (let [(pnode i32 (c9-fn-get idx 12i32))
+          (lnode i32 (c9-fn-get idx 16i32))
+          (bnode i32 (c9-fn-get idx 20i32))
+          (ret i32 (c9-fn-get idx 24i32))
+          (u0 unit (c9-put 40i32 idx))
+          (u1 unit (c9-put 60i32 1i32))]
+      (if (c9-ctype ret)
+          (if (c9-b 32i32)
+              (if (c9-fn-name idx)
+                  (if (c9-b 40i32)
+                      (if (c9-params pnode)
+                          (if (c9-txt #b[41 32 123])
+                              (if (c9-nl)
+                                  (if (c9-local-decls (c9-next (c9-child lnode)))
+                                      (if (c9-void-entries (c9-next (c9-child pnode)))
+                                          (if (c9-void-entries (c9-next (c9-child lnode)))
+                                              (if (c9-stmts (c9-next (c9-child bnode)))
+                                                  (if (c9-tail ret)
+                                                      (if (c9-b 125i32)
+                                                          (if (c9-nl) (c9-nl) #f)
+                                                          #f)
+                                                      #f)
+                                                  #f)
+                                              #f)
+                                          #f)
+                                      #f)
+                                  #f)
+                              #f)
+                          #f)
+                      #f)
+                  #f)
+              #f)
+          #f)))
+
+  (def-fn c9-def-loop ((idx i32)) -> bool ! (alloc)
+    (loop [(i i32 idx)]
+      (if (i32.ge-s i (c9-fn-count))
+          #t
+          (if (c9-def-one i)
+              (recur (i32.add i 1i32))
+              #f))))
+
+  ;; ------------------------------------------------------------------------------------
+  ;; Module assembly and exported entry points
+  ;; ------------------------------------------------------------------------------------
+
+  (def-fn c9-run () -> bool ! (alloc)
+    (let [(root i32 (c9-get 4i32))]
+      (if (bool.or (i32.lt-s root 0i32)
+                   (bool.or (i32.ne (c9-kind root) 1i32)
+                            (bool.not (c9-sym-eq (c9-child root)
+                                                 #b[105 114 45 109 111 100 117 108 101]))))
+          (c9-err 2i32)
+          (let [(fnode i32 (c9-module-member #b[102 110 115]))]
+            (if (i32.lt-s fnode 0i32)
+                (c9-err 2i32)
+                (if (bool.not (c9-collect-loop (c9-next (c9-child fnode))))
+                    #f
+                    (if (c9-txt #b[47 42 32 71 101 110 101 114 97 116 101 100 32 98 121 32 116 104 101 32 68 114 111 103 101 110 32 115 116 97 103 101 45 49 32 115 101 108 102 104 111 115 116 32 67 57 57 32 101 109 105 116 116 101 114 46 32 42 47 10 35 105 110 99 108 117 100 101 32 34 100 114 111 103 101 110 95 114 116 46 104 34 10 10])
+                        (if (c9-decl-loop 0i32)
+                            (if (c9-nl)
+                                (c9-def-loop 0i32)
+                                #f)
+                            #f)
+                        #f)))))))
+
+  (def-fn c9-result () -> i32 ! (alloc)
+    (if (i32.eq (c9-get 20i32) 1i32)
+        -1i32
+        (if (i32.eq (c9-get 20i32) 2i32)
+            -3i32
+            (c9-get 24i32))))
+
+  (def-fn sh-c99-emit ((out i32) (cap i32)) -> i32 ! (alloc)
+    (if (i32.ne (c9-get 12i32) 1i32)
+        -2i32
+        (let [(u0 unit (c9-put 16i32 0i32))
+              (u1 unit (c9-put 20i32 0i32))
+              (u2 unit (c9-put 24i32 0i32))
+              (u3 unit (c9-put 28i32 cap))
+              (u4 unit (c9-put 32i32 out))
+              (u5 unit (c9-put 40i32 -1i32))
+              (u6 unit (c9-put 60i32 0i32))
+              (r bool (c9-run))]
+          (c9-result))))
+
+  (def-fn sh-c99-peek ((addr i32)) -> u32 ! (alloc)
+    (mem-load-u8 addr))
+
+  (def-fn sh-c99-poke ((addr i32) (b u32)) -> unit ! (alloc)
+    (mem-store-u8 addr b))
+)

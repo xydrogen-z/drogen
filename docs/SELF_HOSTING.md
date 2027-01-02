@@ -175,8 +175,12 @@ state outside the arena tree of its caller.
 | `selfhost/ast.drg` | Surface AST and Core IR node types as `struct` and `enum` declarations, with the canonical layout from `docs/ABI.md`. | Planned | Follow-up under #84 |
 | `selfhost/checker.drg` | Core IR validator and static type/effect checker over the reader node table (v0.1 scalar subset), producing structured diagnostics. | Implemented (v0.1 scalar subset) | #109 |
 | `selfhost/wasm.drg` | Core IR to WebAssembly MVP binary emitter over the reader node table (v0.1 scalar subset). | Implemented (v0.1 scalar subset) | #109 |
+| `selfhost/c99.drg` | Core IR to strict C99 emitter over the same node table, with the same scalar subset as `selfhost/wasm.drg` and the explicit runtime helpers of `include/drogen_rt.h` (section 4.3). | Implemented (v0.1 scalar subset) | #193 |
 | `selfhost/diag.drg` | Diagnostic records, codes, and the JSON and S-expression serializers matching `docs/DIAGNOSTICS.md`. | Planned | Follow-up under #84 |
 | `selfhost/cli.drg` | Subcommand dispatch matching `src/cli.lisp`: `version`, `format`, `check`, `expand`, `build`, returning an integer exit code. | Planned | Follow-up under #84 |
+
+The per-construct coverage of every implemented module and the order in which the
+remaining gaps close lives in `docs/SELFHOST_COVERAGE.md`.
 
 Rules:
 
@@ -339,6 +343,56 @@ bytes across two independent runs and between the Wasm and C99 paths. For every 
 fixture (`neg-type-mismatch`, `neg-pure-io`, `neg-unbound`) and the inline `print-i32`
 without `io`, `i32.div-s` without `panic`, `mem-load-i32` without `alloc`, and arity
 mismatch cases it requires the same diagnostic code, line, and column as stage 0.
+
+### 4.3 Stage-1 Strict C99 Emitter (issue #193)
+
+The strict C99 sibling of `selfhost/wasm.drg` is `selfhost/c99.drg`. It consumes the same
+40 byte node table, covers the same scalar Core IR subset, and answers the same question
+for the C99 target that `selfhost/wasm.drg` answers for WebAssembly. Its memory layout
+inside the single 64 KiB page is a context block at `0xD000` and a function table at
+`0xC000`, chosen so the reader, printer, checker, Wasm emitter, and C99 emitter can all
+share one page with no overlap.
+
+| Entry point | Signature | Result |
+| --- | --- | --- |
+| `sh-c99-bind` | `(nodes i32) (root i32) (src i32) -> i32` | binds the node table base, the first root index, and the source address; returns `0` |
+| `sh-c99-emit` | `(out i32) (cap i32) -> i32` | exact emitted byte count, `-1` on output overflow, `-2` before a bind, `-3` on an unsupported or malformed node |
+| `sh-c99-peek`, `sh-c99-poke` | `(addr i32) -> u32`, `(addr i32) (b u32) -> unit` | one byte read and one byte write for a host harness |
+
+The emitted translation unit opens with one fixed comment line and the
+`#include "drogen_rt.h"` line, then one forward declaration per function, then one
+definition per function, in source order. Signed arithmetic is never emitted as a bare C
+operator: every wrapping integer operation reaches the `drg_i32_*` or `drg_i64_*` helper
+of `include/drogen_rt.h`, every comparison casts both operands explicitly, and every
+parameter and local is marked used so a unit built with `-std=c99 -Wall -Wextra -Werror`
+is clean. `clz` and `ctz` are rejected with `-3`, because the runtime header has no
+count-leading-zeros helper yet; that is the one operator `selfhost/wasm.drg` accepts and
+`selfhost/c99.drg` does not. The full per-construct coverage is in
+`docs/SELFHOST_COVERAGE.md`.
+
+The conformance harness is `tests/conformance/run_selfhost_c99_c99.c`:
+
+```
+drogen build selfhost/c99.drg --target wasm -o build/selfhost/c99.wasm
+drogen build selfhost/c99.drg --target c -o build/selfhost/c99.c
+gcc -std=c99 -Wall -Wextra -Werror -Iinclude \
+  -DDRG_READER_UNIT='"build/selfhost/reader.c"' \
+  -DDRG_CHECKER_UNIT='"build/selfhost/checker.c"' \
+  -DDRG_WASM_UNIT='"build/selfhost/wasm.c"' \
+  -DDRG_C99_UNIT='"build/selfhost/c99.c"' \
+  tests/conformance/run_selfhost_c99_c99.c -o build/selfhost/run_selfhost_c99_c99
+build/selfhost/run_selfhost_c99_c99 . build/selfhost/c99out \
+  tests/conformance/fixtures/pos-add.drg \
+  tests/conformance/fixtures/pos-branch.drg \
+  tests/conformance/fixtures/pos-call.drg
+```
+
+Over the three positive fixtures and the inline `let`, comparison/`if`, and `i64` cases
+the harness requires that the two stage-1 emitters accept the same modules, that the
+strict C99 text is identical across two runs, and that every emitted unit compiles under
+`-std=c99 -Wall -Wextra -Werror`. Because `selfhost/c99.drg` is the one stage-1 module
+with a static data blob, the harness binds it before the reader allocates, so the blob is
+placed and the bump heap base is raised before the first node table exists.
 
 ## 5. Fixed-Point Verification Protocol and CI Gate
 
