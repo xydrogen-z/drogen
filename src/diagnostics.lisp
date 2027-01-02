@@ -81,5 +81,16 @@
     ("DRG-E3024" . "bad-thread-entry"))
   "The five static thread-safety diagnostic codes registered for issue #188.")
 
+;;; Registered actor and deterministic-scheduler diagnostic codes (issue #187, docs/ACTORS.md section 5.3).
+
+(defparameter *actors-diagnostic-codes*
+  '(("DRG-E3031" . "non-sendable-payload")
+    ("DRG-E3032" . "endpoint-misuse")
+    ("DRG-E3033" . "endpoint-escape")
+    ("DRG-E3034" . "self-reference")
+    ("DRG-E3035" . "bad-actor-entry")
+    ("DRG-E3036" . "nondeterministic-source"))
+  "The six static actor-safety diagnostic codes registered for issue #187.")
+
 (defun signal-diagnostic (&rest args)
   (error 'drogen-error :diag (apply #'make-diagnostic args)))

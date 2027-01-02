@@ -1447,6 +1447,37 @@
      (wasm-fail (ir-span node) (format nil "an unsupported ~(~A~) atom" (ast-node-kind node)))
      '())))
 
+(defvar *wasm-actor-used* nil
+  "True when the module declares (actor-entries ...) or references any actor built-in (#187).")
+(defvar *wasm-actor-entries* nil
+  "Ordered list of actor entry function names from (actor-entries ...) (#187).")
+(defvar *wasm-actor-quantum* nil
+  "Optional --actor-quantum override (#187).")
+(defvar *wasm-actor-seed* nil
+  "Optional --actor-seed override (#187).")
+(defvar *wasm-actor-trace* nil
+  "True when --actor-trace is enabled (#187).")
+(defvar *wasm-actor-max-fuel* nil
+  "Optional initial scheduler fuel budget (#187).")
+(defvar *wasm-actor-fn-indices* nil
+  "Alist mapping internal guest actor helper name strings to Wasm function indices (#187).")
+(defvar *wasm-actor-step-mode* nil
+  "True while lowering an actor entry function body into a resumable state machine (#187).")
+
+(defun wasm-lower-actor-call (name args)
+  "Lower a call to one of the 14 guest WebAssembly actor built-ins (#187).
+   Zero host imports: every call targets an internal guest helper function."
+  (let ((index (wa-builtin-index name)))
+    (cond
+      ((null index)
+       (wasm-fail nil (format nil "the actor primitive ~A without a guest helper index" name))
+       '())
+      (t
+       (let ((instructions '()))
+         (dolist (arg args)
+           (setf instructions (append instructions (wasm-lower-atom arg "i32"))))
+         (append instructions (list (list "call" index))))))))
+
 (defun wasm-lower-expression (node wanted)
   "Lower a list node in value position: an operator, a call, a global, or an if."
   (let ((head (ir-head node))
@@ -1463,6 +1494,7 @@
       ((string= head "call-indirect") (wasm-lower-call-indirect node))
       ((ir-io-builtin-p head) (wasm-lower-io-call head (rest kids)))
       ((wasm-host-builtin-p head) (wasm-lower-host-call head (rest kids)))
+      ((ir-actor-builtin-p head) (wasm-lower-actor-call head (rest kids)))
       ((wasm-memory-builtin-p head) (wasm-lower-memory-primitive head (rest kids)))
       ((string= head "field-get") (wasm-lower-field-access node :load))
       ((string= head "struct-size") (wasm-lower-struct-size node))
@@ -2912,6 +2944,7 @@
        '())
       ((ir-io-builtin-p name) (wasm-lower-io-call name args))
       ((wasm-host-builtin-p name) (wasm-lower-host-call name args))
+      ((ir-actor-builtin-p name) (wasm-lower-actor-call name args))
       ((wasm-memory-builtin-p name) (wasm-lower-memory-primitive name args))
       ((wasm-arena-builtin-p name) (wasm-lower-arena-primitive name args node))
       ((wasm-extern-import-index-of name)
@@ -2939,6 +2972,7 @@
     (cond
       ((ir-io-builtin-p name) "unit")
       ((wasm-host-builtin-p name) (third (ir-host-builtin-entry name)))
+      ((ir-actor-builtin-p name) "i32")
       ((wasm-arena-builtin-p name) (wasm-arena-builtin-return-type name))
       ((wasm-memory-builtin-p name)
        (let ((spec (ir-memory-op-spec name)))
@@ -3133,6 +3167,8 @@
           ;; The fs and env host shims return an i32 byte count, which a statement position
           ;; discards with drop, exactly like any other value producing instruction.
           (append (wasm-lower-host-call head (rest kids)) (list (list "drop"))))
+         ((ir-actor-builtin-p head)
+          (append (wasm-lower-actor-call head (rest kids)) (list (list "drop"))))
          ((wasm-memory-builtin-p head)
           (let ((instructions (wasm-lower-memory-primitive head (rest kids))))
             (if (wasm-memory-builtin-store-p head)
@@ -3298,6 +3334,13 @@
            (progn
              (wasm-fail (ir-span node) "a return without a value")
              '())))
+      (*wasm-actor-step-mode*
+       (let ((ab-idx (first *wasm-actor-step-mode*)))
+         (append (list (list "local.get" ab-idx))
+                 (wasm-lower-atom value-node "i32")
+                 (list (list "i32.store" 2 *wa-a-result*)
+                       (list "i32.const" *wa-step-done*)
+                       (list "return")))))
       (t
        (append (wasm-lower-atom value-node *wasm-current-return*)
                (list (list "return")))))))
@@ -3879,10 +3922,14 @@
             (setf *wasm-callback-defs* (wasm-module-callback-defs node))
             (setf *wasm-ext-ffi-memory-p*
                   (some #'wasm-extern-uses-memory-p *wasm-extern-imports*))
-            (setf *wasm-arena-used* (wasm-module-uses-arena-p node))
+            (setf *wasm-actor-entries* (wa-collect-actor-entries members))
+            (setf *wasm-actor-used* (or (not (null *wasm-actor-entries*))
+                                        (and fns-node (wa-node-references-actor-p fns-node))))
+            (setf *wasm-arena-used* (or (wasm-module-uses-arena-p node)
+                                        *wasm-actor-used*))
             (setf *wasm-stack-used* (wasm-module-uses-stack-p node))
             (when (or *wasm-arena-used* *wasm-stack-used* *wasm-data-blob*
-                      *wasm-ext-ffi-memory-p*)
+                      *wasm-ext-ffi-memory-p* *wasm-actor-used*)
               (setf *wasm-memory-used* t))
             ;; An fs or env buffer shim hands the host a byte range of the linear memory, so
             ;; the module needs the Memory section and the memory export even when it
@@ -3919,10 +3966,16 @@
                 ;; The internal arena helpers take the indices after the last user
                 ;; function, so they are created before any body is lowered and their
                 ;; calls can name them.
-                (setf helpers (wasm-arena-helper-functions node index)))
+                (setf helpers (wasm-arena-helper-functions node index))
+                (when *wasm-actor-used*
+                  (setf index (+ index (length helpers)))
+                  (wa-register-helper-indices index)
+                  (setf *wasm-arena-alloc-index* (wa-idx "wa_arena_alloc"))))
               (dolist (fn functions)
                 (wasm-check-function-types fn)
                 (wasm-lower-function fn))
+              (when *wasm-actor-used*
+                (setf helpers (append helpers (wa-build-helpers functions))))
               (let* ((all (append functions helpers))
                      (exports (wasm-collect-exports members functions)))
                 (setf *wasm-functions* all)
@@ -4209,7 +4262,8 @@
                        (mapcar #'wasm-extern-signature extern-imports)))
         (type-indices '())
         (memory-export (or (wasm-io-export-memory-p io-imports)
-                           *wasm-ext-ffi-memory-p*))
+                           *wasm-ext-ffi-memory-p*
+                           *wasm-actor-used*))
         (table-export *wasm-ext-ffi-table-p*))
     (wasm-append-bytes out *wasm-magic*)
     (wasm-append-bytes out *wasm-version*)
@@ -4517,7 +4571,7 @@
             (push (format nil "  (export ~S (func $~A))" (car entry)
                           (wasm-wat-id (wasm-function-name fn)))
                   lines)))))
-    (when (or (wasm-io-export-memory-p io-imports) *wasm-ext-ffi-memory-p*)
+    (when (or (wasm-io-export-memory-p io-imports) *wasm-ext-ffi-memory-p* *wasm-actor-used*)
       (push "  (export \"memory\" (memory 0))" lines))
     (when *wasm-ext-ffi-table-p*
       (push "  (export \"__indirect_function_table\" (table 0))" lines))
@@ -4528,7 +4582,8 @@
 ;;; Public API
 ;;; -------------------------------------------------------------------------------------
 
-(defun emit-wasm-module (node &key memory (max-mem-pages *wasm-max-mem-pages*) max-fuel)
+(defun emit-wasm-module (node &key memory (max-mem-pages *wasm-max-mem-pages*) max-fuel
+                                actor-quantum actor-seed actor-trace)
   "Emit the deterministic WebAssembly MVP binary of one validated Core IR module node.
    Returns (values bytes diagnostics). bytes is nil when any diagnostic was recorded, so
    a failed emission never yields a partial module. memory requests one 64 KiB page of
@@ -4538,6 +4593,14 @@
    module traps deterministically when its budget is spent; a NIL max-fuel emits the
    module exactly as it was handed in."
   (let* ((*wasm-max-mem-pages* max-mem-pages)
+         (*wasm-actor-quantum* actor-quantum)
+         (*wasm-actor-seed* actor-seed)
+         (*wasm-actor-trace* actor-trace)
+         (*wasm-actor-max-fuel* max-fuel)
+         (*wasm-actor-used* nil)
+         (*wasm-actor-entries* nil)
+         (*wasm-actor-fn-indices* nil)
+         (*wasm-actor-step-mode* nil)
          (ir (if max-fuel (instrument-ir-fuel node max-fuel) node)))
     (multiple-value-bind (functions exports ok diagnostics memory-used io-import arena-used
                           data-blob globals extern-import)
@@ -4571,7 +4634,7 @@
                   nil)))))
 
 (defun emit-wasm-source (source &key (file "<input>") (max-mem-pages *wasm-max-mem-pages*)
-                                   max-fuel)
+                                   max-fuel actor-quantum actor-seed actor-trace)
   "Read, validate, and emit WebAssembly MVP bytes for Core IR source text.
    Returns (values bytes diagnostics). max-mem-pages is the page ceiling the Memory
    section declares as its maximum, and max-fuel meters the module as emit-wasm-module
@@ -4590,7 +4653,10 @@
                       :message "The WebAssembly MVP backend emits exactly one ir-module per source unit."
                       :repair-hint "write exactly one ir-module in the source text"))))
       (t (emit-wasm-module (first nodes) :max-mem-pages max-mem-pages
-                                          :max-fuel max-fuel)))))
+                                         :max-fuel max-fuel
+                                         :actor-quantum actor-quantum
+                                         :actor-seed actor-seed
+                                         :actor-trace actor-trace)))))
 
 (defun write-wasm-file (bytes path)
   "Write the wasm byte vector bytes to path as a binary file and return path."

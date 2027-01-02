@@ -1,0 +1,14 @@
+;; Negative conformance fixture: actor-spawn entry index out of range (#187).
+;; The checker must reject the module with DRG-E3035.
+(ir-module example/actors-bad-entry
+  (version "0.1")
+  (fns
+    (ir-fn run
+      (params (arg i32) (res i32))
+      (ret i32)
+      (effects alloc conc)
+      (locals (r i32))
+      (body
+        (let r i32 (actor-spawn 0i32 4i32 arg res))
+        (return r))))
+  (exports (run)))

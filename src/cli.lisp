@@ -34,6 +34,7 @@
                " [--max-fuel <ticks>] [--diag-format json|sexp]" (string #\Newline)
                "        [--contracts check|strip] [--emit-sourcemap <path>]"
                " [--public-name <name>]"
+               " [--actor-quantum <n>] [--actor-seed <n>] [--actor-trace <path>]"
                " [-O0|-O1|-O2|-Os|--opt-level 0|1|2|s]"
                " [--opt-report [<path>]]"
                " [--no-cache] [--cache-dir <dir>]"
@@ -76,7 +77,8 @@
   "True when TOKEN is an option that consumes the next token as its value."
   (member token '("--diag-format" "--trace-format" "--target" "-o" "--format" "--fn"
                   "--args" "--max-mem" "--max-fuel" "--cache-dir" "--contracts"
-                  "--emit-sourcemap" "--coverage-out" "--public-name" "--opt-level")
+                  "--emit-sourcemap" "--coverage-out" "--public-name" "--opt-level"
+                  "--actor-quantum" "--actor-seed" "--actor-trace")
           :test #'string=))
 
 (defun cli-positionals (args)
@@ -315,6 +317,39 @@
    ticks is NIL for a build that is not metered."
   (let ((value (cli-option-value args "--max-fuel")))
     (if (null value) (values t nil) (cli-parse-max-fuel value))))
+
+(defun cli-parse-nonneg-int (text)
+  "Parse a non-negative decimal integer string. Returns (values ok value)."
+  (let ((trimmed (and (stringp text) (string-trim " " text))))
+    (if (or (null trimmed) (= (length trimmed) 0))
+        (values nil nil)
+        (let ((count (handler-case (parse-integer trimmed) (error () nil))))
+          (if (and (integerp count) (>= count 0))
+              (values t count)
+              (values nil nil))))))
+
+(defun cli-actor-quantum (args)
+  "Parse --actor-quantum <n> (positive integer) from ARGS. Returns (values ok n)."
+  (if (not (cli-flag-p args "--actor-quantum"))
+      (values t nil)
+      (let ((value (cli-option-value args "--actor-quantum")))
+        (cli-parse-max-fuel value))))
+
+(defun cli-actor-seed (args)
+  "Parse --actor-seed <n> (non-negative integer) from ARGS. Returns (values ok n)."
+  (if (not (cli-flag-p args "--actor-seed"))
+      (values t nil)
+      (let ((value (cli-option-value args "--actor-seed")))
+        (cli-parse-nonneg-int value))))
+
+(defun cli-actor-trace (args)
+  "Parse --actor-trace <path> from ARGS. Returns (values ok path)."
+  (if (not (cli-flag-p args "--actor-trace"))
+      (values t nil)
+      (let ((value (cli-option-value args "--actor-trace")))
+        (if (and (stringp value) (> (length value) 0))
+            (values t value)
+            (values nil nil)))))
 
 (defun cli-read-file (path)
   "The UTF-8 text of PATH, or NIL when PATH is missing or unreadable."
@@ -577,19 +612,27 @@ run, and the envelope of the repaired text after --apply."
 ;;; -------------------------------------------------------------------------------------
 
 (defun cli-build-wasm (source file output err diag-format &optional
-                       (max-mem-pages *cli-default-max-mem-pages*) max-fuel)
+                       (max-mem-pages *cli-default-max-mem-pages*) max-fuel
+                       &key actor-quantum actor-seed actor-trace)
   "Emit the WebAssembly MVP binary of SOURCE into OUTPUT, metered at MAX-FUEL when given."
   (multiple-value-bind (bytes diagnostics)
-      (emit-wasm-source source :file file :max-mem-pages max-mem-pages :max-fuel max-fuel)
+      (emit-wasm-source source :file file :max-mem-pages max-mem-pages :max-fuel max-fuel
+                               :actor-quantum actor-quantum
+                               :actor-seed actor-seed
+                               :actor-trace (not (null actor-trace)))
     (if diagnostics
         (progn (cli-emit-diagnostics diagnostics err diag-format) 1)
         (progn (write-wasm-file bytes output) 0))))
 
 (defun cli-build-c99 (source file output err diag-format &optional
-                      (max-mem-pages *cli-default-max-mem-pages*) max-fuel)
+                      (max-mem-pages *cli-default-max-mem-pages*) max-fuel
+                      &key actor-quantum actor-seed actor-trace)
   "Emit the C99 translation unit of SOURCE into OUTPUT, metered at MAX-FUEL when given."
   (multiple-value-bind (text diagnostics)
-      (emit-c99-source source :file file :max-mem-pages max-mem-pages :max-fuel max-fuel)
+      (emit-c99-source source :file file :max-mem-pages max-mem-pages :max-fuel max-fuel
+                              :actor-quantum actor-quantum
+                              :actor-seed actor-seed
+                              :actor-trace (not (null actor-trace)))
     (if diagnostics
         (progn (cli-emit-diagnostics diagnostics err diag-format) 1)
         (progn (write-c99-file text output) 0))))
@@ -671,7 +714,7 @@ run, and the envelope of the repaired text after --apply."
 
 (defun cli-build-ir (ir output target err diag-format &optional
                      (max-mem-pages *cli-default-max-mem-pages*) max-fuel &key (opt :O0)
-                       report-sink)
+                       report-sink actor-quantum actor-seed actor-trace)
   "Validate the lowered Core IR node IR, optimize it at the OPT level when that level is
    not the default :O0, and emit TARGET into OUTPUT, metered at MAX-FUEL when given.
    When REPORT-SINK is a cons cell, its car is populated with the report plist."
@@ -684,13 +727,19 @@ run, and the envelope of the repaired text after --apply."
           (cond
             ((string= target "wasm")
              (multiple-value-bind (bytes emit-diagnostics)
-                 (emit-wasm-module opt-ir :max-mem-pages max-mem-pages :max-fuel max-fuel)
+                 (emit-wasm-module opt-ir :max-mem-pages max-mem-pages :max-fuel max-fuel
+                                          :actor-quantum actor-quantum
+                                          :actor-seed actor-seed
+                                          :actor-trace (not (null actor-trace)))
                (if emit-diagnostics
                    (progn (cli-emit-diagnostics emit-diagnostics err diag-format) 1)
                    (progn (write-wasm-file bytes output) 0))))
             ((string= target "c")
              (multiple-value-bind (text emit-diagnostics)
-                 (emit-c99-module opt-ir :max-mem-pages max-mem-pages :max-fuel max-fuel)
+                 (emit-c99-module opt-ir :max-mem-pages max-mem-pages :max-fuel max-fuel
+                                         :actor-quantum actor-quantum
+                                         :actor-seed actor-seed
+                                         :actor-trace (not (null actor-trace)))
                (if emit-diagnostics
                    (progn (cli-emit-diagnostics emit-diagnostics err diag-format) 1)
                    (progn (write-c99-file text output) 0))))
@@ -702,7 +751,8 @@ run, and the envelope of the repaired text after --apply."
                    (progn (cli-write-text-file text output) 0)))))))))
 
 (defun cli-build-core-ir (source file target output err diag-format max-mem-pages
-                          max-fuel opt public-name &optional report-sink)
+                          max-fuel opt public-name &optional report-sink
+                          &key actor-quantum actor-seed actor-trace)
   "Read, validate, and emit the Core IR source SOURCE for TARGET into OUTPUT at the OPT
    optimization level of issue #189. It is the optimizing companion of the unchanged
    cli-build-wasm, cli-build-c99, and cli-build-wat paths, which stay the :O0 path."
@@ -724,11 +774,14 @@ run, and the envelope of the repaired text after --apply."
          (cli-build-c-lib-ir opt-ir output err diag-format
                              max-mem-pages max-fuel public-name)))
       (t (cli-build-ir (first nodes) output target err diag-format max-mem-pages max-fuel
-                       :opt opt :report-sink report-sink)))))
+                       :opt opt :report-sink report-sink
+                       :actor-quantum actor-quantum
+                       :actor-seed actor-seed
+                       :actor-trace actor-trace)))))
 
 (defun cli-build-compile (source file target output err diag-format max-mem-pages
                           &optional max-fuel &key (contracts :check) public-name
-                            (opt :O0) report-sink)
+                            (opt :O0) report-sink actor-quantum actor-seed actor-trace)
   "Compile SOURCE for TARGET into OUTPUT without consulting the build cache, with
    MAX-MEM-PAGES as the linear memory page ceiling of the emitted artifact, MAX-FUEL as
    the deterministic fuel budget when it is given, CONTRACTS as the contract lowering
@@ -741,11 +794,20 @@ run, and the envelope of the repaired text after --apply."
        (cond
          ((or (not (eq (or opt :O0) :O0)) report-sink)
           (cli-build-core-ir source file target output err diag-format max-mem-pages
-                             max-fuel opt public-name report-sink))
+                             max-fuel opt public-name report-sink
+                             :actor-quantum actor-quantum
+                             :actor-seed actor-seed
+                             :actor-trace actor-trace))
          ((string= target "wasm")
-          (cli-build-wasm source file output err diag-format max-mem-pages max-fuel))
+          (cli-build-wasm source file output err diag-format max-mem-pages max-fuel
+                          :actor-quantum actor-quantum
+                          :actor-seed actor-seed
+                          :actor-trace actor-trace))
          ((string= target "c")
-          (cli-build-c99 source file output err diag-format max-mem-pages max-fuel))
+          (cli-build-c99 source file output err diag-format max-mem-pages max-fuel
+                         :actor-quantum actor-quantum
+                         :actor-seed actor-seed
+                         :actor-trace actor-trace))
          ((string= target "c-lib")
           (cli-build-c-lib-source source file output err diag-format max-mem-pages max-fuel
                                   public-name))
@@ -760,7 +822,10 @@ run, and the envelope of the repaired text after --apply."
          (cli-build-c-lib-ir opt-ir output err diag-format max-mem-pages
                              max-fuel public-name)))
       (t (cli-build-ir ir output target err diag-format max-mem-pages max-fuel
-                       :opt opt :report-sink report-sink)))))
+                       :opt opt :report-sink report-sink
+                       :actor-quantum actor-quantum
+                       :actor-seed actor-seed
+                       :actor-trace actor-trace)))))
 
 (defun cli-build-cache-directory (args)
   "The build cache directory of one invocation: the value of --cache-dir when it is
@@ -821,7 +886,10 @@ run, and the envelope of the repaired text after --apply."
           (diag-format (or (cli-option-value args "--diag-format") "json"))
           (emit-map-p (cli-flag-p args "--emit-sourcemap"))
           (emit-map-path (cli-option-value args "--emit-sourcemap"))
-          (cache-p (and (not emit-map-p) (not opt-report-p)
+          (actor-opts-p (or (cli-flag-p args "--actor-quantum")
+                            (cli-flag-p args "--actor-seed")
+                            (cli-flag-p args "--actor-trace")))
+          (cache-p (and (not emit-map-p) (not opt-report-p) (not actor-opts-p)
                         (not (cli-flag-p args "--no-cache"))
                         (not (equal target "c-lib"))))
           (cache-dir (cli-build-cache-directory args)))
@@ -849,48 +917,60 @@ run, and the envelope of the repaired text after --apply."
           (multiple-value-bind (max-mem-ok max-mem-pages)
               (cli-max-mem-pages args "build" err)
             (multiple-value-bind (max-fuel-ok max-fuel) (cli-max-fuel args)
-              (cond
-                ((not max-mem-ok)
-                 (cli-usage-error err "build: --max-mem must be a positive page count"))
-                ((not max-fuel-ok)
-                 (cli-usage-error err "build: --max-fuel must be a positive tick count"))
-                (t
-                 (let ((source (cli-read-file file)))
-                   (cond
-                     ((null source) (cli-no-file err "build" file))
-                     (t
-                      (let* ((key (and cache-p
-                                       (not (cli-source-multi-module-p source file))
-                                       (cache-key source target
-                                                  :max-mem max-mem-pages
-                                                  :max-fuel max-fuel
-                                                  :contracts (cli-contracts-text contracts)
-                                                  :opt (cli-opt-level-text opt))))
-                             (hit (and key (cache-lookup cache-dir key target))))
-                        (if (and hit (cli-copy-bytes-file hit output))
-                            0
-                            (let* ((report-sink (and opt-report-p (list nil)))
-                                   (code (cli-build-compile source file target output err
-                                                            diag-format max-mem-pages
-                                                            max-fuel
-                                                            :contracts contracts
-                                                            :opt opt
-                                                            :public-name public-name
-                                                            :report-sink report-sink)))
-                              (when (and emit-map-p (= code 0))
-                                (cli-write-sourcemap source file target output
-                                                     emit-map-path))
-                              (when (and opt-report-p (= code 0) (car report-sink))
-                                (let ((json (format-opt-report-json (car report-sink))))
-                                  (if opt-report-path
-                                      (cli-write-text-file json opt-report-path)
-                                      (write-string json out))))
-                              (when (and key (= code 0))
-                                (let ((bytes (cache-read-bytes output)))
-                                  (when bytes
-                                    (ignore-errors
-                                     (cache-store cache-dir key target bytes)))))
-                              code)))))))))))))))))
+              (multiple-value-bind (aq-ok actor-quantum) (cli-actor-quantum args)
+                (multiple-value-bind (as-ok actor-seed) (cli-actor-seed args)
+                  (multiple-value-bind (at-ok actor-trace) (cli-actor-trace args)
+                    (cond
+                      ((not max-mem-ok)
+                       (cli-usage-error err "build: --max-mem must be a positive page count"))
+                      ((not max-fuel-ok)
+                       (cli-usage-error err "build: --max-fuel must be a positive tick count"))
+                      ((not aq-ok)
+                       (cli-usage-error err "build: --actor-quantum must be a positive integer"))
+                      ((not as-ok)
+                       (cli-usage-error err "build: --actor-seed must be a non-negative integer"))
+                      ((not at-ok)
+                       (cli-usage-error err "build: --actor-trace requires a path"))
+                      (t
+                       (let ((source (cli-read-file file)))
+                         (cond
+                           ((null source) (cli-no-file err "build" file))
+                           (t
+                            (let* ((key (and cache-p
+                                             (not (cli-source-multi-module-p source file))
+                                             (cache-key source target
+                                                        :max-mem max-mem-pages
+                                                        :max-fuel max-fuel
+                                                        :contracts (cli-contracts-text contracts)
+                                                        :opt (cli-opt-level-text opt))))
+                                   (hit (and key (cache-lookup cache-dir key target))))
+                              (if (and hit (cli-copy-bytes-file hit output))
+                                  0
+                                  (let* ((report-sink (and opt-report-p (list nil)))
+                                         (code (cli-build-compile source file target output err
+                                                                  diag-format max-mem-pages
+                                                                  max-fuel
+                                                                  :contracts contracts
+                                                                  :opt opt
+                                                                  :public-name public-name
+                                                                  :report-sink report-sink
+                                                                  :actor-quantum actor-quantum
+                                                                  :actor-seed actor-seed
+                                                                  :actor-trace actor-trace)))
+                                    (when (and emit-map-p (= code 0))
+                                      (cli-write-sourcemap source file target output
+                                                           emit-map-path))
+                                    (when (and opt-report-p (= code 0) (car report-sink))
+                                      (let ((json (format-opt-report-json (car report-sink))))
+                                        (if opt-report-path
+                                            (cli-write-text-file json opt-report-path)
+                                            (write-string json out))))
+                                    (when (and key (= code 0))
+                                      (let ((bytes (cache-read-bytes output)))
+                                        (when bytes
+                                          (ignore-errors
+                                           (cache-store cache-dir key target bytes)))))
+                                    code))))))))))))))))))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; query (#78)

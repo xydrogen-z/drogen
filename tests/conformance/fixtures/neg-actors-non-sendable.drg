@@ -1,0 +1,15 @@
+;; Negative conformance fixture: actor entry returns private arena address (#187).
+;; The checker must reject the module with DRG-E3031.
+(ir-module example/actors-non-sendable
+  (version "0.1")
+  (fns
+    (ir-fn worker
+      (params (mbox i32) (arg i32))
+      (ret i32)
+      (effects alloc conc)
+      (locals (p i32))
+      (body
+        (let p i32 (alloc-bytes 4i32))
+        (return p))))
+  (exports (worker))
+  (actor-entries (worker)))

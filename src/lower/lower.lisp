@@ -201,12 +201,13 @@
   "The Core IR scalar type names the v0.1 lowering subset understands.")
 
 (defparameter *lower-effect-tags*
-  '("pure" "alloc" "io" "ffi" "panic" "fs" "env" "unsafe" "net" "clock" "proc" "threads")
+  '("pure" "alloc" "io" "ffi" "panic" "fs" "env" "unsafe" "net" "clock" "proc" "threads" "conc")
   "The effect tags accepted in a surface effect set, the same set as *ir-effect-tags* of the
    checker so a surface function can declare every capability of docs/CAPABILITIES.md. The
    unsafe tag of issue #181 is at rank 7, net of issue #185 is at rank 8, clock and proc
-   of issue #186 are at ranks 9 and 10, and threads of issue #188 is at rank 11, so the
-   canonical order of the tags a program already names never changes.")
+   of issue #186 are at ranks 9 and 10, threads of issue #188 is at rank 11, and conc of
+   issue #187 is at rank 12, so the canonical order of the tags a program already names
+   never changes.")
 
 (defparameter *lower-bool-result-ops*
   '("eq" "ne" "lt" "gt" "le" "ge"
@@ -350,7 +351,22 @@
     ("condvar-close" "i32" "i32")
     ("thread-spawn" "i32" "i32" "i32" "i32")
     ("thread-join" "i32" "i32" "i32")
-    ("thread-yield" "i32"))
+    ("thread-yield" "i32")
+    ;; isolated-arena actors, typed channels, and deterministic scheduler (issue #187, docs/ACTORS.md)
+    ("chan-new" "i32" "i32" "i32" "i32")
+    ("chan-send" "i32" "i32" "i32")
+    ("chan-try-send" "i32" "i32" "i32" "i32")
+    ("chan-recv" "i32" "i32" "i32")
+    ("chan-try-recv" "i32" "i32" "i32" "i32")
+    ("chan-len" "i32" "i32" "i32")
+    ("actor-spawn" "i32" "i32" "i32" "i32" "i32")
+    ("actor-self" "i32" "i32")
+    ("actor-join" "i32" "i32" "i32")
+    ("sched-fuel" "i32" "i32")
+    ("chan-close-tx" "i32" "i32")
+    ("chan-close-rx" "i32" "i32")
+    ("actor-stop" "i32" "i32")
+    ("actor-yield" "i32"))
   "The fs, env, net, clock, proc, and threads host shims of issues #75, #184, #185, #186,
   and #188 that the surface lowerer recognises by name. A surface module writes them as
   the checked primitive forms of docs/CAPABILITIES.md, docs/FS_IO.md, docs/NET_IO.md,
@@ -6878,6 +6894,7 @@
          (members (cddr kids))
          (version-node nil)
          (exports-node nil)
+         (actor-entries-node nil)
          (thread-entries-node nil)
          (records '())
          (declarations '())
@@ -7005,6 +7022,7 @@
                        :repair-hint "use version, exports, imports, or def-fn"))
           ((string= head "version") (setf version-node member))
           ((string= head "exports") (setf exports-node member))
+          ((string= head "actor-entries") (setf actor-entries-node member))
           ((string= head "thread-entries") (setf thread-entries-node member))
           ((string= head "imports")
            (when (and (rest (node-children member))
@@ -7081,6 +7099,7 @@
                  (if vtables-member (list vtables-member) '())
                  (list (lower-form (cons (lower-sym "fns" node) fn-nodes) node)
                        (lower-exports-member exports-node node))
+                 (if actor-entries-node (list actor-entries-node) '())
                  (if thread-entries-node (list thread-entries-node) '()))
          node)))))
 

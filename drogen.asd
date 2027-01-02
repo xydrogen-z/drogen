@@ -45,6 +45,8 @@
                (:file "src/comptime/eval")
                (:file "src/lower/lower")
                (:file "src/backend/wasm/wasm-emitter")
+               ;; guest WebAssembly executor for isolated-arena actors and channels (#187)
+               (:file "src/backend/wasm/wasm-actors")
                (:file "src/backend/native/c99-emitter")
                ;; the source map generator reuses the source and query digests, the IR
                ;; spans, and the C99 and WAT function name spellings, and the driver
@@ -142,6 +144,8 @@
                (:file "tests/os-runtime-tests")
                ;; capability gated OS threads, atomics, mutexes, condvars (#188)
                (:file "tests/threads-tests")
+               ;; isolated-arena actors, typed channels, deterministic scheduler (#187)
+               (:file "tests/actors-tests")
                (:file "tests/suite"))
   :perform (test-op (o s)
              (uiop:symbol-call :drogen/tests :run)))

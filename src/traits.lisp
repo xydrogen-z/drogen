@@ -73,7 +73,7 @@
   "Primitive type names of docs/SPEC.md section 3.1.")
 
 (defparameter *traits-effect-tags*
-  '("pure" "alloc" "io" "ffi" "panic" "fs" "env" "unsafe" "net" "clock" "proc" "threads")
+  '("pure" "alloc" "io" "ffi" "panic" "fs" "env" "unsafe" "net" "clock" "proc" "threads" "conc")
   "Effect tags accepted in a surface effect set.")
 
 (defparameter *traits-reserved-members*
@@ -84,7 +84,7 @@
     "fn" "tuple" "struct" "enum" "slice" "array" "opt" "res"
     "impl" "self"
     "unit" "bool" "i32" "i64" "u32" "u64" "f32" "f64" "str" "bytes"
-    "macro" "mac" "closure" "pure" "alloc" "io" "ffi" "panic" "fs" "env" "unsafe" "net" "clock" "proc" "threads")
+    "macro" "mac" "closure" "pure" "alloc" "io" "ffi" "panic" "fs" "env" "unsafe" "net" "clock" "proc" "threads" "conc")
   "Reserved surface symbols that trait and method names must not reuse.")
 
 (defparameter *traits-top-level-decls*

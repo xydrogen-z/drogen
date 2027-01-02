@@ -14,8 +14,8 @@
 
 (defun threads-test-effect-rank ()
   (let ((checks 0))
-    (unless (equal "threads" (car (last drogen::*ir-effect-tags*)))
-      (error "threads must be last in *ir-effect-tags*, got ~S" drogen::*ir-effect-tags*))
+    (unless (equal "threads" (nth 11 drogen::*ir-effect-tags*))
+      (error "threads must be at rank 11 in *ir-effect-tags*, got ~S" drogen::*ir-effect-tags*))
     (incf checks)
     (let ((idx (position "threads" drogen::*ir-fn-effect-order* :test #'string=))
           (proc-idx (position "proc" drogen::*ir-fn-effect-order* :test #'string=)))

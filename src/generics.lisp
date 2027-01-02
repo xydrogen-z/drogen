@@ -85,7 +85,7 @@
     "def-test" "def-macro" "def-trait" "def-impl" "impl"
     "fn" "closure" "closure-call" "captures" "opt" "res" "slice" "ptr" "mut-ptr"
     "own" "borrow" "borrow-mut"
-    "pure" "alloc" "io" "ffi" "panic" "fs" "env" "unsafe" "net" "clock" "proc" "threads")
+    "pure" "alloc" "io" "ffi" "panic" "fs" "env" "unsafe" "net" "clock" "proc" "threads" "conc")
   "Reserved surface symbols that must not be used as generic type parameter names.")
 
 (defun generics-diag (node code &key expected found (message "") repair-hint)

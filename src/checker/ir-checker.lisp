@@ -38,6 +38,33 @@
 (defvar *ir-current-thread-reachable-p* nil
   "True when checking a function reachable from (thread-entries ...) (#188).")
 
+(defvar *ir-current-actor-reachable-p* nil
+  "True when checking a function reachable from (actor-entries ...) (#187).")
+
+(defvar *ir-actor-self-vars* nil
+  "Binding names holding the handle returned by actor-self (#187).")
+
+(defvar *ir-actor-tx-vars* nil
+  "Binding names known to be channel send endpoints (#187).")
+
+(defvar *ir-actor-rx-vars* nil
+  "Binding names known to be channel receive endpoints (#187).")
+
+(defvar *ir-actor-closed-tx-vars* nil
+  "Binding names of send endpoints already closed in the current scope (#187).")
+
+(defvar *ir-actor-closed-rx-vars* nil
+  "Binding names of receive endpoints already closed in the current scope (#187).")
+
+(defvar *ir-actor-tx-cells* nil
+  "Binding names of memory cells holding a channel send endpoint from chan-new (#187).")
+
+(defvar *ir-actor-rx-cells* nil
+  "Binding names of memory cells holding a channel receive endpoint from chan-new (#187).")
+
+(defvar *ir-actor-self-cells* nil
+  "Binding names of memory cells holding an actor handle from actor-self (#187).")
+
 (defvar *ir-held-guards* nil
   "List of mutex guard global names held by enclosing (with-lock ...) regions (#188).")
 
@@ -68,6 +95,8 @@
   (global-decl-nodes '())
   (thread-entries '())
   (thread-reachable '())
+  (actor-entries '())
+  (actor-reachable '())
   (types '())
   (fields '())
   (arrays '())
@@ -140,11 +169,11 @@
   '("unit" "bool" "i32" "i64" "u32" "u64" "f32" "f64" "str" "bytes"))
 
 (defparameter *ir-effect-tags*
-  '("pure" "alloc" "io" "ffi" "panic" "fs" "env" "unsafe" "net" "clock" "proc" "threads")
+  '("pure" "alloc" "io" "ffi" "panic" "fs" "env" "unsafe" "net" "clock" "proc" "threads" "conc")
   "The effect tags of docs/CAPABILITIES.md. The table grows by appending, so the canonical
    order of the tags a program already names never changes. The unsafe tag of issue #181 is
    appended at rank 7, net of issue #185 at rank 8, clock and proc of issue #186 at ranks 9
-   and 10, and threads of issue #188 at rank 11.")
+   and 10, threads of issue #188 at rank 11, and conc of issue #187 at rank 12.")
 
 (defparameter *ir-extern-abi-types*
   '("i32" "i64" "u32" "u64" "f32" "f64" "bool" "unit")
@@ -274,11 +303,11 @@
 ;;; canonical texts are equal and the diagnostics always print the same form.
 
 (defparameter *ir-fn-effect-order*
-  '("pure" "alloc" "io" "ffi" "panic" "fs" "env" "unsafe" "net" "clock" "proc" "threads")
+  '("pure" "alloc" "io" "ffi" "panic" "fs" "env" "unsafe" "net" "clock" "proc" "threads" "conc")
   "The canonical effect tag order inside one function type. The unsafe tag of issue #181
    is at rank 7, net of issue #185 at rank 8, clock and proc of issue #186 at ranks 9 and
-   10, and threads of issue #188 at rank 11, so the rendered type of a set that names none
-   of these tags is unchanged.")
+   10, threads of issue #188 at rank 11, and conc of issue #187 at rank 12, so the rendered
+   type of a set that names none of these tags is unchanged.")
 
 (defun ir-split-type-tokens (text)
   "Split TEXT at spaces whose parenthesis depth is zero."
@@ -652,7 +681,7 @@
       ((and head (string= head "dyn"))
        (let ((tname (and (= n 2) (ir-symbol-name (second kids)))))
          (and tname (ir-dyn-type-text tname))))
-      ((and head (member head '("ptr" "mut-ptr" "slice") :test #'string=))
+      ((and head (member head '("ptr" "mut-ptr" "slice" "chan-tx" "chan-rx") :test #'string=))
        (let ((inner (and (= n 2) (ir-extern-inner-type-text (second kids)))))
          (and inner (format nil "(~A ~A)" head inner))))
       ((and head (string= head "opt"))
@@ -677,6 +706,12 @@
        (ir-labelled-type head (rest kids)))
       (t nil))))
 
+(defun ir-chan-endpoint-type-p (type-text)
+  "True when TYPE-TEXT is a (chan-tx T) or (chan-rx T) endpoint type (#187)."
+  (and (stringp type-text)
+       (or (and (>= (length type-text) 9) (string= "(chan-tx " (subseq type-text 0 9)))
+           (and (>= (length type-text) 9) (string= "(chan-rx " (subseq type-text 0 9))))))
+
 (defun ir-canonical-type (node)
   "Render a type node to canonical text, or nil when it is not a concrete type.
    The surface lowerer of issue #64 quotes an (opt T) or a (res T E) type as one symbol
@@ -690,6 +725,7 @@
          ((not (null (nth-value 0 (ir-opt-res-parts name)))) name)
          ((not (null (ir-slice-element-type name))) name)
          ((ir-ptr-type-p name) name)
+         ((ir-chan-endpoint-type-p name) name)
          ((ir-callback-type-p name) name)
          ((ir-ownership-type-p name) name)
          ((nth-value 3 (ir-fn-type-parts name)) name)
@@ -747,13 +783,13 @@
                     :expected "an effect tag"
                     :found (ir-describe tag)
                     :message "An effect set entry must be a bare effect tag."
-                    :repair-hint "write one of pure, alloc, io, ffi, panic, fs, env, unsafe, net, clock, proc, threads"))
+                    :repair-hint "write one of pure, alloc, io, ffi, panic, fs, env, unsafe, net, clock, proc, threads, conc"))
           ((not (member name *ir-effect-tags* :test #'string=))
            (ir-diag "DRG-E3004" (ir-span tag)
                     :expected *ir-effect-tags*
                     :found name
                     :message (format nil "Unknown effect tag ~A." name)
-                    :repair-hint "write one of pure, alloc, io, ffi, panic, fs, env, unsafe, net, clock, proc, threads"))
+                    :repair-hint "write one of pure, alloc, io, ffi, panic, fs, env, unsafe, net, clock, proc, threads, conc"))
           ((member name names :test #'string=)
            (ir-diag "DRG-E3004" (ir-span tag)
                     :expected "a distinct effect tag"
@@ -1343,6 +1379,93 @@
   (and (stringp name)
        (not (null (member name *ir-threads-builtin-names* :test #'string=)))))
 
+;;; Isolated-arena actors, typed channels, and deterministic scheduler (issue #187, docs/ACTORS.md).
+;;; These 14 primitives are kept in their own table (NOT *ir-host-builtins* or
+;;; *ir-capability-builtins*) because WebAssembly executes them inside guest code with
+;;; zero host imports for scheduling, zero Wasm threads, and zero shared memory.
+
+(defparameter *ir-actor-builtins*
+  '(("chan-new"
+     (("cap" . "i32") ("tx-ptr" . "i32") ("rx-ptr" . "i32"))
+     "i32" "chan_new" ("i32" "i32" "i32") ("alloc" "conc"))
+    ("chan-send"
+     (("tx" . "i32") ("payload-ptr" . "i32"))
+     "i32" "chan_send" ("i32" "i32") ("alloc" "conc"))
+    ("chan-try-send"
+     (("tx" . "i32") ("payload-ptr" . "i32") ("outcome-ptr" . "i32"))
+     "i32" "chan_try_send" ("i32" "i32" "i32") ("alloc" "conc"))
+    ("chan-recv"
+     (("rx" . "i32") ("out-ptr" . "i32"))
+     "i32" "chan_recv" ("i32" "i32") ("alloc" "conc"))
+    ("chan-try-recv"
+     (("rx" . "i32") ("out-ptr" . "i32") ("outcome-ptr" . "i32"))
+     "i32" "chan_try_recv" ("i32" "i32" "i32") ("alloc" "conc"))
+    ("chan-len"
+     (("rx" . "i32") ("res-ptr" . "i32"))
+     "i32" "chan_len" ("i32" "i32") ("alloc" "conc"))
+    ("actor-spawn"
+     (("entry" . "i32") ("cap" . "i32") ("arg-ptr" . "i32") ("res-ptr" . "i32"))
+     "i32" "actor_spawn" ("i32" "i32" "i32" "i32") ("alloc" "conc"))
+    ("actor-self"
+     (("res-ptr" . "i32"))
+     "i32" "actor_self" ("i32") ("alloc" "conc"))
+    ("actor-join"
+     (("actor" . "i32") ("res-ptr" . "i32"))
+     "i32" "actor_join" ("i32" "i32") ("alloc" "conc"))
+    ("sched-fuel"
+     (("res-ptr" . "i32"))
+     "i32" "sched_fuel" ("i32") ("alloc" "conc"))
+    ("chan-close-tx"
+     (("tx" . "i32"))
+     "i32" "chan_close_tx" ("i32") "conc")
+    ("chan-close-rx"
+     (("rx" . "i32"))
+     "i32" "chan_close_rx" ("i32") "conc")
+    ("actor-stop"
+     (("actor" . "i32"))
+     "i32" "actor_stop" ("i32") "conc")
+    ("actor-yield"
+     ()
+     "i32" "actor_yield" () "conc"))
+  "The 14 Core IR actor and channel built-ins of issue #187 (docs/ACTORS.md section 6.1).")
+
+(defparameter *ir-actor-builtin-names*
+  (mapcar #'first *ir-actor-builtins*)
+  "The 14 actor and channel built-in names of issue #187.")
+
+(defparameter *ir-actor-chan-max-cap* 64
+  "DRG_CHAN_MAX_CAP of docs/ACTORS.md section 6.3.")
+
+(defparameter *ir-actor-max-handles* 16
+  "DRG_ACTOR_MAX_HANDLES of docs/ACTORS.md section 6.3.")
+
+(defparameter *ir-chan-max-handles* 32
+  "DRG_CHAN_MAX_HANDLES of docs/ACTORS.md section 6.3.")
+
+(defparameter *ir-sched-quantum* 1024
+  "DRG_SCHED_QUANTUM of docs/ACTORS.md section 6.3.")
+
+(defparameter *ir-actor-max-payload* 256
+  "DRG_ACTOR_MAX_PAYLOAD of docs/ACTORS.md section 6.3.")
+
+(defun ir-actor-builtin-p (name)
+  "True when name is one of the 14 actor and channel built-ins of issue #187."
+  (and (stringp name)
+       (not (null (member name *ir-actor-builtin-names* :test #'string=)))))
+
+(defun ir-actor-builtin-entry (name)
+  "The *ir-actor-builtins* entry of name, or nil."
+  (and (stringp name) (assoc name *ir-actor-builtins* :test #'string=)))
+
+(defun ir-actor-builtin-signature (entry)
+  "The built-in signature of one *ir-actor-builtins* entry."
+  (let ((eff (sixth entry)))
+    (make-ir-signature :name (first entry)
+                       :params (second entry)
+                       :ret (third entry)
+                       :effects (if (listp eff) eff (list eff))
+                       :import-p nil)))
+
 (defun ir-host-builtin-p (name)
   "True when name is one of the capability gated fs or env host shims."
   (and (stringp name)
@@ -1384,6 +1507,9 @@
    ;; every capability gated fs and env host shim, generated from the shared host table
    (mapcar (lambda (entry) (cons (first entry) (ir-host-builtin-signature entry)))
            *ir-host-builtins*)
+   ;; every isolated-arena actor and typed channel built-in of issue #187
+   (mapcar (lambda (entry) (cons (first entry) (ir-actor-builtin-signature entry)))
+           *ir-actor-builtins*)
    ;; every linear memory primitive of issue #54 and issue #65, generated from the
    ;; single shared table, so a new width is registered in exactly one place
    (mapcar (lambda (spec) (cons (first spec) (ir-memory-op-signature spec)))
@@ -1620,6 +1746,7 @@
      :both)
     ((or (ir-borrow-type-p type-text)
          (ir-ptr-type-p type-text)
+         (ir-chan-endpoint-type-p type-text)
          (ir-closure-type-p type-text)
          (ir-dyn-type-p type-text))
      :neither)
@@ -2706,11 +2833,84 @@
           (not (null (member (ir-signature-name sig)
                              (ir-module-env-thread-reachable *ir-module-env*)
                              :test #'string=))))
+        (*ir-current-actor-reachable-p*
+          (not (null (member (ir-signature-name sig)
+                             (ir-module-env-actor-reachable *ir-module-env*)
+                             :test #'string=))))
+        (*ir-actor-self-vars* nil)
+        (*ir-actor-tx-vars* nil)
+        (*ir-actor-rx-vars* nil)
+        (*ir-actor-closed-tx-vars* nil)
+        (*ir-actor-closed-rx-vars* nil)
+        (*ir-actor-tx-cells* nil)
+        (*ir-actor-rx-cells* nil)
+        (*ir-actor-self-cells* nil)
         (*ir-held-guards* nil)
         (*ir-address-provenance* nil))
     (ir-check-sequence (ir-signature-body sig) (ir-fn-scope sig) nil sig)
     (when *ir-ownership-active-p*
       (ir-own-check-fn sig))))
+
+(defun ir-parse-actor-entries (member)
+  "Parse an (actor-entries (Name ...)) module member (#187, docs/ACTORS.md section 2.4)."
+  (let ((kids (rest (ir-children member))))
+    (cond
+      ((null kids) nil)
+      ((and (= (length kids) 1) (ir-node-list-p (first kids)))
+       (dolist (entry (ir-children (first kids)))
+         (let ((name (ir-symbol-name entry)))
+           (if name
+               (setf (ir-module-env-actor-entries *ir-module-env*)
+                     (append (ir-module-env-actor-entries *ir-module-env*) (list name)))
+               (ir-diag "DRG-E3003" (ir-span entry)
+                        :expected "an actor entry function name"
+                        :found (ir-describe entry)
+                        :message "Each entry in (actor-entries (...)) must be a function name symbol."
+                        :repair-hint "write (actor-entries (worker))")))))
+      (t
+       (ir-diag "DRG-E3003" (ir-span member)
+                :expected "(actor-entries (Name ...))"
+                :found (ir-describe member)
+                :message "An actor-entries member must wrap entry names in a single list."
+                :repair-hint "write (actor-entries (worker))")))))
+
+(defun ir-validate-actor-entries (entries-nodes)
+  "Validate every function listed in (actor-entries ...) (#187 section 2.4)."
+  (dolist (name (ir-module-env-actor-entries *ir-module-env*))
+    (let ((sig (ir-fn-lookup name))
+          (span (ir-span (first entries-nodes))))
+      (cond
+        ((or (null sig) (ir-signature-import-p sig) (ir-signature-extern-p sig))
+         (ir-diag "DRG-E3003" span
+                  :expected "a def-fn declared in this module"
+                  :found name
+                  :message (format nil "Actor entry ~A is not a function defined in this module." name)
+                  :repair-hint "declare the entry function in (fns ...)"))
+        ((not (and (equal (ir-signature-param-types sig) '("i32" "i32"))
+                   (string= (ir-signature-ret sig) "i32")))
+         (ir-diag "DRG-E3003" (ir-span (ir-signature-node sig))
+                  :expected "(fn (i32 i32) i32 (effects ...))"
+                  :found (ir-fn-type-text (ir-signature-param-types sig)
+                                          (ir-signature-ret sig)
+                                          (ir-signature-effects sig))
+                  :message (format nil "Actor entry ~A must have signature (fn (i32 i32) i32 ...)." name)
+                  :repair-hint "change the signature to (params (mbox i32) (arg i32)) (ret i32)"))))))
+
+(defun ir-compute-actor-reachable ()
+  "Compute the transitive set of functions reachable from (actor-entries ...) (#187)."
+  (let ((worklist (copy-list (ir-module-env-actor-entries *ir-module-env*)))
+        (visited '()))
+    (loop while worklist do
+      (let ((name (pop worklist)))
+        (unless (member name visited :test #'string=)
+          (push name visited)
+          (let ((sig (ir-fn-lookup name)))
+            (when (and sig (not (ir-signature-import-p sig)) (not (ir-signature-extern-p sig)))
+              (dolist (stmt (ir-signature-body sig))
+                (dolist (callee (ir-collect-callees-in-expr stmt))
+                  (unless (member callee visited :test #'string=)
+                    (push callee worklist)))))))))
+    (setf (ir-module-env-actor-reachable *ir-module-env*) visited)))
 
 (defun ir-parse-thread-entries (member)
   "Parse a (thread-entries (Name ...)) module member (#188, docs/THREADS.md section 4.2)."
@@ -2821,7 +3021,7 @@
 
 (defparameter *ir-module-member-heads*
   '("version" "imports" "externs" "callbacks" "globals" "types" "traits" "vtables"
-    "fns" "exports" "thread-entries"))
+    "fns" "exports" "actor-entries" "thread-entries"))
 
 (defun ir-check-member (member)
   "Dispatch one module member. Returns the two values of the member walk."
@@ -2862,6 +3062,9 @@
       ((string= head "exports")
        (dolist (entry (rest (ir-children member))) (ir-check-export entry))
        nil)
+      ((string= head "actor-entries")
+       (ir-parse-actor-entries member)
+       nil)
       ((string= head "thread-entries")
        (ir-parse-thread-entries member)
        nil)
@@ -2877,10 +3080,13 @@
   "Walk the module members: register every signature first, then check the bodies."
   (let ((version-seen nil)
         (fn-names '())
+        (actor-entry-nodes '())
         (thread-entry-nodes '()))
     (dolist (member members)
       (when (equal "version" (ir-head member))
         (setf version-seen t))
+      (when (equal "actor-entries" (ir-head member))
+        (push member actor-entry-nodes))
       (when (equal "thread-entries" (ir-head member))
         (push member thread-entry-nodes))
       (ir-check-member member)
@@ -2901,6 +3107,9 @@
     (dolist (entry (nreverse (ir-module-env-extern-sigs *ir-module-env*)))
       (ir-validate-extern entry))
     (ir-validate-guarded-globals)
+    (when actor-entry-nodes
+      (ir-validate-actor-entries (nreverse actor-entry-nodes)))
+    (ir-compute-actor-reachable)
     (when thread-entry-nodes
       (ir-validate-thread-entries (nreverse thread-entry-nodes)))
     (ir-compute-thread-reachable)
@@ -2971,6 +3180,8 @@
       ((ir-io-builtin-p head)
        (values (ir-check-builtin-form head node scope labels sig) scope))
       ((ir-host-builtin-p head)
+       (values (ir-check-builtin-form head node scope labels sig) scope))
+      ((ir-actor-builtin-p head)
        (values (ir-check-builtin-form head node scope labels sig) scope))
       ((ir-memory-op-spec head)
        (values (ir-check-builtin-form head node scope labels sig) scope))
@@ -3083,6 +3294,21 @@
 ;;; Binding instructions
 ;;; -------------------------------------------------------------------------------------
 
+(defun ir-note-actor-binding (name value-node)
+  "Track endpoint, cell, and self-handle provenance across bindings (#187)."
+  (when (and name value-node (ir-node-list-p value-node))
+    (let ((head (ir-head value-node))
+          (kids (ir-children value-node)))
+      (when (and head (string= head "mem-load-i32") (= (length kids) 2))
+        (let ((ptr-sym (ir-symbol-name (second kids))))
+          (when ptr-sym
+            (when (member ptr-sym *ir-actor-tx-cells* :test #'string=)
+              (pushnew name *ir-actor-tx-vars* :test #'string=))
+            (when (member ptr-sym *ir-actor-rx-cells* :test #'string=)
+              (pushnew name *ir-actor-rx-vars* :test #'string=))
+            (when (member ptr-sym *ir-actor-self-cells* :test #'string=)
+              (pushnew name *ir-actor-self-vars* :test #'string=))))))))
+
 (defun ir-bind-checked (name type value-node scope labels sig)
   "Bind name to type after checking that value-node has the declared type."
   (let ((value-type (ir-expr-type value-node scope labels sig)))
@@ -3096,6 +3322,11 @@
                                     type name value-type)))
     (when (ir-expr-address-provenance-p value-node)
       (pushnew name *ir-address-provenance* :test #'string=))
+    (ir-note-actor-binding name value-node)
+    (when (and type (ir-chan-endpoint-type-p type))
+      (if (string= "(chan-tx " (subseq type 0 9))
+          (pushnew name *ir-actor-tx-vars* :test #'string=)
+          (pushnew name *ir-actor-rx-vars* :test #'string=)))
     (values type (cons (cons name type) scope))))
 
 (defun ir-check-simple-let (node rest scope labels sig)
@@ -3117,6 +3348,7 @@
               (value-type (ir-expr-type value-node scope labels sig)))
          (when (ir-expr-address-provenance-p value-node)
            (pushnew name *ir-address-provenance* :test #'string=))
+         (ir-note-actor-binding name value-node)
          (if value-type
              (values value-type (cons (cons name value-type) scope))
              (values nil scope))))
@@ -3253,7 +3485,25 @@
                                  (ir-signature-name sig) ret value-type)
                 :repair-hint (format nil "return a value of type ~A" ret))
        ret)
-      (t ret))))
+      (t
+       (let ((sym (ir-symbol-name value-node)))
+         (when (and sym
+                    (or (member sym *ir-actor-tx-vars* :test #'string=)
+                        (member sym *ir-actor-rx-vars* :test #'string=)
+                        (member sym *ir-actor-self-vars* :test #'string=)))
+           (ir-diag "DRG-E3033" (ir-span value-node)
+                    :expected "a scope-confined endpoint or actor handle"
+                    :found sym
+                    :message (format nil "Endpoint or actor handle ~A cannot escape its scope via return." sym)
+                    :repair-hint "close endpoints and join actors before returning"))
+         (when (and *ir-current-actor-reachable-p*
+                    (ir-expr-address-provenance-p value-node))
+           (ir-diag "DRG-E3031" (ir-span value-node)
+                    :expected "a sendable scalar value"
+                    :found "linear-memory address provenance"
+                    :message "An actor entry cannot return a pointer or view into its private arena."
+                    :repair-hint "return an i32 scalar value or send a copied payload through a channel")))
+       ret))))
 
 (defun ir-check-arm (node label scope labels sig)
   "The type of a then or else arm, wrapped in (then ...) or (else ...) or bare."
@@ -3448,6 +3698,184 @@
                (ir-check-sequence body scope labels sig)
                "unit")))))))
 
+(defparameter *ir-nondeterministic-actor-builtins*
+  '("clock-monotonic-ns" "clock-wall-utc" "sleep-ns")
+  "Clock/timer built-ins refused inside actor-reachable functions with DRG-E3036 (#187).")
+
+(defun ir-check-actor-builtin-safety (name node args scope labels sig)
+  "Check static safety rules DRG-E3031..DRG-E3036 of docs/ACTORS.md section 5.3.
+   Returns non-nil when a specialized actor diagnostic replaced a duplicate DRG-E3003."
+  (declare (ignore node))
+  (let ((skip-dup nil))
+    (cond
+      ((string= name "actor-spawn")
+       (let ((entry-node (first args))
+             (cap-node (second args))
+             (arg-node (third args))
+             (entries (ir-module-env-actor-entries *ir-module-env*)))
+         (when entry-node
+           (let* ((is-int (and (ast-node-p entry-node) (eq :int (ast-node-kind entry-node))))
+                  (etype (and is-int (getf (ast-node-value entry-node) :type)))
+                  (eval (and is-int (getf (ast-node-value entry-node) :value))))
+             (cond
+               ((not (and is-int (string= etype "i32")))
+                (ir-diag "DRG-E3035" (ir-span entry-node)
+                         :expected "a literal i32 actor entry index"
+                         :found (ir-describe entry-node)
+                         :message "The entry operand of actor-spawn must be a literal i32 index into (actor-entries ...)."
+                         :repair-hint "pass a literal i32 index such as 0i32 naming an entry in (actor-entries ...)"))
+               ((or (< eval 0) (>= eval (length entries)))
+                (ir-diag "DRG-E3035" (ir-span entry-node)
+                         :expected (if entries
+                                       (format nil "an entry index in 0..~D" (1- (length entries)))
+                                       "a non-empty (actor-entries ...) member")
+                         :found (format nil "~Di32" eval)
+                         :message (format nil "Actor entry index ~Di32 is outside the module actor-entries table (size ~D)."
+                                          eval (length entries))
+                         :repair-hint "declare the entry function in (actor-entries (...)) and pass its index")))))
+         (when (and cap-node (ast-node-p cap-node) (eq :int (ast-node-kind cap-node))
+                    (string= (getf (ast-node-value cap-node) :type) "i32"))
+           (let ((cval (getf (ast-node-value cap-node) :value)))
+             (when (or (< cval 1) (> cval *ir-actor-chan-max-cap*))
+               (ir-diag "DRG-E3032" (ir-span cap-node)
+                        :expected (format nil "a channel capacity in 1..~D" *ir-actor-chan-max-cap*)
+                        :found (format nil "~Di32" cval)
+                        :message (format nil "Mailbox capacity ~Di32 is outside 1..~D."
+                                         cval *ir-actor-chan-max-cap*)
+                        :repair-hint "use a capacity between 1i32 and 64i32"))))
+         (when arg-node
+           (let* ((arg-type (ir-expr-type arg-node scope labels sig))
+                  (class (and arg-type (ir-type-send-class arg-type))))
+             (when (and arg-type (not (string= arg-type "i32")) (eq class :neither))
+               (setf skip-dup t)
+               (ir-diag "DRG-E3031" (ir-span arg-node)
+                        :expected "a sendable payload value"
+                        :found arg-type
+                        :message (format nil "Value of non-sendable type ~A cannot cross the actor-spawn boundary."
+                                         arg-type)
+                        :repair-hint "pass an i32 address of a sendable payload cell"))))))
+      ((string= name "chan-new")
+       (let ((cap-node (first args))
+             (tx-ptr (second args))
+             (rx-ptr (third args)))
+         (when (and cap-node (ast-node-p cap-node) (eq :int (ast-node-kind cap-node))
+                    (string= (getf (ast-node-value cap-node) :type) "i32"))
+           (let ((cval (getf (ast-node-value cap-node) :value)))
+             (when (or (< cval 1) (> cval *ir-actor-chan-max-cap*))
+               (ir-diag "DRG-E3032" (ir-span cap-node)
+                        :expected (format nil "a channel capacity in 1..~D" *ir-actor-chan-max-cap*)
+                        :found (format nil "~Di32" cval)
+                        :message (format nil "Channel capacity ~Di32 is outside 1..~D."
+                                         cval *ir-actor-chan-max-cap*)
+                        :repair-hint "use a capacity between 1i32 and 64i32"))))
+         (let ((tx-sym (ir-symbol-name tx-ptr))
+               (rx-sym (ir-symbol-name rx-ptr)))
+           (when tx-sym (pushnew tx-sym *ir-actor-tx-cells* :test #'string=))
+           (when rx-sym (pushnew rx-sym *ir-actor-rx-cells* :test #'string=)))))
+      ((or (string= name "chan-send") (string= name "chan-try-send"))
+       (let ((tx-node (first args))
+             (payload-node (second args)))
+         (let ((tx-sym (ir-symbol-name tx-node)))
+           (when tx-sym
+             (cond
+               ((member tx-sym *ir-actor-closed-tx-vars* :test #'string=)
+                (ir-diag "DRG-E3032" (ir-span tx-node)
+                         :expected "a live chan-tx endpoint"
+                         :found (format nil "closed endpoint ~A" tx-sym)
+                         :message (format nil "Channel send endpoint ~A was already closed." tx-sym)
+                         :repair-hint "do not reuse a channel endpoint after closing it"))
+               ((member tx-sym *ir-actor-rx-vars* :test #'string=)
+                (ir-diag "DRG-E3032" (ir-span tx-node)
+                         :expected "a chan-tx endpoint"
+                         :found (format nil "chan-rx endpoint ~A" tx-sym)
+                         :message (format nil "Cannot send on receive endpoint ~A." tx-sym)
+                         :repair-hint "pass the chan-tx endpoint returned by chan-new")))))
+         (when payload-node
+           (let* ((ptype (ir-expr-type payload-node scope labels sig))
+                  (class (and ptype (ir-type-send-class ptype))))
+             (when (and ptype (not (string= ptype "i32")) (eq class :neither))
+               (setf skip-dup t)
+               (ir-diag "DRG-E3031" (ir-span payload-node)
+                        :expected "a sendable payload value"
+                        :found ptype
+                        :message (format nil "Payload of non-sendable type ~A cannot cross a channel boundary."
+                                         ptype)
+                        :repair-hint "send a scalar or copyable aggregate instead of an endpoint, borrow, or pointer"))))))
+      ((or (string= name "chan-recv") (string= name "chan-try-recv") (string= name "chan-len"))
+       (let ((rx-sym (ir-symbol-name (first args))))
+         (when rx-sym
+           (cond
+             ((member rx-sym *ir-actor-closed-rx-vars* :test #'string=)
+              (ir-diag "DRG-E3032" (ir-span (first args))
+                       :expected "a live chan-rx endpoint"
+                       :found (format nil "closed endpoint ~A" rx-sym)
+                       :message (format nil "Channel receive endpoint ~A was already closed." rx-sym)
+                       :repair-hint "do not reuse a channel endpoint after closing it"))
+             ((member rx-sym *ir-actor-tx-vars* :test #'string=)
+              (ir-diag "DRG-E3032" (ir-span (first args))
+                       :expected "a chan-rx endpoint"
+                       :found (format nil "chan-tx endpoint ~A" rx-sym)
+                       :message (format nil "Cannot receive on send endpoint ~A." rx-sym)
+                       :repair-hint "pass the chan-rx endpoint returned by chan-new"))))))
+      ((string= name "chan-close-tx")
+       (let ((tx-sym (ir-symbol-name (first args))))
+         (when tx-sym
+           (cond
+             ((member tx-sym *ir-actor-closed-tx-vars* :test #'string=)
+              (ir-diag "DRG-E3032" (ir-span (first args))
+                       :expected "an open chan-tx endpoint"
+                       :found (format nil "already closed endpoint ~A" tx-sym)
+                       :message (format nil "Channel send endpoint ~A is closed more than once." tx-sym)
+                       :repair-hint "remove the duplicate chan-close-tx"))
+             ((member tx-sym *ir-actor-rx-vars* :test #'string=)
+              (ir-diag "DRG-E3032" (ir-span (first args))
+                       :expected "a chan-tx endpoint"
+                       :found (format nil "chan-rx endpoint ~A" tx-sym)
+                       :message (format nil "Cannot call chan-close-tx on receive endpoint ~A." tx-sym)
+                       :repair-hint "call chan-close-rx for a receive endpoint"))
+             (t (pushnew tx-sym *ir-actor-closed-tx-vars* :test #'string=))))))
+      ((string= name "chan-close-rx")
+       (let ((rx-sym (ir-symbol-name (first args))))
+         (when rx-sym
+           (cond
+             ((member rx-sym *ir-actor-closed-rx-vars* :test #'string=)
+              (ir-diag "DRG-E3032" (ir-span (first args))
+                       :expected "an open chan-rx endpoint"
+                       :found (format nil "already closed endpoint ~A" rx-sym)
+                       :message (format nil "Channel receive endpoint ~A is closed more than once." rx-sym)
+                       :repair-hint "remove the duplicate chan-close-rx"))
+             ((member rx-sym *ir-actor-tx-vars* :test #'string=)
+              (ir-diag "DRG-E3032" (ir-span (first args))
+                       :expected "a chan-rx endpoint"
+                       :found (format nil "chan-tx endpoint ~A" rx-sym)
+                       :message (format nil "Cannot call chan-close-rx on send endpoint ~A." rx-sym)
+                       :repair-hint "call chan-close-tx for a send endpoint"))
+             (t (pushnew rx-sym *ir-actor-closed-rx-vars* :test #'string=))))))
+      ((string= name "actor-self")
+       (let ((res-sym (ir-symbol-name (first args))))
+         (when res-sym (pushnew res-sym *ir-actor-self-cells* :test #'string=))))
+      ((or (string= name "actor-stop") (string= name "actor-join"))
+       (let ((target-sym (ir-symbol-name (first args))))
+         (when (and target-sym (member target-sym *ir-actor-self-vars* :test #'string=))
+           (ir-diag "DRG-E3034" (ir-span (first args))
+                    :expected "a distinct actor handle"
+                    :found (format nil "self handle ~A" target-sym)
+                    :message (format nil "An actor cannot ~A itself." name)
+                    :repair-hint "stop or join only child or peer actor handles")))))
+    skip-dup))
+
+(defun ir-check-actor-nondet (name span)
+  "Refuse nondeterministic sources inside actor-reachable functions with DRG-E3036 (#187)."
+  (when (and *ir-current-actor-reachable-p*
+             (or (member name *ir-nondeterministic-actor-builtins* :test #'string=)
+                 (ir-threads-builtin-p name)
+                 (string= name "addr-of")))
+    (ir-diag "DRG-E3036" span
+             :expected "a deterministic operation inside an actor body"
+             :found name
+             :message (format nil "Nondeterministic source ~A is forbidden inside an actor body." name)
+             :repair-hint "remove clocks, threads, and address-taking from actor-reachable functions")))
+
 (defun ir-check-builtin-form (name node scope labels sig)
   "Check a bare built-in call such as (print-i32 value).
    The argument count, the argument types, and the required effects are those of the
@@ -3464,12 +3892,15 @@
                 :repair-hint "call a built-in such as print-i32, or declare the callee in (fns ...)")
        nil)
       (t
+       (ir-check-actor-nondet name (ir-span node))
        (let ((skip-arg-type-p
-               (and (string= name "thread-spawn")
-                    (= (length args) 3)
-                    (ir-check-thread-spawn-safety node args scope labels sig))))
+               (or (and (string= name "thread-spawn")
+                        (= (length args) 3)
+                        (ir-check-thread-spawn-safety node args scope labels sig))
+                   (and (ir-actor-builtin-p name)
+                        (ir-check-actor-builtin-safety name node args scope labels sig)))))
          (if skip-arg-type-p
-             (progn
+             (when (string= name "thread-spawn")
                (ir-expr-type (first args) scope labels sig)
                (let ((res-type (ir-expr-type (third args) scope labels sig)))
                  (when (and res-type (not (string= res-type "i32")))
@@ -3510,12 +3941,15 @@
                                              name))
                nil)
              (progn
+               (ir-check-actor-nondet name (ir-span node))
                (let ((skip-arg-type-p
-                       (and (string= name "thread-spawn")
-                            (= (length args) 3)
-                            (ir-check-thread-spawn-safety node args scope labels sig))))
+                       (or (and (string= name "thread-spawn")
+                                (= (length args) 3)
+                                (ir-check-thread-spawn-safety node args scope labels sig))
+                           (and (ir-actor-builtin-p name)
+                                (ir-check-actor-builtin-safety name node args scope labels sig)))))
                  (if skip-arg-type-p
-                     (progn
+                     (when (string= name "thread-spawn")
                        (ir-expr-type (first args) scope labels sig)
                        (let ((res-type (ir-expr-type (third args) scope labels sig)))
                          (when (and res-type (not (string= res-type "i32")))
@@ -3962,6 +4396,16 @@
                 :repair-hint (format nil "declare ~A with the (mut) marker to make it writable" name)))
       (t
        (ir-check-global-guard name (ir-span node) t)
+       (let ((vsym (ir-symbol-name value-node)))
+         (when (and vsym
+                    (or (member vsym *ir-actor-tx-vars* :test #'string=)
+                        (member vsym *ir-actor-rx-vars* :test #'string=)
+                        (member vsym *ir-actor-self-vars* :test #'string=)))
+           (ir-diag "DRG-E3033" (ir-span value-node)
+                    :expected "a non-endpoint value"
+                    :found vsym
+                    :message (format nil "Endpoint or actor handle ~A cannot escape into global ~A." vsym name)
+                    :repair-hint "keep channel endpoints and actor handles local to their owning scope")))
        (let ((value-type (and value-node (ir-atom-type value-node scope sig))))
          (when (and value-type (not (string= value-type (cdr entry))))
            (ir-diag "DRG-E3003" (ir-span value-node)
@@ -4555,6 +4999,7 @@
   "Check (addr-of place) and return the mutable pointer type of the place."
   (declare (ignore labels))
   (ir-require-effect "alloc" (ir-span node) sig "addr-of")
+  (ir-check-actor-nondet "addr-of" (ir-span node))
   (let ((type nil))
     (when (ir-check-view-arg-count node 1 "addr-of place")
       (let* ((place (second (ir-children node)))
@@ -6590,6 +7035,18 @@
                                :message (format nil "The capture operand of the field ~A has type ~A where ~A is required."
                                                 (car field) capture-type (cdr field))
                                :repair-hint (format nil "capture a ~A value" (cdr field))))
+                    (when (and capture-type
+                               (or (ir-chan-endpoint-type-p capture-type)
+                                   (let ((csym (ir-symbol-name capture)))
+                                     (and csym
+                                          (or (member csym *ir-actor-tx-vars* :test #'string=)
+                                              (member csym *ir-actor-rx-vars* :test #'string=)
+                                              (member csym *ir-actor-self-vars* :test #'string=))))))
+                      (ir-diag "DRG-E3033" (ir-span capture)
+                               :expected "a non-endpoint capture value"
+                               :found (or (ir-symbol-name capture) capture-type)
+                               :message "A channel endpoint or actor handle cannot be captured by a closure."
+                               :repair-hint "keep endpoints and actor handles local to their owning scope"))
                     (when (and *ir-current-thread-reachable-p*
                                (or (ir-expr-address-provenance-p capture)
                                    (and capture-type

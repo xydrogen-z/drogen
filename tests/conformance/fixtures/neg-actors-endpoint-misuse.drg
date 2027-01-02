@@ -1,0 +1,15 @@
+;; Negative conformance fixture: closing the same tx endpoint twice (#187).
+;; The checker must reject the module with DRG-E3032.
+(ir-module example/actors-endpoint-misuse
+  (version "0.1")
+  (fns
+    (ir-fn bad
+      (params (tx i32))
+      (ret i32)
+      (effects conc)
+      (locals (r1 i32) (r2 i32))
+      (body
+        (let r1 i32 (chan-close-tx tx))
+        (let r2 i32 (chan-close-tx tx))
+        (return r2))))
+  (exports (bad)))
