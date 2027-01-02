@@ -548,13 +548,20 @@ about the subsystem.
 
 ### 4.6.1 Generics (`stage`: `generics`)
 
-The monomorphization pass of `src/generics.lisp` emits its diagnostics with the stage
-`generics` and the shared checker codes of a malformed surface form:
+The monomorphization pass of `src/generics.lisp` (and the cross-module generic pass of
+`src/modules/loader.lisp`) emits its diagnostics with the stage `generics` (or `modules`
+at the cross-module boundary):
 
 | Code | Condition |
 | --- | --- |
-| `DRG-E3002` | A generic instantiation names a number of type arguments other than the number of type parameters of the declaration. |
-| `DRG-E3003` | A generic declaration is malformed, declares a repeated type parameter, or redeclares a name; a type argument list is empty or holds a non symbol; a type argument is not a concrete type name of the module; or an instantiation names a declaration that is not generic. |
+| `DRG-E3002` | A same-module generic instantiation names a number of type arguments other than the number of type parameters of the declaration. |
+| `DRG-E3003` | A generic declaration is malformed, declares a repeated/non-lowercase/reserved type parameter, or redeclares a name; a type argument list is empty or holds a non symbol; a type argument is not a concrete type name of the module; an instantiation names a declaration that is not generic; a closure captures a generic declaration or mismatches its enclosing binding type; or match arms mix instantiations. |
+| `DRG-E3011` | `generic-instantiation-depth-limit`: instantiation chain exceeds the fixed depth limit of 32. |
+| `DRG-E3012` | `generic-instantiation-budget`: reachable specialization count exceeds 1024 or a growing recursive instantiation cycle is detected. |
+| `DRG-E3013` | `generic-name-collision`: a specialization name collides with a declared name, or a declared name contains the reserved `__` separator in a module with generics. |
+| `DRG-E3014` | `generic-type-variable-unbound`: a generic type parameter is used outside the declaration that binds it. |
+| `DRG-E3015` | `generic-boundary-arity`: a cross-module generic instantiation supplies the wrong number of type arguments. |
+| `DRG-E3017` | `generic-recursive-layout`: a generic `def-enum` or `def-struct` directly references its own instantiation at the same type-argument vector. |
 
 ### 4.6.2 Header bindgen (`stage`: `bindgen`)
 
@@ -632,6 +639,12 @@ function of each occurrence. Reserved codes are tracked by issue.
 | `DRG-E3004` | `undeclared-effect` | Implemented | `src/checker/ir-checker.lisp`: `ir-parse-effects`, `ir-require-effect`, `ir-parse-import`, `ir-check-export`, `ir-check-call-effects`, `ir-check-global-set`; `src/lower/lower.lisp`: `lower-unsafe-expr`, `lower-build-ir-fn`; `src/traits.lisp`: `traits-register-impl-member`, `traits-check-effect-call` | `tests/checker-tests.lisp`: `test-checker-undeclared-io-effect`, `test-checker-undeclared-alloc-effect`, `test-checker-memory-primitives`, `test-checker-numeric-conversions`, `test-checker-print-i32-effect`, `test-checker-globals`; `tests/lower-tests.lisp`: `lt-check-unsafe`; `tests/wasm-backend-tests.lisp`: `test-wasm-rejects-invalid-ir`; `tests/traits-tests.lisp`: `tr-check-mismatched-effects`, `tr-check-bounded-effect-mismatch`; `tests/ownership-tests.lisp`: `own-check-missing-disposal-effect`; fixture `tests/conformance/fixtures/neg-pure-io.expected` |
 | `DRG-E3005` | `non-exhaustive-match` | Implemented | `src/checker/ir-checker.lisp`: `ir-check-match`, `ir-check-match-coverage` | `tests/checker-tests.lisp`: `test-checker-enum-access` |
 | `DRG-E3006` | `invalid-recur-target` | Implemented | `src/checker/ir-checker.lisp`: `ir-check-br`, `ir-check-labelled`, `ir-check-recur` | `tests/checker-tests.lisp`: `test-checker-loop-recur`, `test-checker-invalid-branch-label` |
+| `DRG-E3011` | `generic-instantiation-depth-limit` | Implemented | `src/generics.lisp`: `generics-check-depth`; `src/modules/loader.lisp`: `link-handle-generic-site` | `tests/generics-ext-tests.lisp`: `gext-check-bounds-and-collisions` |
+| `DRG-E3012` | `generic-instantiation-budget` | Implemented | `src/generics.lisp`: `generics-check-cycle`, `generics-request`; `src/modules/loader.lisp`: `link-handle-generic-site` | `tests/generics-ext-tests.lisp`: `gext-check-bounds-and-collisions` |
+| `DRG-E3013` | `generic-name-collision` | Implemented | `src/generics.lisp`: `generics-check-collisions` | `tests/generics-ext-tests.lisp`: `gext-check-bounds-and-collisions` |
+| `DRG-E3014` | `generic-type-variable-unbound` | Implemented | `src/generics.lisp`: `generics-validate-type-arg`, `generics-check-unbound-type-param-use` | `tests/generics-ext-tests.lisp`: `gext-check-bounds-and-collisions` |
+| `DRG-E3015` | `generic-boundary-arity` | Implemented | `src/generics.lisp`: `generics-request`; `src/modules/loader.lisp`: `link-handle-generic-site` | `tests/generics-ext-tests.lisp`: `gext-check-cross-module-negatives` |
+| `DRG-E3017` | `generic-recursive-layout` | Implemented | `src/generics.lisp`: `generics-check-template-recursive-layout`, `generics-check-specialized-recursive-layout` | `tests/generics-ext-tests.lisp`: `gext-check-enum-negatives` |
 | `DRG-E4001` | `unsupported-ir-node` | Implemented | `src/backend/wasm/wasm-emitter.lisp`: `wasm-fail`, `wasm-type-fail`, `wasm-compile-module` and lowering helpers; `src/backend/native/c99-emitter.lisp`: `c99-fail`, `c99-type-fail`, `emit-c99-source` and lowering helpers; `src/lower/lower.lisp`: `lower-diag`; `src/cli.lisp`: `cli-form-count-diagnostic` | `tests/lower-tests.lisp`: `lt-check-unsupported`, `lt-check-recur-outside-loop`; `tests/wasm-backend-tests.lisp`: `test-wasm-rejects-invalid-ir` |
 | `DRG-E4002` | `linear-memory-error` | Reserved | None yet (a linear memory overflow traps at runtime through `drg_trap` or Wasm `unreachable`, it does not raise this code) | None yet |
 | `DRG-E4003` | `determinism-verification-failure` | Reserved | None yet (reproducible builds of #99 are verified by the CI job, which exits non-zero rather than emitting this code) | None yet |

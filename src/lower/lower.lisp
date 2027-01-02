@@ -6176,6 +6176,22 @@
                       entries)
                   source))))
 
+(defvar *lower-traits-context-sink* nil
+  "When bound to a single-argument function by src/modules/loader.lisp, invoked with
+   the traits-context produced while lowering a module so cross-module coherence and
+   impl visibility can reuse the validated impl records.")
+
+(defvar *lower-tables-sink* nil
+  "When bound to a two-argument function by src/modules/loader.lisp, invoked with
+   (struct-table enum-table) produced while lowering a module so downstream modules
+   can reference cross-module generic struct/enum specializations without duplicate types.")
+
+(defvar *lower-external-structs* nil
+  "External struct layout entries ((name . fields) ...) supplied by the linker (#177).")
+
+(defvar *lower-external-enums* nil
+  "External enum layout entries ((name . variants) ...) supplied by the linker (#177).")
+
 (defun lower-module-node (node)
   "Lower one surface (module ...) node into one Core IR (ir-module ...) node."
   (let* ((kids (node-children node))
@@ -6219,12 +6235,15 @@
             (push (cons (first record) (second record)) enums)))))
     (setf declarations (nreverse declarations))
     (setf *lower-struct-table*
-          (mapcar (lambda (declaration)
-                    (cons (first (cdr declaration)) (second (cdr declaration))))
-                  (remove-if-not (lambda (declaration) (eq (car declaration) :struct))
-                                 declarations)))
+          (append (mapcar (lambda (declaration)
+                            (cons (first (cdr declaration)) (second (cdr declaration))))
+                          (remove-if-not (lambda (declaration) (eq (car declaration) :struct))
+                                         declarations))
+                  *lower-external-structs*))
     (setf *lower-array-table* (nreverse arrays))
-    (setf *lower-enum-table* (nreverse enums))
+    (setf *lower-enum-table* (append (nreverse enums) *lower-external-enums*))
+    (when *lower-tables-sink*
+      (funcall *lower-tables-sink* *lower-struct-table* *lower-enum-table*))
     ;; Collect callbacks before externs and functions so (callback name) resolves in any order.
     (dolist (member members)
       (when (lower-def-callback-form-p member)
@@ -6375,14 +6394,11 @@
 ;;; Public API
 ;;; -------------------------------------------------------------------------------------
 
-(defvar *lower-traits-context-sink* nil
-  "When bound to a single-argument function by src/modules/loader.lisp, invoked with
-   the traits-context produced while lowering a module so cross-module coherence and
-   impl visibility can reuse the validated impl records.")
-
 (defun lower-module (nodes &key import-fn-table import-modules
                               import-traits private-traits
                               import-impls import-types module-name
+                              extra-generic-requests external-generic-types
+                              external-generics external-structs external-enums
                               (contracts *lower-contracts-mode*))
   "Lower surface Drogen module AST NODES into one Core IR (ir-module ...) node.
    Macros are expanded first by the deterministic expander of stage expander, so the
@@ -6392,9 +6408,11 @@
    multi-module linker of issue #69 to resolve qualified and unqualified references into
    the imported modules; both default to nil, which keeps a single module lowering
    unchanged. IMPORT-TRAITS, PRIVATE-TRAITS, IMPORT-IMPLS, IMPORT-TYPES, and MODULE-NAME
-   are supplied by the linker for cross-module traits and coherence (#173). CONTRACTS is
-   :check or :strip and selects whether contract clauses lower to trap checks or are
-   removed; it defaults to the enclosing *lower-contracts-mode*."
+   are supplied by the linker for cross-module traits and coherence (#173).
+   EXTRA-GENERIC-REQUESTS, EXTERNAL-GENERIC-TYPES, EXTERNAL-GENERICS, EXTERNAL-STRUCTS,
+   and EXTERNAL-ENUMS are supplied by the linker for cross-module generics (#177).
+   CONTRACTS is :check or :strip and selects whether contract clauses lower to trap
+   checks or are removed; it defaults to the enclosing *lower-contracts-mode*."
   (let ((*lower-diagnostics* nil)
         (*lower-contracts-mode* contracts)
         (*lower-locals* nil)
@@ -6405,6 +6423,8 @@
         (*lower-struct-table* nil)
         (*lower-array-table* nil)
         (*lower-enum-table* nil)
+        (*lower-external-structs* external-structs)
+        (*lower-external-enums* external-enums)
         (*lower-const-table* nil)
         (*lower-loop-bindings* nil)
         (*lower-defer-frames* nil)
@@ -6434,10 +6454,16 @@
                 (progn
                   (when (and traits-ctx *lower-traits-context-sink*)
                     (funcall *lower-traits-context-sink* traits-ctx))
-                  ;; Deterministic monomorphization of issue #87 runs on the surface
-                  ;; AST right before lowering. Non-generic modules come back eq.
+                  ;; Deterministic monomorphization of issues #87 and #177 runs on the
+                  ;; surface AST right before lowering. Non-generic modules come back eq.
                   (multiple-value-bind (monomorphic generic-diagnostics)
-                      (monomorphize-module traits-prepared)
+                      (monomorphize-module
+                       traits-prepared
+                       :exempt-decl-names (and traits-ctx
+                                               (traits-emitted-fn-names traits-ctx))
+                       :extra-requests extra-generic-requests
+                       :external-types external-generic-types
+                       :external-generics external-generics)
                     (if generic-diagnostics
                         (values nil generic-diagnostics)
                         ;; Rewrite remaining qualified trait calls produced when

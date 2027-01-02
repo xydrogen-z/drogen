@@ -27,6 +27,7 @@
                   (run-fuel-tests)
                   (run-contracts-tests)
                   (run-generics-tests)
+                  (run-generics-ext-tests)
                   (run-assoc-fn-tests)
                   (run-traits-tests)
                   (run-ownership-tests)
