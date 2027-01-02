@@ -5835,25 +5835,35 @@
               (monomorphize-module expanded)
             (if generic-diagnostics
                 (values nil generic-diagnostics)
-                ;; the associated function elaboration of issue #175 is a surface to surface
-                ;; pass that runs right after monomorphization and right before lowering. It
-                ;; expands every (impl Type (def-fn ...)) into mangled top-level functions
-                ;; and rewrites every (Type/member ...) call to one such name, and a module
-                ;; without an impl and without a qualified type call comes back node for
-                ;; node, so it is lowered exactly as it was before.
-                (multiple-value-bind (elaborated assoc-diagnostics)
-                    (assoc-fn-elaborate-module monomorphic
-                                               :import-fn-table import-fn-table)
-                  (if assoc-diagnostics
-                      (values nil assoc-diagnostics)
-                      ;; compile-time evaluation of issue #176 is a surface to surface pass
-                      ;; over the monomorphic tree. A module without const-fn, comptime, or
-                      ;; static-assert comes back node for node, so it lowers as before.
-                      (multiple-value-bind (folded comptime-diagnostics)
-                          (comptime-eval-module elaborated)
-                        (if comptime-diagnostics
-                            (values nil comptime-diagnostics)
-                            (lower-monomorphic-module folded)))))))))))
+                ;; explicit traits of issue #173 is a surface to surface pass
+                ;; that runs right after monomorphization and right before assoc-fn so
+                ;; trait/method calls are elaborated before assoc-fn validates Type/method
+                ;; qualifiers. A module without def-trait or def-impl comes back node for
+                ;; node, so it lowers exactly as it was before.
+                (multiple-value-bind (traited traits-diagnostics)
+                    (traits-fn-elaborate-module monomorphic
+                                                :import-fn-table import-fn-table)
+                  (if traits-diagnostics
+                      (values nil traits-diagnostics)
+                      ;; the associated function elaboration of issue #175 is a surface to surface
+                      ;; pass that runs right after traits and right before lowering. It expands
+                      ;; every (impl Type (def-fn ...)) into mangled top-level functions and
+                      ;; rewrites every (Type/member ...) call to one such name, and a module
+                      ;; without an impl and without a qualified type call comes back node for
+                      ;; node, so it is lowered exactly as it was before.
+                      (multiple-value-bind (elaborated assoc-diagnostics)
+                          (assoc-fn-elaborate-module traited
+                                                     :import-fn-table import-fn-table)
+                        (if assoc-diagnostics
+                            (values nil assoc-diagnostics)
+                            ;; compile-time evaluation of issue #176 is a surface to surface pass
+                            ;; over the monomorphic tree. A module without const-fn, comptime, or
+                            ;; static-assert comes back node for node, so it lowers as before.
+                            (multiple-value-bind (folded comptime-diagnostics)
+                                (comptime-eval-module elaborated)
+                              (if comptime-diagnostics
+                                  (values nil comptime-diagnostics)
+                                  (lower-monomorphic-module folded)))))))))))))
 
 (defun lower-monomorphic-module (expanded)
   "Lower the monomorphized surface AST EXPANDED into one Core IR (ir-module ...) node.
