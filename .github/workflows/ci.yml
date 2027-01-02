@@ -1241,9 +1241,32 @@ jobs:
             --eval '(drogen:main (list "build" "tests/conformance/multimod/app.drg" "--target" "c" "-o" "/tmp/multimod.c"))'
           gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_UNIT='"/tmp/multimod.c"' tests/conformance/run_multimod_c99.c -o /tmp/run_multimod_c99
           /tmp/run_multimod_c99
+      - name: Verify direct native x86-64 ELF64 execution parity (#191)
+        run: |
+          set -euo pipefail
+          /tmp/drogen build examples/math_utils.drg --target native -o /tmp/math_utils_native.o
+          /tmp/drogen build examples/math_utils.drg --target elf64 -o /tmp/math_utils_elf64.o
+          cmp /tmp/math_utils_native.o /tmp/math_utils_elf64.o
+          gcc -std=c99 -Wall -Wextra -Werror tests/conformance/native_elf64/run_native_math_utils.c /tmp/math_utils_native.o -o /tmp/run_native_math_utils
+          /tmp/run_native_math_utils
+          /tmp/drogen build tests/conformance/native_elf64/native_demo.drg --target native -o /tmp/native_demo.o
+          /tmp/drogen build tests/conformance/native_elf64/native_demo.drg --target wasm -o /tmp/native_demo.wasm
+          /tmp/drogen build tests/conformance/native_elf64/native_demo.drg --target c -o /tmp/native_demo.c
+          gcc -std=c99 -Wall -Wextra -Werror tests/conformance/native_elf64/run_native_demo_c99.c /tmp/native_demo.o -o /tmp/run_native_demo_native
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_UNIT='"/tmp/native_demo.c"' tests/conformance/native_elf64/run_native_demo_ref_c99.c -o /tmp/run_native_demo_c99
+          /tmp/run_native_demo_native > /tmp/native_demo_native.out
+          /tmp/run_native_demo_c99 > /tmp/native_demo_c99.out
+          node tests/conformance/native_elf64/run_native_demo_wasm.mjs /tmp/native_demo.wasm > /tmp/native_demo_wasm.out
+          diff -u /tmp/native_demo_wasm.out /tmp/native_demo_c99.out
+          diff -u /tmp/native_demo_wasm.out /tmp/native_demo_native.out
+          echo "3-way parity passed (Wasm == C99 == direct native x86-64 ELF64)"
       - name: Clean up emitted artifacts
         if: always()
         run: |
+          rm -f /tmp/math_utils_native.o /tmp/math_utils_elf64.o /tmp/run_native_math_utils
+          rm -f /tmp/native_demo.o /tmp/native_demo.wasm /tmp/native_demo.c
+          rm -f /tmp/run_native_demo_native /tmp/run_native_demo_c99
+          rm -f /tmp/native_demo_native.out /tmp/native_demo_c99.out /tmp/native_demo_wasm.out
           rm -f /tmp/multimod.wasm /tmp/multimod.c /tmp/run_multimod_c99
           rm -f /tmp/pos-add.wasm /tmp/pos-branch.wasm /tmp/pos-call.wasm
           rm -f /tmp/pos-add.c /tmp/pos-branch.c /tmp/pos-call.c

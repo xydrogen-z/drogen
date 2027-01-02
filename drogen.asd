@@ -48,6 +48,10 @@
                ;; guest WebAssembly executor for isolated-arena actors and channels (#187)
                (:file "src/backend/wasm/wasm-actors")
                (:file "src/backend/native/c99-emitter")
+               ;; direct native machine-code backend (x86-64 ELF64, #191)
+               (:file "src/backend/native/machine-ir")
+               (:file "src/backend/native/x86-64")
+               (:file "src/backend/native/elf64")
                ;; the source map generator reuses the source and query digests, the IR
                ;; spans, and the C99 and WAT function name spellings, and the driver
                ;; writes a map behind --emit-sourcemap, so it loads after both backends
@@ -105,6 +109,8 @@
                (:file "tests/diagnostics-format-tests")
                (:file "tests/expander-tests")
                (:file "tests/c99-backend-tests")
+               ;; direct native machine-code backend tests (#191)
+               (:file "tests/native-codegen-tests")
                (:file "tests/cli-tests")
                (:file "tests/lower-tests")
                (:file "tests/fuzz-tests")

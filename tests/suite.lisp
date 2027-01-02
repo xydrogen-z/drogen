@@ -10,6 +10,7 @@
                   (run-checker-tests)
                   (run-wasm-backend-tests)
                   (run-c99-backend-tests)
+                  (run-native-codegen-tests)
                   (run-diagnostics-format-tests)
                   (run-expander-tests)
                   (run-cli-tests)

@@ -1,0 +1,119 @@
+;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; Conformance demo for direct native x86-64 ELF64 backend (#191).
+;; Covers scalar arithmetic, guarded div/rem, masked shifts, loop/recur,
+;; direct calls, indirect calls, and linear memory load/store (i32, i64, u8, f64).
+
+(ir-module native-demo
+  (version "0.1")
+  (imports)
+  (globals (global counter i32 (init i32 10i32) (mut)))
+  (types
+    (type point (struct (x i32) (y i32))))
+  (fns
+    (ir-fn add2
+      (params (a i32) (b i32))
+      (ret i32)
+      (effects pure)
+      (locals)
+      (body (return (i32.add a b))))
+    (ir-fn safe-div
+      (params (a i32) (b i32))
+      (ret i32)
+      (effects panic)
+      (locals)
+      (body (return (i32.div-s a b))))
+    (ir-fn safe-rem
+      (params (a i32) (b i32))
+      (ret i32)
+      (effects panic)
+      (locals)
+      (body (return (i32.rem-s a b))))
+    (ir-fn shift-mix
+      (params (x i32) (n i32))
+      (ret i32)
+      (effects pure)
+      (locals (l i32) (r i32))
+      (body
+        (let l i32 (i32.shl x n))
+        (let r i32 (i32.shr-s x n))
+        (return (i32.xor l r))))
+    (ir-fn sum-to
+      (params (n i32))
+      (ret i32)
+      (effects pure)
+      (locals (acc i32) (i i32) (c bool) (na i32) (ni i32))
+      (body
+        (loop ((acc i32 0i32) (i i32 n))
+          (let c bool (i32.lt 0i32 i))
+          (if c
+              (then
+                (let na i32 (i32.add acc i))
+                (let ni i32 (i32.sub i 1i32))
+                (recur na ni))
+              (else
+                (return acc))))
+        (return 0i32)))
+    (ir-fn mem-roundtrip
+      (params (addr i32) (val i32))
+      (ret i32)
+      (effects alloc)
+      (locals (t0 i32))
+      (body
+        (mem-store-i32 addr val)
+        (let t0 i32 (mem-load-i32 addr))
+        (return t0)))
+    (ir-fn mem-byte
+      (params (addr i32) (val u32))
+      (ret u32)
+      (effects alloc)
+      (locals (t0 u32))
+      (body
+        (mem-store-u8 addr val)
+        (let t0 u32 (mem-load-u8 addr))
+        (return t0)))
+    (ir-fn point-dot
+      (params (p i32) (x i32) (y i32))
+      (ret i32)
+      (effects alloc)
+      (locals (px i32) (py i32) (xx i32) (yy i32))
+      (body
+        (field-set p point x x)
+        (field-set p point y y)
+        (let px i32 (field-get p point x))
+        (let py i32 (field-get p point y))
+        (let xx i32 (i32.mul px px))
+        (let yy i32 (i32.mul py py))
+        (return (i32.add xx yy))))
+    (ir-fn bump
+      (params (delta i32))
+      (ret i32)
+      (effects alloc)
+      (locals (cur i32) (nxt i32))
+      (body
+        (let cur i32 (global-get counter))
+        (let nxt i32 (i32.add cur delta))
+        (global-set counter nxt)
+        (return nxt)))
+    (ir-fn dbl
+      (params (x i32))
+      (ret i32)
+      (effects pure)
+      (locals)
+      (body (return (i32.mul x 2i32))))
+    (ir-fn apply-op
+      (params (f (fn (i32) i32 (effects pure))) (x i32))
+      (ret i32)
+      (effects pure)
+      (locals)
+      (body (return (call-indirect f x))))
+    (ir-fn via-indirect
+      (params (x i32))
+      (ret i32)
+      (effects pure)
+      (locals (f (fn (i32) i32 (effects pure))))
+      (body
+        (let f (fn (i32) i32 (effects pure)) (fn-ref dbl))
+        (return (call apply-op f x)))))
+  (exports
+    (add2) (safe-div) (safe-rem) (shift-mix) (sum-to)
+    (mem-roundtrip) (mem-byte) (point-dot) (bump) (via-indirect)))

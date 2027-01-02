@@ -2,19 +2,18 @@
 
 | Field | Value |
 | --- | --- |
-| Status | **Planned (#191), not yet implemented on `main`** |
+| Status | **x86-64 ELF64 direct backend implemented (#191); COFF, Mach-O, ARM64 planned** |
 | Version | 0.1 |
 | License | `AGPL-3.0-or-later` |
 | Provenance | Cleanroom, original work. No third-party source, compiler tables, or emitter tables. |
-| Issue | #191 (Specify the direct native machine-code backend) |
-| Implementation state | Planned. No file of `src/backend/` emits machine code today. The WebAssembly emitter of `docs/BACKEND_WASM.md` and the strict C99 emitter of `docs/BACKEND_NATIVE.md` section 0 are the implemented backends, and both remain unchanged by this document. |
+| Issue | #191 (Direct native machine-code backend) |
+| Implementation state | Shipped for System V AMD64 (`x86_64-unknown-linux-gnu`) ELF64 relocatable objects via `src/backend/native/machine-ir.lisp`, `src/backend/native/x86-64.lisp`, and `src/backend/native/elf64.lisp` (`--target elf64` / `--target native`). Win64 COFF, Mach-O, ARM64, and debug records (#192) remain planned. The WebAssembly emitter of `docs/BACKEND_WASM.md` and the strict C99 emitter of `docs/BACKEND_NATIVE.md` section 0 remain unchanged. |
 | Depends on | `docs/CORE_IR.md`, `docs/ABI.md`, `docs/BACKEND_NATIVE.md`, `docs/BACKEND_WASM.md`, `docs/DIAGNOSTICS.md`, `docs/CLEANROOM.md` |
 
-This document specifies the direct native machine-code backend that issue #191 scopes. It
-states what the backend MUST do, what it MUST refuse, and how its output is verified once a
-lowering exists. Nothing here describes shipped behaviour: every construct, stage, and
-artefact named below is planned, and `docs/BACKEND_NATIVE.md` section 0 stays the only
-normative record of the implemented native path until an implementation lands.
+This document specifies the direct native machine-code backend scoped by issue #191. The
+System V AMD64 x86-64 ELF64 direct emitter is implemented and tested; COFF/PE, Mach-O,
+ARM64, and debug records (#192) remain planned. `docs/BACKEND_NATIVE.md` section 0 stays
+the normative record of the strict C99 portable reference backend.
 
 The key words MUST, MUST NOT, SHOULD, and MAY are normative and carry the meaning given in
 `docs/CORE_IR.md`.
@@ -23,11 +22,12 @@ The key words MUST, MUST NOT, SHOULD, and MAY are normative and carry the meanin
 
 | Item | State |
 | --- | --- |
-| Machine IR construction from a validated Core IR module | Planned (#191) |
-| x86-64 instruction selection and encoding | Planned (#191) |
-| ARM64 instruction selection and encoding | Planned (#191) |
-| Deterministic register allocation | Planned (#191) |
-| Object files: ELF64, COFF/PE, Mach-O | Planned (#191) |
+| Machine IR construction from a validated Core IR module | Implemented (`src/backend/native/machine-ir.lisp`, #191) |
+| x86-64 instruction selection and encoding (System V AMD64) | Implemented (`src/backend/native/x86-64.lisp`, #191) |
+| ARM64 instruction selection and encoding | Planned (future stage M6) |
+| Deterministic linear-scan register allocation and frame layout | Implemented (`src/backend/native/machine-ir.lisp`, #191) |
+| Object file: ELF64 relocatable (`ET_REL`, `EM_X86_64`) + self-reader | Implemented (`src/backend/native/elf64.lisp`, #191) |
+| Object files: COFF/PE (Win64), Mach-O (macOS) | Planned (future stage M5; no cross-OS execution claimed) |
 | Debug information records | Planned (#192), referenced from section 5.4 |
 | Strict C99 emitter | Implemented (v0.1), portable reference, unchanged |
 | WebAssembly MVP emitter | Implemented (v0.1), differential oracle, unchanged |
@@ -498,13 +498,21 @@ encoding error that would otherwise surface as a link failure or, worse, as a si
 address. The reader is original code in the same cleanroom, and it exists only for this
 check.
 
-### 6.5 What this plan does not claim
+### 6.5 Current implementation boundary
 
-No stage of this plan is measured today. A performance claim about the direct backend is out
-of scope until stage M2 reports a number, in the shape the Stage C decision gate of
-`docs/BACKEND_NATIVE.md` section 4 requires. Until then the only claims this document makes
-are the obligations above, and the implemented state of the project is the one
-`docs/BACKEND_NATIVE.md` section 0 records.
+The shipped direct native backend targets System V AMD64 (`x86_64-unknown-linux-gnu`)
+ELF64 relocatable objects (`.o`) via `--target elf64` and `--target native`. It lowers
+scalar integer/float operations, guarded `div`/`rem`, masked shifts, explicit widening and
+narrowing integer/float conversions, `if`/`else`, `loop`/`recur`, globals, deterministic
+`fuel-tick`, bounds-checked linear memory (`*ir-memory-ops*`), struct fields, bounds-checked
+arrays, direct calls, and typed indirect-call dispatch stubs (`call-indirect`). Every
+unmapped Core IR node or unsupported type (including host `io`/`fs`/`env`/`net`/`os`/`threads`/
+`actors` hooks, closures, and trapping float-to-int truncations) is refused with `DRG-E4001`
+and zero partial bytes.
+
+Cross-OS containers (Windows x64 COFF/PE and macOS Mach-O), ARM64 code generation, and
+DWARF/CodeView debug records (#192) remain unimplemented future work; no unrun cross-OS
+execution or performance claim is made here.
 
 ## 7. References
 
