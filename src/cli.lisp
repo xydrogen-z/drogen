@@ -30,7 +30,7 @@
                "  check <file> [--diag-format json|sexp]" (string #\Newline)
                "  fix <file> [--apply] [--format json|sexp|text]" (string #\Newline)
                "  expand <file> [--trace] [--trace-format json|sexp]" (string #\Newline)
-               "  build <file> --target wasm|c|c-lib|wat -o <out> [--max-mem <pages>]"
+               "  build <file> --target wasm|c|c-lib|wat|elf64|native -o <out> [--max-mem <pages>]"
                " [--max-fuel <ticks>] [--diag-format json|sexp]" (string #\Newline)
                "        [--contracts check|strip] [--emit-sourcemap <path>]"
                " [--debug] [--emit-debug <path>] [--debug-level 0|1|2]"
@@ -50,7 +50,7 @@
                "  pkg verify [<dir>] [--format json|sexp]" (string #\Newline)
                "  mcp" (string #\Newline)
                "  lsp" (string #\Newline)
-               "  run <file> [--target wasm|c] [--fn <name>] [--args <v1,v2,...>]"
+               "  run <file> [--target wasm|c|native] [--fn <name>] [--args <v1,v2,...>]"
                " [--max-mem <pages>] [--max-fuel <ticks>] [--diag-format json|sexp]"
                " [--contracts check|strip] [--debug]" (string #\Newline)
                "        [-O0|-O1|-O2|-Os|--opt-level 0|1|2|s]" (string #\Newline)
@@ -693,6 +693,14 @@ run, and the envelope of the repaired text after --apply."
                       (progn (cli-emit-diagnostics debug-diags err diag-format) 1)
                       (progn (write-c99-file debug-text output) 0)))))))))
 
+(defun cli-build-native (source file output err diag-format &optional max-fuel)
+  "Emit the deterministic x86-64 ELF64 object of SOURCE into OUTPUT, metered at MAX-FUEL."
+  (multiple-value-bind (bytes diagnostics)
+      (emit-native-source source :file file :max-fuel max-fuel)
+    (if diagnostics
+        (progn (cli-emit-diagnostics diagnostics err diag-format) 1)
+        (progn (write-native-file bytes output) 0))))
+
 (defun cli-build-wat (source file output err diag-format &optional max-fuel)
   "Read, validate, and emit the WebAssembly text of SOURCE into OUTPUT, metered at
    MAX-FUEL when given."
@@ -815,6 +823,12 @@ run, and the envelope of the repaired text after --apply."
                            (if debug-diags
                                (progn (cli-emit-diagnostics debug-diags err diag-format) 1)
                                (progn (write-c99-file debug-text output) 0))))))))
+            ((or (string= target "elf64") (string= target "native"))
+             (multiple-value-bind (bytes emit-diagnostics)
+                 (emit-native-module opt-ir :max-fuel max-fuel)
+               (if emit-diagnostics
+                   (progn (cli-emit-diagnostics emit-diagnostics err diag-format) 1)
+                   (progn (write-native-file bytes output) 0))))
             (t
              (multiple-value-bind (text emit-diagnostics)
                  (emit-wat-module opt-ir :max-fuel max-fuel)
@@ -890,6 +904,8 @@ run, and the envelope of the repaired text after --apply."
                          :actor-trace actor-trace
                          :debug-p debug-p
                          :ir-sink ir-sink))
+         ((or (string= target "elf64") (string= target "native"))
+          (cli-build-native source file output err diag-format max-fuel))
          ((string= target "c-lib")
           (cli-build-c-lib-source source file output err diag-format max-mem-pages max-fuel
                                   public-name))
@@ -1013,10 +1029,10 @@ run, and the envelope of the repaired text after --apply."
         (multiple-value-bind (debug-level-ok debug-level) (cli-debug-level-option args)
          (cond
           ((null file) (cli-usage-error err "build: missing input file"))
-          ((null target) (cli-usage-error err "build: missing --target wasm|c|c-lib|wat"))
+          ((null target) (cli-usage-error err "build: missing --target wasm|c|c-lib|wat|elf64|native"))
           ((null output) (cli-usage-error err "build: missing -o <out>"))
-          ((not (member target '("wasm" "c" "c-lib" "wat") :test #'string=))
-           (cli-usage-error err "build: --target must be wasm, c, c-lib, or wat"))
+          ((not (member target '("wasm" "c" "c-lib" "wat" "elf64" "native") :test #'string=))
+           (cli-usage-error err "build: --target must be wasm, c, c-lib, wat, elf64, or native"))
           ((not (cli-diag-format-ok-p diag-format))
            (cli-usage-error err "build: --diag-format must be json or sexp"))
           ((not contracts-ok)
@@ -1035,6 +1051,9 @@ run, and the envelope of the repaired text after --apply."
           ((and emit-map-p (string= target "c-lib"))
            (cli-usage-error err
                             "build: --emit-sourcemap is not supported with --target c-lib"))
+          ((and emit-map-p (or (string= target "elf64") (string= target "native")))
+           (cli-usage-error err
+                            "build: --emit-sourcemap is not supported with --target elf64|native"))
           (t
            (multiple-value-bind (max-mem-ok max-mem-pages)
                (cli-max-mem-pages args "build" err)
@@ -1086,7 +1105,8 @@ run, and the envelope of the repaired text after --apply."
                                        (cli-write-sourcemap source file target output
                                                             emit-map-path))
                                      (when (and debug-p (= code 0)
-                                                (not (string= target "wasm")))
+                                                (not (member target '("wasm" "elf64" "native")
+                                                             :test #'string=)))
                                        (cli-write-debug-side-file
                                         source file target output
                                         (cli-debug-side-path output emit-debug-path)
@@ -1572,6 +1592,88 @@ invalid usage or a missing input path."
                    (cli-run-c-compile-and-run directory out err :debug-p debug-p))
               (cli-run-delete-directory directory)))))))
 
+(defun cli-run-direct-native-driver-text (fn-name arg-values return-type param-types)
+  "The minimal C99 driver that links against a direct-emitted ELF64 .o and runs FN-NAME."
+  (let* ((sym (c99-function-id fn-name))
+         (c-type (lambda (ty)
+                   (cond ((member ty '("i64") :test #'string=) "int64_t")
+                         ((member ty '("u64") :test #'string=) "uint64_t")
+                         ((member ty '("u32") :test #'string=) "uint32_t")
+                         ((member ty '("f32") :test #'string=) "float")
+                         ((member ty '("f64") :test #'string=) "double")
+                         ((member ty '("unit") :test #'string=) "void")
+                         (t "int32_t"))))
+         (proto-params (if param-types
+                           (format nil "~{~A~^, ~}" (mapcar c-type param-types))
+                           "void"))
+         (call (format nil "~A(~{~D~^, ~})" sym arg-values)))
+    (concatenate 'string
+                 "/* Generated by drogen run --target native; removed when the run ends. */"
+                 (string #\Newline)
+                 "#include <stdint.h>" (string #\Newline)
+                 "#include <stdio.h>" (string #\Newline)
+                 "#include <stdlib.h>" (string #\Newline)
+                 (string #\Newline)
+                 "extern uint8_t *drg_mem_base;" (string #\Newline)
+                 "extern uint64_t drg_mem_size;" (string #\Newline)
+                 "static uint8_t drg_mem_buf[65536];" (string #\Newline)
+                 (format nil "extern ~A ~A(~A);~%" (funcall c-type return-type) sym proto-params)
+                 (string #\Newline)
+                 "void drg_native_trap(const char *msg) {" (string #\Newline)
+                 "  fprintf(stderr, \"drogen trap: %s\\n\", msg ? msg : \"trap\");" (string #\Newline)
+                 "  exit(1);" (string #\Newline)
+                 "}" (string #\Newline)
+                 (string #\Newline)
+                 "int main(void) {" (string #\Newline)
+                 "  drg_mem_base = drg_mem_buf;" (string #\Newline)
+                 "  drg_mem_size = sizeof(drg_mem_buf);" (string #\Newline)
+                 (cli-run-c-return-text return-type call)
+                 "  return 0;" (string #\Newline)
+                 "}" (string #\Newline))))
+
+(defun cli-run-direct-native (ir fn-name arg-values return-type param-types out err
+                              &optional max-fuel)
+  "Emit IR directly to an ELF64 .o, link it with a tiny C99 driver, and run FN-NAME."
+  (multiple-value-bind (bytes emit-diagnostics)
+      (emit-native-module ir :max-fuel max-fuel)
+    (if emit-diagnostics
+        (progn (cli-emit-diagnostics emit-diagnostics err "json") 1)
+        (let ((directory (cli-run-make-temp-directory)))
+          (unwind-protect
+               (let* ((obj (namestring (merge-pathnames "unit.o" directory)))
+                      (drv (namestring (merge-pathnames "driver.c" directory)))
+                      (exe (namestring (merge-pathnames "prog" directory)))
+                      (stdout-path (merge-pathnames "stdout.txt" directory))
+                      (stderr-path (merge-pathnames "stderr.txt" directory))
+                      (linked nil)
+                      (link-err ""))
+                 (write-native-file bytes obj)
+                 (cli-write-text-file
+                  (cli-run-direct-native-driver-text fn-name arg-values return-type param-types)
+                  drv)
+                 (dolist (compiler '("cc" "gcc" "clang"))
+                   (unless (or linked (not (string= link-err "")))
+                     (multiple-value-bind (code out-text error-text)
+                         (cli-run-execute (list compiler "-std=c99" "-o" exe drv obj)
+                                          stdout-path stderr-path)
+                       (declare (ignore out-text))
+                       (cond
+                         ((null code) nil)
+                         ((= code 0) (setf linked t))
+                         (t (setf link-err (or error-text "")))))))
+                 (cond
+                   (linked
+                    (multiple-value-bind (ok out-text err-text)
+                        (cli-run-program-text (list exe) stdout-path stderr-path)
+                      (cond
+                        ((not ok) (write-string err-text err) (terpri err) 1)
+                        ((not (string= out-text "")) (write-string out-text out) 0)
+                        (t 0))))
+                   ((string= link-err "")
+                    (cli-run-message err "no C linker found on PATH"))
+                   (t (write-string link-err err) (terpri err) 1)))
+            (cli-run-delete-directory directory))))))
+
 (defun cli-run-command (args out err)
   "Compile the source in ARGS and execute one exported function of it, writing the
    returned value to OUT. Exit code 0 when the call succeeded, 1 when the source was
@@ -1585,8 +1687,8 @@ invalid usage or a missing input path."
      (multiple-value-bind (opt-ok opt) (cli-opt-level-option args)
       (cond
         ((null file) (cli-usage-error err "run: missing input file"))
-        ((not (member target '("wasm" "c") :test #'string=))
-         (cli-usage-error err "run: --target must be wasm or c"))
+        ((not (member target '("wasm" "c" "native" "elf64") :test #'string=))
+         (cli-usage-error err "run: --target must be wasm, c, native, or elf64"))
         ((not (cli-diag-format-ok-p diag-format))
          (cli-usage-error err "run: --diag-format must be json or sexp"))
         ((not contracts-ok)
@@ -1634,6 +1736,23 @@ invalid usage or a missing input path."
                                    err
                                    (format nil "function ~A takes ~D argument~:P but ~D were given"
                                            fn-name (length params) (length arg-values))))
+                                 ((or (string= target "native") (string= target "elf64"))
+                                  (let* ((fns-node (cli-run-ir-child ir "fns"))
+                                         (fn-node (and fns-node
+                                                       (find-if (lambda (fn)
+                                                                  (and (node-list-p fn)
+                                                                       (equal (cli-node-head fn) "ir-fn")
+                                                                       (equal (node-symbol-name
+                                                                               (second (node-children fn)))
+                                                                              fn-name)))
+                                                                (rest (node-children fns-node)))))
+                                         (params-node (and fn-node (cli-run-ir-child fn-node "params")))
+                                         (ptypes (when params-node
+                                                   (mapcar (lambda (p)
+                                                             (c99-type-text (second (node-children p))))
+                                                           (rest (node-children params-node))))))
+                                    (cli-run-direct-native ir fn-name arg-values return-type
+                                                           ptypes out err max-fuel)))
                                  ((string= target "c")
                                   (cli-run-native ir fn-name arg-values return-type out err
                                                   max-mem-pages max-fuel

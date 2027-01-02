@@ -100,6 +100,24 @@
            #:emit-c99-module
            #:emit-c99-source
            #:write-c99-file
+           ;; Direct native machine-code backend (x86-64 ELF64, #191)
+           #:build-machine-module
+           #:dump-machine-module
+           #:dump-native-ir-source
+           #:emit-native-module
+           #:emit-native-source
+           #:write-native-file
+           #:verify-native-determinism
+           #:elf64-read-object
+           #:elf64-verify-object
+           #:elf64-parsed-sections
+           #:elf64-parsed-symbols
+           #:elf64-parsed-text-relocs
+           #:elf64-parsed-section-name
+           #:elf64-parsed-symbol-name
+           #:elf64-parsed-symbol-binding
+           #:elf64-parsed-reloc-symbol
+           #:elf64-parsed-reloc-type
            ;; Content addressed AST hashing and module queries
            #:query-source
            #:query-sha256-hex
