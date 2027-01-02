@@ -60,6 +60,17 @@
   last-in-first-out order. The stack lives only while lowering and is no runtime object.
   It is nil for a module that uses no defer, which leaves every other lowering unchanged.")
 
+(defvar *lower-ownership-used-p* nil
+  "True when the surface module being lowered uses any (own ...), (borrow ...), or
+  (borrow-mut ...) type or expression of issue #180. Nil for all other modules so their
+  lowered Core IR stays byte identical.")
+
+(defvar *lower-scope-index* 0
+  "Monotonic lexical scope id counter for ownership-bearing modules.")
+
+(defvar *lower-owner-depths* nil
+  "Alist of (binding-name type . defer-frame-depth) for cross-scope defer move checks.")
+
 (defvar *lower-fn-table* nil
   "An alist of surface function name to its (params ret effects) signature record.
   An imported function record of issue #69 extends the record with the target name of the
@@ -578,6 +589,38 @@
        (let ((pointee (lower-type-name (second (node-children node)))))
          (and pointee (format nil "(~A ~A)"
                               (node-symbol-name (first (node-children node))) pointee))))
+      ((and (node-list-p node)
+            (member (node-symbol-name (first (node-children node)))
+                    '("own" "borrow" "borrow-mut") :test #'string=))
+       (let* ((kids (node-children node))
+              (head (node-symbol-name (first kids)))
+              (inner-node (second kids)))
+         (if (/= (length kids) 2)
+             (progn
+               (lower-diag node
+                           :expected (format nil "(~A T)" head)
+                           :found (lower-describe node)
+                           :message (format nil "Ownership type ~A requires exactly one payload type." head)
+                           :repair-hint (format nil "write (~A i32)" head)
+                           :code "DRG-E3003")
+               nil)
+             (let* ((inner-name (node-symbol-name inner-node))
+                    (inner (or (lower-type-name inner-node)
+                               (and inner-name
+                                    (or (assoc inner-name *lower-struct-table* :test #'string=)
+                                        (assoc inner-name *lower-array-table* :test #'string=)
+                                        (assoc inner-name *lower-enum-table* :test #'string=))
+                                    inner-name))))
+               (if inner
+                   (format nil "(~A ~A)" head inner)
+                   (progn
+                     (lower-diag inner-node
+                                 :expected "a valid payload type"
+                                 :found (lower-describe inner-node)
+                                 :message (format nil "Payload type of (~A ...) is not a valid Drogen type." head)
+                                 :repair-hint "use a scalar, compound, or declared struct/array/enum type"
+                                 :code "DRG-E3003")
+                     nil))))))
       (t nil))))
 
 (defun lower-operator-parts (opcode)
@@ -756,6 +799,98 @@
          (*lower-defer-frames* (cons frame *lower-defer-frames*)))
     (lower-defer-insert (lower-tail node env) frame '("return" "recur"))))
 
+(defun lower-node-uses-ownership-p (node)
+  "True when surface AST NODE contains any (own ...), (borrow ...), or (borrow-mut ...)
+   type or expression form."
+  (cond
+    ((null node) nil)
+    ((node-list-p node)
+     (let ((kids (node-children node)))
+       (or (member (node-symbol-name (first kids))
+                   '("own" "borrow" "borrow-mut") :test #'string=)
+           (some #'lower-node-uses-ownership-p kids))))
+    (t nil)))
+
+(defun lower-scope-marker (head id source &optional result-atom)
+  "Build a zero-cost Core IR scope boundary marker instruction.
+   On scope-exit, an optional RESULT-ATOM symbol is promoted to the enclosing scope so a
+   let expression can return an owned value without disposing it early."
+  (let ((args (list (lower-sym head source)
+                    (make-ast-node :int (list :value id :type "i32"
+                                              :raw (format nil "~Di32" id))
+                                   (lower-span-of source)))))
+    (when (and result-atom (node-symbol-name result-atom))
+      (setf args (append args (list result-atom))))
+    (lower-form args source)))
+
+(defun lower-defer-check-owner-move (atom cur-depth source)
+  "Reject moving an owner owned by an enclosing scope inside a deferred expression."
+  (let* ((name (and atom (node-symbol-name atom)))
+         (entry (and name (assoc name *lower-owner-depths* :test #'string=))))
+    (when (and entry
+               (ir-type-contains-own-p (cadr entry))
+               (< (cddr entry) cur-depth))
+      (lower-diag (or atom source)
+                  :expected "a borrow of the enclosing owner or a move of a same/inner-scope owner"
+                  :found (format nil "deferred move of enclosing owner ~A" name)
+                  :message (format nil "Deferred expression cannot move owner ~A owned by an enclosing scope." name)
+                  :repair-hint (format nil "borrow ~A inside defer, or move ~A explicitly after the inner scope exits" name name)
+                  :code "DRG-E3003"))))
+
+(defun lower-defer-check-moves (instructions cur-depth source)
+  "Scan deferred Core IR INSTRUCTIONS for moves of enclosing-scope owners."
+  (dolist (inst instructions)
+    (when (node-list-p inst)
+      (let* ((kids (node-children inst))
+             (head (node-symbol-name (first kids))))
+        (cond
+          ((null head) nil)
+          ((member head '("borrow" "borrow-mut") :test #'string=) nil)
+          ((string= head "call")
+           (dolist (arg (cddr kids))
+             (lower-defer-check-owner-move arg cur-depth source)))
+          ((string= head "call-indirect")
+           (dolist (arg (cddr kids))
+             (lower-defer-check-owner-move arg cur-depth source)))
+          ((string= head "global-set")
+           (lower-defer-check-owner-move (third kids) cur-depth source))
+          ((member head '("opt/some" "res/ok" "res/err") :test #'string=)
+           (lower-defer-check-owner-move (car (last kids)) cur-depth source))
+          ((string= head "let")
+           (let ((rhs (if (= (length kids) 4) (fourth kids) (third kids))))
+             (if (node-list-p rhs)
+                 (lower-defer-check-moves (list rhs) cur-depth source)
+                 (lower-defer-check-owner-move rhs cur-depth source))))
+          ((member head '("if" "then" "else" "block" "loop") :test #'string=)
+           (lower-defer-check-moves (rest kids) cur-depth source))
+          (t nil))))))
+
+(defun lower-borrow-expr (node env head)
+  "Lower one surface (borrow expr) or (borrow-mut expr) form of issue #180."
+  (let* ((kids (node-children node))
+         (operand (second kids)))
+    (cond
+      ((/= (length kids) 2)
+       (lower-diag node
+                   :expected (format nil "(~A expr)" head)
+                   :found (lower-describe node)
+                   :message (format nil "A ~A expression takes exactly one operand." head)
+                   :repair-hint (format nil "write (~A h)" head)
+                   :code "DRG-E3002")
+       (values '() nil nil))
+      (t
+       (multiple-value-bind (op-instructions op-atom op-type)
+           (lower-expr operand env)
+         (cond
+           ((or (null op-atom) (null op-type))
+            (values op-instructions nil nil))
+           (t
+            (let* ((borrow-type (format nil "(~A ~A)" head op-type))
+                   (temp (lower-fresh-temp borrow-type node))
+                   (form (lower-form (list (lower-sym head node) op-atom) node))
+                   (bound (lower-bind (ast-node-value temp) borrow-type form node)))
+              (values (append op-instructions (list bound)) temp borrow-type)))))))))
+
 (defun lower-defer-expr (node env)
   "Lower one surface (defer expr) form of issue #179 into no instructions of its own.
    The instruction sequence of EXPR is registered on the defer frame of the innermost
@@ -786,7 +921,10 @@
                         :repair-hint "defer a unit expression such as a call to a cleanup function"
                         :code "DRG-E3003")
             (values '() nil nil))
-           ((null (lower-defer-register instructions))
+           ((null (progn
+                    (when *lower-ownership-used-p*
+                      (lower-defer-check-moves instructions (length *lower-defer-frames*) node))
+                    (lower-defer-register instructions)))
             (lower-diag node
                         :expected "a defer inside the body of a function"
                         :found "no active lexical scope"
@@ -1194,6 +1332,8 @@
          ((lower-opt-res-constructor-p head) (lower-opt-or-res-constructor node env))
          ((string= head "try") (lower-try-expr node env))
          ((string= head "defer") (lower-defer-expr node env))
+         ((member head '("borrow" "borrow-mut") :test #'string=)
+          (lower-borrow-expr node env head))
          ((string= head "unsafe") (lower-unsafe-expr node env))
          ((string= head "unsafe-cast") (lower-unsafe-cast-expr node env))
          ((string= head "unchecked-get") (lower-unchecked-access-expr node env :load))
@@ -4158,7 +4298,11 @@
                       :repair-hint "write (let [(x i32 1i32)] body)")
           (values '() nil nil))
         (let ((instructions '())
-              (current env))
+              (current env)
+              (*lower-owner-depths* *lower-owner-depths*)
+              (scope-id (when *lower-ownership-used-p*
+                          (incf *lower-scope-index*)))
+              (decl-depth (length *lower-defer-frames*)))
           (dolist (clause (node-children bindings-node))
             (multiple-value-bind (value-instructions name type atom)
                 (lower-let-clause clause current)
@@ -4168,6 +4312,8 @@
                               value-instructions
                               (list (lower-bind name type atom clause))))
                 (push (cons name type) *lower-locals*)
+                (when *lower-ownership-used-p*
+                  (push (cons name (cons type decl-depth)) *lower-owner-depths*))
                 (setf current (cons (cons name type) current)))))
           (cond
             ((null body)
@@ -4182,7 +4328,13 @@
              ;; bindings registered in the enclosing scope are not part of it (issue #179)
              (multiple-value-bind (body-instructions atom type)
                  (lower-scoped-expr (first body) current wanted)
-               (values (append instructions body-instructions) atom type))))))))
+               (if scope-id
+                   (values (append (list (lower-scope-marker "scope-enter" scope-id node))
+                                   instructions
+                                   body-instructions
+                                   (list (lower-scope-marker "scope-exit" scope-id node atom)))
+                           atom type)
+                   (values (append instructions body-instructions) atom type)))))))))
 
 (defun lower-if (node env wanted)
   "Lower a two armed (if cond then else) into one temporary assigned by a Core IR if."
@@ -4844,6 +4996,10 @@
           ;; runs before every return of the lowered body (issue #179)
           (defer-frame (lower-defer-frame-new))
           (*lower-defer-frames* (list defer-frame))
+          (*lower-owner-depths* (when *lower-ownership-used-p*
+                                  (mapcar (lambda (param)
+                                            (cons (first param) (cons (second param) 1)))
+                                          params)))
           (env (mapcar (lambda (param) (cons (first param) (second param))) params))
           (check-p (eq *lower-contracts-mode* :check))
           (pre-records (and check-p
@@ -5759,7 +5915,9 @@
                        :message (format nil "The surface member ~A is outside the v0.1 lowering subset."
                                         head)
                        :repair-hint "use version, exports, imports, def-fn, def-extern, def-struct, def-array, def-enum, def-const, def-global, or def-test")))))
-    (let* ((fn-nodes (append (mapcar #'lower-build-ir-fn records)
+    (let* ((*lower-ownership-used-p* (lower-node-uses-ownership-p node))
+           (*lower-scope-index* 0)
+           (fn-nodes (append (mapcar #'lower-build-ir-fn records)
                              (nreverse *lower-closure-fns*)))
            (closure-declarations (mapcar (lambda (record) (cons :struct record))
                                          (nreverse *lower-closure-types*)))

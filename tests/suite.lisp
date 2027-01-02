@@ -29,6 +29,7 @@
                   (run-generics-tests)
                   (run-assoc-fn-tests)
                   (run-traits-tests)
+                  (run-ownership-tests)
                   (run-comptime-tests)
                   (run-sourcemap-tests)
                   (run-stack-aggregates-tests)

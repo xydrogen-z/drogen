@@ -30,6 +30,11 @@
   the ordered list of Core IR types of one loop header or the keyword :error when the
   header of that loop could not be parsed.")
 
+(defvar *ir-ownership-active-p* nil
+  "True when the module being checked contains any (own ...), (borrow ...), or
+  (borrow-mut ...) type or expression of issue #180. Nil for all other modules so they
+  skip the ownership pass completely.")
+
 (defstruct ir-signature
   (name "" :type string)
   (params '())
@@ -389,6 +394,9 @@
       ((and head (member head '("ptr" "mut-ptr" "slice" "opt") :test #'string=))
        (let ((inner (and (= n 2) (ir-canonical-type (second kids)))))
          (and inner (format nil "(~A ~A)" head inner))))
+      ((and head (member head '("own" "borrow" "borrow-mut") :test #'string=))
+       (let ((inner (and (= n 2) (ir-type-text (second kids)))))
+         (and inner (format nil "(~A ~A)" head inner))))
       ((and head (string= head "array"))
        (let ((inner (and (= n 3) (ir-canonical-type (second kids))))
              (size (ir-size-text (third kids))))
@@ -418,6 +426,7 @@
          ((not (null (nth-value 0 (ir-opt-res-parts name)))) name)
          ((not (null (ir-slice-element-type name))) name)
          ((ir-ptr-type-p name) name)
+         ((ir-ownership-type-p name) name)
          ((nth-value 3 (ir-fn-type-parts name)) name)
          ((nth-value 3 (ir-closure-type-parts name)) name)
          (t nil))))
@@ -450,10 +459,12 @@
   "True when TYPE-TEXT is a type whose value is an i32 pointer into linear memory.
    An (opt T) and a (res T E) value live in a tagged union, exactly like an enum value of
    issue #63, so the memory instructions of issue #63 accept an opt or a res type in place
-   of a bare i32 pointer."
-  (and (stringp type-text)
-       (or (string= type-text "i32")
-           (not (null (nth-value 0 (ir-opt-res-parts type-text)))))))
+   of a bare i32 pointer. An ownership wrapper around a pointer type preserves its
+   underlying representation."
+  (let ((base (if (stringp type-text) (ir-unwrap-ownership-type type-text) nil)))
+    (and (stringp base)
+         (or (string= base "i32")
+             (not (null (nth-value 0 (ir-opt-res-parts base))))))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Effect sets
@@ -1452,6 +1463,8 @@
    compound type, yields (values nil nil) so the caller reports a diagnostic."
   (cond
     ((not (stringp type-name)) (values nil nil))
+    ((ir-ownership-type-p type-name)
+     (ir-scalar-size-align (ir-ownership-inner-type type-name)))
     ((member type-name '("bool" "i32" "u32" "f32") :test #'string=) (values 4 4))
     ((member type-name '("i64" "u64" "f64") :test #'string=) (values 8 8))
     ((string= type-name "unit") (values 0 1))
@@ -1528,6 +1541,8 @@
    word of docs/ABI.md section 2, so a bool field is transferred as an i32."
   (cond
     ((not (stringp field-type)) nil)
+    ((ir-ownership-type-p field-type)
+     (ir-field-carrier-type (ir-ownership-inner-type field-type)))
     ((string= field-type "bool") "i32")
     ((member field-type '("i32" "u32" "i64" "u64" "f32" "f64") :test #'string=)
      field-type)
@@ -1892,7 +1907,9 @@
 
 (defun ir-check-fn-body (sig)
   (let ((*ir-loop-context* nil))
-    (ir-check-sequence (ir-signature-body sig) (ir-fn-scope sig) nil sig)))
+    (ir-check-sequence (ir-signature-body sig) (ir-fn-scope sig) nil sig)
+    (when *ir-ownership-active-p*
+      (ir-own-check-fn sig))))
 
 (defparameter *ir-module-member-heads*
   '("version" "imports" "externs" "globals" "types" "fns" "exports"))
@@ -2098,6 +2115,10 @@
        (values (ir-check-closure-make node scope labels sig) scope))
       ((string= head "try")
        (values (ir-check-try node scope labels sig) scope))
+      ((member head '("borrow" "borrow-mut") :test #'string=)
+       (values (ir-check-borrow node scope labels sig head) scope))
+      ((member head '("scope-enter" "scope-exit") :test #'string=)
+       (values "unit" scope))
       ((string= head "tag-get") (values "i32" scope))
       ((string= head "region-push")
        (ir-require-effect "alloc" (ir-span node) sig "region-push")
@@ -4111,6 +4132,1046 @@
   "True when TYPE-TEXT is the canonical text of a mutable (mut-ptr T) type."
   (nth-value 1 (ir-ptr-type-parts type-text)))
 
+;;; -------------------------------------------------------------------------------------
+;;; Ownership and borrow type helpers and static checker (issue #180, docs/OWNERSHIP.md)
+;;; -------------------------------------------------------------------------------------
+
+(defun ir-ownership-type-parts (type-text)
+  "The (values kind inner) of an (own T), (borrow T), or (borrow-mut T) canonical type
+   text, or nil when TYPE-TEXT is not an ownership wrapper type. KIND is :own, :borrow,
+   or :borrow-mut."
+  (when (and (stringp type-text)
+             (> (length type-text) 1)
+             (char= (char type-text 0) #\()
+             (char= (char type-text (1- (length type-text))) #\)))
+    (let* ((parts (ir-canonical-type-parts (subseq type-text 1 (1- (length type-text)))))
+           (head (first parts)))
+      (cond
+        ((and head (string= head "own") (= (length parts) 2))
+         (values :own (second parts)))
+        ((and head (string= head "borrow") (= (length parts) 2))
+         (values :borrow (second parts)))
+        ((and head (string= head "borrow-mut") (= (length parts) 2))
+         (values :borrow-mut (second parts)))
+        (t nil)))))
+
+(defun ir-ownership-type-p (type-text)
+  "True when TYPE-TEXT is an (own T), (borrow T), or (borrow-mut T) type."
+  (not (null (nth-value 0 (ir-ownership-type-parts type-text)))))
+
+(defun ir-own-type-p (type-text)
+  "True when TYPE-TEXT is an (own T) type."
+  (eq :own (nth-value 0 (ir-ownership-type-parts type-text))))
+
+(defun ir-borrow-type-p (type-text)
+  "True when TYPE-TEXT is a (borrow T) or (borrow-mut T) type."
+  (let ((kind (nth-value 0 (ir-ownership-type-parts type-text))))
+    (or (eq kind :borrow) (eq kind :borrow-mut))))
+
+(defun ir-borrow-shared-type-p (type-text)
+  "True when TYPE-TEXT is a shared (borrow T) type."
+  (eq :borrow (nth-value 0 (ir-ownership-type-parts type-text))))
+
+(defun ir-borrow-mut-type-p (type-text)
+  "True when TYPE-TEXT is an exclusive (borrow-mut T) type."
+  (eq :borrow-mut (nth-value 0 (ir-ownership-type-parts type-text))))
+
+(defun ir-ownership-inner-type (type-text)
+  "The inner type text T of an (own T), (borrow T), or (borrow-mut T) type, or nil."
+  (nth-value 1 (ir-ownership-type-parts type-text)))
+
+(defun ir-unwrap-ownership-type (type-text)
+  "Recursively unwrap outer ownership wrappers to obtain the underlying ABI type text."
+  (let ((cur type-text))
+    (loop while (ir-ownership-type-p cur)
+          do (setf cur (ir-ownership-inner-type cur)))
+    cur))
+
+(defun ir-type-contains-own-p (type-text &optional visited)
+  "True when TYPE-TEXT is (own T) or contains an owned payload inside an aggregate,
+   opt, res, tuple, slice, or array. A borrow is non-owning, so (borrow (own T)) is nil."
+  (when (and (stringp type-text)
+             (not (member type-text visited :test #'string=)))
+    (let ((seen (cons type-text visited)))
+      (multiple-value-bind (own-kind inner) (ir-ownership-type-parts type-text)
+        (declare (ignore inner))
+        (cond
+          ((eq own-kind :own) t)
+          ((or (eq own-kind :borrow) (eq own-kind :borrow-mut)) nil)
+          (t
+           (multiple-value-bind (or-kind ok-type err-type) (ir-opt-res-parts type-text)
+             (cond
+               ((eq or-kind :opt) (ir-type-contains-own-p ok-type seen))
+               ((eq or-kind :res)
+                (or (ir-type-contains-own-p ok-type seen)
+                    (ir-type-contains-own-p err-type seen)))
+               (t
+                (let ((slice-el (ir-slice-element-type type-text)))
+                  (cond
+                    (slice-el (ir-type-contains-own-p slice-el seen))
+                    ((and (> (length type-text) 1)
+                          (char= (char type-text 0) #\()
+                          (char= (char type-text (1- (length type-text))) #\)))
+                     (let* ((parts (ir-canonical-type-parts
+                                    (subseq type-text 1 (1- (length type-text)))))
+                            (head (first parts)))
+                       (cond
+                         ((and head (string= head "tuple"))
+                          (some (lambda (p) (ir-type-contains-own-p p seen)) (rest parts)))
+                         ((and head (string= head "array") (= (length parts) 3))
+                          (ir-type-contains-own-p (second parts) seen))
+                         (t nil))))
+                    (*ir-module-env*
+                     (let ((fields (cdr (assoc type-text (ir-module-env-fields *ir-module-env*)
+                                               :test #'string=)))
+                           (arr (cdr (assoc type-text (ir-module-env-arrays *ir-module-env*)
+                                            :test #'string=)))
+                           (vars (cdr (assoc type-text (ir-module-env-enums *ir-module-env*)
+                                             :test #'string=))))
+                       (or (some (lambda (f) (ir-type-contains-own-p (cdr f) seen)) fields)
+                           (and arr (ir-type-contains-own-p (car arr) seen))
+                           (some (lambda (v) (ir-type-contains-own-p (cdr v) seen)) vars))))
+                    (t nil))))))))))))
+
+(defun ir-type-contains-borrow-p (type-text &optional visited)
+  "True when TYPE-TEXT is a borrow or contains a borrow anywhere inside opt, res, own,
+   tuple, slice, array, or a declared struct/array/enum type."
+  (when (and (stringp type-text)
+             (not (member type-text visited :test #'string=)))
+    (let ((seen (cons type-text visited)))
+      (multiple-value-bind (own-kind inner) (ir-ownership-type-parts type-text)
+        (cond
+          ((or (eq own-kind :borrow) (eq own-kind :borrow-mut)) t)
+          ((eq own-kind :own) (ir-type-contains-borrow-p inner seen))
+          (t
+           (multiple-value-bind (or-kind ok-type err-type) (ir-opt-res-parts type-text)
+             (cond
+               ((eq or-kind :opt) (ir-type-contains-borrow-p ok-type seen))
+               ((eq or-kind :res)
+                (or (ir-type-contains-borrow-p ok-type seen)
+                    (ir-type-contains-borrow-p err-type seen)))
+               (t
+                (let ((slice-el (ir-slice-element-type type-text)))
+                  (cond
+                    (slice-el (ir-type-contains-borrow-p slice-el seen))
+                    ((and (> (length type-text) 1)
+                          (char= (char type-text 0) #\()
+                          (char= (char type-text (1- (length type-text))) #\)))
+                     (let* ((parts (ir-canonical-type-parts
+                                    (subseq type-text 1 (1- (length type-text)))))
+                            (head (first parts)))
+                       (cond
+                         ((and head (string= head "tuple"))
+                          (some (lambda (p) (ir-type-contains-borrow-p p seen)) (rest parts)))
+                         ((and head (string= head "array") (= (length parts) 3))
+                          (ir-type-contains-borrow-p (second parts) seen))
+                         (t nil))))
+                    (*ir-module-env*
+                     (let ((fields (cdr (assoc type-text (ir-module-env-fields *ir-module-env*)
+                                               :test #'string=)))
+                           (arr (cdr (assoc type-text (ir-module-env-arrays *ir-module-env*)
+                                            :test #'string=)))
+                           (vars (cdr (assoc type-text (ir-module-env-enums *ir-module-env*)
+                                             :test #'string=))))
+                       (or (some (lambda (f) (ir-type-contains-borrow-p (cdr f) seen)) fields)
+                           (and arr (ir-type-contains-borrow-p (car arr) seen))
+                           (some (lambda (v) (ir-type-contains-borrow-p (cdr v) seen)) vars))))
+                    (t nil))))))))))))
+
+(defun ir-type-contains-borrow-mut-p (type-text &optional visited)
+  "True when TYPE-TEXT is (borrow-mut T) or carries an exclusive borrow inside own, opt,
+   res, tuple, array, or a declared struct/array/enum type."
+  (when (and (stringp type-text)
+             (not (member type-text visited :test #'string=)))
+    (let ((seen (cons type-text visited)))
+      (multiple-value-bind (own-kind inner) (ir-ownership-type-parts type-text)
+        (cond
+          ((eq own-kind :borrow-mut) t)
+          ((eq own-kind :borrow) nil)
+          ((eq own-kind :own) (ir-type-contains-borrow-mut-p inner seen))
+          (t
+           (multiple-value-bind (or-kind ok-type err-type) (ir-opt-res-parts type-text)
+             (cond
+               ((eq or-kind :opt) (ir-type-contains-borrow-mut-p ok-type seen))
+               ((eq or-kind :res)
+                (or (ir-type-contains-borrow-mut-p ok-type seen)
+                    (ir-type-contains-borrow-mut-p err-type seen)))
+               ((and (> (length type-text) 1)
+                     (char= (char type-text 0) #\()
+                     (char= (char type-text (1- (length type-text))) #\)))
+                (let* ((parts (ir-canonical-type-parts
+                               (subseq type-text 1 (1- (length type-text)))))
+                       (head (first parts)))
+                  (cond
+                    ((and head (string= head "tuple"))
+                     (some (lambda (p) (ir-type-contains-borrow-mut-p p seen)) (rest parts)))
+                    ((and head (string= head "array") (= (length parts) 3))
+                     (ir-type-contains-borrow-mut-p (second parts) seen))
+                    (t nil))))
+               (*ir-module-env*
+                (let ((fields (cdr (assoc type-text (ir-module-env-fields *ir-module-env*)
+                                          :test #'string=)))
+                      (arr (cdr (assoc type-text (ir-module-env-arrays *ir-module-env*)
+                                       :test #'string=)))
+                      (vars (cdr (assoc type-text (ir-module-env-enums *ir-module-env*)
+                                        :test #'string=))))
+                  (or (some (lambda (f) (ir-type-contains-borrow-mut-p (cdr f) seen)) fields)
+                      (and arr (ir-type-contains-borrow-mut-p (car arr) seen))
+                      (some (lambda (v) (ir-type-contains-borrow-mut-p (cdr v) seen)) vars))))
+               (t nil)))))))))
+
+(defun ir-type-linear-p (type-text)
+  "True when TYPE-TEXT requires single-owner linear/affine tracking."
+  (ir-type-contains-own-p type-text))
+
+(defun ir-type-copyable-p (type-text)
+  "True when TYPE-TEXT may be freely copied (contains no own and no borrow-mut)."
+  (and (not (ir-type-contains-own-p type-text))
+       (not (ir-type-contains-borrow-mut-p type-text))))
+
+(defun ir-string-mentions-ownership-p (text)
+  "True when canonical type text TEXT contains an ownership constructor token."
+  (and (stringp text)
+       (or (search "(own " text)
+           (search "(borrow " text)
+           (search "(borrow-mut " text))))
+
+(defun ir-module-uses-ownership-p (node)
+  "True when Core IR module NODE contains any (own ...), (borrow ...), or
+   (borrow-mut ...) type or expression anywhere in its AST."
+  (cond
+    ((null node) nil)
+    ((ir-symbol-name node)
+     (let ((name (ir-symbol-name node)))
+       (or (member name '("own" "borrow" "borrow-mut") :test #'string=)
+           (ir-string-mentions-ownership-p name))))
+    ((ir-node-list-p node)
+     (some #'ir-module-uses-ownership-p (ir-children node)))
+    (t nil)))
+
+(defun ir-check-borrow (node scope labels sig head)
+  "Type-check (borrow expr) or (borrow-mut expr) and return its wrapper type text."
+  (let* ((kids (ir-children node))
+         (operand (second kids)))
+    (cond
+      ((/= (length kids) 2)
+       (ir-diag "DRG-E3002" (ir-span node)
+                :expected (format nil "(~A expr)" head)
+                :found (format nil "~D operands" (1- (length kids)))
+                :message (format nil "A ~A form takes exactly one operand." head)
+                :repair-hint (format nil "write (~A h)" head))
+       nil)
+      (t
+       (let ((op-type (ir-expr-type operand scope labels sig)))
+         (when op-type
+           (format nil "(~A ~A)" head op-type)))))))
+
+;;; --- Static ownership/move/provenance/XOR/escape state machine ---
+
+(defstruct ir-own-binding
+  (name "" :type string)
+  (type "" :type string)
+  (linear-p nil)
+  (borrow-kind nil)
+  (state :live)
+  (moved-at nil)
+  (moved-by nil)
+  (provenance '() :type list)
+  (reborrowed-from nil)
+  (temp-p nil)
+  (decl-scope 0 :type integer)
+  (decl-order 0 :type integer)
+  (decl-span nil))
+
+(defstruct ir-own-state
+  (bindings '() :type list)
+  (scope-depth 0 :type integer)
+  (next-order 0 :type integer)
+  (terminated nil)
+  (loop-pre-bindings '() :type list)
+  (loop-moved-on-recur '() :type list))
+
+(defun ir-own-temp-name-p (name)
+  "True when NAME is a compiler-generated temporary binding starting with %."
+  (and (stringp name) (plusp (length name)) (char= (char name 0) #\%)))
+
+(defun ir-own-clone-binding (b)
+  (make-ir-own-binding
+   :name (ir-own-binding-name b)
+   :type (ir-own-binding-type b)
+   :linear-p (ir-own-binding-linear-p b)
+   :borrow-kind (ir-own-binding-borrow-kind b)
+   :state (ir-own-binding-state b)
+   :moved-at (ir-own-binding-moved-at b)
+   :moved-by (ir-own-binding-moved-by b)
+   :provenance (copy-list (ir-own-binding-provenance b))
+   :reborrowed-from (ir-own-binding-reborrowed-from b)
+   :temp-p (ir-own-binding-temp-p b)
+   :decl-scope (ir-own-binding-decl-scope b)
+   :decl-order (ir-own-binding-decl-order b)
+   :decl-span (ir-own-binding-decl-span b)))
+
+(defun ir-own-clone-state (state)
+  (make-ir-own-state
+   :bindings (mapcar #'ir-own-clone-binding (ir-own-state-bindings state))
+   :scope-depth (ir-own-state-scope-depth state)
+   :next-order (ir-own-state-next-order state)
+   :terminated (ir-own-state-terminated state)
+   :loop-pre-bindings (copy-list (ir-own-state-loop-pre-bindings state))
+   :loop-moved-on-recur (copy-list (ir-own-state-loop-moved-on-recur state))))
+
+(defun ir-own-lookup (state name)
+  (and name (find name (ir-own-state-bindings state)
+                  :key #'ir-own-binding-name :test #'string=)))
+
+(defun ir-own-borrow-kind-of-type (type-text)
+  (cond
+    ((ir-borrow-shared-type-p type-text) :shared)
+    ((ir-borrow-mut-type-p type-text) :mut)
+    (t nil)))
+
+(defun ir-own-register (state name type span &key provenance reborrowed-from)
+  (let* ((order (ir-own-state-next-order state))
+         (bkind (ir-own-borrow-kind-of-type type))
+         (binding (make-ir-own-binding
+                   :name name
+                   :type (or type "")
+                   :linear-p (ir-type-linear-p type)
+                   :borrow-kind bkind
+                   :state :live
+                   :provenance (copy-list provenance)
+                   :reborrowed-from reborrowed-from
+                   :temp-p (ir-own-temp-name-p name)
+                   :decl-scope (ir-own-state-scope-depth state)
+                   :decl-order order
+                   :decl-span span)))
+    (setf (ir-own-state-next-order state) (1+ order))
+    (push binding (ir-own-state-bindings state))
+    binding))
+
+(defun ir-own-active-borrows-of (state prov-list &key exclude-name)
+  "Return all live borrows in STATE whose provenance intersects PROV-LIST."
+  (remove-if-not
+   (lambda (b)
+     (and (ir-own-binding-borrow-kind b)
+          (eq (ir-own-binding-state b) :live)
+          (not (and exclude-name (string= exclude-name (ir-own-binding-name b))))
+          (some (lambda (p) (member p prov-list :test #'string=))
+                (ir-own-binding-provenance b))))
+   (ir-own-state-bindings state)))
+
+(defun ir-own-end-borrow (state b)
+  "End borrow binding B and unsuspend any exclusive borrow it reborrowed."
+  (when (and b (ir-own-binding-borrow-kind b)
+             (not (eq (ir-own-binding-state b) :disposed)))
+    (setf (ir-own-binding-state b) :disposed)
+    (let ((parent-name (ir-own-binding-reborrowed-from b)))
+      (when parent-name
+        (let ((parent (ir-own-lookup state parent-name)))
+          (when (and parent (eq (ir-own-binding-state parent) :suspended))
+            (setf (ir-own-binding-state parent) :live)))))))
+
+(defun ir-own-exit-scope (state depth &optional result-node)
+  "End all borrows and dispose all remaining live linear owners at or inside DEPTH,
+   in deterministic reverse declaration order. When RESULT-NODE names a binding returned
+   out of the exiting scope, that binding is promoted to the enclosing scope (and checked
+   so a returned borrow cannot outlive an owner disposed at this scope exit)."
+  (let* ((result-name (and result-node (ir-symbol-name result-node)))
+         (result-binding (and result-name (ir-own-lookup state result-name)))
+         (in-scope (sort (copy-list
+                          (remove-if-not (lambda (b)
+                                           (>= (ir-own-binding-decl-scope b) depth))
+                                         (ir-own-state-bindings state)))
+                         #'> :key #'ir-own-binding-decl-order))
+         (dying-owners (remove-if-not (lambda (b)
+                                        (and (ir-own-binding-linear-p b)
+                                             (not (eq b result-binding))
+                                             (eq (ir-own-binding-state b) :live)))
+                                      in-scope)))
+    ;; If the value escaping this scope is a borrow of an owner dying here, reject it!
+    (when (and result-binding
+               (ir-own-binding-borrow-kind result-binding))
+      (dolist (owner dying-owners)
+        (when (member (ir-own-binding-name owner)
+                      (ir-own-binding-provenance result-binding)
+                      :test #'string=)
+          (ir-diag "DRG-E3003" (ir-span result-node)
+                   :expected "a borrow whose owner outlives this scope"
+                   :found (format nil "borrow ~A of exiting owner ~A"
+                                  result-name (ir-own-binding-name owner))
+                   :message (format nil "Borrow escape: borrow ~A cannot outlive owner ~A declared in the exiting scope."
+                                    result-name (ir-own-binding-name owner))
+                   :repair-hint (format nil "return an owned value or use borrow ~A before scope exit"
+                                        result-name)))))
+    ;; Promote the escaping result binding to the enclosing scope.
+    (when (and result-binding (>= (ir-own-binding-decl-scope result-binding) depth))
+      (setf (ir-own-binding-decl-scope result-binding) (max 0 (1- depth))))
+    (dolist (b in-scope)
+      (when (and (ir-own-binding-borrow-kind b)
+                 (not (eq b result-binding)))
+        (ir-own-end-borrow state b)))
+    (dolist (b dying-owners)
+      (setf (ir-own-binding-state b) :disposed)
+      (setf (ir-own-binding-moved-by b) "scope-exit disposal")))
+  (setf (ir-own-state-scope-depth state) (max 0 (1- depth))))
+
+(defun ir-own-check-use (state node what &key move-p)
+  "Validate a read or move of symbol NODE in STATE. Returns the binding record or nil."
+  (let* ((name (ir-symbol-name node))
+         (b (and name (ir-own-lookup state name)))
+         (span (ir-span node)))
+    (cond
+      ((null b) nil)
+      ((eq (ir-own-binding-state b) :moved)
+       (ir-diag "DRG-E3003" span
+                :expected (format nil "a live binding ~A" name)
+                :found (format nil "moved binding ~A" name)
+                :message (format nil "Use after move: binding ~A was already moved by ~A and cannot be used by ~A."
+                                 name (or (ir-own-binding-moved-by b) "an earlier move") what)
+                :repair-hint (format nil "do not reuse ~A after moving it, or pass a borrow instead" name))
+       b)
+      ((eq (ir-own-binding-state b) :disposed)
+       (ir-diag "DRG-E3003" span
+                :expected (format nil "a live binding ~A" name)
+                :found (format nil "disposed binding ~A" name)
+                :message (format nil "Use after disposal: binding ~A was already disposed by ~A and cannot be used by ~A."
+                                 name (or (ir-own-binding-moved-by b) "scope exit") what)
+                :repair-hint (format nil "keep ~A live across ~A or acquire a new owner" name what))
+       b)
+      ((eq (ir-own-binding-state b) :suspended)
+       (ir-diag "DRG-E3003" span
+                :expected (format nil "an active exclusive borrow ~A" name)
+                :found (format nil "suspended borrow ~A" name)
+                :message (format nil "Exclusive borrow ~A is suspended while a reborrow of it is live and cannot be used by ~A."
+                                 name what)
+                :repair-hint (format nil "end the reborrow of ~A before using ~A" name name))
+       b)
+      (t
+       (when move-p
+         (cond
+           ((ir-own-binding-linear-p b)
+            (let ((active (ir-own-active-borrows-of state (list name))))
+              (when active
+                (let ((conflict (first active)))
+                  (ir-diag "DRG-E3003" span
+                           :expected (format nil "no live borrow of ~A" name)
+                           :found (format nil "live borrow ~A" (ir-own-binding-name conflict))
+                           :message (format nil "Cannot move ~A in ~A while borrow ~A (scope ~D) is still live."
+                                            name what
+                                            (ir-own-binding-name conflict)
+                                            (ir-own-binding-decl-scope conflict))
+                           :repair-hint (format nil "end borrow ~A before moving ~A"
+                                                (ir-own-binding-name conflict) name))))
+              (setf (ir-own-binding-state b) :moved)
+              (setf (ir-own-binding-moved-at b) span)
+              (setf (ir-own-binding-moved-by b) what)
+              (when (member name (ir-own-state-loop-pre-bindings state) :test #'string=)
+                (push (cons name span) (ir-own-state-loop-moved-on-recur state)))))
+           ((ir-type-contains-borrow-mut-p (ir-own-binding-type b))
+            (setf (ir-own-binding-state b) :moved)
+            (setf (ir-own-binding-moved-at b) span)
+            (setf (ir-own-binding-moved-by b) what))))
+       b))))
+
+(defun ir-own-check-borrow-op (state node kind)
+  "Check (borrow target) or (borrow-mut target) in STATE.
+   Returns (values borrow-type provenance reborrowed-from)."
+  (let* ((kids (ir-children node))
+         (target (second kids))
+         (span (ir-span node)))
+    (if (ir-symbol-name target)
+        (let* ((name (ir-symbol-name target))
+               (b (ir-own-check-use state target (if (eq kind :mut) "borrow-mut" "borrow")
+                                    :move-p nil)))
+          (cond
+            ((null b)
+             (values (format nil "(~A i32)" (if (eq kind :mut) "borrow-mut" "borrow"))
+                     (list name) nil))
+            ((ir-own-binding-borrow-kind b)
+             (let ((bkind (ir-own-binding-borrow-kind b)))
+               (cond
+                 ((and (eq bkind :shared) (eq kind :mut))
+                  (ir-diag "DRG-E3003" span
+                           :expected "an exclusive borrow or owner"
+                           :found (format nil "shared borrow ~A" name)
+                           :message (format nil "Cannot take an exclusive (borrow-mut) reborrow from shared borrow ~A." name)
+                           :repair-hint (format nil "take a shared (borrow ~A) or borrow the owner mutably" name))
+                  (values (format nil "(borrow-mut ~A)" (ir-own-binding-type b))
+                          (ir-own-binding-provenance b) nil))
+                 ((and (eq bkind :mut) (eq kind :shared))
+                  (ir-diag "DRG-E3003" span
+                           :expected "a shared borrow or owner without an overlapping exclusive borrow"
+                           :found (format nil "exclusive borrow ~A" name)
+                           :message (format nil "Cannot reborrow exclusive borrow ~A as shared while ~A is live." name name)
+                           :repair-hint (format nil "end exclusive borrow ~A before creating a shared borrow" name))
+                  (values (format nil "(borrow ~A)" (ir-own-binding-type b))
+                          (ir-own-binding-provenance b) nil))
+                 ((and (eq bkind :mut) (eq kind :mut))
+                  (setf (ir-own-binding-state b) :suspended)
+                  (values (format nil "(borrow-mut ~A)" (ir-own-binding-type b))
+                          (ir-own-binding-provenance b) name))
+                 (t
+                  (values (format nil "(borrow ~A)" (ir-own-binding-type b))
+                          (ir-own-binding-provenance b) nil)))))
+            (t
+             (let* ((prov (list name))
+                    (conflicts (ir-own-active-borrows-of state prov)))
+               (dolist (c conflicts)
+                 (let ((ckind (ir-own-binding-borrow-kind c)))
+                   (when (or (eq kind :mut) (eq ckind :mut))
+                     (ir-diag "DRG-E3003" span
+                              :expected (if (eq kind :mut)
+                                            (format nil "no overlapping borrow of ~A" name)
+                                            (format nil "no overlapping exclusive borrow of ~A" name))
+                              :found (format nil "~A borrow ~A (scope ~D)"
+                                             (if (eq ckind :mut) "exclusive" "shared")
+                                             (ir-own-binding-name c)
+                                             (ir-own-binding-decl-scope c))
+                              :message (format nil "Borrow conflict on ~A: ~A borrow at scope ~D overlaps live ~A borrow ~A (scope ~D)."
+                                               name
+                                               (if (eq kind :mut) "exclusive" "shared")
+                                               (ir-own-state-scope-depth state)
+                                               (if (eq ckind :mut) "exclusive" "shared")
+                                               (ir-own-binding-name c)
+                                               (ir-own-binding-decl-scope c))
+                              :repair-hint (format nil "end borrow ~A before creating this borrow of ~A"
+                                                   (ir-own-binding-name c) name)))))
+               (values (format nil "(~A ~A)"
+                               (if (eq kind :mut) "borrow-mut" "borrow")
+                               (ir-own-binding-type b))
+                       prov nil)))))
+        (multiple-value-bind (ttype tprov treb)
+            (ir-own-check-expr state target nil)
+          (values (and ttype (format nil "(~A ~A)" (if (eq kind :mut) "borrow-mut" "borrow") ttype))
+                  tprov treb)))))
+
+(defun ir-own-merge-states (pre s1 s2)
+  "Merge ownership states after two mutually exclusive branches."
+  (cond
+    ((and (ir-own-state-terminated s1) (ir-own-state-terminated s2))
+     (let ((m (ir-own-clone-state pre)))
+       (setf (ir-own-state-terminated m) t)
+       m))
+    ((ir-own-state-terminated s1) s2)
+    ((ir-own-state-terminated s2) s1)
+    (t
+     (let ((m (ir-own-clone-state pre)))
+       (dolist (b (ir-own-state-bindings m))
+         (let ((b1 (ir-own-lookup s1 (ir-own-binding-name b)))
+               (b2 (ir-own-lookup s2 (ir-own-binding-name b))))
+           (cond
+             ((and b1 (eq (ir-own-binding-state b1) :moved))
+              (setf (ir-own-binding-state b) :moved
+                    (ir-own-binding-moved-at b) (ir-own-binding-moved-at b1)
+                    (ir-own-binding-moved-by b) (ir-own-binding-moved-by b1)))
+             ((and b2 (eq (ir-own-binding-state b2) :moved))
+              (setf (ir-own-binding-state b) :moved
+                    (ir-own-binding-moved-at b) (ir-own-binding-moved-at b2)
+                    (ir-own-binding-moved-by b) (ir-own-binding-moved-by b2)))
+             ((or (and b1 (eq (ir-own-binding-state b1) :disposed))
+                  (and b2 (eq (ir-own-binding-state b2) :disposed)))
+              (setf (ir-own-binding-state b) :disposed))
+             ((or (and b1 (eq (ir-own-binding-state b1) :suspended))
+                  (and b2 (eq (ir-own-binding-state b2) :suspended)))
+              (setf (ir-own-binding-state b) :suspended)))))
+       (setf (ir-own-state-loop-moved-on-recur m)
+             (append (ir-own-state-loop-moved-on-recur s1)
+                     (ir-own-state-loop-moved-on-recur s2)))
+       m))))
+
+(defun ir-own-consume-temp-borrows (state args)
+  "End any compiler-generated temporary borrows passed as arguments to a call,
+   including exclusive temp borrows already marked :moved into the call parameter."
+  (dolist (arg args)
+    (let* ((name (ir-symbol-name arg))
+           (b (and name (ir-own-temp-name-p name) (ir-own-lookup state name))))
+      (when (and b (ir-own-binding-borrow-kind b)
+                 (member (ir-own-binding-state b) '(:live :moved)))
+        (ir-own-end-borrow state b)))))
+
+(defun ir-own-check-args (state args what)
+  "Check call arguments left-to-right, moving linear/exclusive values, then end temp borrows."
+  (let ((provs '()))
+    (dolist (arg args)
+      (if (ir-symbol-name arg)
+          (let ((b (ir-own-check-use state arg what :move-p t)))
+            (when b
+              (setf provs (append provs (ir-own-binding-provenance b)))))
+          (multiple-value-bind (atype aprovs) (ir-own-check-expr state arg nil)
+            (declare (ignore atype))
+            (setf provs (append provs aprovs)))))
+    (ir-own-consume-temp-borrows state args)
+    provs))
+
+(defun ir-own-check-expr (state node sig)
+  "Check one Core IR expression/instruction NODE for ownership rules in STATE.
+   Returns (values type-text provenance reborrowed-from)."
+  (cond
+    ((or (null node) (ir-own-state-terminated state)) (values nil nil nil))
+    ((not (ir-node-list-p node))
+     (let ((b (ir-own-check-use state node "expression use" :move-p nil)))
+       (if b
+           (values (ir-own-binding-type b)
+                   (ir-own-binding-provenance b)
+                   (ir-own-binding-reborrowed-from b))
+           (values nil nil nil))))
+    (t
+     (let ((head (ir-head node))
+           (kids (ir-children node)))
+       (cond
+         ((null head) (values nil nil nil))
+         ((string= head "scope-enter")
+          (incf (ir-own-state-scope-depth state))
+          (values "unit" nil nil))
+         ((string= head "scope-exit")
+          (ir-own-exit-scope state (ir-own-state-scope-depth state) (third kids))
+          (values "unit" nil nil))
+         ((string= head "borrow")
+          (ir-own-check-borrow-op state node :shared))
+         ((string= head "borrow-mut")
+          (ir-own-check-borrow-op state node :mut))
+         ((string= head "let")
+          (let ((rest (rest kids)))
+            (cond
+              ((= (length rest) 3)
+               (let* ((name (ir-symbol-name (first rest)))
+                      (type (ir-type-text (second rest)))
+                      (rhs (third rest)))
+                 (multiple-value-bind (rtype rprov rreb)
+                     (cond
+                       ((ir-symbol-name rhs)
+                        (let ((src (ir-own-check-use state rhs
+                                                     (format nil "move into binding ~A" (or name "?"))
+                                                     :move-p t)))
+                          (if src
+                              (let ((sp (ir-own-binding-provenance src))
+                                    (sr (ir-own-binding-reborrowed-from src)))
+                                ;; Transferring a temporary borrow into a named binding
+                                ;; ends the temp alias so only the named binding stays live.
+                                (when (and (ir-own-binding-borrow-kind src)
+                                           (ir-own-binding-temp-p src)
+                                           name
+                                           (not (ir-own-temp-name-p name)))
+                                  (setf (ir-own-binding-state src) :disposed))
+                                (values (ir-own-binding-type src) sp sr))
+                              (values type nil nil))))
+                       (t (ir-own-check-expr state rhs sig)))
+                   (when name
+                     (ir-own-register state name (or type rtype) (ir-span (first rest))
+                                      :provenance rprov :reborrowed-from rreb))
+                   (values (or type rtype) rprov rreb))))
+              ((= (length rest) 2)
+               (let* ((name (ir-symbol-name (first rest)))
+                      (rhs (second rest)))
+                 (multiple-value-bind (rtype rprov rreb)
+                     (if (ir-symbol-name rhs)
+                         (let ((src (ir-own-check-use state rhs
+                                                      (format nil "move into binding ~A" (or name "?"))
+                                                      :move-p t)))
+                           (if src
+                               (values (ir-own-binding-type src)
+                                       (ir-own-binding-provenance src)
+                                       (ir-own-binding-reborrowed-from src))
+                               (values nil nil nil)))
+                         (ir-own-check-expr state rhs sig))
+                   (when name
+                     (ir-own-register state name rtype (ir-span (first rest))
+                                      :provenance rprov :reborrowed-from rreb))
+                   (values rtype rprov rreb))))
+              (t (values nil nil nil)))))
+         ((string= head "return")
+          (let ((val (second kids)))
+            (when val
+              (if (ir-symbol-name val)
+                  (let ((b (ir-own-check-use state val "return" :move-p t)))
+                    (when (and b (ir-type-contains-borrow-p (ir-own-binding-type b)))
+                      (ir-diag "DRG-E3003" (ir-span val)
+                               :expected "an owned or copyable return value"
+                               :found (ir-own-binding-type b)
+                               :message (format nil "Borrow escape: cannot return borrow ~A of type ~A from function ~A."
+                                                (ir-own-binding-name b)
+                                                (ir-own-binding-type b)
+                                                (if sig (ir-signature-name sig) "?"))
+                               :repair-hint "return an owned value or copy instead of a borrow")))
+                  (multiple-value-bind (vtype vprov) (ir-own-check-expr state val sig)
+                    (when (or (and vtype (ir-type-contains-borrow-p vtype)) vprov)
+                      (when (and vtype (ir-type-contains-borrow-p vtype))
+                        (ir-diag "DRG-E3003" (ir-span val)
+                                 :expected "an owned or copyable return value"
+                                 :found vtype
+                                 :message (format nil "Borrow escape: cannot return borrow value of type ~A from function ~A."
+                                                  vtype (if sig (ir-signature-name sig) "?"))
+                                 :repair-hint "return an owned value or copy instead of a borrow"))))))
+            (setf (ir-own-state-terminated state) t)
+            (values (and sig (ir-signature-ret sig)) nil nil)))
+         ((string= head "call")
+          (let* ((callee-name (ir-symbol-name (second kids)))
+                 (args (cddr kids))
+                 (callee (and callee-name (ir-callable-signature callee-name))))
+            (ir-own-check-args state args (format nil "call to ~A" (or callee-name "?")))
+            (values (and callee (ir-signature-ret callee)) nil nil)))
+         ((string= head "call-indirect")
+          (let ((args (cddr kids)))
+            (ir-own-check-use state (second kids) "call-indirect callee" :move-p nil)
+            (ir-own-check-args state args "call-indirect")
+            (values nil nil nil)))
+         ((string= head "global-set")
+          (let* ((gname (ir-symbol-name (second kids)))
+                 (val (third kids))
+                 (gentry (and gname *ir-module-env*
+                              (assoc gname (ir-module-env-globals *ir-module-env*) :test #'string=))))
+            (when val
+              (if (ir-symbol-name val)
+                  (let ((b (ir-own-check-use state val (format nil "global-set ~A" (or gname "?"))
+                                             :move-p t)))
+                    (when (and b (ir-type-contains-borrow-p (ir-own-binding-type b)))
+                      (ir-diag "DRG-E3003" (ir-span val)
+                               :expected "a non-borrowed value for global-set"
+                               :found (ir-own-binding-type b)
+                               :message (format nil "Borrow escape: cannot store borrow ~A into global ~A."
+                                                (ir-own-binding-name b) (or gname "?"))
+                               :repair-hint "store an owned or plain value in a global instead of a borrow")))
+                  (multiple-value-bind (vtype) (ir-own-check-expr state val sig)
+                    (when (and vtype (ir-type-contains-borrow-p vtype))
+                      (ir-diag "DRG-E3003" (ir-span val)
+                               :expected "a non-borrowed value for global-set"
+                               :found vtype
+                               :message (format nil "Borrow escape: cannot store borrow of type ~A into global ~A."
+                                                vtype (or gname "?"))
+                               :repair-hint "store an owned or plain value in a global instead of a borrow")))))
+            (when (and gentry (ir-type-contains-borrow-p (cdr gentry)))
+              (ir-diag "DRG-E3003" (ir-span node)
+                       :expected "a non-borrowed global type"
+                       :found (cdr gentry)
+                       :message (format nil "Borrow escape: global ~A cannot hold borrow type ~A."
+                                        gname (cdr gentry))
+                       :repair-hint "use an owned or plain type for the global"))
+            (values "unit" nil nil)))
+         ((string= head "closure-make")
+          (let ((captures (cddddr kids)))
+            (dolist (cap captures)
+              (if (ir-symbol-name cap)
+                  (let ((b (ir-own-check-use state cap "closure capture" :move-p t)))
+                    (when (and b (ir-type-contains-borrow-p (ir-own-binding-type b)))
+                      (ir-diag "DRG-E3003" (ir-span cap)
+                               :expected "a non-borrowed closure capture"
+                               :found (ir-own-binding-type b)
+                               :message (format nil "Borrow escape: closure cannot capture borrow ~A of type ~A."
+                                                (ir-own-binding-name b) (ir-own-binding-type b))
+                               :repair-hint "capture an owned or copied value instead of a borrow")))
+                  (ir-own-check-expr state cap sig)))
+            (values nil nil nil)))
+         ((member head '("opt/some" "res/ok" "res/err") :test #'string=)
+          (let* ((res-p (member head '("res/ok" "res/err") :test #'string=))
+                 (val (if res-p (fourth kids) (third kids)))
+                 (provs '())
+                 (ok-t (ir-type-text (second kids)))
+                 (err-t (and res-p (ir-type-text (third kids))))
+                 (full-t (if res-p
+                             (and ok-t err-t (format nil "(res ~A ~A)" ok-t err-t))
+                             (and ok-t (format nil "(opt ~A)" ok-t)))))
+            (when val
+              (if (ir-symbol-name val)
+                  (let ((b (ir-own-check-use state val head :move-p t)))
+                    (when b (setf provs (ir-own-binding-provenance b))))
+                  (multiple-value-bind (vt vp) (ir-own-check-expr state val sig)
+                    (declare (ignore vt))
+                    (setf provs vp))))
+            (ir-own-consume-temp-borrows state (when val (list val)))
+            (values full-t provs nil)))
+         ((string= head "if")
+          (let* ((cond-node (second kids))
+                 (then-node (third kids))
+                 (else-node (fourth kids)))
+            (when cond-node
+              (if (ir-symbol-name cond-node)
+                  (ir-own-check-use state cond-node "if condition" :move-p nil)
+                  (ir-own-check-expr state cond-node sig)))
+            (let* ((pre (ir-own-clone-state state))
+                   (s-then (ir-own-clone-state pre))
+                   (s-else (ir-own-clone-state pre)))
+              (incf (ir-own-state-scope-depth s-then))
+              (if (and (ir-node-list-p then-node) (equal "then" (ir-head then-node)))
+                  (ir-own-check-seq (rest (ir-children then-node)) s-then sig)
+                  (ir-own-check-expr s-then then-node sig))
+              (ir-own-exit-scope s-then (ir-own-state-scope-depth s-then))
+              (incf (ir-own-state-scope-depth s-else))
+              (if (and (ir-node-list-p else-node) (equal "else" (ir-head else-node)))
+                  (ir-own-check-seq (rest (ir-children else-node)) s-else sig)
+                  (ir-own-check-expr s-else else-node sig))
+              (ir-own-exit-scope s-else (ir-own-state-scope-depth s-else))
+              (let ((merged (ir-own-merge-states pre s-then s-else)))
+                (setf (ir-own-state-bindings state) (ir-own-state-bindings merged)
+                      (ir-own-state-terminated state) (ir-own-state-terminated merged)
+                      (ir-own-state-loop-moved-on-recur state)
+                      (ir-own-state-loop-moved-on-recur merged))))
+            (values nil nil nil)))
+         ((string= head "match")
+          (let* ((scrut (second kids))
+                 (type-node (third kids))
+                 (arms (cdddr kids))
+                 (scrut-b (and scrut (ir-symbol-name scrut) (ir-own-lookup state (ir-symbol-name scrut))))
+                 (scrut-is-borrow (and scrut-b (ir-own-binding-borrow-kind scrut-b))))
+            ;; Consuming an owned scrutinee moves it once; matching a borrow only reads.
+            (when scrut
+              (if (ir-symbol-name scrut)
+                  (ir-own-check-use state scrut "match" :move-p (not scrut-is-borrow))
+                  (ir-own-check-expr state scrut sig)))
+            (let* ((pre (ir-own-clone-state state))
+                   (arm-states '())
+                   (variants (or (ir-opt-res-node-variants type-node)
+                                 (let ((tname (ir-symbol-name type-node)))
+                                   (and tname *ir-module-env*
+                                        (cdr (assoc tname (ir-module-env-enums *ir-module-env*)
+                                                    :test #'string=)))))))
+              (dolist (arm arms)
+                (let* ((akids (ir-children arm))
+                       (variant (ir-symbol-name (first akids)))
+                       (bind-name (ir-symbol-name (second akids)))
+                       (abody (cddr akids))
+                       (payload (cdr (assoc variant variants :test #'string=)))
+                       (s-arm (ir-own-clone-state pre)))
+                  (incf (ir-own-state-scope-depth s-arm))
+                  (when (and bind-name (not (string= bind-name "_")) payload)
+                    (when (and scrut-is-borrow (ir-type-linear-p payload))
+                      (ir-diag "DRG-E3003" (ir-span (second akids))
+                               :expected "a borrowed or copyable payload binding"
+                               :found payload
+                               :message (format nil "Cannot move owned payload ~A out of borrowed scrutinee in match arm ~A."
+                                                payload variant)
+                               :repair-hint "match an owned scrutinee to move its payload"))
+                    (ir-own-register s-arm bind-name payload (ir-span (second akids))
+                                     :provenance (and scrut-b (ir-own-binding-provenance scrut-b))))
+                  (ir-own-check-seq abody s-arm sig)
+                  (ir-own-exit-scope s-arm (ir-own-state-scope-depth s-arm))
+                  (push s-arm arm-states)))
+              (setf arm-states (nreverse arm-states))
+              (when arm-states
+                (let ((acc (first arm-states)))
+                  (dolist (s (rest arm-states))
+                    (setf acc (ir-own-merge-states pre acc s)))
+                  (setf (ir-own-state-bindings state) (ir-own-state-bindings acc)
+                        (ir-own-state-terminated state) (ir-own-state-terminated acc)
+                        (ir-own-state-loop-moved-on-recur state)
+                        (ir-own-state-loop-moved-on-recur acc)))))
+            (when scrut-b (ir-own-consume-temp-borrows state (list scrut)))
+            (values nil nil nil)))
+         ((string= head "try")
+          (let* ((expr (second kids))
+                 (ok-binding (third kids))
+                 (err-binding (fourth kids))
+                 (flush-nodes (ir-try-flush-nodes node))
+                 (body (ir-try-body-nodes node))
+                 (ok-name (ir-symbol-name (first (ir-children ok-binding))))
+                 (ok-type (ir-type-text (second (ir-children ok-binding))))
+                 (err-name (ir-symbol-name (first (ir-children err-binding))))
+                 (err-type (ir-type-text (second (ir-children err-binding))))
+                 (expr-prov nil))
+            (when expr
+              (if (ir-symbol-name expr)
+                  (let ((b (ir-own-check-use state expr "try" :move-p t)))
+                    (when b
+                      (setf expr-prov (ir-own-binding-provenance b))
+                      (multiple-value-bind (k p e) (ir-opt-res-parts (ir-own-binding-type b))
+                        (declare (ignore p))
+                        (when (and (eq k :res) (ir-type-contains-borrow-p e))
+                          (ir-diag "DRG-E3003" (ir-span expr)
+                                   :expected "a non-borrowed error type for try propagation"
+                                   :found e
+                                   :message (format nil "Borrow escape: try cannot propagate borrowed error type ~A out of function ~A."
+                                                    e (if sig (ir-signature-name sig) "?"))
+                                   :repair-hint "return an owned or copyable error type instead of a borrow")))))
+                  (multiple-value-bind (et ep) (ir-own-check-expr state expr sig)
+                    (setf expr-prov ep)
+                    (multiple-value-bind (k p e) (ir-opt-res-parts et)
+                      (declare (ignore p))
+                      (when (and (eq k :res) (ir-type-contains-borrow-p e))
+                        (ir-diag "DRG-E3003" (ir-span expr)
+                                 :expected "a non-borrowed error type for try propagation"
+                                 :found e
+                                 :message (format nil "Borrow escape: try cannot propagate borrowed error type ~A out of function ~A."
+                                                  e (if sig (ir-signature-name sig) "?"))
+                                 :repair-hint "return an owned or copyable error type instead of a borrow"))))))
+            (when (and err-type (ir-type-contains-borrow-p err-type))
+              (ir-diag "DRG-E3003" (ir-span err-binding)
+                       :expected "a non-borrowed error type for try propagation"
+                       :found err-type
+                       :message (format nil "Borrow escape: try cannot propagate borrowed error type ~A out of function ~A."
+                                        err-type (if sig (ir-signature-name sig) "?"))
+                       :repair-hint "return an owned or copyable error type instead of a borrow"))
+            ;; Check error propagation flush path separately from success body.
+            (when flush-nodes
+              (let ((s-flush (ir-own-clone-state state)))
+                (ir-own-check-seq flush-nodes s-flush sig)))
+            ;; Success body path.
+            (let ((s-body (ir-own-clone-state state)))
+              (incf (ir-own-state-scope-depth s-body))
+              (when ok-name
+                (ir-own-register s-body ok-name ok-type (ir-span ok-binding)
+                                 :provenance expr-prov))
+              (when err-name
+                (ir-own-register s-body err-name err-type (ir-span err-binding)
+                                 :provenance expr-prov))
+              (ir-own-check-seq body s-body sig)
+              (ir-own-exit-scope s-body (ir-own-state-scope-depth s-body)))
+            (values nil nil nil)))
+         ((string= head "loop")
+          (cond
+            ((ir-loop-header-p (second kids))
+             (let ((header (second kids))
+                   (body (cddr kids))
+                   (pre-names (mapcar #'ir-own-binding-name (ir-own-state-bindings state))))
+               (let ((inits '()))
+                 (dolist (entry (ir-children header))
+                   (let* ((ekids (ir-children entry))
+                          (lname (ir-symbol-name (first ekids)))
+                          (ltype (ir-type-text (second ekids)))
+                          (linit (third ekids))
+                          (lprov nil))
+                     (when linit
+                       (if (ir-symbol-name linit)
+                           (let ((b (ir-own-check-use state linit
+                                                      (format nil "loop binding ~A" (or lname "?"))
+                                                      :move-p t)))
+                             (when b (setf lprov (ir-own-binding-provenance b))))
+                           (multiple-value-bind (it ip) (ir-own-check-expr state linit sig)
+                             (declare (ignore it))
+                             (setf lprov ip))))
+                     (push (list lname ltype lprov (ir-span (first ekids))) inits)))
+                 (incf (ir-own-state-scope-depth state))
+                 (let ((old-pre (ir-own-state-loop-pre-bindings state))
+                       (old-moved (ir-own-state-loop-moved-on-recur state)))
+                   (setf (ir-own-state-loop-pre-bindings state)
+                         (append pre-names old-pre))
+                   (setf (ir-own-state-loop-moved-on-recur state) '())
+                   (dolist (info (nreverse inits))
+                     (when (first info)
+                       (ir-own-register state (first info) (second info) (fourth info)
+                                        :provenance (third info))))
+                   (ir-own-check-seq body state sig)
+                   (ir-own-exit-scope state (ir-own-state-scope-depth state))
+                   (setf (ir-own-state-loop-pre-bindings state) old-pre)
+                   (setf (ir-own-state-loop-moved-on-recur state) old-moved)))))
+            (t
+             (ir-own-check-seq (cddr kids) state sig)))
+          (values "unit" nil nil))
+         ((string= head "recur")
+          (let ((args (rest kids)))
+            (dolist (pair (ir-own-state-loop-moved-on-recur state))
+              (ir-diag "DRG-E3003" (or (cdr pair) (ir-span node))
+                       :expected (format nil "outer owned binding ~A not moved inside loop" (car pair))
+                       :found (format nil "outer owned binding ~A moved before recur" (car pair))
+                       :message (format nil "Double move across loop iterations: outer owned binding ~A is moved before recur."
+                                        (car pair))
+                       :repair-hint (format nil "pass ~A as a loop binding or move it after the loop exits" (car pair))))
+            (ir-own-check-args state args "recur")
+            (setf (ir-own-state-terminated state) t)
+            (values (and sig (ir-signature-ret sig)) nil nil)))
+         ((member head '("field-set" "array-set" "store" "ptr-write" "enum-set") :test #'string=)
+          (let* ((target (second kids))
+                 (val (car (last kids)))
+                 (tb (and target (ir-symbol-name target) (ir-own-lookup state (ir-symbol-name target)))))
+            (when (and tb (eq (ir-own-binding-borrow-kind tb) :shared))
+              (ir-diag "DRG-E3003" (ir-span node)
+                       :expected "an owner or exclusive (borrow-mut) binding"
+                       :found (format nil "shared borrow ~A" (ir-own-binding-name tb))
+                       :message (format nil "Cannot mutate through shared borrow ~A in ~A."
+                                        (ir-own-binding-name tb) head)
+                       :repair-hint "use an exclusive (borrow-mut) borrow to mutate"))
+            (when val
+              (if (ir-symbol-name val)
+                  (let ((vb (ir-own-check-use state val head :move-p t)))
+                    (when (and vb (ir-type-contains-borrow-p (ir-own-binding-type vb)))
+                      (ir-diag "DRG-E3003" (ir-span val)
+                               :expected "a non-borrowed value"
+                               :found (ir-own-binding-type vb)
+                               :message (format nil "Borrow escape: cannot store borrow ~A into aggregate/memory via ~A."
+                                                (ir-own-binding-name vb) head)
+                               :repair-hint "store an owned or plain value instead of a borrow")))
+                  (multiple-value-bind (vt) (ir-own-check-expr state val sig)
+                    (when (and vt (ir-type-contains-borrow-p vt))
+                      (ir-diag "DRG-E3003" (ir-span val)
+                               :expected "a non-borrowed value"
+                               :found vt
+                               :message (format nil "Borrow escape: cannot store borrow of type ~A into aggregate/memory via ~A."
+                                                vt head)
+                               :repair-hint "store an owned or plain value instead of a borrow")))))
+            (ir-own-consume-temp-borrows state (list target))
+            (values "unit" nil nil)))
+         ((member head '("field-get" "array-get" "enum-payload") :test #'string=)
+          (let* ((target (second kids))
+                 (tb (and target (ir-symbol-name target) (ir-own-lookup state (ir-symbol-name target)))))
+            (when target
+              (if (ir-symbol-name target)
+                  (ir-own-check-use state target head :move-p nil)
+                  (ir-own-check-expr state target sig)))
+            (when (and tb (ir-own-binding-linear-p tb))
+              (let ((elem-type
+                      (cond
+                        ((string= head "field-get")
+                         (let ((tname (ir-unwrap-ownership-type (ir-own-binding-type tb)))
+                               (fname (ir-symbol-name (fourth kids))))
+                           (nth-value 0 (ir-struct-field-info tname fname))))
+                        ((string= head "array-get")
+                         (let* ((tname (ir-unwrap-ownership-type (ir-own-binding-type tb)))
+                                (arr (and *ir-module-env*
+                                          (cdr (assoc tname (ir-module-env-arrays *ir-module-env*)
+                                                      :test #'string=)))))
+                           (car arr)))
+                        (t
+                         (let* ((tname (ir-unwrap-ownership-type (ir-own-binding-type tb)))
+                                (vname (ir-symbol-name (fourth kids)))
+                                (vars (and *ir-module-env*
+                                           (cdr (assoc tname (ir-module-env-enums *ir-module-env*)
+                                                       :test #'string=)))))
+                           (cdr (assoc vname vars :test #'string=)))))))
+                (when (and elem-type (ir-type-linear-p elem-type))
+                  (ir-diag "DRG-E3003" (ir-span node)
+                           :expected "a borrow or whole-aggregate move"
+                           :found (format nil "partial move of ~A from ~A" elem-type (ir-own-binding-name tb))
+                           :message (format nil "Partial move is not allowed: cannot extract owned value of type ~A from owned aggregate ~A."
+                                            elem-type (ir-own-binding-name tb))
+                           :repair-hint "borrow the aggregate or move it as a whole"))))
+            (ir-own-consume-temp-borrows state (list target))
+            (values nil nil nil)))
+         ((string= head "block")
+          (incf (ir-own-state-scope-depth state))
+          (ir-own-check-seq (cddr kids) state sig)
+          (ir-own-exit-scope state (ir-own-state-scope-depth state))
+          (values "unit" nil nil))
+         (t
+          (let ((args (rest kids)))
+            (ir-own-check-args state args head)
+            (values nil nil nil))))))))
+
+(defun ir-own-check-seq (nodes state sig)
+  (dolist (node nodes)
+    (when (ir-own-state-terminated state)
+      (return))
+    (ir-own-check-expr state node sig)))
+
+(defun ir-own-check-fn (sig)
+  "Run the static ownership/move/provenance/XOR/escape pass on function SIG."
+  (let ((ret (ir-signature-ret sig)))
+    (when (and ret (ir-type-contains-borrow-p ret))
+      (ir-diag "DRG-E3003" (ir-span (ir-signature-node sig))
+               :expected "a non-borrowed return type"
+               :found ret
+               :message (format nil "Borrow escape: function ~A cannot declare return type ~A containing a borrow."
+                                (ir-signature-name sig) ret)
+               :repair-hint "return an owned or copyable value instead of a borrow")))
+  (let ((state (make-ir-own-state)))
+    (dolist (param (ir-signature-params sig))
+      (let* ((pname (car param))
+             (ptype (cdr param))
+             (prov (when (ir-borrow-type-p ptype)
+                     (list (format nil "param:~A" pname)))))
+        (ir-own-register state pname ptype (ir-span (ir-signature-node sig))
+                         :provenance prov)))
+    (ir-own-check-seq (ir-signature-body sig) state sig)
+    (unless (ir-own-state-terminated state)
+      (ir-own-exit-scope state 0))))
+
 (defun ir-opt-res-variants (type-text)
   "The ((variant-name . payload-type) ...) alist of an (opt T) or (res T E) type text.
    The variants are listed in discriminant order, so the first entry of an opt is the
@@ -4713,7 +5774,8 @@
   "Validate one Core IR module node. Returns (values ok-p diagnostics)."
   (let ((*ir-diagnostics* nil)
         (*ir-module-env* (make-ir-module-env))
-        (*ir-loop-context* nil))
+        (*ir-loop-context* nil)
+        (*ir-ownership-active-p* (ir-module-uses-ownership-p node)))
     (ir-check-module node)
     (let ((diagnostics (ir-sort-diagnostics *ir-diagnostics*)))
       (values (not (ir-error-p diagnostics)) diagnostics))))

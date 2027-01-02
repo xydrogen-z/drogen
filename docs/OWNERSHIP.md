@@ -1,20 +1,20 @@
-# Ownership and Move Checking (Planned, #180)
+# Ownership and Move Checking (Implemented, #180)
 
-> **Status: Planned (#180), not yet implemented on `main`.**
+> **Status: Implemented (#180).**
 >
-> This document is a specification only. No ownership constructor, borrow form, move check, or borrow conflict check described here exists in the compiler, the checker, or either backend on `main`. A conforming compiler rejects every form in this document with `DRG-E4001` until issue #180 lands. The diagnostic `DRG-E3003` is named below as the proposed code for use-after-move and borrow conflicts; the current checker uses `DRG-E3003` for type mismatch and has no ownership rule to invoke.
+> The ownership constructors `(own T)`, `(borrow T)`, `(borrow-mut T)`, the borrow formation expressions `(borrow expr)` and `(borrow-mut expr)`, and the static ownership/move/provenance/XOR/escape/control-flow checker are implemented in `src/checker/ir-checker.lisp`, `src/lower/lower.lisp`, `src/generics.lisp`, and both backends (`src/backend/wasm/wasm-emitter.lisp` and `src/backend/native/c99-emitter.lisp`), with zero runtime overhead. Modules without ownership types or expressions stay byte-identical / `eq`. Violations emit the existing diagnostic codes `DRG-E3003` (move/borrow/escape/partial-move/defer-move conflicts) and `DRG-E3004` (missing disposal/defer effect).
 
 ## Status at a glance
 
 | Section | Status | Implementation on `main` |
 | --- | --- | --- |
-| 1. Motivation | Planned (#180) | None |
-| 2. Surface types | Planned (#180) | None |
-| 3. Move and borrow rules | Planned (#180) | None |
-| 4. Interaction with `loop`, `match`, `try`, and `(defer expr)` | Planned (#180) | None |
-| 5. Verification and conformance plan | Planned (#180) | Plan only; no fixtures yet |
+| 1. Motivation | Implemented (#180) | Zero-overhead static ownership, no GC or refcounting |
+| 2. Surface types | Implemented (#180) | `src/lower/lower.lisp`, `src/checker/ir-checker.lisp`, `src/generics.lisp` |
+| 3. Move and borrow rules | Implemented (#180) | `src/checker/ir-checker.lisp` (`ir-own-*`) |
+| 4. Interaction with `loop`, `match`, `try`, and `(defer expr)` | Implemented (#180) | `src/checker/ir-checker.lisp`, `src/lower/lower.lisp` |
+| 5. Verification and conformance plan | Implemented (#180) | `tests/ownership-tests.lisp` |
 
-The normative words "MUST" and "MUST NOT" state requirements of the planned design. A program that violates them is rejected by the proposed checker. Until #180 lands, the current compiler rejects the whole surface with `DRG-E4001` because the types and forms are unknown.
+The normative words "MUST" and "MUST NOT" state requirements of the implemented design. A program that violates them is rejected by the checker with `DRG-E3003` or `DRG-E3004`.
 
 ## 1. Motivation (Planned, #180)
 

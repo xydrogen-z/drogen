@@ -119,6 +119,8 @@
                (:file "tests/assoc-fn-tests")
                ;; explicit traits of issue #173
                (:file "tests/traits-tests")
+               ;; linear ownership and move checking of issue #180
+               (:file "tests/ownership-tests")
                (:file "tests/comptime-tests")
                (:file "tests/sourcemap-tests")
                (:file "tests/stack-aggregates-tests")
