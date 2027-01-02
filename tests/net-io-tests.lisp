@@ -220,6 +220,21 @@
         (expect-true "net wat default-deny: nil text" (null wat))
         (expect-true "net wat default-deny: DRG-E4001"
                      (and wdiags (string= "DRG-E4001" (drogen:diagnostic-code (first wdiags))))))))
+  ;; Verify the moved Wasm-only fixture passes check-ir-module and fails Wasm with its expected code.
+  (let* ((dir (merge-pathnames (make-pathname :directory '(:relative "tests" "conformance" "net_io"))
+                               (asdf:system-source-directory "drogen/tests")))
+         (drg-path (merge-pathnames "neg-net-wasm-refusal.drg" dir))
+         (exp-path (merge-pathnames "neg-net-wasm-refusal.expected" dir))
+         (src (conformance-read-file drg-path))
+         (expected (conformance-trim (conformance-read-file exp-path))))
+    (expect-clean-source "neg-net-wasm-refusal passes checker" src)
+    (multiple-value-bind (bytes diags)
+        (drogen:emit-wasm-source src :file "neg-net-wasm-refusal.drg")
+      (expect-true "neg-net-wasm-refusal: no bytes emitted" (null bytes))
+      (expect-true "neg-net-wasm-refusal: diagnostics reported" (> (length diags) 0))
+      (expect-equal "neg-net-wasm-refusal: code matches snapshot"
+                    expected
+                    (drogen:diagnostic-code (first diags)))))
   ;; Opt-in embedding: when *wasm-net-imports-enabled* is true, imports emit in canonical order.
   (let ((drogen::*wasm-net-imports-enabled* t)
         (expected-imports
