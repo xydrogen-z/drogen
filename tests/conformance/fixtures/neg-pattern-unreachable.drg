@@ -1,0 +1,15 @@
+;; Negative conformance fixture: the first arm is the wildcard, so no value ever reaches the
+;; arm below it and the checker must reject the module with DRG-E3010 (issue #178).
+(ir-module example/pattern-unreachable
+  (version "0.1")
+  (fns
+    (ir-fn bad
+      (params (p i32))
+      (ret i32)
+      (effects alloc)
+      (locals (n i32))
+      (body
+        (match p (opt i32)
+          (_ _ (return 0i32))
+          (some n (return n))))))
+  (exports (bad)))

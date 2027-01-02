@@ -3657,7 +3657,6 @@
                                  (or (ir-symbol-name type-node) "in this position") variant)
                 :repair-hint "name a variant declared by the enum type")
        nil)
-      ((eq payload-node :missing) entry)
       (t entry))))
 
 (defun ir-check-enum-size (node)
@@ -3861,6 +3860,39 @@
      nil)
     (t (ir-check-sequence body scope labels sig))))
 
+(defun ir-check-match-reachability (node arms)
+  "Report DRG-E3010 on the first match arm that no value can reach (#178).
+   ARMS is the list of the variant names the checked arms cover, in source order, with the
+   wildcard `_` for an arm that matches every remaining variant. An arm that repeats a
+   variant an earlier arm already named, and any arm that follows the wildcard arm, are
+   both unreachable. At most one arm is reported, the first one in source order.
+   Returns t when one diagnostic was reported."
+  (let ((seen '())
+        (wild nil)
+        (reported nil))
+    (dolist (variant arms)
+      (cond
+        (reported nil)
+        ((and (not (string= variant "_")) (member variant seen :test #'string=))
+         (ir-diag "DRG-E3010" (ir-span node)
+                  :expected "a distinct match arm per variant"
+                  :found variant
+                  :message (format nil "The match arm ~A repeats an arm that an earlier arm already covers, so no value ever reaches it." variant)
+                  :repair-hint "remove the duplicate arm or merge the two bodies")
+         (setf reported t))
+        ((and wild (not (string= variant "_")))
+         (ir-diag "DRG-E3010" (ir-span node)
+                  :expected "an arm that some value still reaches"
+                  :found variant
+                  :message (format nil "The match arm ~A follows the wildcard arm, so no value ever reaches it." variant)
+                  :repair-hint "remove the arm after the wildcard arm, or move it above the wildcard arm")
+         (setf reported t))
+        (t
+         (when (string= variant "_")
+           (setf wild t))
+         (push variant seen))))
+    reported))
+
 (defun ir-check-match-coverage (node arms enum-type)
   "Report DRG-E3005 when the arms of NODE do not cover every declared variant.
    A wildcard arm covers every variant at once. The missing variant names are listed in
@@ -3918,18 +3950,19 @@
                         :message "A match instruction requires at least one arm."
                         :repair-hint "add an arm for every variant of the enum"))
              (let ((names '())
+                   (source-names '())
                    (type nil))
                (dolist (arm arms)
                  (multiple-value-bind (variant arm-type)
                      (ir-check-match-arm arm scope labels sig type-node)
+                   (when variant (push variant source-names))
                    (cond
                      ((null variant) nil)
                      ((member variant names :test #'string=)
-                      (ir-diag "DRG-E3001" (ir-span arm)
-                               :expected "a distinct match arm per variant"
-                               :found variant
-                               :message (format nil "The match arm ~A is already declared in this match." variant)
-                               :repair-hint "remove the duplicate arm or merge the two bodies"))
+                      ;; An arm that repeats a variant an earlier arm named is the
+                      ;; unreachable arm of issue #178, which DRG-E3010 names, so the
+                      ;; duplicate is left to ir-check-match-reachability below.
+                      nil)
                      (t
                       (push variant names)
                       (cond
@@ -3942,7 +3975,8 @@
                                   :message (format nil "The match arms disagree: the ~A arm has type ~A where ~A is required."
                                                    variant arm-type type)
                                   :repair-hint (format nil "make every arm produce a ~A value" type))))))))
-               (ir-check-match-coverage node names type-node)
+               (unless (ir-check-match-reachability node (reverse source-names))
+                 (ir-check-match-coverage node names type-node))
                type)))))))
 
 ;;; -------------------------------------------------------------------------------------

@@ -1,0 +1,25 @@
+;; Positive conformance fixture: the wildcard match arm of issue #178.
+;;
+;; One enum declares three variants and the match names one of them and the wildcard _, so
+;; the chain ends on a branch that tests no tag at all. The wildcard arm binds nothing, so
+;; the payload of the variant it covers is never read: the two backends must emit one
+;; unconditional branch and no payload load for it, and both must accept the module.
+(ir-module example/pattern-wildcard
+  (version "0.1")
+  (imports)
+  (globals)
+  (types
+    (ir-type shape
+      (enum (empty) (square i32) (rectwide i64))
+      (layout (size 16i32) (align 8i32))))
+  (fns
+    (ir-fn area
+      (params (p i32))
+      (ret i32)
+      (effects alloc)
+      (locals (n i32))
+      (body
+        (match p shape
+          (square n (return n))
+          (_ _ (return 0i32))))))
+  (exports (area)))

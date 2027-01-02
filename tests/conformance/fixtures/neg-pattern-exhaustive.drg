@@ -1,0 +1,16 @@
+;; Negative conformance fixture: the match on an (opt i32) names only some, so the none
+;; constructor has no arm and the checker must reject the module with DRG-E3005, naming
+;; none as the missing value (issue #178).
+(ir-module example/pattern-exhaustive
+  (version "0.1")
+  (fns
+    (ir-fn bad
+      (params (p i32))
+      (ret i32)
+      (effects alloc)
+      (locals (n i32))
+      (body
+        (match p (opt i32)
+          (some n (return n)))
+        (return n))))
+  (exports (bad)))
