@@ -19,6 +19,10 @@
 ;;;       6: .strtab     (SHT_STRTAB,   align 1)
 ;;;       7: .rela.text  (SHT_RELA,     align 8)
 ;;;       8: .shstrtab   (SHT_STRTAB,   align 1)
+;;;   - Optional deterministic DWARF v5 debug sections (.debug_info, .debug_abbrev,
+;;;     .debug_line, .debug_str) may be appended after .rela.text and before .shstrtab
+;;;     when --debug is requested (issue #192). Omitting them keeps default output
+;;;     byte-identical with the fixed 9-section layout.
 ;;;   - Built-in structural self-reader compares every emitted header field, section,
 ;;;     padding byte, symbol, and relocation against the writer's input lists.
 
@@ -155,8 +159,25 @@
   (elf-put-u64 buf addralign)
   (elf-put-u64 buf entsize))
 
-(defun elf64-write-object (obj-input)
-  "Serialize X64-OBJECT-INPUT into a deterministic ELF64 byte vector."
+(defun elf-section-names-with-debug (debug-sections)
+  "Return the fixed ELF64 section name list, inserting any DEBUG-SECTIONS after
+   .rela.text and before .shstrtab."
+  (if (null debug-sections)
+      *elf64-section-names*
+      (append (butlast *elf64-section-names*)
+              (mapcar #'car debug-sections)
+              (last *elf64-section-names*))))
+
+(defun elf-debug-section-name-p (name)
+  "True when NAME is a DWARF debug section name starting with \".debug_\"."
+  (and (stringp name)
+       (>= (length name) 7)
+       (string= ".debug_" name :end2 7)))
+
+(defun elf64-write-object (obj-input &key debug-sections)
+  "Serialize X64-OBJECT-INPUT into a deterministic ELF64 byte vector.
+   When DEBUG-SECTIONS is a list of (name . byte-vector) pairs, each is emitted as a
+   non-allocatable SHT_PROGBITS section (align 1) after .rela.text and before .shstrtab."
   (let* ((text (x64-object-input-text obj-input))
          (rodata (x64-object-input-rodata obj-input))
          (data (x64-object-input-data obj-input))
@@ -167,6 +188,8 @@
                                  (x64-object-input-symbols obj-input)))
          (ordered-syms (append locals globals))
          (first-global (1+ (length locals)))
+         (sec-names (elf-section-names-with-debug debug-sections))
+         (shstr-idx (1- (length sec-names)))
          (strtab (make-x64-buf))
          (str-map (list nil))
          (shstrtab (make-x64-buf))
@@ -180,7 +203,7 @@
     ;; Section header string offsets in fixed order.
     (let ((sh-names (mapcar (lambda (n)
                               (if (string= n "") 0 (elf-strtab-add shstrtab shstr-map n)))
-                            *elf64-section-names*)))
+                            sec-names)))
       ;; Symbol index 0: STN_UNDEF (24 zero bytes).
       (dotimes (i 24) (x64-u8 symtab 0))
       ;; Emit local symbols then global symbols in exact declaration order.
@@ -216,6 +239,7 @@
             (symtab-off 0)
             (strtab-off 0)
             (rela-off 0)
+            (debug-offs '())
             (shstr-off 0))
         ;; Placeholder 64-byte ELF64 header (written after shoff is known).
         (dotimes (i 64) (x64-u8 out 0))
@@ -242,7 +266,12 @@
         (x64-align out 8)
         (setf rela-off (x64-pos out))
         (x64-append-vec out (x64-buf-bytes relatab))
-        ;; 8. .shstrtab (align 1)
+        ;; Optional debug sections (align 1, non-allocatable SHT_PROGBITS).
+        (dolist (dbg debug-sections)
+          (push (x64-pos out) debug-offs)
+          (x64-append-vec out (cdr dbg)))
+        (setf debug-offs (nreverse debug-offs))
+        ;; Final section: .shstrtab (align 1)
         (setf shstr-off (x64-pos out))
         (x64-append-vec out (x64-buf-bytes shstrtab))
         ;; Section header table (align 8)
@@ -280,8 +309,16 @@
                             :offset rela-off :size (x64-pos relatab)
                             :link 5 :info 1
                             :addralign 8 :entsize 24)
-        ;; 8: .shstrtab
-        (elf-write-shdr out :name (nth 8 sh-names) :type +sht-strtab+
+        ;; Optional debug section headers (indices 8 .. 8 + K - 1).
+        (loop for dbg in debug-sections
+              for doff in debug-offs
+              for idx from 8
+              do (elf-write-shdr out :name (nth idx sh-names) :type +sht-progbits+
+                                     :flags 0
+                                     :offset doff :size (length (cdr dbg))
+                                     :addralign 1))
+        ;; Final section: .shstrtab
+        (elf-write-shdr out :name (nth shstr-idx sh-names) :type +sht-strtab+
                             :offset shstr-off :size (x64-pos shstrtab)
                             :addralign 1)
         ;; Patch the 64-byte ELF64 header at offset 0.
@@ -299,8 +336,8 @@
           (elf-put-u16 hdr 0)               ; e_phentsize
           (elf-put-u16 hdr 0)               ; e_phnum
           (elf-put-u16 hdr 64)              ; e_shentsize
-          (elf-put-u16 hdr (length *elf64-section-names*)) ; e_shnum
-          (elf-put-u16 hdr 8)               ; e_shstrndx
+          (elf-put-u16 hdr (length sec-names)) ; e_shnum
+          (elf-put-u16 hdr shstr-idx)       ; e_shstrndx
           (replace (x64-buf-bytes out) (x64-buf-bytes hdr) :start1 0 :end1 64))
         (x64-vec-copy (x64-buf-bytes out))))))
 
@@ -401,17 +438,28 @@
                  :entsize (elf-get-u64 bytes (+ so 56)))
                 sections)))
       (setf sections (nreverse sections))
-      ;; Verify alignment padding bytes between all file-backed sections are zero.
+      ;; Verify alignment padding bytes between all file-backed sections are zero,
+      ;; bounds stay within file, and any embedded .debug_* section is non-alloc PROGBITS.
       (let ((prev-end 64))
         (dolist (sec sections)
-          (when (and (/= (elf64-parsed-section-type sec) +sht-null+)
-                     (/= (elf64-parsed-section-type sec) +sht-nobits+))
-            (let ((start (elf64-parsed-section-offset sec)))
+          (let ((stype (elf64-parsed-section-type sec))
+                (sname (elf64-parsed-section-name sec))
+                (start (elf64-parsed-section-offset sec))
+                (size (elf64-parsed-section-size sec)))
+            (when (and (/= stype +sht-null+) (/= stype +sht-nobits+))
+              (when (> (+ start size) (length bytes))
+                (return-from elf64-read-object
+                  (values nil (format nil "section ~A extends past end of file" sname))))
+              (when (and (elf-debug-section-name-p sname)
+                         (or (/= stype +sht-progbits+)
+                             (/= (elf64-parsed-section-flags sec) 0)))
+                (return-from elf64-read-object
+                  (values nil (format nil "debug section ~A must be non-alloc SHT_PROGBITS" sname))))
               (loop for p from prev-end below start
                     when (/= (aref bytes p) 0)
                     do (return-from elf64-read-object
                          (values nil (format nil "non-zero padding byte at offset ~D" p))))
-              (setf prev-end (+ start (elf64-parsed-section-size sec))))))
+              (setf prev-end (+ start size)))))
         (loop for p from prev-end below e-shoff
               when (/= (aref bytes p) 0)
               do (return-from elf64-read-object
@@ -470,18 +518,20 @@
                                    :text-relocs relocs)
                 nil)))))
 
-(defun elf64-verify-object (bytes obj-input)
+(defun elf64-verify-object (bytes obj-input &key debug-sections)
   "Read BYTES back with the cleanroom reader and verify every section, symbol, and
-   relocation matches OBJ-INPUT field-by-field. Returns (values ok error-message)."
+   relocation matches OBJ-INPUT (and optional DEBUG-SECTIONS) field-by-field.
+   Returns (values ok error-message)."
   (multiple-value-bind (parsed err) (elf64-read-object bytes)
     (when err
       (return-from elf64-verify-object (values nil err)))
     ;; 1. Verify exact section order.
-    (let ((actual-names (mapcar #'elf64-parsed-section-name (elf64-parsed-sections parsed))))
-      (unless (equal actual-names *elf64-section-names*)
+    (let ((actual-names (mapcar #'elf64-parsed-section-name (elf64-parsed-sections parsed)))
+          (expected-names (elf-section-names-with-debug debug-sections)))
+      (unless (equal actual-names expected-names)
         (return-from elf64-verify-object
           (values nil (format nil "section order mismatch: ~S vs ~S"
-                              actual-names *elf64-section-names*)))))
+                              actual-names expected-names)))))
     ;; 2. Verify section contents / sizes.
     (flet ((check-sec (name expected)
              (let* ((sec (find name (elf64-parsed-sections parsed)
@@ -498,7 +548,17 @@
                      (values nil (format nil "section ~A byte mismatch at ~D" name i))))))))
       (check-sec ".text" (x64-object-input-text obj-input))
       (check-sec ".rodata" (x64-object-input-rodata obj-input))
-      (check-sec ".data" (x64-object-input-data obj-input)))
+      (check-sec ".data" (x64-object-input-data obj-input))
+      (dolist (dbg debug-sections)
+        (let* ((dname (car dbg))
+               (sec (find dname (elf64-parsed-sections parsed)
+                          :key #'elf64-parsed-section-name :test #'string=)))
+          (unless (and (= (elf64-parsed-section-type sec) +sht-progbits+)
+                       (= (elf64-parsed-section-flags sec) 0)
+                       (= (elf64-parsed-section-addralign sec) 1))
+            (return-from elf64-verify-object
+              (values nil (format nil "debug section ~A header mismatch" dname))))
+          (check-sec dname (cdr dbg)))))
     (let ((bss (find ".bss" (elf64-parsed-sections parsed)
                      :key #'elf64-parsed-section-name :test #'string=)))
       (unless (= (elf64-parsed-section-size bss) (x64-object-input-bss-size obj-input))
@@ -543,25 +603,31 @@
 ;;; Public direct native backend API
 ;;; -------------------------------------------------------------------------------------
 
-(defun emit-native-module (node &key max-fuel (verify t))
+(defun emit-native-module (node &key max-fuel (verify t) debug-sections debug-builder)
   "Compile validated Core IR module NODE directly to deterministic x86-64 ELF64 bytes.
-   Returns (values bytes diagnostics). Zero external tools or FFI are used."
+   Returns (values bytes diagnostics). Zero external tools or FFI are used.
+   When DEBUG-SECTIONS is given, or DEBUG-BUILDER returns a list of (name . bytes)
+   debug sections for the compiled x64-object-input, those sections are embedded in the
+   emitted ELF64 object (issue #192)."
   (multiple-value-bind (mmod mir-diags) (build-machine-module node :max-fuel max-fuel)
     (when mir-diags
       (return-from emit-native-module (values nil mir-diags)))
     (multiple-value-bind (obj-input x64-diags) (x64-compile-module mmod)
       (when x64-diags
         (return-from emit-native-module (values nil x64-diags)))
-      (let ((bytes (elf64-write-object obj-input)))
+      (let* ((dbg (or debug-sections
+                      (and debug-builder (funcall debug-builder obj-input))))
+             (bytes (elf64-write-object obj-input :debug-sections dbg)))
         (when verify
-          (multiple-value-bind (ok err) (elf64-verify-object bytes obj-input)
+          (multiple-value-bind (ok err)
+              (elf64-verify-object bytes obj-input :debug-sections dbg)
             (unless ok
               (let ((*native-diagnostics* nil))
                 (native-determinism-fail nil (format nil "ELF64 self-reader failed: ~A" err))
                 (return-from emit-native-module (values nil *native-diagnostics*))))))
         (values bytes nil)))))
 
-(defun verify-native-determinism (node &key max-fuel)
+(defun verify-native-determinism (node &key max-fuel debug-sections debug-builder)
   "Double-emit NODE through MIR dump, regalloc/frame layout, and ELF64 bytes.
    Returns (values ok bytes diagnostics), emitting DRG-E4003 on any difference."
   (multiple-value-bind (m1 d1) (build-machine-module node :max-fuel max-fuel)
@@ -572,9 +638,13 @@
         (let ((*native-diagnostics* nil))
           (native-determinism-fail nil "MIR/regalloc/frame dump differs across two runs")
           (return-from verify-native-determinism (values nil nil *native-diagnostics*))))
-      (multiple-value-bind (b1 e1) (emit-native-module node :max-fuel max-fuel :verify t)
+      (multiple-value-bind (b1 e1) (emit-native-module node :max-fuel max-fuel :verify t
+                                                            :debug-sections debug-sections
+                                                            :debug-builder debug-builder)
         (when e1 (return-from verify-native-determinism (values nil nil e1)))
-        (multiple-value-bind (b2 e2) (emit-native-module node :max-fuel max-fuel :verify t)
+        (multiple-value-bind (b2 e2) (emit-native-module node :max-fuel max-fuel :verify t
+                                                              :debug-sections debug-sections
+                                                              :debug-builder debug-builder)
           (when e2 (return-from verify-native-determinism (values nil nil e2)))
           (unless (and (= (length b1) (length b2))
                        (equalp b1 b2))
@@ -583,7 +653,8 @@
               (return-from verify-native-determinism (values nil nil *native-diagnostics*))))
           (values t b1 nil))))))
 
-(defun emit-native-source (source &key (file "<input>") max-fuel (verify t))
+(defun emit-native-source (source &key (file "<input>") max-fuel (verify t)
+                                       debug-sections debug-builder)
   "Read, validate, and emit deterministic x86-64 ELF64 object bytes for Core IR SOURCE."
   (multiple-value-bind (nodes reader-diagnostics) (read-source source :file file)
     (cond
@@ -598,7 +669,9 @@
                       :found (format nil "~D top level forms" (length nodes))
                       :message "The direct native backend emits exactly one ir-module per source unit."
                       :repair-hint "write exactly one ir-module in the source text"))))
-      (t (emit-native-module (first nodes) :max-fuel max-fuel :verify verify)))))
+      (t (emit-native-module (first nodes) :max-fuel max-fuel :verify verify
+                                           :debug-sections debug-sections
+                                           :debug-builder debug-builder)))))
 
 (defun dump-native-ir-source (source &key (file "<input>") max-fuel)
   "Read, lower to MIR/regalloc/frame, and return the deterministic text dump."

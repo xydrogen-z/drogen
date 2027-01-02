@@ -14,6 +14,8 @@
 ;;;   4. Strict path-policy scan across binary sections, JSON side file, and C99 #line.
 ;;;   5. --debug-level 2 type, struct member offset, and param/local/let span checks.
 ;;;   6. Non-monotonic line-table rejection and CLI usage error handling.
+;;;   7. Direct native ELF64 DWARF v5 embedding, round-trip, determinism, path policy,
+;;;      and default build byte-identity (#192 + #191).
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Helpers
@@ -581,6 +583,261 @@
       (expect-true "debug usage: mentions --debug-level" (search "--debug-level" err)))))
 
 ;;; -------------------------------------------------------------------------------------
+;;; 7. Direct native ELF64 DWARF v5 embedding (#192 + #191)
+;;; -------------------------------------------------------------------------------------
+
+(defun dbg-test-extract-section (bytes sec)
+  (let ((off (drogen:elf64-parsed-section-offset sec))
+        (sz (drogen:elf64-parsed-section-size sec)))
+    (subseq bytes off (+ off sz))))
+
+(defun dbg-test-binary-marker-violations (bytes)
+  "Check raw binary BYTES for drive-letter paths or host path markers without flagging
+   arbitrary machine-code 0x5C bytes in .text."
+  (let ((text (with-output-to-string (out)
+                (loop for i from 0 below (length bytes)
+                      for b = (aref bytes i)
+                      do (write-char (if (and (>= b 32) (<= b 126))
+                                         (code-char b)
+                                         #\Space)
+                                     out)))))
+    (drogen:debug-path-policy-violations text :allow-escapes t)))
+
+(defun dbg-check-elf64-embedding ()
+  (let* ((source-path (dbg-test-example "math_utils"))
+         (source-text (dbg-test-read-text (namestring source-path)))
+         (demo-path (merge-pathnames
+                     (make-pathname :directory '(:relative "tests" "conformance" "native_elf64")
+                                    :name "native_demo"
+                                    :type "drg")
+                     (asdf:system-source-directory "drogen/tests")))
+         (dir (dbg-test-temp-dir "elf-embed"))
+         (dir-a (dbg-test-temp-dir "elf-det-a"))
+         (dir-b (dbg-test-temp-dir "elf-det-b"))
+         (plain-o (merge-pathnames "math_plain.o" dir))
+         (plain-elf-o (merge-pathnames "math_plain_elf.o" dir))
+         (dbg-o (merge-pathnames "math_dbg.o" dir))
+         (dbg-elf-o (merge-pathnames "math_dbg_elf.o" dir))
+         (dbg-side (merge-pathnames "math_dbg.o.debug.json" dir))
+         (src-a (merge-pathnames "sample.drg" dir-a))
+         (src-b (merge-pathnames "sample.drg" dir-b))
+         (out-a (merge-pathnames "sample.o" dir-a))
+         (out-b (merge-pathnames "sample.o" dir-b))
+         (demo-dbg-o (merge-pathnames "native_demo_dbg.o" dir)))
+    (unwind-protect
+         (progn
+           ;; Default --target native without --debug emits exact 9-section ELF64.
+           (multiple-value-bind (code out err)
+               (dbg-test-invoke (list "build" (namestring source-path)
+                                      "--target" "native"
+                                      "-o" (namestring plain-o)))
+             (declare (ignore out))
+             (expect-equal "debug elf64 default: native build code" 0 code)
+             (expect-equal "debug elf64 default: native build stderr" "" err))
+           (multiple-value-bind (code out err)
+               (dbg-test-invoke (list "build" (namestring source-path)
+                                      "--target" "elf64"
+                                      "-o" (namestring plain-elf-o)))
+             (declare (ignore out))
+             (expect-equal "debug elf64 default: elf64 build code" 0 code)
+             (expect-equal "debug elf64 default: elf64 build stderr" "" err))
+           (let ((plain-bytes (dbg-test-read-bytes (namestring plain-o))))
+             (expect-true "debug elf64 default: native matches elf64"
+                          (equalp plain-bytes (dbg-test-read-bytes (namestring plain-elf-o))))
+             (multiple-value-bind (parsed err) (drogen:elf64-read-object plain-bytes)
+               (expect-true "debug elf64 default: self-read ok" (null err))
+               (expect-equal "debug elf64 default: exact 9 sections"
+                             '("" ".text" ".rodata" ".data" ".bss"
+                               ".symtab" ".strtab" ".rela.text" ".shstrtab")
+                             (mapcar #'drogen:elf64-parsed-section-name
+                                     (drogen:elf64-parsed-sections parsed))))
+             ;; Direct emit-native-module matches default CLI output byte-for-byte.
+             (multiple-value-bind (nodes rdiags)
+                 (drogen:read-source source-text :file (namestring source-path))
+               (expect-true "debug elf64 default: read ok" (null rdiags))
+               (multiple-value-bind (ir ldiags) (drogen:lower-module nodes)
+                 (expect-true "debug elf64 default: lower ok" (null ldiags))
+                 (multiple-value-bind (direct-bytes ediags)
+                     (drogen:emit-native-module ir)
+                   (expect-true "debug elf64 default: direct emit ok" (null ediags))
+                   (expect-true "debug elf64 default: CLI matches direct emit byte-for-byte"
+                                (equalp plain-bytes direct-bytes))))))
+           ;; --target native/elf64 --debug --debug-level 2 embeds all 4 DWARF v5 sections.
+           (multiple-value-bind (code out err)
+               (dbg-test-invoke (list "build" (namestring source-path)
+                                      "--target" "native"
+                                      "--debug" "--debug-level" "2"
+                                      "-o" (namestring dbg-o)))
+             (declare (ignore out))
+             (expect-equal "debug elf64 embed: native build code" 0 code)
+             (expect-equal "debug elf64 embed: native build stderr" "" err))
+           (multiple-value-bind (code out err)
+               (dbg-test-invoke (list "build" (namestring source-path)
+                                      "--target" "elf64"
+                                      "--debug" "--debug-level" "2"
+                                      "-o" (namestring dbg-elf-o)))
+             (declare (ignore out))
+             (expect-equal "debug elf64 embed: elf64 build code" 0 code)
+             (expect-equal "debug elf64 embed: elf64 build stderr" "" err))
+           (expect-true "debug elf64 embed: no stray .debug.json side file"
+                        (null (probe-file dbg-side)))
+           (let ((dbg-bytes (dbg-test-read-bytes (namestring dbg-o))))
+             (expect-true "debug elf64 embed: native matches elf64"
+                          (equalp dbg-bytes (dbg-test-read-bytes (namestring dbg-elf-o))))
+             (expect-equal "debug elf64 embed: full binary marker policy clean"
+                           '() (dbg-test-binary-marker-violations dbg-bytes))
+             (multiple-value-bind (parsed err) (drogen:elf64-read-object dbg-bytes)
+               (expect-true "debug elf64 embed: self-read ok" (null err))
+               (let ((secs (drogen:elf64-parsed-sections parsed)))
+                 (expect-equal "debug elf64 embed: exact 13 sections"
+                               '("" ".text" ".rodata" ".data" ".bss"
+                                 ".symtab" ".strtab" ".rela.text"
+                                 ".debug_info" ".debug_abbrev" ".debug_line" ".debug_str"
+                                 ".shstrtab")
+                               (mapcar #'drogen:elf64-parsed-section-name secs))
+                 (let ((dinfo (find ".debug_info" secs :key #'drogen:elf64-parsed-section-name :test #'string=))
+                       (dabbrev (find ".debug_abbrev" secs :key #'drogen:elf64-parsed-section-name :test #'string=))
+                       (dline (find ".debug_line" secs :key #'drogen:elf64-parsed-section-name :test #'string=))
+                       (dstr (find ".debug_str" secs :key #'drogen:elf64-parsed-section-name :test #'string=))
+                       (strtab (find ".strtab" secs :key #'drogen:elf64-parsed-section-name :test #'string=))
+                       (shstrtab (find ".shstrtab" secs :key #'drogen:elf64-parsed-section-name :test #'string=)))
+                   (dolist (s (list dinfo dabbrev dline dstr))
+                     (expect-equal "debug elf64 embed: SHT_PROGBITS"
+                                   1 (drogen:elf64-parsed-section-type s))
+                     (expect-equal "debug elf64 embed: flags 0"
+                                   0 (drogen:elf64-parsed-section-flags s))
+                     (expect-equal "debug elf64 embed: align 1"
+                                   1 (drogen:elf64-parsed-section-addralign s))
+                     (expect-true "debug elf64 embed: non-empty section"
+                                  (plusp (drogen:elf64-parsed-section-size s))))
+                   (dolist (s (list dinfo dabbrev dline dstr strtab shstrtab))
+                     (expect-equal "debug elf64 embed: section path policy clean"
+                                   '() (drogen:debug-bytes-path-policy-violations
+                                        (dbg-test-extract-section dbg-bytes s))))
+                   (let* ((dsec (drogen::make-dwarf-sections
+                                 :debug-info (dbg-test-extract-section dbg-bytes dinfo)
+                                 :debug-abbrev (dbg-test-extract-section dbg-bytes dabbrev)
+                                 :debug-line (dbg-test-extract-section dbg-bytes dline)
+                                 :debug-str (dbg-test-extract-section dbg-bytes dstr)
+                                 :address-size 8))
+                          (dparsed (drogen:read-dwarf-sections dsec)))
+                     (expect-equal "debug elf64 dwarf: version 5"
+                                   5 (getf dparsed :version))
+                     (expect-equal "debug elf64 dwarf: producer"
+                                   "Drogen" (getf dparsed :producer))
+                     (expect-equal "debug elf64 dwarf: comp-dir empty"
+                                   "" (getf dparsed :comp-dir))
+                     (expect-equal "debug elf64 dwarf: cu name"
+                                   "examples/math_utils.drg" (getf dparsed :name))
+                     (expect-equal "debug elf64 dwarf: 3 subprograms"
+                                   3 (length (getf dparsed :subprograms)))
+                     (expect-equal "debug elf64 dwarf: 3 line rows"
+                                   3 (length (getf dparsed :line-rows)))
+                     (expect-true "debug elf64 dwarf: real function size > 1"
+                                  (> (getf (first (getf dparsed :subprograms)) :size) 1))
+                     (let ((sos (find "sum-of-squares" (getf dparsed :subprograms)
+                                      :key (lambda (sp) (getf sp :name))
+                                      :test #'string=)))
+                       (expect-true "debug elf64 dwarf: level2 local sa present"
+                                    (not (null (find "sa" (getf sos :locals)
+                                                     :key (lambda (v) (getf v :name))
+                                                     :test #'string=)))))
+                     (expect-true "debug elf64 dwarf: last line row end_sequence"
+                                  (getf (car (last (getf dparsed :line-rows))) :end-sequence)))))))
+           ;; Two-temp-dir determinism check on embedded ELF64 .o.
+           (dbg-test-write-text src-a source-text)
+           (dbg-test-write-text src-b source-text)
+           (multiple-value-bind (code-a out-a err-a)
+               (dbg-test-invoke (list "build" (namestring src-a)
+                                      "--target" "native"
+                                      "--debug" "--debug-level" "2"
+                                      "-o" (namestring out-a)))
+             (declare (ignore out-a))
+             (expect-equal "debug elf64 det: run A code" 0 code-a)
+             (expect-equal "debug elf64 det: run A stderr" "" err-a))
+           (multiple-value-bind (code-b out-b err-b)
+               (dbg-test-invoke (list "build" (namestring src-b)
+                                      "--target" "native"
+                                      "--debug" "--debug-level" "2"
+                                      "-o" (namestring out-b)))
+             (declare (ignore out-b))
+             (expect-equal "debug elf64 det: run B code" 0 code-b)
+             (expect-equal "debug elf64 det: run B stderr" "" err-b))
+           (let ((bytes-a (dbg-test-read-bytes (namestring out-a)))
+                 (bytes-b (dbg-test-read-bytes (namestring out-b))))
+             (expect-true "debug elf64 det: byte-identical across temp dirs"
+                          (equalp bytes-a bytes-b))
+             (expect-equal "debug elf64 det: zero personal paths/markers"
+                           '() (dbg-test-binary-marker-violations bytes-a)))
+           ;; Direct Core IR path (--target native --debug --debug-level 2 on native_demo).
+           (multiple-value-bind (code out err)
+               (dbg-test-invoke (list "build" (namestring demo-path)
+                                      "--target" "native"
+                                      "--debug" "--debug-level" "2"
+                                      "-o" (namestring demo-dbg-o)))
+             (declare (ignore out))
+             (expect-equal "debug elf64 core-ir: build code" 0 code)
+             (expect-equal "debug elf64 core-ir: stderr" "" err))
+           (let ((demo-bytes (dbg-test-read-bytes (namestring demo-dbg-o))))
+             (expect-equal "debug elf64 core-ir: marker policy clean"
+                           '() (dbg-test-binary-marker-violations demo-bytes))
+             (multiple-value-bind (parsed err) (drogen:elf64-read-object demo-bytes)
+               (expect-true "debug elf64 core-ir: self-read ok" (null err))
+               (let* ((secs (drogen:elf64-parsed-sections parsed))
+                      (dinfo (find ".debug_info" secs :key #'drogen:elf64-parsed-section-name :test #'string=))
+                      (dabbrev (find ".debug_abbrev" secs :key #'drogen:elf64-parsed-section-name :test #'string=))
+                      (dline (find ".debug_line" secs :key #'drogen:elf64-parsed-section-name :test #'string=))
+                      (dstr (find ".debug_str" secs :key #'drogen:elf64-parsed-section-name :test #'string=)))
+                 (expect-true "debug elf64 core-ir: all 4 debug sections present"
+                              (and dinfo dabbrev dline dstr))
+                 (let* ((dsec (drogen::make-dwarf-sections
+                               :debug-info (dbg-test-extract-section demo-bytes dinfo)
+                               :debug-abbrev (dbg-test-extract-section demo-bytes dabbrev)
+                               :debug-line (dbg-test-extract-section demo-bytes dline)
+                               :debug-str (dbg-test-extract-section demo-bytes dstr)
+                               :address-size 8))
+                        (dparsed (drogen:read-dwarf-sections dsec)))
+                   (expect-equal "debug elf64 core-ir: dwarf version 5"
+                                 5 (getf dparsed :version))
+                   (expect-true "debug elf64 core-ir: struct point present"
+                                (not (null (find "point" (getf dparsed :structs)
+                                                 :key (lambda (s) (getf s :name))
+                                                 :test #'string=))))))))
+           ;; elf64-verify-object rejects tampered debug section bytes.
+           (let* ((demo-text (dbg-test-read-text (namestring demo-path))))
+             (multiple-value-bind (nodes rdiags)
+                 (drogen:read-source demo-text :file "tests/conformance/native_elf64/native_demo.drg")
+               (expect-true "debug elf64 verify: read ok" (null rdiags))
+               (let ((ir (first nodes)))
+                 (multiple-value-bind (mmod mdiags) (drogen:build-machine-module ir)
+                   (expect-true "debug elf64 verify: mir ok" (null mdiags))
+                   (multiple-value-bind (obj-input xdiags) (drogen::x64-compile-module mmod)
+                     (expect-true "debug elf64 verify: x64 ok" (null xdiags))
+                     (let* ((dsecs (drogen:debug-build-elf-dwarf-sections
+                                    demo-text ir obj-input
+                                    :file "tests/conformance/native_elf64/native_demo.drg"
+                                    :debug-level 2))
+                            (ok-bytes (drogen::elf64-write-object obj-input :debug-sections dsecs))
+                            (bad-bytes (copy-seq ok-bytes)))
+                       (multiple-value-bind (ok err)
+                           (drogen:elf64-verify-object ok-bytes obj-input :debug-sections dsecs)
+                         (expect-true "debug elf64 verify: clean object accepted" (and ok (null err))))
+                       ;; Flip one byte inside .debug_info payload.
+                       (multiple-value-bind (parsed err) (drogen:elf64-read-object bad-bytes)
+                         (expect-true "debug elf64 verify: read before tamper" (null err))
+                         (let ((dinfo (find ".debug_info" (drogen:elf64-parsed-sections parsed)
+                                            :key #'drogen:elf64-parsed-section-name :test #'string=)))
+                           (setf (aref bad-bytes (drogen:elf64-parsed-section-offset dinfo))
+                                 (logxor (aref bad-bytes (drogen:elf64-parsed-section-offset dinfo)) #xFF))
+                           (multiple-value-bind (ok verr)
+                               (drogen:elf64-verify-object bad-bytes obj-input :debug-sections dsecs)
+                             (expect-true "debug elf64 verify: tampered debug byte rejected"
+                                          (and (null ok) (not (null verr))))))))))))))
+      (dbg-test-delete-dir dir)
+      (dbg-test-delete-dir dir-a)
+      (dbg-test-delete-dir dir-b))))
+
+;;; -------------------------------------------------------------------------------------
 ;;; Entry point
 ;;; -------------------------------------------------------------------------------------
 
@@ -593,6 +850,7 @@
     (dbg-check-path-policy)
     (dbg-check-level2)
     (dbg-check-errors)
+    (dbg-check-elf64-embedding)
     (when (zerop *check-count*)
       (error "debug-info checks produced no checks"))
     *check-count*))

@@ -1260,9 +1260,23 @@ jobs:
           diff -u /tmp/native_demo_wasm.out /tmp/native_demo_c99.out
           diff -u /tmp/native_demo_wasm.out /tmp/native_demo_native.out
           echo "3-way parity passed (Wasm == C99 == direct native x86-64 ELF64)"
+      - name: Verify embedded DWARF v5 sections in direct native ELF64 objects (#192)
+        run: |
+          set -euo pipefail
+          /tmp/drogen build examples/math_utils.drg --target native --debug --debug-level 2 -o /tmp/math_utils_dbg.o
+          /tmp/drogen build examples/math_utils.drg --target elf64 --debug --debug-level 2 -o /tmp/math_utils_dbg_elf64.o
+          cmp /tmp/math_utils_dbg.o /tmp/math_utils_dbg_elf64.o
+          sections=$(readelf -S /tmp/math_utils_dbg.o)
+          for sec in .debug_info .debug_abbrev .debug_line .debug_str; do
+            echo "$sections" | grep -q "$sec" || { echo "ERROR: missing $sec in /tmp/math_utils_dbg.o" >&2; exit 1; }
+          done
+          gcc -std=c99 -Wall -Wextra -Werror tests/conformance/native_elf64/run_native_math_utils.c /tmp/math_utils_dbg.o -o /tmp/run_native_math_utils_dbg
+          /tmp/run_native_math_utils_dbg
+          echo "Embedded DWARF v5 ELF64 verification and execution passed."
       - name: Clean up emitted artifacts
         if: always()
         run: |
+          rm -f /tmp/math_utils_dbg.o /tmp/math_utils_dbg_elf64.o /tmp/run_native_math_utils_dbg
           rm -f /tmp/math_utils_native.o /tmp/math_utils_elf64.o /tmp/run_native_math_utils
           rm -f /tmp/native_demo.o /tmp/native_demo.wasm /tmp/native_demo.c
           rm -f /tmp/run_native_demo_native /tmp/run_native_demo_c99

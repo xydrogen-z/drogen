@@ -826,7 +826,8 @@
     ("bool" 1 ,+dw-ate-boolean+)))
 
 (defun emit-dwarf-sections (line-table &key (source-file "") comp-dir source-sha256
-                                            (debug-level 0) types locals (address-size 8))
+                                            (debug-level 0) types locals (address-size 8)
+                                            fn-sizes)
   "Emit deterministic standalone DWARF v5 sections (.debug_info, .debug_abbrev,
    .debug_line, .debug_str) from LINE-TABLE and optional level-2 TYPES/LOCALS."
   (let* ((norm-file (debug-normalize-path source-file))
@@ -871,14 +872,15 @@
                           (remove-if-not (lambda (loc)
                                            (string= (debug-local-entry-fn loc) fn-name))
                                          locals)))
-             (abbrev-code (if fn-locals 3 2)))
+             (abbrev-code (if fn-locals 3 2))
+             (fn-size (or (and fn-sizes (cdr (assoc fn-name fn-sizes :test #'string=))) 1)))
         (debug-emit-uleb128 dies abbrev-code)
         (debug-emit-u32-le dies (dwarf-strtab-intern strtab fn-name))
         (debug-emit-uleb128 dies 0)
         (debug-emit-uleb128 dies (debug-line-row-line row))
         (debug-emit-uleb128 dies (debug-line-row-col row))
         (dwarf-emit-addr dies (debug-line-row-address row) address-size)
-        (debug-emit-uleb128 dies 1)
+        (debug-emit-uleb128 dies (max 1 fn-size))
         (when fn-locals
           (dolist (loc fn-locals)
             (let ((loc-abbrev (if (eq (debug-local-entry-kind loc) :param) 4 5)))
@@ -1605,6 +1607,61 @@
                (cons "type" (debug-local-entry-type-text loc))
                (cons "line" (debug-local-entry-line loc))
                (cons "col" (debug-local-entry-col loc))))
+
+(defun debug-build-elf-dwarf-sections (source-text ir obj-input
+                                       &key (file "<input>") (debug-level 0) comp-dir)
+  "Build the deterministic DWARF v5 section alist ((name . bytes) ...) for embedding
+   into an ELF64 relocatable object emitted from IR and OBJ-INPUT (#192).
+   Uses the real .text offsets and sizes from OBJ-INPUT and reuses the sorted sourcemap
+   mapping order and path policy of docs/DEBUG_INFO.md."
+  (let* ((norm-file (debug-normalize-path file))
+         (norm-comp (debug-normalize-comp-dir comp-dir))
+         (sha (query-sha256-hex (or source-text "")))
+         (syms (x64-object-input-symbols obj-input))
+         (mappings '())
+         (fn-sizes '()))
+    (dolist (fn (sourcemap-ir-functions ir))
+      (destructuring-bind (name line col end-line end-col) fn
+        (let* ((sym-name (c99-function-id name))
+               (sym (find-if (lambda (s)
+                               (and (string= (x64-sym-name s) sym-name)
+                                    (eq (x64-sym-section s) :text)
+                                    (eq (x64-sym-sym-type s) :func)))
+                             syms)))
+          (when sym
+            (push (cons name (x64-sym-size sym)) fn-sizes)
+            (push (make-sourcemap-mapping :fn name
+                                          :source-line line
+                                          :source-col col
+                                          :source-end-line end-line
+                                          :source-end-col end-col
+                                          :target-offset (x64-sym-offset sym)
+                                          :target-line nil
+                                          :target-size (x64-sym-size sym))
+                  mappings)))))
+    (let* ((sm (make-sourcemap :schema-version "0.1"
+                               :source-file norm-file
+                               :source-sha256 sha
+                               :target "elf64"
+                               :output-file ""
+                               :mappings (sourcemap-sort-mappings mappings)))
+           (line-table (debug-build-line-table sm))
+           (level2-p (>= debug-level 2))
+           (types (when level2-p (debug-collect-type-entries ir)))
+           (locals (when level2-p (debug-collect-local-entries ir)))
+           (dwarf (emit-dwarf-sections line-table
+                                       :source-file norm-file
+                                       :comp-dir norm-comp
+                                       :source-sha256 sha
+                                       :debug-level debug-level
+                                       :types types
+                                       :locals locals
+                                       :address-size 8
+                                       :fn-sizes fn-sizes)))
+      (list (cons ".debug_info" (dwarf-sections-debug-info dwarf))
+            (cons ".debug_abbrev" (dwarf-sections-debug-abbrev dwarf))
+            (cons ".debug_line" (dwarf-sections-debug-line dwarf))
+            (cons ".debug_str" (dwarf-sections-debug-str dwarf))))))
 
 (defun emit-debug-info-json (bundle)
   "Serialize DEBUG-BUNDLE to its canonical deterministic JSON side-file text."

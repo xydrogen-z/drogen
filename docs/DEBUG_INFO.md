@@ -2,12 +2,12 @@
 
 | Field | Value |
 | --- | --- |
-| Status | Implemented (C99 `#line` + standalone DWARF v5 / CodeView section emitters; direct native object embedding awaits `#191`) |
+| Status | Implemented (live C99 `#line` + `-g`, live ELF64 DWARF v5 embedding, standalone COFF CodeView section/PDB emitter awaiting future Win64 COFF backend) |
 | Version | 0.1 |
 | License | `AGPL-3.0-or-later` |
 | Provenance | Cleanroom, original work. No third-party source, compiler tables, or emitter tables. |
 | Issue | #192 (Debug info emission) |
-| Implementation state | **Implemented in `src/debug-info.lisp`, `src/backend/native/c99-emitter.lisp`, and `src/cli.lisp`.** C99 `#line` directives and `-g` compilation are live under `--debug`, and standalone deterministic DWARF v5 (`.debug_info`, `.debug_abbrev`, `.debug_line`, `.debug_str`) and COFF CodeView (`.debug$S`, `.debug$T`, deterministic PDB GUID/age) section emitters and structural round-trip readers are shipped. Live native object-file embedding into ELF/Mach-O/COFF containers integrates cleanly once `#191` lands. |
+| Implementation state | **Implemented in `src/debug-info.lisp`, `src/backend/native/c99-emitter.lisp`, `src/backend/native/elf64.lisp`, and `src/cli.lisp`.** C99 `#line` directives and `-g` compilation are live under `--debug`; direct native ELF64 objects (`--target native` / `--target elf64`) embed deterministic DWARF v5 sections (`.debug_info`, `.debug_abbrev`, `.debug_line`, `.debug_str`) directly into the emitted `.o` under `--debug` / `--debug-level <0\|1\|2>` with real `.text` function offsets and sizes, zero timestamps, and zero personal paths while keeping default builds byte-identical; and deterministic standalone COFF CodeView (`.debug$S`, `.debug$T`, deterministic PDB GUID/age) section emitters and structural round-trip readers are shipped awaiting a future Win64 COFF backend. |
 | Depends on | `docs/SPEC.md`, `docs/ABI.md`, `docs/BACKEND_NATIVE.md`, `docs/DIAGNOSTICS.md` |
 
 This document specifies how a Drogen build emits debug information so that Drogen programs
@@ -109,10 +109,15 @@ The emitted unit MUST stay strict C99 and MUST compile clean under
 
 ## 5. Native Backend Path
 
-The standalone deterministic DWARF v5 and COFF CodeView section emitters and structural
-round-trip readers are implemented in `src/debug-info.lisp`. Live embedding of those
-sections into direct native ELF, Mach-O, and COFF object files integrates cleanly once
-`#191` lands.
+Live DWARF v5 embedding into direct native x86-64 ELF64 objects (`--target native` /
+`--target elf64`) is implemented in `src/backend/native/elf64.lisp` and
+`src/debug-info.lisp` (`debug-build-elf-dwarf-sections`), emitting non-allocatable
+`SHT_PROGBITS` `.debug_info`, `.debug_abbrev`, `.debug_line`, and `.debug_str` sections
+with real `.text` function offsets and sizes whenever `--debug` is set. Builds without
+`--debug` omit those sections and stay byte-identical to the default 9-section ELF64
+layout. Deterministic standalone COFF CodeView section emitters (`.debug$S`, `.debug$T`,
+deterministic PDB GUID/age) and structural round-trip readers are implemented in
+`src/debug-info.lisp` awaiting a future Win64 COFF backend.
 
 ### 5.1 DWARF v5 on ELF and Mach-O
 

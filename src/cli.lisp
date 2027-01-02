@@ -693,13 +693,41 @@ run, and the envelope of the repaired text after --apply."
                       (progn (cli-emit-diagnostics debug-diags err diag-format) 1)
                       (progn (write-c99-file debug-text output) 0)))))))))
 
-(defun cli-build-native (source file output err diag-format &optional max-fuel)
-  "Emit the deterministic x86-64 ELF64 object of SOURCE into OUTPUT, metered at MAX-FUEL."
-  (multiple-value-bind (bytes diagnostics)
-      (emit-native-source source :file file :max-fuel max-fuel)
-    (if diagnostics
-        (progn (cli-emit-diagnostics diagnostics err diag-format) 1)
-        (progn (write-native-file bytes output) 0))))
+(defun cli-build-native (source file output err diag-format
+                         &optional max-fuel debug-p (debug-level 0))
+  "Emit the deterministic x86-64 ELF64 object of SOURCE into OUTPUT, metered at MAX-FUEL.
+   When DEBUG-P is true, embed deterministic DWARF v5 debug sections (#192)."
+  (if (not debug-p)
+      (multiple-value-bind (bytes diagnostics)
+          (emit-native-source source :file file :max-fuel max-fuel)
+        (if diagnostics
+            (progn (cli-emit-diagnostics diagnostics err diag-format) 1)
+            (progn (write-native-file bytes output) 0)))
+      (multiple-value-bind (nodes read-diagnostics) (read-source source :file file)
+        (cond
+          (read-diagnostics
+           (cli-emit-diagnostics read-diagnostics err diag-format)
+           1)
+          ((/= (length nodes) 1)
+           (cli-emit-diagnostics
+            (list (cli-form-count-diagnostic "backend-native" (length nodes)))
+            err
+            diag-format)
+           1)
+          (t
+           (let* ((ir (first nodes))
+                  (debug-builder
+                    (lambda (obj-input)
+                      (debug-build-elf-dwarf-sections
+                       source ir obj-input
+                       :file file
+                       :debug-level debug-level))))
+             (multiple-value-bind (bytes diagnostics)
+                 (emit-native-module ir :max-fuel max-fuel
+                                        :debug-builder debug-builder)
+               (if diagnostics
+                   (progn (cli-emit-diagnostics diagnostics err diag-format) 1)
+                   (progn (write-native-file bytes output) 0)))))))))
 
 (defun cli-build-wat (source file output err diag-format &optional max-fuel)
   "Read, validate, and emit the WebAssembly text of SOURCE into OUTPUT, metered at
@@ -779,11 +807,12 @@ run, and the envelope of the repaired text after --apply."
 (defun cli-build-ir (ir output target err diag-format &optional
                      (max-mem-pages *cli-default-max-mem-pages*) max-fuel &key (opt :O0)
                        report-sink actor-quantum actor-seed actor-trace
-                       debug-p source file ir-sink)
+                       debug-p (debug-level 0) source file ir-sink)
   "Validate the lowered Core IR node IR, optimize it at the OPT level when that level is
    not the default :O0, and emit TARGET into OUTPUT, metered at MAX-FUEL when given.
    When REPORT-SINK is a cons cell, its car is populated with the report plist.
-   When DEBUG-P is true on target c, emit #line directives derived from src/sourcemap.lisp."
+   When DEBUG-P is true on target c, emit #line directives derived from src/sourcemap.lisp.
+   When DEBUG-P is true on target elf64 or native, embed deterministic DWARF v5 sections."
   (multiple-value-bind (ok diagnostics) (check-ir-module ir)
     (if (not ok)
         (progn (cli-emit-diagnostics diagnostics err diag-format) 1)
@@ -824,11 +853,19 @@ run, and the envelope of the repaired text after --apply."
                                (progn (cli-emit-diagnostics debug-diags err diag-format) 1)
                                (progn (write-c99-file debug-text output) 0))))))))
             ((or (string= target "elf64") (string= target "native"))
-             (multiple-value-bind (bytes emit-diagnostics)
-                 (emit-native-module opt-ir :max-fuel max-fuel)
-               (if emit-diagnostics
-                   (progn (cli-emit-diagnostics emit-diagnostics err diag-format) 1)
-                   (progn (write-native-file bytes output) 0))))
+             (let ((debug-builder
+                     (when debug-p
+                       (lambda (obj-input)
+                         (debug-build-elf-dwarf-sections
+                          source opt-ir obj-input
+                          :file file
+                          :debug-level debug-level)))))
+               (multiple-value-bind (bytes emit-diagnostics)
+                   (emit-native-module opt-ir :max-fuel max-fuel
+                                              :debug-builder debug-builder)
+                 (if emit-diagnostics
+                     (progn (cli-emit-diagnostics emit-diagnostics err diag-format) 1)
+                     (progn (write-native-file bytes output) 0)))))
             (t
              (multiple-value-bind (text emit-diagnostics)
                  (emit-wat-module opt-ir :max-fuel max-fuel)
@@ -838,7 +875,8 @@ run, and the envelope of the repaired text after --apply."
 
 (defun cli-build-core-ir (source file target output err diag-format max-mem-pages
                           max-fuel opt public-name &optional report-sink
-                          &key actor-quantum actor-seed actor-trace debug-p ir-sink)
+                          &key actor-quantum actor-seed actor-trace
+                               debug-p (debug-level 0) ir-sink)
   "Read, validate, and emit the Core IR source SOURCE for TARGET into OUTPUT at the OPT
    optimization level of issue #189. It is the optimizing companion of the unchanged
    cli-build-wasm, cli-build-c99, and cli-build-wat paths, which stay the :O0 path."
@@ -866,6 +904,7 @@ run, and the envelope of the repaired text after --apply."
                        :actor-seed actor-seed
                        :actor-trace actor-trace
                        :debug-p debug-p
+                       :debug-level debug-level
                        :source source
                        :file file
                        :ir-sink ir-sink)))))
@@ -873,7 +912,7 @@ run, and the envelope of the repaired text after --apply."
 (defun cli-build-compile (source file target output err diag-format max-mem-pages
                           &optional max-fuel &key (contracts :check) public-name
                             (opt :O0) report-sink actor-quantum actor-seed actor-trace
-                            debug-p ir-sink)
+                            debug-p (debug-level 0) ir-sink)
   "Compile SOURCE for TARGET into OUTPUT without consulting the build cache, with
    MAX-MEM-PAGES as the linear memory page ceiling of the emitted artifact, MAX-FUEL as
    the deterministic fuel budget when it is given, CONTRACTS as the contract lowering
@@ -891,6 +930,7 @@ run, and the envelope of the repaired text after --apply."
                              :actor-seed actor-seed
                              :actor-trace actor-trace
                              :debug-p debug-p
+                             :debug-level debug-level
                              :ir-sink ir-sink))
          ((string= target "wasm")
           (cli-build-wasm source file output err diag-format max-mem-pages max-fuel
@@ -905,7 +945,8 @@ run, and the envelope of the repaired text after --apply."
                          :debug-p debug-p
                          :ir-sink ir-sink))
          ((or (string= target "elf64") (string= target "native"))
-          (cli-build-native source file output err diag-format max-fuel))
+          (cli-build-native source file output err diag-format max-fuel
+                            debug-p debug-level))
          ((string= target "c-lib")
           (cli-build-c-lib-source source file output err diag-format max-mem-pages max-fuel
                                   public-name))
@@ -926,6 +967,7 @@ run, and the envelope of the repaired text after --apply."
                        :actor-seed actor-seed
                        :actor-trace actor-trace
                        :debug-p debug-p
+                       :debug-level debug-level
                        :source source
                        :file file
                        :ir-sink ir-sink)))))
@@ -1100,6 +1142,7 @@ run, and the envelope of the repaired text after --apply."
                                                                    :actor-seed actor-seed
                                                                    :actor-trace actor-trace
                                                                    :debug-p debug-p
+                                                                   :debug-level debug-level
                                                                    :ir-sink ir-sink)))
                                      (when (and emit-map-p (= code 0))
                                        (cli-write-sourcemap source file target output
@@ -1632,47 +1675,52 @@ invalid usage or a missing input path."
                  "}" (string #\Newline))))
 
 (defun cli-run-direct-native (ir fn-name arg-values return-type param-types out err
-                              &optional max-fuel)
-  "Emit IR directly to an ELF64 .o, link it with a tiny C99 driver, and run FN-NAME."
-  (multiple-value-bind (bytes emit-diagnostics)
-      (emit-native-module ir :max-fuel max-fuel)
-    (if emit-diagnostics
-        (progn (cli-emit-diagnostics emit-diagnostics err "json") 1)
-        (let ((directory (cli-run-make-temp-directory)))
-          (unwind-protect
-               (let* ((obj (namestring (merge-pathnames "unit.o" directory)))
-                      (drv (namestring (merge-pathnames "driver.c" directory)))
-                      (exe (namestring (merge-pathnames "prog" directory)))
-                      (stdout-path (merge-pathnames "stdout.txt" directory))
-                      (stderr-path (merge-pathnames "stderr.txt" directory))
-                      (linked nil)
-                      (link-err ""))
-                 (write-native-file bytes obj)
-                 (cli-write-text-file
-                  (cli-run-direct-native-driver-text fn-name arg-values return-type param-types)
-                  drv)
-                 (dolist (compiler '("cc" "gcc" "clang"))
-                   (unless (or linked (not (string= link-err "")))
-                     (multiple-value-bind (code out-text error-text)
-                         (cli-run-execute (list compiler "-std=c99" "-o" exe drv obj)
-                                          stdout-path stderr-path)
-                       (declare (ignore out-text))
-                       (cond
-                         ((null code) nil)
-                         ((= code 0) (setf linked t))
-                         (t (setf link-err (or error-text "")))))))
-                 (cond
-                   (linked
-                    (multiple-value-bind (ok out-text err-text)
-                        (cli-run-program-text (list exe) stdout-path stderr-path)
-                      (cond
-                        ((not ok) (write-string err-text err) (terpri err) 1)
-                        ((not (string= out-text "")) (write-string out-text out) 0)
-                        (t 0))))
-                   ((string= link-err "")
-                    (cli-run-message err "no C linker found on PATH"))
-                   (t (write-string link-err err) (terpri err) 1)))
-            (cli-run-delete-directory directory))))))
+                              &optional max-fuel debug-p source file)
+  "Emit IR directly to an ELF64 .o, link it with a tiny C99 driver, and run FN-NAME.
+   When DEBUG-P is true, embed deterministic DWARF v5 debug sections (#192)."
+  (let ((debug-builder
+          (when (and debug-p source)
+            (lambda (obj-input)
+              (debug-build-elf-dwarf-sections source ir obj-input :file file)))))
+    (multiple-value-bind (bytes emit-diagnostics)
+        (emit-native-module ir :max-fuel max-fuel :debug-builder debug-builder)
+      (if emit-diagnostics
+          (progn (cli-emit-diagnostics emit-diagnostics err "json") 1)
+          (let ((directory (cli-run-make-temp-directory)))
+            (unwind-protect
+                 (let* ((obj (namestring (merge-pathnames "unit.o" directory)))
+                        (drv (namestring (merge-pathnames "driver.c" directory)))
+                        (exe (namestring (merge-pathnames "prog" directory)))
+                        (stdout-path (merge-pathnames "stdout.txt" directory))
+                        (stderr-path (merge-pathnames "stderr.txt" directory))
+                        (linked nil)
+                        (link-err ""))
+                   (write-native-file bytes obj)
+                   (cli-write-text-file
+                    (cli-run-direct-native-driver-text fn-name arg-values return-type param-types)
+                    drv)
+                   (dolist (compiler '("cc" "gcc" "clang"))
+                     (unless (or linked (not (string= link-err "")))
+                       (multiple-value-bind (code out-text error-text)
+                           (cli-run-execute (list compiler "-std=c99" "-o" exe drv obj)
+                                            stdout-path stderr-path)
+                         (declare (ignore out-text))
+                         (cond
+                           ((null code) nil)
+                           ((= code 0) (setf linked t))
+                           (t (setf link-err (or error-text "")))))))
+                   (cond
+                     (linked
+                      (multiple-value-bind (ok out-text err-text)
+                          (cli-run-program-text (list exe) stdout-path stderr-path)
+                        (cond
+                          ((not ok) (write-string err-text err) (terpri err) 1)
+                          ((not (string= out-text "")) (write-string out-text out) 0)
+                          (t 0))))
+                     ((string= link-err "")
+                      (cli-run-message err "no C linker found on PATH"))
+                     (t (write-string link-err err) (terpri err) 1)))
+              (cli-run-delete-directory directory)))))))
 
 (defun cli-run-command (args out err)
   "Compile the source in ARGS and execute one exported function of it, writing the
@@ -1752,7 +1800,8 @@ invalid usage or a missing input path."
                                                              (c99-type-text (second (node-children p))))
                                                            (rest (node-children params-node))))))
                                     (cli-run-direct-native ir fn-name arg-values return-type
-                                                           ptypes out err max-fuel)))
+                                                           ptypes out err max-fuel
+                                                           debug-p source file)))
                                  ((string= target "c")
                                   (cli-run-native ir fn-name arg-values return-type out err
                                                   max-mem-pages max-fuel
