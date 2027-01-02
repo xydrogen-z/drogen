@@ -57,6 +57,8 @@
            ;; Deterministic monomorphization of parametric generics (#87)
            #:monomorphize-module
            #:monomorphize-source
+           ;; Compile-time evaluation of const-fn, comptime, and static-assert (#176)
+           #:comptime-eval-module
            ;; Surface to Core IR lowering
            #:lower-module
            #:lower-source

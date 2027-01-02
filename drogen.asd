@@ -30,6 +30,9 @@
                ;; deterministic monomorphization of issue #87 runs on the surface AST before
                ;; the lowerer, so it loads after the reader it reuses and before lower
                (:file "src/generics")
+               ;; compile-time evaluation of issue #176 runs on the monomorphic surface AST
+               ;; before lowering, so it loads after the generics pass it reuses
+               (:file "src/comptime/eval")
                (:file "src/lower/lower")
                (:file "src/backend/wasm/wasm-emitter")
                (:file "src/backend/native/c99-emitter")
@@ -101,6 +104,7 @@
                (:file "tests/fuel-tests")
                (:file "tests/contracts-tests")
                (:file "tests/generics-tests")
+               (:file "tests/comptime-tests")
                (:file "tests/sourcemap-tests")
                (:file "tests/lint-tests")
                (:file "tests/doc-tests")

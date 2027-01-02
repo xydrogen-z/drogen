@@ -2,18 +2,17 @@
 
 | Field | Value |
 | --- | --- |
-| Status | **Planned (#176), not yet implemented on `main`** |
+| Status | **Implemented (#176)** |
 | Version | 0.1 |
 | License | `AGPL-3.0-or-later` |
 | Provenance | Cleanroom, original work. No third-party source, compiler tables, or emitter tables. |
 | Issue | #176 (Add compile-time evaluation and static assert) |
-| Implementation state | Planned. No form of this document is accepted by `src/reader/`, `src/expander/`, `src/lower/`, or `src/checker/` today. Both implemented backends keep refusing every construct below with a structured diagnostic until an implementation lands. |
+| Implementation state | Implemented in `src/comptime/eval.lisp`, a surface to surface pass that `src/lower/lower.lisp` runs after monomorphization and before lowering. `(const-fn ...)`, `(comptime expr)`, and `(static-assert cond msg)` are accepted, the deterministic fuel budget and all four `DRG-E7xxx` diagnostics of section 5 are reported, and a module that uses none of the three forms lowers to the byte-identical artifact it produced before. Verified by `tests/comptime-tests.lisp`. |
 | Depends on | `docs/SPEC.md`, `docs/CORE_IR.md`, `docs/DIAGNOSTICS.md`, `docs/CLEANROOM.md` |
 
 This document specifies `(const-fn ...)`, `(comptime expr)`, and `(static-assert cond msg)` as
-a deterministic, fuel-bounded compile-time evaluation facility. Nothing here describes shipped
-behaviour. Every form, phase, limit, and diagnostic named below is a target an implementation
-MUST satisfy.
+a deterministic, fuel-bounded compile-time evaluation facility. Every form, phase, limit, and
+diagnostic named below is a target the implementation of `src/comptime/eval.lisp` satisfies.
 
 The key words MUST, MUST NOT, SHOULD, and MAY are normative and carry the meaning given in
 `docs/CORE_IR.md`. The rule of `docs/ABI.md` section 0.3 applies: no sentence of this document
@@ -23,11 +22,11 @@ MAY be read as a claim that a feature exists.
 
 | Item | State |
 | --- | --- |
-| `(const-fn ...)` declaration form | Planned (#176) |
-| `(comptime expr)` expression form | Planned (#176) |
-| `(static-assert cond msg)` assertion form | Planned (#176) |
-| Deterministic compile-time fuel budget | Planned (#176) |
-| Folding of results into static data and globals | Planned (#176) |
+| `(const-fn ...)` declaration form | Implemented (#176), `src/comptime/eval.lisp` |
+| `(comptime expr)` expression form | Implemented (#176), `src/comptime/eval.lisp` |
+| `(static-assert cond msg)` assertion form | Implemented (#176), `src/comptime/eval.lisp` |
+| Deterministic compile-time fuel budget | Implemented (#176), `src/comptime/eval.lisp` |
+| Folding of results into static data and globals | Implemented (#176), `src/comptime/eval.lisp` |
 | Runtime constant folding of `src/opt/optimize.lisp` | Implemented, issue #72, unchanged |
 | Runtime fuel metering of `src/opt/fuel.lisp` | Implemented, issue #96, unchanged |
 

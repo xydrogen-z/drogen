@@ -5572,7 +5572,14 @@
               (monomorphize-module expanded)
             (if generic-diagnostics
                 (values nil generic-diagnostics)
-                (lower-monomorphic-module monomorphic)))))))
+                ;; compile-time evaluation of issue #176 is a surface to surface pass over
+                ;; the monomorphic tree. A module without const-fn, comptime, or
+                ;; static-assert comes back node for node, so it lowers as before.
+                (multiple-value-bind (folded comptime-diagnostics)
+                    (comptime-eval-module monomorphic)
+                  (if comptime-diagnostics
+                      (values nil comptime-diagnostics)
+                      (lower-monomorphic-module folded)))))))))
 
 (defun lower-monomorphic-module (expanded)
   "Lower the monomorphized surface AST EXPANDED into one Core IR (ir-module ...) node.
