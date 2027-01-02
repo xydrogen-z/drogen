@@ -157,6 +157,8 @@
                (:file "tests/threads-tests")
                ;; isolated-arena actors, typed channels, deterministic scheduler (#187)
                (:file "tests/actors-tests")
+               ;; stage-1 self-hosted strict C99 emitter (#193)
+               (:file "tests/selfhost-c99-tests")
                (:file "tests/suite"))
   :perform (test-op (o s)
              (uiop:symbol-call :drogen/tests :run)))

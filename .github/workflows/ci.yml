@@ -1153,6 +1153,15 @@ jobs:
           /tmp/drogen build selfhost/wasm.drg --target c -o /tmp/wasm.c
           gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_READER_UNIT='"/tmp/reader.c"' -DDRG_CHECKER_UNIT='"/tmp/checker.c"' -DDRG_WASM_UNIT='"/tmp/wasm.c"' tests/conformance/run_selfhost_stage2_c99.c -o /tmp/run_selfhost_stage2_c99
           timeout 30 node tests/conformance/run_selfhost_stage2.mjs /tmp /tmp/run_selfhost_stage2_c99 --cli /tmp/drogen
+      - name: Compile and run the stage-1 self-host strict C99 emitter harness
+        run: |
+          set -euo pipefail
+          /tmp/drogen build selfhost/c99.drg --target wasm -o /tmp/selfhost-c99.wasm
+          /tmp/drogen build selfhost/c99.drg --target c -o /tmp/selfhost-c99.c
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_READER_UNIT='"/tmp/reader.c"' -DDRG_CHECKER_UNIT='"/tmp/checker.c"' -DDRG_WASM_UNIT='"/tmp/wasm.c"' -DDRG_C99_UNIT='"/tmp/selfhost-c99.c"' tests/conformance/run_selfhost_c99_c99.c -o /tmp/run_selfhost_c99_c99
+          mkdir -p /tmp/c99out
+          timeout 30 /tmp/run_selfhost_c99_c99 . /tmp/c99out tests/conformance/fixtures/pos-add.drg tests/conformance/fixtures/pos-branch.drg tests/conformance/fixtures/pos-call.drg
+          for unit in /tmp/c99out/*.c; do gcc -std=c99 -Wall -Wextra -Werror -Iinclude -c "$unit" -o "${unit%.c}.o"; done
       - name: Smoke-test the CLI feature commands
         run: |
           set -euo pipefail
@@ -1346,6 +1355,8 @@ jobs:
           rm -f /tmp/reader.wasm /tmp/printer.wasm /tmp/reader.c /tmp/printer.c
           rm -f /tmp/checker.wasm /tmp/wasm.wasm /tmp/checker.c /tmp/wasm.c
           rm -f /tmp/run_selfhost_c99 /tmp/run_selfhost_stage2_c99
+          rm -f /tmp/selfhost-c99.wasm /tmp/selfhost-c99.c /tmp/run_selfhost_c99_c99
+          rm -rf /tmp/c99out
           rm -f /tmp/generics_demo.wasm /tmp/generics_demo.c /tmp/contracts_strip.wasm
           rm -f /tmp/smap.wasm /tmp/smap.json
           rm -f /tmp/math_utils_debug.c /tmp/math_utils_debug.o /tmp/debug.json
