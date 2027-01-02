@@ -285,15 +285,25 @@
   '(;; name result-type ordered argument types (issue #75)
     ("fs-read-file" "i32" "i32" "i32" "i32" "i32")
     ("fs-write-file" "i32" "i32" "i32" "i32" "i32")
+    ;; streaming file descriptor and directory I/O shims (issue #184)
+    ("fs-open" "i32" "i32" "i32" "i32" "i32")
+    ("fs-read" "i32" "i32" "i32" "i32" "i32")
+    ("fs-write" "i32" "i32" "i32" "i32" "i32")
+    ("fs-seek" "i32" "i32" "i32" "i32" "i32")
+    ("fs-flush" "i32" "i32")
+    ("fs-close" "i32" "i32")
+    ("fs-stat" "i32" "i32" "i32" "i32")
+    ("fs-mkdir" "i32" "i32" "i32" "i32")
+    ("fs-readdir" "i32" "i32" "i32" "i32" "i32")
+    ("fs-rename" "i32" "i32" "i32" "i32" "i32")
+    ("fs-remove" "i32" "i32" "i32" "i32")
     ("env-argc" "i32")
     ("env-get-arg" "i32" "i32" "i32" "i32")
     ("env-get-var" "i32" "i32" "i32" "i32" "i32"))
-  "The fs and env host shims of issue #75 that the surface lowerer recognises by name. Every
-  one returns the i32 byte count it transferred, or -1i32, and every one requires the effect
-  its shim carries on the calling function: fs for the two fs shims and env for the three
-  env shims. A surface module writes them as the checked primitive forms of
-  docs/CAPABILITIES.md, and the checker rejects a caller that does not declare the effect
-  with DRG-E3004.")
+  "The fs and env host shims of issues #75 and #184 that the surface lowerer recognises
+  by name. A surface module writes them as the checked primitive forms of
+  docs/CAPABILITIES.md and docs/FS_IO.md, and the checker rejects a caller that does not
+  declare the required effect with DRG-E3004.")
 
 (defparameter *lower-primitives*
   (append *lower-memory-primitives* *lower-arena-primitives* *lower-view-primitives*

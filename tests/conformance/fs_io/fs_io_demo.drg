@@ -1,0 +1,92 @@
+;; fs_io_demo.drg: capability gated streaming fd and directory I/O conformance demo (#184).
+;;
+;; Exercises all 11 Core IR built-ins specified in docs/FS_IO.md across both the C99
+;; backend (include/drogen_rt.h POSIX + Win32) and the WebAssembly backend (env.fs_*).
+
+(module fs-io-demo
+  (version "0.1")
+  (exports op-open op-read op-write op-seek op-flush op-close
+           op-stat op-mkdir op-readdir op-rename op-remove
+           mem-alloc mem-put-byte mem-get-byte mem-get-i32
+           stream-demo)
+  (imports)
+
+  (def-fn op-open ((p i32) (l i32) (flags i32) (res i32)) -> i32 ! (fs alloc)
+    (fs-open p l flags res))
+
+  (def-fn op-read ((h i32) (out i32) (cap i32) (res i32)) -> i32 ! (fs alloc)
+    (fs-read h out cap res))
+
+  (def-fn op-write ((h i32) (data i32) (len i32) (res i32)) -> i32 ! (fs alloc)
+    (fs-write h data len res))
+
+  (def-fn op-seek ((h i32) (off i32) (whence i32) (res i32)) -> i32 ! (fs alloc)
+    (fs-seek h off whence res))
+
+  (def-fn op-flush ((h i32)) -> i32 ! (fs)
+    (fs-flush h))
+
+  (def-fn op-close ((h i32)) -> i32 ! (fs)
+    (fs-close h))
+
+  (def-fn op-stat ((p i32) (l i32) (res i32)) -> i32 ! (fs alloc)
+    (fs-stat p l res))
+
+  (def-fn op-mkdir ((p i32) (l i32) (mode i32)) -> i32 ! (fs alloc)
+    (fs-mkdir p l mode))
+
+  (def-fn op-readdir ((h i32) (out i32) (cap i32) (res i32)) -> i32 ! (fs alloc)
+    (fs-readdir h out cap res))
+
+  (def-fn op-rename ((p1 i32) (l1 i32) (p2 i32) (l2 i32)) -> i32 ! (fs alloc)
+    (fs-rename p1 l1 p2 l2))
+
+  (def-fn op-remove ((p i32) (l i32) (flags i32)) -> i32 ! (fs alloc)
+    (fs-remove p l flags))
+
+  (def-fn mem-alloc ((n i32)) -> i32 ! (alloc)
+    (alloc-bytes n))
+
+  (def-fn mem-put-byte ((addr i32) (val u32)) -> unit ! (alloc)
+    (mem-store-u8 addr val))
+
+  (def-fn mem-get-byte ((addr i32)) -> u32 ! (alloc)
+    (mem-load-u8 addr))
+
+  (def-fn mem-get-i32 ((addr i32)) -> i32 ! (alloc)
+    (mem-load-i32 addr))
+
+  ;; Streaming write ("abc" + "de"), seek(0), read back (5 bytes + EOF 0), flush, close.
+  ;; Returns err_sum * 10000 + read_count * 100 + first_byte (597 on success).
+  (def-fn stream-demo ((p i32) (l i32)) -> i32 ! (fs alloc)
+    (let [(res i32 (alloc-bytes 8i32))
+          (buf i32 (alloc-bytes 16i32))
+          (b0 unit (mem-store-u8 buf 97u32))
+          (b1 unit (mem-store-u8 (i32.add buf 1i32) 98u32))
+          (b2 unit (mem-store-u8 (i32.add buf 2i32) 99u32))
+          (b3 unit (mem-store-u8 (i32.add buf 3i32) 100u32))
+          (b4 unit (mem-store-u8 (i32.add buf 4i32) 101u32))
+          ;; fs-o-read (1) | fs-o-write (2) | fs-o-create (8) | fs-o-truncate (16) = 27
+          (e-open i32 (fs-open p l 27i32 res))
+          (h i32 (mem-load-i32 res))
+          (e-w1 i32 (fs-write h buf 3i32 res))
+          (e-w2 i32 (fs-write h (i32.add buf 3i32) 2i32 res))
+          (e-fl i32 (fs-flush h))
+          (e-sk i32 (fs-seek h 0i32 0i32 res))
+          (out i32 (alloc-bytes 16i32))
+          (e-rd i32 (fs-read h out 16i32 res))
+          (nread i32 (mem-load-i32 res))
+          (e-eof i32 (fs-read h out 16i32 res))
+          (neof i32 (mem-load-i32 res))
+          (e-cl i32 (fs-close h))
+          (first u32 (mem-load-u8 out))
+          (err-sum i32 (i32.add e-open
+                        (i32.add e-w1
+                         (i32.add e-w2
+                          (i32.add e-fl
+                           (i32.add e-sk
+                            (i32.add e-rd
+                             (i32.add e-eof
+                              (i32.add neof e-cl)))))))))]
+      (i32.add (i32.mul err-sum 10000i32)
+               (i32.add (i32.mul nread 100i32) (u32.to-i32 first))))))
