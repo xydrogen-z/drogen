@@ -86,6 +86,18 @@
   indirect call signature in first use order. Each record is (group-index signature
   entries), where entries is a list of (slot . c99-function-record) pairs.")
 
+(defvar *c99-dyn-traits* nil
+  "Alist of (trait-name . ((mname params ret effects) ...)) for issue #174.")
+
+(defvar *c99-dyn-vtables* nil
+  "List of (vtable-name trait-name type-name size align wrappers) for issue #174.")
+
+(defvar *c99-vtable-offsets* nil
+  "Alist of (vtable-name . byte-offset) in linear memory for issue #174.")
+
+(defvar *c99-dyn-make-used* nil
+  "True when the module being emitted uses dyn-make (issue #174).")
+
 (defvar *c99-closure-helpers* nil
   "The closure environment constructors of issue #88 the module uses, most recent first.
   Each record is (name fields offsets total). One constructor is emitted per distinct
@@ -203,6 +215,9 @@
     ;; function table, and a call-indirect dispatches through the matching typed
     ;; dispatch function, so a (fn ...) value carries an int32_t slot index.
     ((nth-value 3 (ir-fn-type-parts type-text)) "int32_t")
+    ;; A dynamic trait object (dyn T) of issue #174 is the int32_t byte offset of its
+    ;; eight byte fat pointer descriptor {data_ptr, vtable_ptr}.
+    ((ir-dyn-type-p type-text) "int32_t")
     (t nil)))
 
 ;;; -------------------------------------------------------------------------------------
@@ -332,6 +347,9 @@
       ((string= head "callback-ref") (c99-callback-ref-text node))
       ((string= head "call-indirect") (c99-call-indirect-expression node))
       ((string= head "closure-make") (c99-closure-make-expression node))
+      ((string= head "vtable-ref") (c99-vtable-ref-text node))
+      ((string= head "dyn-make") (c99-dyn-make-expression node))
+      ((string= head "dyn-call") (c99-dyn-call-expression node))
       ((c99-io-builtin-p head) (c99-io-expression head (rest kids) node))
       ((c99-host-builtin-p head) (c99-host-expression head (rest kids) node))
       ((c99-memory-builtin-p head) (c99-memory-expression head (rest kids) node))
@@ -417,6 +435,128 @@
   "The dispatch record of the callee signature of the call-indirect NODE, or nil."
   (let ((key (c99-call-indirect-signature (second (ir-children node)))))
     (and key (find key *c99-dispatch-groups* :key #'second :test #'equal))))
+
+(defun c99-vtable-ref-text (node)
+  "The C99 int32_t constant byte offset of a (vtable-ref Name) node."
+  (let* ((name (ir-symbol-name (second (ir-children node))))
+         (offset (and name (cdr (assoc name *c99-vtable-offsets* :test #'string=)))))
+    (cond
+      ((null name)
+       (c99-fail (ir-span node) "a vtable-ref without a name")
+       "0")
+      ((null offset)
+       (c99-diag "DRG-E4001" (ir-span node)
+                 :expected "a vtable emitted in the static data region"
+                 :found name
+                 :message (format nil "The vtable ~A has no static data offset." name)
+                 :repair-hint "emit the vtable in (vtables ...)")
+       "0")
+      (t (format nil "~D" offset)))))
+
+(defun c99-dyn-make-expression (node)
+  "C99 expression text for (dyn-make (dyn T) %data %vtable)."
+  (let* ((kids (ir-children node))
+         (data-node (third kids))
+         (vt-node (fourth kids)))
+    (setf *c99-dyn-make-used* t)
+    (format nil "drg_dyn_make(~A, ~A)"
+            (c99-expression data-node)
+            (c99-expression vt-node))))
+
+(defun c99-dyn-method-info (tname mname)
+  "Return (values method-entry method-index) for method MNAME of trait TNAME."
+  (let* ((trait-entry (assoc tname *c99-dyn-traits* :test #'string=))
+         (methods (cdr trait-entry))
+         (idx (and methods (position mname methods :key #'first :test #'string=))))
+    (when idx
+      (values (nth idx methods) idx))))
+
+(defun c99-dyn-call-group (method-entry)
+  "Return the dispatch group matching METHOD-ENTRY's wrapper signature (i32 params...) -> ret."
+  (let ((key (list (cons "i32" (second method-entry))
+                   (third method-entry))))
+    (find key *c99-dispatch-groups* :key #'second :test #'equal)))
+
+(defun c99-dyn-call-expression (node)
+  "Fallback inline C99 expression text for (dyn-call Trait method %obj %arg ...)."
+  (let* ((kids (ir-children node))
+         (tname (ir-symbol-name (second kids)))
+         (mname (ir-symbol-name (third kids)))
+         (obj-node (fourth kids))
+         (args (cddddr kids)))
+    (multiple-value-bind (method-entry method-index) (c99-dyn-method-info tname mname)
+      (let ((group (and method-entry (c99-dyn-call-group method-entry))))
+        (if (null group)
+            (progn
+              (c99-diag "DRG-E4001" (ir-span node)
+                        :expected "a dyn-call signature with a dispatch table"
+                        :found (format nil "~A/~A" (or tname "?") (or mname "?"))
+                        :message "The signature of dyn-call has no dispatch table."
+                        :repair-hint "ensure a vtable wrapper is emitted for this trait method")
+              "0")
+            (let* ((obj-expr (c99-expression obj-node))
+                   (arg-exprs (mapcar #'c99-expression args))
+                   (data-expr (format nil "drg_mem_load_i32(drg_i32_add(~A, 0))" obj-expr))
+                   (vt-expr (format nil "drg_mem_load_i32(drg_i32_add(~A, 4))" obj-expr))
+                   (slot-expr (format nil "drg_mem_load_i32(drg_i32_add(~A, ~D))"
+                                      vt-expr (+ 8 (* 4 method-index)))))
+              (format nil "drg_fnty_~D_apply(~{~A~^, ~})"
+                      (first group)
+                      (cons slot-expr (cons data-expr arg-exprs)))))))))
+
+(defun c99-dyn-call-lines (node level target-var)
+  "Emit the exact ordered 5-step sequence of docs/DYN_TRAITS.md section 4.4 in C99:
+     1. load data_ptr at offset 0
+     2. load vtable_ptr at offset 4
+     3. load slot_i at offset 8 + 4 * i
+     4. call typed dispatch function with (slot, data_ptr, args...)."
+  (let* ((indent (c99-indent level))
+         (inner (c99-indent (1+ level)))
+         (kids (ir-children node))
+         (tname (ir-symbol-name (second kids)))
+         (mname (ir-symbol-name (third kids)))
+         (obj-node (fourth kids))
+         (args (cddddr kids)))
+    (multiple-value-bind (method-entry method-index) (c99-dyn-method-info tname mname)
+      (let ((group (and method-entry (c99-dyn-call-group method-entry))))
+        (if (null group)
+            (progn
+              (c99-diag "DRG-E4001" (ir-span node)
+                        :expected "a dyn-call signature with a dispatch table"
+                        :found (format nil "~A/~A" (or tname "?") (or mname "?"))
+                        :message "The signature of dyn-call has no dispatch table."
+                        :repair-hint "ensure a vtable wrapper is emitted for this trait method")
+              '())
+            (let* ((ret (third method-entry))
+                   (obj-expr (c99-expression obj-node))
+                   (arg-exprs (mapcar #'c99-expression args))
+                   (call (format nil "drg_fnty_~D_apply(~{~A~^, ~})"
+                                 (first group)
+                                 (cons "_drg_dyn_slot"
+                                       (cons "_drg_dyn_data" arg-exprs)))))
+              (list (format nil "~A{" indent)
+                    (format nil "~Aint32_t _drg_dyn_obj = ~A;" inner obj-expr)
+                    (format nil "~Aint32_t _drg_dyn_data = drg_mem_load_i32(drg_i32_add(_drg_dyn_obj, 0));" inner)
+                    (format nil "~Aint32_t _drg_dyn_vt = drg_mem_load_i32(drg_i32_add(_drg_dyn_obj, 4));" inner)
+                    (format nil "~Aint32_t _drg_dyn_slot = drg_mem_load_i32(drg_i32_add(_drg_dyn_vt, ~D));"
+                            inner (+ 8 (* 4 method-index)))
+                    (cond
+                      (target-var
+                       (format nil "~A~A = ~A;" inner target-var call))
+                      ((string= ret "unit")
+                       (format nil "~A~A;" inner call))
+                      (t
+                       (format nil "~A(void)(~A);" inner call)))
+                    (format nil "~A}" indent))))))))
+
+(defun c99-dyn-make-helper-lines ()
+  "The C99 static inline helper that allocates an 8-byte {data_ptr, vtable_ptr} descriptor."
+  (list "DRG_MAYBE_UNUSED static int32_t drg_dyn_make(int32_t data_ptr, int32_t vtable_ptr) {"
+        "  int32_t ptr = drg_arena_alloc_bytes(8);"
+        "  drg_mem_store_i32(ptr, data_ptr);"
+        "  drg_mem_store_i32(drg_i32_add(ptr, 4), vtable_ptr);"
+        "  return ptr;"
+        "}"))
 
 (defun c99-closure-record (node)
   "The (values name fields entries total) of the environment record type of one
@@ -1839,6 +1979,12 @@
             (list (format nil "~A(void)(~A);" indent (c99-instruction-expression node))))
            ((string= head "closure-make")
             (list (format nil "~A(void)(~A);" indent (c99-instruction-expression node))))
+           ((string= head "vtable-ref")
+            (list (format nil "~A(void)(~A);" indent (c99-instruction-expression node))))
+           ((string= head "dyn-make")
+            (list (format nil "~A(void)(~A);" indent (c99-instruction-expression node))))
+           ((string= head "dyn-call")
+            (c99-dyn-call-lines node level nil))
            ((c99-io-builtin-p head)
             (list (c99-io-statement-line head (rest kids) node level)))
            ((c99-host-builtin-p head)
@@ -1939,6 +2085,8 @@
        (c99-fail (ir-span node) "a binding without a value")
        '())
       ((equal type "unit") (c99-unit-binding-lines value-node level))
+      ((and (ir-node-list-p value-node) (string= (ir-head value-node) "dyn-call"))
+       (c99-dyn-call-lines value-node level (c99-variable name)))
       (t
        (list (format nil "~A~A = ~A;" indent (c99-variable name)
                      (c99-expression value-node)))))))
@@ -2423,11 +2571,12 @@
                   result)))))
     (nreverse result)))
 
-(defun c99-collect-fn-refs (node functions)
+(defun c99-collect-fn-refs (node functions &optional vtables)
   "An alist of function name to its function reference table slot for the module NODE.
-   Every function of FUNCTIONS that some (fn-ref name) node of the module mentions takes
-   one slot, numbered from zero in declaration order, exactly like the WebAssembly table
-   slots of issue #70, so the two backends assign the same reference numbers."
+   Every function of FUNCTIONS that some (fn-ref name) node of the module mentions, or
+   that appears as a vtable wrapper in VTABLES (issue #174), takes one slot numbered
+   from zero in declaration order, exactly like the WebAssembly table slots of issue #70,
+   so the two backends assign the same reference numbers."
   (let ((referenced '())
         (result '())
         (slot 0))
@@ -2441,6 +2590,9 @@
                       (when name (push name referenced))))
                   (dolist (child (ir-children item)) (walk child))))))
       (walk node))
+    (dolist (vt vtables)
+      (dolist (wname (sixth vt))
+        (when wname (push wname referenced))))
     (setf referenced (nreverse referenced))
     (dolist (fn functions)
       (let ((name (c99-function-name fn)))
@@ -2764,6 +2916,11 @@
       (push "/* Closure environment constructors of issue #88. */" lines)
       (dolist (line (c99-closure-helper-lines-all))
         (push line lines)))
+    (when *c99-dyn-make-used*
+      (push "" lines)
+      (push "/* Dynamic trait object constructor of issue #174. */" lines)
+      (dolist (line (c99-dyn-make-helper-lines))
+        (push line lines)))
     (dolist (fn functions)
       (push "" lines)
       (push (format nil "~A {" (c99-function-signature fn)) lines)
@@ -2809,6 +2966,10 @@
         (*c99-fn-table* nil)
         (*c99-dispatch-groups* nil)
         (*c99-closure-helpers* nil)
+        (*c99-dyn-traits* nil)
+        (*c99-dyn-vtables* nil)
+        (*c99-vtable-offsets* nil)
+        (*c99-dyn-make-used* nil)
         (*c99-current-return* "unit"))
     (multiple-value-bind (ok check-diagnostics) (check-ir-module node)
       (unless ok
@@ -2816,7 +2977,9 @@
     (let* ((members (if (ir-node-list-p node) (cddr (ir-children node)) '()))
            (functions (c99-collect-functions members)))
       (setf *c99-functions* functions)
-      (setf *c99-fn-table* (c99-collect-fn-refs node functions))
+      (setf *c99-dyn-traits* (ir-collect-traits-from-module node))
+      (setf *c99-dyn-vtables* (ir-collect-vtables-from-module node))
+      (setf *c99-fn-table* (c99-collect-fn-refs node functions *c99-dyn-vtables*))
       (setf *c99-dispatch-groups* (c99-build-dispatch-groups *c99-fn-table* functions))
       (setf *c99-globals* (c99-collect-globals members))
       (setf *c99-externs* (c99-collect-externs members))
@@ -2827,8 +2990,11 @@
       (setf *c99-enums* (c99-collect-enums members))
       (let* ((fns-node (ir-member members "fns"))
              (literals (if fns-node (ir-collect-data-literals fns-node) '())))
-        (multiple-value-bind (entries blob) (ir-data-layout literals)
+        (multiple-value-bind (entries blob heap-base vtable-offsets)
+            (ir-data-layout literals *c99-dyn-vtables* *c99-fn-table*)
+          (declare (ignore heap-base))
           (setf *c99-data-entries* entries)
+          (setf *c99-vtable-offsets* vtable-offsets)
           (setf *c99-data-blob* (if (plusp (length blob)) blob nil))))
       (dolist (fn functions)
         (c99-check-function-types fn)

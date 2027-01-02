@@ -2,31 +2,29 @@
 
 | Field | Value |
 | --- | --- |
-| Status | Planned / Design Proposal (v0.1 draft, #174) |
+| Status | Implemented (v0.1, #174) |
 | Version | 0.1 |
 | License | `AGPL-3.0-or-later` |
 | Provenance | Cleanroom, original work. No third-party source, compiler tables, or emitter tables. |
 | Issue | #174 (Dynamic trait objects and fat-pointer vtables) |
 | Depends on | `docs/TRAITS.md` (#173), `docs/ABI.md`, `docs/CORE_IR.md`, `docs/BACKEND_WASM.md`, `docs/BACKEND_NATIVE.md`, `docs/DIAGNOSTICS.md` |
 
-**Dynamic trait objects are planned (#174) and are not implemented today on `main`.** This
-document is the normative target for issue #174: the surface spelling, the object-safety
-rules, the fat pointer and vtable layout, the coercion and dispatch lowering, the effect and
-region rules, the diagnostics, and the conformance plan. It follows the static trait system
-of `docs/TRAITS.md` (#173) and adds the runtime-dispatched half that section 4.1 of that
-document defers to this issue.
+**Dynamic trait objects are implemented (#174) for the v0.1 surface, Core IR, WebAssembly MVP
+backend, and strict portable C99 backend.** This document is the normative specification
+for issue #174: the surface spelling, the object-safety rules, the fat pointer and vtable
+layout, the coercion and dispatch lowering, the effect and region rules, the diagnostics,
+and the conformance tests. It follows the static trait system of `docs/TRAITS.md` (#173)
+and adds the runtime-dispatched half that section 4.1 of that document defers to this issue.
 
-Every surface form named here (`(dyn Trait)`, `(to-dyn ...)`, `(dyn-call ...)`, and the
-`def-impl` that supplies a vtable) is rejected on `main` today. A trait object type in a
-type position is not one of the type forms `lower-type-name` in `src/lower/lower.lisp`
-recognizes, so the lowerer reports `DRG-E4001` (`unsupported-ir-node`) with the found type
-"an unknown type" at stage `lower`, and the coercion and dispatch heads of sections 2 and 4
-are rejected the same way. No `def-trait`, `def-impl`, vtable record, wrapper function,
-`vtable-ref`, `dyn-make`, or `dyn-call` exists in the reader, the expander, the checker,
-the lowerer, or either backend. Nothing in this document MAY be read as a claim that any
-trait object, vtable, coercion, or dynamic dispatch rule is implemented. Each item becomes
-real only when issue #174 lands with tests and updates the affected specification
-documents.
+The surface forms `(dyn Trait)`, `(to-dyn (dyn Trait) expr)`, and
+`(dyn-call Trait method obj arg ...)` are validated and elaborated by `src/traits.lisp`
+(including all five object-safety rules of section 2.3), lowered by `src/lower/lower.lisp`
+into `(traits ...)`, `(vtables ...)`, lexicographically ordered `dyn__<trait>__<type>__<method>`
+wrapper functions, and the `vtable-ref`, `dyn-make`, and `dyn-call` Core IR instructions,
+checked by `src/checker/ir-checker.lisp`, and emitted identically by
+`src/backend/wasm/wasm-emitter.lisp` and `src/backend/native/c99-emitter.lisp` using the
+shared `ir-data-layout` static data region and single funcref table of issue #70. Modules
+without dynamic trait objects remain byte-identical (`eq`).
 
 The key words MUST, MUST NOT, SHOULD, and MAY are normative and carry the meaning given in
 `docs/CORE_IR.md`.

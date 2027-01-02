@@ -823,11 +823,11 @@
   "The Core IR instructions that write memory, per docs/SSA_OPTIMIZER.md section 3.5.")
 
 (defparameter *ssa-alloc-heads* '("alloc" "region-push" "region-pop" "closure-make"
-                                  "stack-alloc")
+                                  "dyn-make" "stack-alloc")
   "The Core IR instructions that allocate.")
 
 (defparameter *ssa-barrier-heads*
-  '("call" "call-indirect" "io" "fs" "env" "ffi" "unsafe"
+  '("call" "call-indirect" "dyn-call" "io" "fs" "env" "ffi" "unsafe"
     "fuel-tick" "atomic-load" "atomic-store" "atomic-rmw" "atomic-fence" "cmpxchg"
     "proc-exit")
   "The instruction heads that no rewrite may cross, per sections 3.5, 5 and 6.4.")
@@ -835,12 +835,12 @@
 (defparameter *ssa-callee-first-heads*
   '("call" "call-indirect" "binop" "unop" "global-get" "global-set"
     "struct-size" "array-size" "array-len" "enum-size" "alloc" "fn-ref"
-    "addr-of" "stack-alloc")
+    "vtable-ref" "dyn-make" "dyn-call" "addr-of" "stack-alloc")
   "The instruction heads whose first operand slot names a callee or a type instead of a
    value, so that the operator and element extraction skips it.")
 
 (defparameter *ssa-pure-heads*
-  '("fn-ref" "struct-size" "array-size" "array-len" "enum-size" "str-len" "bytes-len"
+  '("fn-ref" "vtable-ref" "struct-size" "array-size" "array-len" "enum-size" "str-len" "bytes-len"
     "slice-len" "addr-of" "enum-is" "opt/none" "opt/some" "res/ok" "res/err")
   "The untyped Core IR instructions that neither trap nor touch memory nor call anything.")
 

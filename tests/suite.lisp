@@ -30,6 +30,7 @@
                   (run-generics-ext-tests)
                   (run-assoc-fn-tests)
                   (run-traits-tests)
+                  (run-dyn-traits-tests)
                   (run-ownership-tests)
                   (run-comptime-tests)
                   (run-sourcemap-tests)

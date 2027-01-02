@@ -1062,7 +1062,7 @@ Specified in other documents:
 Not in this version at all:
 
 - Recursive and mutually recursive types.
-- Dynamic trait objects (fat pointers / vtables, #174) and subtyping.
+- Subtyping and inheritance hierarchies.
 - Modules as first-class values, and module-private visibility beyond `exports`.
 - Arithmetic, comparison, and conversion core functions. These are required by any real program and
   are specified separately; v0.1 defines only the surface grammar, the type and effect system, and
@@ -1076,7 +1076,9 @@ Not in this version at all:
 
 Implemented beyond the v0.1 surface: parametric generics with deterministic monomorphization
 (`src/generics.lisp`, issue #87), explicit traits, implementations, bounded generics, and
-cross-module coherence (`src/traits.lisp`, issue #173, section 4.12), explicit associated
+cross-module coherence (`src/traits.lisp`, issue #173, section 4.12), dynamic trait objects
+and deterministic fat-pointer vtables (`(dyn Trait)`, `(to-dyn ...)`, `(dyn-call ...)`,
+issue #174, `docs/DYN_TRAITS.md`), explicit associated
 functions and the qualified `Type/method` syntax (`src/assoc-fn.lisp`, issue #175,
 section 4.11), the aggregate types
 `struct`, `array`, `enum`, `opt`, and `res`, the `str` and byte `slice` views, first-class
