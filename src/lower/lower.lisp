@@ -5572,14 +5572,25 @@
               (monomorphize-module expanded)
             (if generic-diagnostics
                 (values nil generic-diagnostics)
-                ;; compile-time evaluation of issue #176 is a surface to surface pass over
-                ;; the monomorphic tree. A module without const-fn, comptime, or
-                ;; static-assert comes back node for node, so it lowers as before.
-                (multiple-value-bind (folded comptime-diagnostics)
-                    (comptime-eval-module monomorphic)
-                  (if comptime-diagnostics
-                      (values nil comptime-diagnostics)
-                      (lower-monomorphic-module folded)))))))))
+                ;; the associated function elaboration of issue #175 is a surface to surface
+                ;; pass that runs right after monomorphization and right before lowering. It
+                ;; expands every (impl Type (def-fn ...)) into mangled top-level functions
+                ;; and rewrites every (Type/member ...) call to one such name, and a module
+                ;; without an impl and without a qualified type call comes back node for
+                ;; node, so it is lowered exactly as it was before.
+                (multiple-value-bind (elaborated assoc-diagnostics)
+                    (assoc-fn-elaborate-module monomorphic
+                                               :import-fn-table import-fn-table)
+                  (if assoc-diagnostics
+                      (values nil assoc-diagnostics)
+                      ;; compile-time evaluation of issue #176 is a surface to surface pass
+                      ;; over the monomorphic tree. A module without const-fn, comptime, or
+                      ;; static-assert comes back node for node, so it lowers as before.
+                      (multiple-value-bind (folded comptime-diagnostics)
+                          (comptime-eval-module elaborated)
+                        (if comptime-diagnostics
+                            (values nil comptime-diagnostics)
+                            (lower-monomorphic-module folded)))))))))))
 
 (defun lower-monomorphic-module (expanded)
   "Lower the monomorphized surface AST EXPANDED into one Core IR (ir-module ...) node.

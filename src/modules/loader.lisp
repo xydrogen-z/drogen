@@ -182,6 +182,17 @@
              (push (cons alias path) imports))))))
     (values (nreverse imports) (nreverse diagnostics))))
 
+(defun module-elaborated-form (form)
+  "The module FORM with its associated functions of issue #175 elaborated.
+   The elaboration of an impl declaration of a loaded module turns every member into one
+   ordinary top-level def-fn whose name is Type::member and rewrites an exported Type/member
+   entry to that same name, so the loader of issue #69 links an imported associated function
+   exactly like any other declaration of an imported module. A module with no impl and no
+   qualified type call is returned as the very same node."
+  (let* ((nodes (list form))
+         (elaborated (assoc-fn-elaborate-module nodes)))
+    (or (and elaborated (first elaborated)) form)))
+
 (defun module-collect-fn-records (form)
   "The parsed def-fn records of the module FORM in declaration order."
   (let ((*lower-diagnostics* nil)
@@ -243,11 +254,12 @@
                                                                 (namestring probe)
                                                                 nodes
                                                                 form)))
-                                 (setf (loaded-module-exports record)
-                                       (module-form-exports form))
-                                 (setf (loaded-module-imports record) imports)
-                                 (setf (loaded-module-fn-records record)
-                                       (module-collect-fn-records form))
+                                 (let ((elaborated (module-elaborated-form form)))
+                                   (setf (loaded-module-exports record)
+                                         (module-form-exports elaborated))
+                                   (setf (loaded-module-imports record) imports)
+                                   (setf (loaded-module-fn-records record)
+                                         (module-collect-fn-records elaborated)))
                                  (values record nil))))))))))))))
 
 (defun module-cycle-diagnostic (stack position target key)

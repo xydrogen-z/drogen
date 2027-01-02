@@ -179,12 +179,21 @@
                           (name-dot-p (char text (1+ i))))))))
 
 (defun valid-symbol-name-p (text)
+  "True when TEXT is a name, or a chain of at most three names joined by qualifier slashes.
+   The two segment form is the module qualified reference of docs/SPEC.md section 4.6 and the
+   type qualified reference of docs/ASSOCIATED_FUNCTIONS.md section 2.5, and the three
+   segment form is the module qualified associated function of that same section."
   (let* ((n (length text))
          (slash (and (> n 0) (position #\/ text)))
-         (tail (and slash (position #\/ text :start (1+ slash)))))
+         (tail (and slash (position #\/ text :start (1+ slash))))
+         (tail2 (and tail (position #\/ text :start (1+ tail)))))
     (cond
       ((zerop n) nil)
-      ((and slash tail) nil)
+      ((and tail2) nil)
+      ((and slash tail)
+       (and (valid-name-p (subseq text 0 slash))
+            (valid-name-p (subseq text (1+ slash) tail))
+            (valid-name-p (subseq text (1+ tail)))))
       (slash (and (valid-name-p (subseq text 0 slash))
                   (valid-name-p (subseq text (1+ slash)))))
       (t (valid-name-p text)))))
@@ -364,7 +373,7 @@
                     "Symbol contains characters that are not permitted."
                     :expected "a lowercase symbol name as defined by SPEC section 2.3"
                     :found text
-                    :repair-hint "use lowercase ASCII letters, digits, hyphens, underscores, non-leading single interior dots, and at most one module slash")))))
+                    :repair-hint "use lowercase ASCII letters, digits, hyphens, underscores, non-leading single interior dots, and at most two qualifier slashes")))))
 
 (defun read-keyword (state)
   (let ((mark (rs-mark state)))

@@ -104,7 +104,7 @@ Each element of `diagnostics` is an object with exactly the following members.
 | --- | --- | --- | --- |
 | `severity` | `"error" \| "warning" \| "info"` | yes | Severity class. |
 | `code` | string | yes | Stable identifier, see section 4. |
-| `stage` | `"reader" \| "expander" \| "generics" \| "ir" \| "checker" \| "backend-wasm" \| "backend-native" \| "bindgen"` | yes | Emitting stage. |
+| `stage` | `"reader" \| "expander" \| "generics" \| "assoc" \| "ir" \| "checker" \| "backend-wasm" \| "backend-native" \| "bindgen"` | yes | Emitting stage. |
 | `span` | object | yes | Source location, see 2.3. |
 | `expected` | string \| array of string \| `null` | yes | What the compiler required, or `null` when not applicable. |
 | `found` | string \| array of string \| `null` | yes | What the compiler observed, or `null` when not applicable. |
@@ -573,6 +573,23 @@ The C header binding generator of `src/bindgen.lisp` emits its records with the 
 The one warning code, `DRG-W7001`, is a note rather than a refusal: the declaration is
 still emitted, and only a record of severity `error` makes the command exit 1.
 
+### 4.6.3 Associated functions (`stage`: `assoc`)
+
+The associated function elaboration pass of `src/assoc-fn.lisp` emits its records with the
+stage `assoc` and the codes registered by #175 (docs/ASSOCIATED_FUNCTIONS.md section 5):
+
+| Code | Name | Condition |
+| --- | --- | --- |
+| `DRG-E8001` | `missing-associated-function` | A qualified call or an export entry names a type that exists in the qualifier namespace and a member name its impl set does not declare. |
+| `DRG-E8002` | `ambiguous-associated-function` | Two members of one type share a name, or a qualifier is both a type name of this module and an import alias. |
+| `DRG-E8003` | `invalid-impl-target` | An `impl` target is not an allowed kind, a member is not a `def-fn`, a member is named by a reserved symbol, or a three-segment call names a type the target module does not export. |
+| `DRG-E8004` | `impl-self-convention` | A member binds `self` in a position other than the first parameter, binds it twice, or declares it with a type other than the receiver type of the target. |
+| `DRG-E8005` | `associated-generic-mismatch` | A qualified call of a generic member supplies the wrong number of type arguments, or applies a type-argument list to a member that declares no type parameter. |
+
+A qualifier that names no type of this module and no import alias keeps the registered code
+`DRG-E3001`, and a call of an associated function that the target module does not export
+keeps the registered code `DRG-E6003`.
+
 ### 4.7 Stability rules
 
 A registered code keeps its meaning forever. Reuse of a retired code for a different
@@ -627,10 +644,16 @@ function of each occurrence. Reserved codes are tracked by issue.
 | `DRG-E7004` | `unsupported-boundary-type` | Implemented | `src/bindgen.lisp`: `bindgen-resolve-type`, `bindgen-analyze-declaration`, `bindgen-analyze-enum`, `bindgen-parse-params` | `tests/bindgen-tests.lisp`: `bindgen-test-scalar-table`, `bindgen-test-enum` |
 | `DRG-E7005` | `bindgen-name-collision` | Implemented | `src/bindgen.lisp`: `bindgen-name-declarations` | `tests/bindgen-tests.lisp`: `bindgen-test-names` |
 | `DRG-W7001` | `narrow-width-widened` | Implemented | `src/bindgen.lisp`: `bindgen-resolve-type` | `tests/bindgen-tests.lisp`: `bindgen-test-scalar-table` |
+| `DRG-E8001` | `missing-associated-function` | Implemented | `src/assoc-fn.lisp`: `assoc-missing-member-diag`, `assoc-resolve-qualified` | `tests/assoc-fn-tests.lisp`: `af-check-missing-member` |
+| `DRG-E8002` | `ambiguous-associated-function` | Implemented | `src/assoc-fn.lisp`: `assoc-register-member`, `assoc-check-qualifier-collisions` | `tests/assoc-fn-tests.lisp`: `af-check-duplicate-member` |
+| `DRG-E8003` | `invalid-impl-target` | Implemented | `src/assoc-fn.lisp`: `assoc-register-impl`, `assoc-register-member`, `assoc-resolve-qualified` | `tests/assoc-fn-tests.lisp`: `af-check-invalid-target`, `af-check-cross-module` |
+| `DRG-E8004` | `impl-self-convention` | Implemented | `src/assoc-fn.lisp`: `assoc-check-self-convention` | `tests/assoc-fn-tests.lisp`: `af-check-self-convention` |
+| `DRG-E8005` | `associated-generic-mismatch` | Implemented | `src/assoc-fn.lisp`: `assoc-instance-mismatch`, `assoc-request-instantiation` | `tests/assoc-fn-tests.lisp`: `af-check-generic-mismatch` |
 
-Thirty nine codes are registered: one unspecified default, six reader, three expander, six
-IR and checker, three backend, eight packaging, six multi-module loader, and six header
-bindgen. Thirty seven are implemented and covered; two (`DRG-E4002` and `DRG-E4003`) are
+Forty four codes are registered: one unspecified default, six reader, three expander, six
+IR and checker, three backend, eight packaging, six multi-module loader, six header
+bindgen, and five associated function. Forty two are implemented and covered; two
+(`DRG-E4002` and `DRG-E4003`) are
 reserved. The one registered warning code, `DRG-W7001`, is a note of the header bindgen
 stage and never fails a command on its own. The coverage audit is checked in both directions: every code literal that
 appears in `src/` appears in this matrix, and every row marked `Implemented` names an

@@ -284,12 +284,15 @@
 
 (defun generics-instantiation-p (node)
   "True when NODE is an instantiation site: a list whose head is a name and whose second
-   element is a bracket list of type arguments."
+   element is a bracket list of type arguments. A qualified head, the Type/member spelling
+   of the associated functions of issue #175, is never an instantiation site here: the pass
+   of src/assoc-fn.lisp instantiates a generic member right after this one."
   (and (node-list-p node)
        (eq (ast-node-kind node) :list)
        (let ((head (node-symbol-name (first (node-children node)))))
          (and head
               (not (member head *generics-reserved-heads* :test #'string=))
+              (not (find #\/ head))
               (generics-bracket-p (second (node-children node)))))))
 
 (defun generics-request (node context)

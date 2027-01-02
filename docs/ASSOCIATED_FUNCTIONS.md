@@ -2,12 +2,12 @@
 
 | Field | Value |
 | --- | --- |
-| Status | **Planned (#175), not yet implemented on `main`** |
+| Status | **Implemented (#175)** |
 | Version | 0.1 |
 | License | `AGPL-3.0-or-later` |
 | Provenance | Cleanroom, original work. No third-party source, grammar table, or emitter table. |
 | Issue | #175 (Add explicit associated functions and qualified Type/method syntax) |
-| Implementation state | Planned. No `impl` declaration and no qualified `Type/method` call is accepted by `src/reader/`, `src/generics.lisp`, `src/lower/`, or `src/checker/` today. Until an implementation lands, a conforming compiler rejects every construct below with `DRG-E4001`, exactly as it rejects every other unknown surface form. |
+| Implementation state | Implemented in `src/assoc-fn.lisp`, a surface to surface pass that `src/lower/lower.lisp` runs right after the monomorphization of `src/generics.lisp` and right before lowering. `(impl Type (def-fn ...))`, the qualified call `(Type/method ...)`, the module-qualified call `(mod/Type/method ...)`, the explicit `self` receiver, the export of `Type/name`, generic members, and the five `DRG-E8xxx` diagnostics of section 5 are accepted and reported. The reader of `src/reader/reader.lisp` accepts the two-segment and three-segment qualified names of section 2.5, and the loader of `src/modules/loader.lisp` elaborates a loaded module before it collects its exports and function records. Verified by `tests/assoc-fn-tests.lisp`, and exercised by `examples/associated_functions_demo.drg`. |
 | Depends on | `docs/SPEC.md`, `docs/ARCHITECTURE.md`, `docs/CORE_IR.md`, `docs/ABI.md`, `docs/DIAGNOSTICS.md`, `docs/TRAITS.md`, `docs/CLEANROOM.md` |
 
 This document specifies *associated functions*: functions attached to one named type by an
@@ -17,17 +17,19 @@ name, and diagnostic named below is a target an implementation MUST satisfy.
 
 The key words MUST, MUST NOT, SHOULD, and MAY are normative and carry the meaning given in
 `docs/CORE_IR.md`. The rule of `docs/ABI.md` section 0.3 applies: no sentence of this
-document MAY be read as a claim that a feature exists.
+document MAY be read as a claim that a feature exists unless the implementation state above
+names it as implemented.
 
 ## 0. Status, Scope, and Non-Goals
 
 | Item | State |
 | --- | --- |
-| `(impl Type (def-fn ...))` declaration | Planned (#175) |
-| Qualified call `(Type/method args ...)` | Planned (#175) |
-| Module-qualified call `(mod/Type/method args ...)` | Planned (#175) |
-| Explicit `self` receiver convention | Planned (#175) |
-| Export of an associated function `Type/name` | Planned (#175) |
+| `(impl Type (def-fn ...))` declaration | Implemented (#175) |
+| Qualified call `(Type/method args ...)` | Implemented (#175) |
+| Module-qualified call `(mod/Type/method args ...)` | Implemented (#175) |
+| Explicit `self` receiver convention | Implemented (#175) |
+| Export of an associated function `Type/name` | Implemented (#175) |
+| Generic associated function `Type/name__t1_t2` | Implemented (#175) |
 | Module-level `def-fn` and the unqualified call of `docs/SPEC.md` section 4.4 | Implemented, unchanged |
 | Qualified `module/name` call of issue #69 | Implemented (`src/modules/loader.lisp`), unchanged |
 | Generic monomorphization of issue #87 | Implemented (`src/generics.lisp`), unchanged |
@@ -216,6 +218,12 @@ and an import alias of the same module is rejected with the proposed `DRG-E8002`
 the span of the alias entry of the `(imports ...)` member, with a message naming both
 declarations. Primitive type names can never be import aliases, because
 `docs/SPEC.md` section 4.1 forbids a module name equal to a reserved symbol.
+
+The type constructor heads of `docs/SPEC.md` section 3.2, and in particular the `opt` and
+`res` of the constructor spellings `opt/some`, `opt/none`, `res/ok`, and `res/err`, are not
+members of the qualifier namespace. Those spellings name a built-in constructor, so a call
+headed by one of them is never an associated function and passes through this document
+unchanged.
 
 ### 3.2 The lookup algorithm
 
@@ -510,7 +518,10 @@ are reported at stage `generics`, the stage of the pass of section 4.1.
 
 ## 6. Refactor Example
 
-This example lives in this document only. Issue #175 adds no file under `examples/`.
+The refactor below lives in this document only. The shipped dogfood example of the whole
+facility is `examples/associated_functions_demo.drg`, which organizes one struct type and
+two primitive targets into impl sets and exports a `main` that builds, fills, clamps, and
+reads one bucket back.
 
 ### 6.1 Before: free functions with a naming convention
 
