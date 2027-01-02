@@ -2,13 +2,13 @@
 
 | Field | Value |
 | --- | --- |
-| Status | **Planned (#187), not yet implemented on `main`** |
+| Status | **Implemented (#187)** |
 | Version | 0.1 |
 | License | `AGPL-3.0-or-later` |
 | Related issues | #187 (this document), #95 (`CONCURRENCY.md`, the model this document completes), #188 (`THREADS.md`, planned sibling), #180 (`OWNERSHIP.md`, planned sibling), #181 (`unsafe` capability and blocks), #179 (`defer` scope cleanup), #96 (fuel metering, implemented) |
 | Provenance | Cleanroom, original work. No third-party source, tables, or runtime code. |
 | Depends on | [CAPABILITIES.md](CAPABILITIES.md), [CONCURRENCY.md](CONCURRENCY.md), [THREADS.md](THREADS.md), [OWNERSHIP.md](OWNERSHIP.md), [ABI.md](ABI.md), [CORE_IR.md](CORE_IR.md), [DIAGNOSTICS.md](DIAGNOSTICS.md), [SPEC.md](SPEC.md), [BACKEND_NATIVE.md](BACKEND_NATIVE.md), [BACKEND_WASM.md](BACKEND_WASM.md) |
-| Implementation state | Planned. `main` ships no `conc` effect tag, no `chan-tx` or `chan-rx` type, no actor entry table, no actor handle table, no mailbox, no deterministic scheduler, and no scheduler trace. |
+| Implementation state | Implemented (#187): `conc` effect tag at rank 12, `(actor-entries ...)` Core IR member, 14 actor/channel built-ins, `conc-err` enum, `DRG-E3031..DRG-E3036` diagnostics, `--actor-quantum`/`--actor-seed`/`--actor-trace` CLI flags, explicit single-threaded deterministic state-machine executors in both C99 (`include/drogen_rt.h`) and guest WebAssembly (`src/backend/wasm/wasm-actors.lisp`) with zero host imports and zero OS/thread headers. |
 
 This document specifies the work of issue #187: the executable half of the actor model that
 [CONCURRENCY.md](CONCURRENCY.md) describes. It fixes an isolated-arena actor with a private
@@ -619,17 +619,12 @@ are collected here with their codes so the checker has one table to implement.
 | A5 | The `actor-spawn` entry word MUST be a literal `i32` inside the module's actor entry table of section 2.4. | `DRG-E3035` |
 | A6 | A schedule sensitive read MUST NOT appear inside an actor body: no wall clock, no host thread identity, no address of a value, and no iteration over a container whose order the language does not define. | `DRG-E3036` |
 
-### 5.3 Planned diagnostics
+### 5.3 Diagnostics
 
-Six codes are proposed for the rules of this section. They are **planned and are not yet
-registered in [DIAGNOSTICS.md](DIAGNOSTICS.md)**. The `DRG-E3xxx` band of that document holds
-`DRG-E3001` to `DRG-E3006` today, `DRG-E3007` to `DRG-E3009` are claimed by
-[CONCURRENCY.md](CONCURRENCY.md), `DRG-E3010` is claimed by [PATTERNS.md](PATTERNS.md), and
-`DRG-E3020` to `DRG-E3024` are claimed by [THREADS.md](THREADS.md), so this document reserves
-the next free block. Each code MUST be registered as a row of that section before an
-implementation reports it. Until they are registered, an implementation of a rule of this
-section reports the existing `DRG-E3003` type mismatch record with the same prose, and the
-diagnostic stream keeps the structure it has.
+Six codes are registered in [DIAGNOSTICS.md](DIAGNOSTICS.md) section 4.3 for the rules of
+this section (`DRG-E3031`..`DRG-E3036`). The `DRG-E3xxx` band of that document holds
+`DRG-E3001` to `DRG-E3006`, `DRG-E3020` to `DRG-E3024` for [THREADS.md](THREADS.md), and
+`DRG-E3031` to `DRG-E3036` for this document.
 
 | Code | Name | Condition | Rule |
 | --- | --- | --- | --- |

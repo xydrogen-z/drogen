@@ -827,8 +827,11 @@
   "The Core IR instructions that allocate.")
 
 (defparameter *ssa-barrier-heads*
-  '("call" "call-indirect" "dyn-call" "io" "fs" "env" "ffi" "unsafe" "net" "clock" "proc" "threads"
+  '("call" "call-indirect" "dyn-call" "io" "fs" "env" "ffi" "unsafe" "net" "clock" "proc" "threads" "conc"
     "with-lock"
+    "chan-new" "chan-send" "chan-try-send" "chan-recv" "chan-try-recv"
+    "chan-len" "chan-close-tx" "chan-close-rx"
+    "actor-spawn" "actor-self" "actor-join" "actor-stop" "actor-yield" "sched-fuel"
     "fuel-tick" "atomic-load" "atomic-store" "atomic-rmw" "atomic-fence" "cmpxchg"
     "proc-exit")
   "The instruction heads that no rewrite may cross, per sections 3.5, 5 and 6.4.")

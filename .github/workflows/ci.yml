@@ -609,6 +609,26 @@ jobs:
           gcc -std=c99 -Wall -Wextra -Werror -DDRG_ENABLE_THREADS -Iinclude -c /tmp/threads_demo.c -o /tmp/threads_demo_on.o
           gcc -std=c99 -Wall -Wextra -Werror -Iinclude -c /tmp/threads_demo.c -o /tmp/threads_demo_off.o
           rm -f /tmp/threads_demo_on.o /tmp/threads_demo_off.o /tmp/threads_refusal.wasm
+      - name: Compile the actors_demo conformance program (#187)
+        run: |
+          set -euo pipefail
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "check" "tests/conformance/actors/actors_demo.drg"))'
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "build" "tests/conformance/actors/actors_demo.drg" "--target" "wasm" "-o" "/tmp/actors_demo.wasm"))'
+          sbcl --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(push (truename ".") asdf:*central-registry*)' \
+            --eval '(asdf:load-system "drogen")' \
+            --eval '(drogen:main (list "build" "tests/conformance/actors/actors_demo.drg" "--target" "c" "-o" "/tmp/actors_demo.c"))'
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -c /tmp/actors_demo.c -o /tmp/actors_demo.o
+          rm -f /tmp/actors_demo.o
       - name: Compile the FFI conformance program
         run: |
           set -euo pipefail
@@ -950,6 +970,14 @@ jobs:
           /tmp/run_threads_on
           gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_UNIT='"/tmp/threads_demo.c"' tests/conformance/threads/run_threads_c99.c -o /tmp/run_threads_off
           /tmp/run_threads_off
+      - name: Execute and verify Wasm/C99 parity for actors_demo (#187)
+        run: |
+          set -euo pipefail
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude -DDRG_UNIT='"/tmp/actors_demo.c"' tests/conformance/actors/run_actors_c99.c -o /tmp/run_actors_c99
+          /tmp/run_actors_c99 > /tmp/actors_c99.out
+          node tests/conformance/actors/run_actors_wasm.mjs /tmp/actors_demo.wasm > /tmp/actors_wasm.out
+          diff -u /tmp/actors_c99.out /tmp/actors_wasm.out
+          rm -f /tmp/run_actors_c99 /tmp/actors_c99.out /tmp/actors_wasm.out /tmp/actors_demo.c /tmp/actors_demo.wasm
       - name: Execute the emitted ffi_demo Wasm module
         run: |
           set -euo pipefail

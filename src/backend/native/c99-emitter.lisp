@@ -126,6 +126,24 @@
 (defvar *c99-thread-entries* nil
   "Ordered list of thread entry function names from (thread-entries ...) (#188).")
 
+(defvar *c99-actor-entries* nil
+  "Ordered list of actor entry function names from (actor-entries ...) (#187).")
+
+(defvar *c99-actor-used* nil
+  "True when the module declares (actor-entries ...) or calls any actor built-in (#187).")
+
+(defvar *c99-actor-quantum* nil
+  "Optional override for DRG_SCHED_QUANTUM_INIT (#187).")
+
+(defvar *c99-actor-seed* nil
+  "Optional override for DRG_SCHED_SEED_INIT (#187).")
+
+(defvar *c99-actor-trace* nil
+  "True when emitting with --actor-trace enabled (#187).")
+
+(defvar *c99-actor-step-mode* nil
+  "True while emitting an explicit continuation step function for an actor entry (#187).")
+
 (defvar *c99-active-locks* nil
   "Stack of C99 mutex temp variable names held by enclosing (with-lock ...) regions (#188).")
 
@@ -224,6 +242,8 @@
     ;; A dynamic trait object (dyn T) of issue #174 is the int32_t byte offset of its
     ;; eight byte fat pointer descriptor {data_ptr, vtable_ptr}.
     ((ir-dyn-type-p type-text) "int32_t")
+    ;; Channel endpoint handles (chan-tx T) and (chan-rx T) of issue #187 are int32_t words.
+    ((ir-chan-endpoint-type-p type-text) "int32_t")
     (t nil)))
 
 ;;; -------------------------------------------------------------------------------------
@@ -1116,7 +1136,22 @@
     ("condvar-close" "drg_condvar_close" 1)
     ("thread-spawn" "drg_thread_spawn" 3)
     ("thread-join" "drg_thread_join" 2)
-    ("thread-yield" "drg_thread_yield" 0))
+    ("thread-yield" "drg_thread_yield" 0)
+    ;; isolated-arena actors, typed channels, and deterministic scheduler (issue #187, docs/ACTORS.md)
+    ("chan-new" "drg_chan_new" 3)
+    ("chan-send" "drg_chan_send" 2)
+    ("chan-try-send" "drg_chan_try_send" 3)
+    ("chan-recv" "drg_chan_recv" 2)
+    ("chan-try-recv" "drg_chan_try_recv" 3)
+    ("chan-len" "drg_chan_len" 2)
+    ("actor-spawn" "drg_actor_spawn_mod" 4)
+    ("actor-self" "drg_actor_self" 1)
+    ("actor-join" "drg_actor_join" 2)
+    ("sched-fuel" "drg_sched_fuel" 1)
+    ("chan-close-tx" "drg_chan_close_tx" 1)
+    ("chan-close-rx" "drg_chan_close_rx" 1)
+    ("actor-stop" "drg_actor_stop" 1)
+    ("actor-yield" "drg_actor_yield" 0))
   "The capability gated fs, env, net, clock, proc, and threads host shims of issues #75,
   #184, #185, #186, and #188: the Core IR name, the include/drogen_rt.h helper each one
   reaches, and the number of word arguments it takes.")
@@ -1419,7 +1454,10 @@
                  (format nil "~A with ~D arguments" name (length args)))
        "0")
       (t
-       (format nil "~A(~{~A~^, ~})" (second entry) (mapcar #'c99-expression args))))))
+       (let ((helper (if (and *c99-actor-used* (string= name "alloc-bytes"))
+                         "drg_actor_arena_alloc"
+                         (second entry))))
+         (format nil "~A(~{~A~^, ~})" helper (mapcar #'c99-expression args)))))))
 
 (defun c99-arena-statement-lines (name args node level)
   "The C99 statement line of one arena primitive used as an instruction.
@@ -2133,6 +2171,210 @@
      '())
     (t (c99-statement-lines value-node level))))
 
+(defun c99-collect-actor-entries (members)
+  "Ordered list of function names declared in (actor-entries (Name ...)) (#187)."
+  (let ((node (ir-member members "actor-entries"))
+        (names '()))
+    (when node
+      (let ((kids (rest (ir-children node))))
+        (when (and (= (length kids) 1) (ir-node-list-p (first kids)))
+          (dolist (entry (ir-children (first kids)))
+            (let ((name (ir-symbol-name entry)))
+              (when name (push name names)))))))
+    (nreverse names)))
+
+(defun c99-node-references-actor-p (node)
+  "True when NODE contains a reference to any actor built-in of issue #187."
+  (cond
+    ((null node) nil)
+    ((ir-node-list-p node)
+     (let ((head (ir-head node))
+           (kids (ir-children node)))
+       (cond
+         ((and head (ir-actor-builtin-p head)) t)
+         ((and head (string= head "call") (second kids)
+               (ir-actor-builtin-p (ir-symbol-name (second kids))))
+          t)
+         (t (some #'c99-node-references-actor-p (rest kids))))))
+    (t nil)))
+
+(defun c99-suspend-call-spec (node)
+  "If NODE is a suspending actor statement (chan-send/chan-recv/actor-join/actor-yield),
+   return (values target-var op args), else nil."
+  (labels ((call-parts (expr)
+             (when (and expr (ir-node-list-p expr))
+               (let ((head (ir-head expr))
+                     (kids (ir-children expr)))
+                 (cond
+                   ((and head (member head '("chan-send" "chan-recv" "actor-join" "actor-yield")
+                                      :test #'string=))
+                    (cons head (rest kids)))
+                   ((and head (string= head "call") (second kids))
+                    (let ((callee (ir-symbol-name (second kids))))
+                      (when (and callee (member callee '("chan-send" "chan-recv" "actor-join" "actor-yield")
+                                                :test #'string=))
+                        (cons callee (cddr kids)))))
+                   (t nil))))))
+    (when (and node (ir-node-list-p node))
+      (let ((head (ir-head node))
+            (kids (ir-children node)))
+        (cond
+          ((and head (member head '("let" "const") :test #'string=))
+           (let* ((rest-k (rest kids))
+                  (var (ir-symbol-name (first rest-k)))
+                  (val (cond ((= (length rest-k) 3) (third rest-k))
+                             ((= (length rest-k) 2) (second rest-k))
+                             (t nil)))
+                  (parts (call-parts val)))
+             (when parts (values var (car parts) (cdr parts)))))
+          (t
+           (let ((parts (call-parts node)))
+             (when parts (values nil (car parts) (cdr parts))))))))))
+
+(defun c99-actor-save-frame-lines (bindings indent)
+  "Emit C99 lines saving BINDINGS (list of (name . type)) into the current actor frame."
+  (loop for b in bindings
+        for idx from 0
+        collect (format nil "~Adrg_actor_write_i32((int32_t)(_abase + DRG_ACTOR_FRAME_OFF + ~Du), (int32_t)~A);"
+                        indent (* idx 4) (c99-variable (car b)))))
+
+(defun c99-actor-load-frame-lines (bindings indent)
+  "Emit C99 lines loading BINDINGS from the current actor frame."
+  (loop for b in bindings
+        for idx from 0
+        collect (format nil "~A~A = (~A)drg_actor_read_i32((int32_t)(_abase + DRG_ACTOR_FRAME_OFF + ~Du));"
+                        indent (c99-variable (car b))
+                        (or (c99-type-name (cdr b)) "int32_t")
+                        (* idx 4))))
+
+(defun c99-actor-step-fn-lines (fn)
+  "Emit explicit switch(act->pc) cooperative step function for actor entry FN (#187)."
+  (let* ((fname (c99-function-id (c99-function-name fn)))
+         (params (c99-function-params fn))
+         (p0 (first params))
+         (p1 (second params))
+         (decls (remove-if (lambda (b) (c99-param-declared-p fn (car b)))
+                           (c99-declaration-list fn)))
+         (all-locals (append params decls))
+         (pc 0)
+         (lines '())
+         (*c99-temp-index* 0)
+         (*c99-local-types* (append params (c99-function-locals fn)))
+         (*c99-current-return* (c99-function-return-type fn))
+         (*c99-actor-step-mode* t)
+         (*c99-active-locks* nil))
+    (push (format nil "DRG_MAYBE_UNUSED static int32_t drg_actor_step_~A(drg_actor_slot *act) {" fname) lines)
+    (push "  uint32_t _abase = drg_actor_arena_base_of_slot(drg_actor_lookup_slot(drg_actor_state_g.current_actor));" lines)
+    (when p0
+      (push (format nil "  int32_t ~A = act->mbox_rx;" (c99-variable (car p0))) lines))
+    (when p1
+      (push (format nil "  int32_t ~A = act->arg;" (c99-variable (car p1))) lines))
+    (dolist (b decls)
+      (push (format nil "  ~A ~A = 0;"
+                    (or (c99-type-name (cdr b)) "int32_t")
+                    (c99-variable (car b)))
+            lines))
+    (dolist (b all-locals)
+      (push (format nil "  (void)~A;" (c99-variable (car b))) lines))
+    (when all-locals
+      (push "  if (act->pc > 0) {" lines)
+      (dolist (l (c99-actor-load-frame-lines all-locals "    "))
+        (push l lines))
+      (push "  }" lines))
+    (push "  switch (act->pc) {" lines)
+    (push "    case 0:" lines)
+    (dolist (stmt (c99-function-body-nodes fn))
+      (multiple-value-bind (tvar op args) (c99-suspend-call-spec stmt)
+        (if op
+            (let ((next-pc (incf pc)))
+              (cond
+                ((string= op "actor-yield")
+                 (dolist (l (c99-actor-save-frame-lines all-locals "      "))
+                   (push l lines))
+                 (push (format nil "      act->pc = ~D;" next-pc) lines)
+                 (push "      return DRG_STEP_YIELD;" lines)
+                 (push (format nil "    case ~D:" next-pc) lines)
+                 (push "      if (act->stop_req) { return DRG_STEP_STOPPED; }" lines)
+                 (when tvar
+                   (push (format nil "      ~A = DRG_AC_OK;" (c99-variable tvar)) lines)))
+                (t
+                 (let* ((nb-fn (cond ((string= op "chan-send") "drg_chan_send_nonblock")
+                                     ((string= op "chan-recv") "drg_chan_recv_nonblock")
+                                     (t "drg_actor_join_nonblock")))
+                        (wkind (cond ((string= op "chan-send") "DRG_WAIT_SEND")
+                                     ((string= op "chan-recv") "DRG_WAIT_RECV")
+                                     (t "DRG_WAIT_JOIN")))
+                        (a0 (c99-expression (first args)))
+                        (a1 (c99-expression (second args)))
+                        (wtarget (cond ((string= op "chan-send") (format nil "drg_chan_lookup_tx(~A)" a0))
+                                       ((string= op "chan-recv") (format nil "drg_chan_lookup_rx(~A)" a0))
+                                       (t a0))))
+                   (push "      {" lines)
+                   (push (format nil "        int32_t _rc = ~A(~A, ~A);" nb-fn a0 a1) lines)
+                   (push "        if (_rc == DRG_AC_AGAIN) {" lines)
+                   (dolist (l (c99-actor-save-frame-lines all-locals "          "))
+                     (push l lines))
+                   (push (format nil "          act->wait_kind = ~A;" wkind) lines)
+                   (push (format nil "          act->wait_target = ~A;" wtarget) lines)
+                   (push (format nil "          act->wait_ptr = ~A;" a1) lines)
+                   (push (format nil "          act->pc = ~D;" next-pc) lines)
+                   (push "          return DRG_STEP_BLOCKED;" lines)
+                   (push "        }" lines)
+                   (if tvar
+                       (push (format nil "        ~A = _rc;" (c99-variable tvar)) lines)
+                       (push "        (void)_rc;" lines))
+                   (push "      }" lines)
+                   (push (format nil "      act->pc = ~D;" next-pc) lines)
+                   (push (format nil "      goto _drg_cont_~D;" next-pc) lines)
+                   (push (format nil "    case ~D:" next-pc) lines)
+                   (push "      if (act->stop_req) { return DRG_STEP_STOPPED; }" lines)
+                   (push "      {" lines)
+                   (push (format nil "        int32_t _rc = ~A(~A, ~A);" nb-fn a0 a1) lines)
+                   (push "        if (_rc == DRG_AC_AGAIN) { return DRG_STEP_BLOCKED; }" lines)
+                   (if tvar
+                       (push (format nil "        ~A = _rc;" (c99-variable tvar)) lines)
+                       (push "        (void)_rc;" lines))
+                   (push "        act->wait_kind = DRG_WAIT_NONE;" lines)
+                   (push "      }" lines)
+                   (push (format nil "    _drg_cont_~D:;" next-pc) lines)))))
+            (dolist (l (c99-statement-lines stmt 3))
+              (push l lines)))))
+    (push "    default: break;" lines)
+    (push "  }" lines)
+    (push "  act->result = 0;" lines)
+    (push "  return DRG_STEP_DONE;" lines)
+    (push "}" lines)
+    (nreverse lines)))
+
+(defun c99-actor-dispatch-lines (entries functions)
+  "Emit the explicit single-threaded actor step dispatcher and spawn wrapper (#187)."
+  (let ((lines '()))
+    (push "/* Isolated-arena actor state machine executor of issue #187 (docs/ACTORS.md). */" lines)
+    (dolist (name entries)
+      (let ((fn (find name functions :key #'c99-function-name :test #'string=)))
+        (when fn
+          (dolist (line (c99-actor-step-fn-lines fn))
+            (push line lines))
+          (push "" lines))))
+    (push "DRG_MAYBE_UNUSED static int32_t drg_actor_dispatch(drg_actor_slot *act) {" lines)
+    (push "  switch (act->entry) {" lines)
+    (loop for name in entries
+          for idx from 0
+          do (push (format nil "    case ~D: return drg_actor_step_~A(act);" idx (c99-function-id name)) lines))
+    (push "    default: act->result = 0; return DRG_STEP_DONE;" lines)
+    (push "  }" lines)
+    (push "}" lines)
+    (push "DRG_MAYBE_UNUSED static void drg_actor_bind_module(void) {" lines)
+    (push (format nil "  drg_actor_state_g.entry_count = ~D;" (length entries)) lines)
+    (push "  drg_actor_step_fn = drg_actor_dispatch;" lines)
+    (push "}" lines)
+    (push "DRG_MAYBE_UNUSED static int32_t drg_actor_spawn_mod(int32_t entry, int32_t cap, int32_t arg_ptr, int32_t res_ptr) {" lines)
+    (push "  drg_actor_init();" lines)
+    (push "  drg_actor_bind_module();" lines)
+    (push "  return drg_actor_spawn(entry, cap, arg_ptr, res_ptr);" lines)
+    (push "}" lines)
+    (nreverse lines)))
+
 (defun c99-collect-thread-entries (members)
   "Ordered list of function names declared in (thread-entries (Name ...)) (#188)."
   (let ((node (ir-member members "thread-entries"))
@@ -2268,6 +2510,9 @@
                (c99-unlock-active-lines level)
                (c99-stack-leave-lines level)
                (list (format nil "~Areturn;" indent))))
+      (*c99-actor-step-mode*
+       (list (format nil "~Aact->result = ~A;" indent (c99-expression value-node))
+             (format nil "~Areturn DRG_STEP_DONE;" indent)))
       (*c99-active-locks*
        (let ((ret-temp (c99-fresh-temp))
              (ret-ctype (or (c99-type-name *c99-current-return*) "int32_t")))
@@ -3033,6 +3278,14 @@
             lines)
       (push "#undef DRG_MEM_MAX_PAGES" lines)
       (push (format nil "#define DRG_MEM_MAX_PAGES ~Du" max-mem-pages) lines))
+    (when (and *c99-actor-used* *c99-actor-quantum*)
+      (push (format nil "#define DRG_SCHED_QUANTUM_INIT ~Du" *c99-actor-quantum*) lines))
+    (when (and *c99-actor-used* *c99-actor-seed*)
+      (push (format nil "#define DRG_SCHED_SEED_INIT ~Du" *c99-actor-seed*) lines))
+    (when (and *c99-actor-used* *c99-actor-trace*)
+      (push "#define DRG_SCHED_TRACE_INIT 1" lines))
+    (when (and *c99-actor-used* *c99-actor-max-fuel*)
+      (push (format nil "#define DRG_SCHED_FUEL_INIT ~D" *c99-actor-max-fuel*) lines))
     (push "#include \"drogen_rt.h\"" lines)
     (push "" lines)
     (when callbacks
@@ -3059,6 +3312,10 @@
         (push line lines)))
     (when *c99-thread-entries*
       (push "DRG_MAYBE_UNUSED static int32_t drg_thread_dispatch(int32_t entry, int32_t arg);" lines))
+    (when *c99-actor-used*
+      (push "DRG_MAYBE_UNUSED static int32_t drg_actor_dispatch(drg_actor_slot *act);" lines)
+      (push "DRG_MAYBE_UNUSED static void drg_actor_bind_module(void);" lines)
+      (push "DRG_MAYBE_UNUSED static int32_t drg_actor_spawn_mod(int32_t entry, int32_t cap, int32_t arg_ptr, int32_t res_ptr);" lines))
     (when *c99-dispatch-groups*
       (push "" lines)
       (dolist (line (c99-dispatch-lines))
@@ -3088,14 +3345,21 @@
       (push "" lines)
       (dolist (line (c99-thread-dispatch-lines *c99-thread-entries*))
         (push line lines)))
+    (when *c99-actor-used*
+      (push "" lines)
+      (dolist (line (c99-actor-dispatch-lines *c99-actor-entries* functions))
+        (push line lines)))
     (format nil "~{~A~%~}" (nreverse lines))))
 
 ;;; -------------------------------------------------------------------------------------
 ;;; Public API
 ;;; -------------------------------------------------------------------------------------
 
+(defvar *c99-actor-max-fuel* nil
+  "Optional initial scheduler fuel budget for actor modules (#187).")
+
 (defun emit-c99-module (node &key (max-mem-pages *c99-default-max-mem-pages*) max-fuel
-                               exported)
+                               exported actor-quantum actor-seed actor-trace)
   "Emit the deterministic C99 source of one validated Core IR module node.
    Returns (values source diagnostics). source is nil when any diagnostic was recorded,
    so a failed emission never yields a partial translation unit. max-mem-pages is the page
@@ -3128,6 +3392,13 @@
         (*c99-dyn-make-used* nil)
         (*c99-current-return* "unit")
         (*c99-thread-entries* nil)
+        (*c99-actor-entries* nil)
+        (*c99-actor-used* nil)
+        (*c99-actor-quantum* actor-quantum)
+        (*c99-actor-seed* actor-seed)
+        (*c99-actor-trace* actor-trace)
+        (*c99-actor-max-fuel* max-fuel)
+        (*c99-actor-step-mode* nil)
         (*c99-active-locks* nil))
     (multiple-value-bind (ok check-diagnostics) (check-ir-module node)
       (unless ok
@@ -3135,6 +3406,9 @@
     (let* ((members (if (ir-node-list-p node) (cddr (ir-children node)) '()))
            (functions (c99-collect-functions members)))
       (setf *c99-functions* functions)
+      (setf *c99-actor-entries* (c99-collect-actor-entries members))
+      (setf *c99-actor-used* (or (not (null *c99-actor-entries*))
+                                 (c99-node-references-actor-p (ir-member members "fns"))))
       (setf *c99-thread-entries* (c99-collect-thread-entries members))
       (setf *c99-dyn-traits* (ir-collect-traits-from-module node))
       (setf *c99-dyn-vtables* (ir-collect-vtables-from-module node))
@@ -3176,7 +3450,7 @@
 
 (defun emit-c99-source (source &key (file "<input>") (max-mem-pages
                                                    *c99-default-max-mem-pages*)
-                                  max-fuel)
+                                  max-fuel actor-quantum actor-seed actor-trace)
   "Read, validate, and emit C99 source for Core IR source text.
    Returns (values text diagnostics). max-mem-pages is the page ceiling the emitted unit
    configures, and max-fuel meters the module as emit-c99-module does."
@@ -3194,7 +3468,10 @@
                       :message "The C99 backend emits exactly one ir-module per source unit."
                       :repair-hint "write exactly one ir-module in the source text"))))
       (t (emit-c99-module (first nodes) :max-mem-pages max-mem-pages
-                                        :max-fuel max-fuel)))))
+                                        :max-fuel max-fuel
+                                        :actor-quantum actor-quantum
+                                        :actor-seed actor-seed
+                                        :actor-trace actor-trace)))))
 
 (defun write-c99-file (c-source path)
   "Write the C99 text c-source to path as a UTF-8 file and return path."

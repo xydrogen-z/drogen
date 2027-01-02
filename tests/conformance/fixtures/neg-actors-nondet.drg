@@ -1,0 +1,16 @@
+;; Negative conformance fixture: actor entry reads monotonic clock (#187).
+;; The checker must reject the module with DRG-E3036.
+(ir-module example/actors-nondet
+  (version "0.1")
+  (fns
+    (ir-fn worker
+      (params (mbox i32) (arg i32))
+      (ret i32)
+      (effects alloc clock conc)
+      (locals (c i32) (r i32))
+      (body
+        (let c i32 (alloc-bytes 8i32))
+        (let r i32 (clock-monotonic-ns c))
+        (return r))))
+  (exports (worker))
+  (actor-entries (worker)))

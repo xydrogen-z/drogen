@@ -8208,4 +8208,925 @@ DRG_MAYBE_UNUSED static inline int32_t drg_opt_ptr_unwrap(int32_t opt_addr, uint
   return drg_ptr_addr(ptr, align);
 }
 
+/* ---------------------------------------------------------------------------------------
+ * Isolated-arena actors, typed channels, and deterministic scheduler (issue #187)
+ *
+ * Cleanroom implementation of docs/ACTORS.md. Uses zero OS/thread headers and zero
+ * setjmp/longjmp: the scheduler is an explicit single-threaded cooperative state machine
+ * sharing the exact constants, handle encoding, memory layout, conc-err enum, tie-breaks,
+ * seed rotation, and trace line format of the guest WebAssembly executor.
+ * ------------------------------------------------------------------------------------- */
+
+#define DRG_ACTOR_MAX_HANDLES  16u
+#define DRG_CHAN_MAX_HANDLES   32u
+#define DRG_CHAN_MAX_CAP       64u
+#define DRG_SCHED_QUANTUM      1024u
+#define DRG_ACTOR_MAX_PAYLOAD  256u
+
+#define DRG_ACTOR_ARENA_BASE   32768u
+#define DRG_ACTOR_ARENA_SIZE   1024u
+#define DRG_ACTOR_HEAP_LIMIT   512u
+#define DRG_ACTOR_FRAME_OFF    512u
+#define DRG_CHAN_RING_BASE     49152u
+#define DRG_ACTOR_TRACE_MAX    256u
+
+#ifndef DRG_SCHED_QUANTUM_INIT
+#define DRG_SCHED_QUANTUM_INIT DRG_SCHED_QUANTUM
+#endif
+
+#ifndef DRG_SCHED_SEED_INIT
+#define DRG_SCHED_SEED_INIT 0u
+#endif
+
+#ifndef DRG_SCHED_FUEL_INIT
+#define DRG_SCHED_FUEL_INIT 65536
+#endif
+
+#ifndef DRG_SCHED_TRACE_INIT
+#define DRG_SCHED_TRACE_INIT 0
+#endif
+
+enum drg_conc_err {
+  DRG_AC_OK             = 0,
+  DRG_AC_FULL           = 1,
+  DRG_AC_EMPTY          = 2,
+  DRG_AC_CLOSED         = 3,
+  DRG_AC_STOPPED        = 4,
+  DRG_AC_BAD_HANDLE     = 5,
+  DRG_AC_RESOURCE_LIMIT = 6,
+  DRG_AC_INVALID_ARG    = 7,
+  DRG_AC_ARENA_BOUNDS   = 8,
+  DRG_AC_DEADLOCK       = 9,
+  DRG_AC_FUEL_EXHAUSTED = 10
+};
+
+#define DRG_AC_AGAIN          (-1)
+
+#define DRG_ACT_CREATED       0
+#define DRG_ACT_READY         1
+#define DRG_ACT_BLOCKED       2
+#define DRG_ACT_TERMINAL      3
+
+#define DRG_WAIT_NONE         0
+#define DRG_WAIT_SEND         1
+#define DRG_WAIT_RECV         2
+#define DRG_WAIT_JOIN         3
+
+#define DRG_STEP_DONE         0
+#define DRG_STEP_YIELD        1
+#define DRG_STEP_BLOCKED      2
+#define DRG_STEP_STOPPED      3
+#define DRG_STEP_TRAP         4
+
+#define DRG_EV_SPAWN          0
+#define DRG_EV_RUN            1
+#define DRG_EV_YIELD          2
+#define DRG_EV_BLOCK          3
+#define DRG_EV_WAKE           4
+#define DRG_EV_SEND           5
+#define DRG_EV_RECV           6
+#define DRG_EV_CLOSE          7
+#define DRG_EV_STOP           8
+#define DRG_EV_TERM           9
+#define DRG_EV_TRAP           10
+#define DRG_EV_QUIET          11
+
+typedef struct drg_actor_slot {
+  int32_t used;
+  int32_t gen;
+  int32_t state;
+  int32_t entry;
+  int32_t arg;
+  int32_t result;
+  int32_t mbox_tx;
+  int32_t mbox_rx;
+  int32_t stop_req;
+  int32_t pc;
+  int32_t wait_kind;
+  int32_t wait_target;
+  int32_t wait_ptr;
+  int32_t wake_status;
+  int32_t heap_ptr;
+  int32_t quantum_left;
+} drg_actor_slot;
+
+typedef struct drg_chan_slot {
+  int32_t used;
+  int32_t gen;
+  int32_t cap;
+  int32_t head;
+  int32_t count;
+  int32_t tx_open;
+  int32_t rx_open;
+  int32_t stride;
+} drg_chan_slot;
+
+typedef struct drg_actor_trace_rec {
+  int32_t step;
+  int32_t event_flags;
+  int32_t actor;
+  int32_t fuel;
+  int32_t value;
+} drg_actor_trace_rec;
+
+typedef struct drg_actor_sched_state {
+  int32_t initialized;
+  int32_t current_actor;
+  int32_t fuel;
+  int32_t quantum;
+  int32_t seed;
+  int32_t step;
+  int32_t rq_head;
+  int32_t rq_len;
+  int32_t rq_dirty;
+  int32_t last_err;
+  int32_t trace_enabled;
+  int32_t trace_count;
+  int32_t entry_count;
+  int32_t deadlock_mask;
+  int32_t rq[DRG_ACTOR_MAX_HANDLES];
+  drg_actor_slot actors[DRG_ACTOR_MAX_HANDLES];
+  drg_chan_slot chans[DRG_CHAN_MAX_HANDLES];
+  drg_actor_trace_rec trace[DRG_ACTOR_TRACE_MAX];
+} drg_actor_sched_state;
+
+DRG_MAYBE_UNUSED static drg_actor_sched_state drg_actor_state_g;
+DRG_MAYBE_UNUSED static int32_t (*drg_actor_step_fn)(drg_actor_slot *act) = NULL;
+
+DRG_MAYBE_UNUSED static inline void drg_actor_init(void) {
+  if (!drg_actor_state_g.initialized) {
+    memset(&drg_actor_state_g, 0, sizeof(drg_actor_state_g));
+    drg_actor_state_g.initialized = 1;
+    drg_actor_state_g.fuel = (int32_t)DRG_SCHED_FUEL_INIT;
+    drg_actor_state_g.quantum = (int32_t)DRG_SCHED_QUANTUM_INIT;
+    drg_actor_state_g.seed = (int32_t)DRG_SCHED_SEED_INIT;
+    drg_actor_state_g.trace_enabled = (int32_t)DRG_SCHED_TRACE_INIT;
+    memset(&drg_mem[DRG_ACTOR_ARENA_BASE], 0,
+           (size_t)DRG_ACTOR_MAX_HANDLES * (size_t)DRG_ACTOR_ARENA_SIZE);
+    memset(&drg_mem[DRG_CHAN_RING_BASE], 0,
+           (size_t)DRG_CHAN_MAX_HANDLES * (size_t)DRG_CHAN_MAX_CAP * 4u);
+  }
+}
+
+DRG_MAYBE_UNUSED static inline void drg_actor_reset(int32_t fuel, int32_t quantum,
+                                                    int32_t seed, int32_t trace_enabled) {
+  int32_t entry_count = drg_actor_state_g.entry_count;
+  memset(&drg_actor_state_g, 0, sizeof(drg_actor_state_g));
+  drg_actor_state_g.initialized = 1;
+  drg_actor_state_g.fuel = fuel;
+  drg_actor_state_g.quantum = quantum > 0 ? quantum : (int32_t)DRG_SCHED_QUANTUM;
+  drg_actor_state_g.seed = seed;
+  drg_actor_state_g.trace_enabled = trace_enabled ? 1 : 0;
+  drg_actor_state_g.entry_count = entry_count;
+  memset(&drg_mem[DRG_ACTOR_ARENA_BASE], 0,
+         (size_t)DRG_ACTOR_MAX_HANDLES * (size_t)DRG_ACTOR_ARENA_SIZE);
+  memset(&drg_mem[DRG_CHAN_RING_BASE], 0,
+         (size_t)DRG_CHAN_MAX_HANDLES * (size_t)DRG_CHAN_MAX_CAP * 4u);
+}
+
+DRG_MAYBE_UNUSED static inline void drg_actor_trace_rec_push(int32_t event_code,
+                                                             int32_t actor_handle,
+                                                             int32_t has_val,
+                                                             int32_t value) {
+  if (!drg_actor_state_g.trace_enabled) {
+    return;
+  }
+  if (drg_actor_state_g.trace_count < (int32_t)DRG_ACTOR_TRACE_MAX) {
+    drg_actor_trace_rec *r = &drg_actor_state_g.trace[drg_actor_state_g.trace_count];
+    r->step = drg_actor_state_g.step;
+    r->event_flags = (event_code & 0xFF) | (has_val ? 0x100 : 0);
+    r->actor = actor_handle;
+    r->fuel = drg_actor_state_g.fuel;
+    r->value = has_val ? value : 0;
+    drg_actor_state_g.trace_count++;
+  }
+}
+
+DRG_MAYBE_UNUSED static inline const char *drg_actor_event_name(int32_t code) {
+  switch (code & 0xFF) {
+    case DRG_EV_SPAWN: return "spawn";
+    case DRG_EV_RUN:   return "run";
+    case DRG_EV_YIELD: return "yield";
+    case DRG_EV_BLOCK: return "block";
+    case DRG_EV_WAKE:  return "wake";
+    case DRG_EV_SEND:  return "send";
+    case DRG_EV_RECV:  return "recv";
+    case DRG_EV_CLOSE: return "close";
+    case DRG_EV_STOP:  return "stop";
+    case DRG_EV_TERM:  return "term";
+    case DRG_EV_TRAP:  return "trap";
+    case DRG_EV_QUIET: return "quiet";
+    default:           return "quiet";
+  }
+}
+
+DRG_MAYBE_UNUSED static inline void drg_actor_trace_write(FILE *fp) {
+  int32_t i;
+  if (fp == NULL) {
+    return;
+  }
+  for (i = 0; i < drg_actor_state_g.trace_count; i++) {
+    const drg_actor_trace_rec *r = &drg_actor_state_g.trace[i];
+    if ((r->event_flags & 0x100) != 0) {
+      fprintf(fp, "%d %s %d %d %d\n",
+              (int)r->step, drg_actor_event_name(r->event_flags),
+              (int)r->actor, (int)r->fuel, (int)r->value);
+    } else {
+      fprintf(fp, "%d %s %d %d -\n",
+              (int)r->step, drg_actor_event_name(r->event_flags),
+              (int)r->actor, (int)r->fuel);
+    }
+  }
+}
+
+DRG_MAYBE_UNUSED static inline uint32_t drg_actor_arena_base_of_slot(int32_t slot) {
+  return DRG_ACTOR_ARENA_BASE + (uint32_t)slot * DRG_ACTOR_ARENA_SIZE;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_actor_make_handle(int32_t slot, int32_t gen) {
+  return gen * (int32_t)DRG_ACTOR_MAX_HANDLES + slot + 1;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_actor_lookup_slot(int32_t handle) {
+  int32_t idx;
+  int32_t slot;
+  int32_t gen;
+  if (handle <= 0) {
+    return -1;
+  }
+  idx = handle - 1;
+  slot = idx % (int32_t)DRG_ACTOR_MAX_HANDLES;
+  gen = idx / (int32_t)DRG_ACTOR_MAX_HANDLES;
+  if (!drg_actor_state_g.actors[slot].used ||
+      drg_actor_state_g.actors[slot].gen != gen) {
+    return -1;
+  }
+  return slot;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_chan_make_tx(int32_t slot, int32_t gen) {
+  return gen * ((int32_t)DRG_CHAN_MAX_HANDLES * 2) + slot + 1;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_chan_make_rx(int32_t slot, int32_t gen) {
+  return gen * ((int32_t)DRG_CHAN_MAX_HANDLES * 2) + (int32_t)DRG_CHAN_MAX_HANDLES + slot + 1;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_chan_lookup_tx(int32_t handle) {
+  int32_t idx;
+  int32_t rem;
+  int32_t gen;
+  if (handle <= 0) {
+    return -1;
+  }
+  idx = handle - 1;
+  rem = idx % ((int32_t)DRG_CHAN_MAX_HANDLES * 2);
+  gen = idx / ((int32_t)DRG_CHAN_MAX_HANDLES * 2);
+  if (rem >= (int32_t)DRG_CHAN_MAX_HANDLES) {
+    return -1;
+  }
+  if (!drg_actor_state_g.chans[rem].used ||
+      drg_actor_state_g.chans[rem].gen != gen) {
+    return -1;
+  }
+  return rem;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_chan_lookup_rx(int32_t handle) {
+  int32_t idx;
+  int32_t rem;
+  int32_t slot;
+  int32_t gen;
+  if (handle <= 0) {
+    return -1;
+  }
+  idx = handle - 1;
+  rem = idx % ((int32_t)DRG_CHAN_MAX_HANDLES * 2);
+  gen = idx / ((int32_t)DRG_CHAN_MAX_HANDLES * 2);
+  if (rem < (int32_t)DRG_CHAN_MAX_HANDLES) {
+    return -1;
+  }
+  slot = rem - (int32_t)DRG_CHAN_MAX_HANDLES;
+  if (!drg_actor_state_g.chans[slot].used ||
+      drg_actor_state_g.chans[slot].gen != gen) {
+    return -1;
+  }
+  return slot;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_actor_check_ptr(int32_t ptr, uint32_t size) {
+  if (ptr == 0) {
+    return DRG_AC_INVALID_ARG;
+  }
+  if (ptr < 0) {
+    return DRG_AC_ARENA_BOUNDS;
+  }
+  if (drg_actor_state_g.current_actor > 0) {
+    int32_t slot = drg_actor_lookup_slot(drg_actor_state_g.current_actor);
+    uint32_t base;
+    if (slot < 0) {
+      return DRG_AC_BAD_HANDLE;
+    }
+    base = drg_actor_arena_base_of_slot(slot);
+    if ((uint32_t)ptr < base || (uint64_t)(uint32_t)ptr + (uint64_t)size > (uint64_t)base + DRG_ACTOR_ARENA_SIZE) {
+      return DRG_AC_ARENA_BOUNDS;
+    }
+    return DRG_AC_OK;
+  }
+  if ((uint64_t)(uint32_t)ptr + (uint64_t)size > (uint64_t)drg_mem_bytes()) {
+    return DRG_AC_ARENA_BOUNDS;
+  }
+  return DRG_AC_OK;
+}
+
+DRG_MAYBE_UNUSED static inline void drg_actor_write_i32(int32_t ptr, int32_t val) {
+  memcpy(&drg_mem[(size_t)(uint32_t)ptr], &val, 4u);
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_actor_read_i32(int32_t ptr) {
+  int32_t val = 0;
+  memcpy(&val, &drg_mem[(size_t)(uint32_t)ptr], 4u);
+  return val;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_actor_arena_alloc(int32_t size) {
+  if (size < 0) {
+    drg_trap("actor arena alloc negative size");
+  }
+  drg_actor_init();
+  if (drg_actor_state_g.current_actor > 0) {
+    int32_t slot = drg_actor_lookup_slot(drg_actor_state_g.current_actor);
+    uint32_t base;
+    uint32_t aligned;
+    uint32_t end;
+    if (slot < 0) {
+      drg_trap("actor arena alloc invalid actor");
+    }
+    base = drg_actor_arena_base_of_slot(slot);
+    aligned = ((uint32_t)drg_actor_state_g.actors[slot].heap_ptr + 7u) & ~7u;
+    end = aligned + (uint32_t)size;
+    if (end > DRG_ACTOR_HEAP_LIMIT || end < aligned) {
+      drg_trap("actor arena overflow");
+    }
+    drg_actor_state_g.actors[slot].heap_ptr = (int32_t)end;
+    return (int32_t)(base + aligned);
+  }
+  return drg_arena_alloc_bytes(size);
+}
+
+DRG_MAYBE_UNUSED static inline void drg_actor_rq_push(int32_t handle) {
+  if (drg_actor_state_g.rq_len < (int32_t)DRG_ACTOR_MAX_HANDLES) {
+    int32_t tail = (drg_actor_state_g.rq_head + drg_actor_state_g.rq_len) % (int32_t)DRG_ACTOR_MAX_HANDLES;
+    drg_actor_state_g.rq[tail] = handle;
+    drg_actor_state_g.rq_len++;
+    drg_actor_state_g.rq_dirty = 1;
+  }
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_actor_rq_pop(void) {
+  int32_t handle;
+  if (drg_actor_state_g.rq_len <= 0) {
+    return 0;
+  }
+  if (drg_actor_state_g.seed != 0 && drg_actor_state_g.rq_dirty && drg_actor_state_g.rq_len > 1) {
+    uint32_t rot = (uint32_t)drg_actor_state_g.seed % (uint32_t)drg_actor_state_g.rq_len;
+    uint32_t r;
+    for (r = 0u; r < rot; r++) {
+      int32_t h = drg_actor_state_g.rq[drg_actor_state_g.rq_head];
+      int32_t tail;
+      drg_actor_state_g.rq_head = (drg_actor_state_g.rq_head + 1) % (int32_t)DRG_ACTOR_MAX_HANDLES;
+      drg_actor_state_g.rq_len--;
+      tail = (drg_actor_state_g.rq_head + drg_actor_state_g.rq_len) % (int32_t)DRG_ACTOR_MAX_HANDLES;
+      drg_actor_state_g.rq[tail] = h;
+      drg_actor_state_g.rq_len++;
+    }
+    drg_actor_state_g.rq_dirty = 0;
+  }
+  handle = drg_actor_state_g.rq[drg_actor_state_g.rq_head];
+  drg_actor_state_g.rq_head = (drg_actor_state_g.rq_head + 1) % (int32_t)DRG_ACTOR_MAX_HANDLES;
+  drg_actor_state_g.rq_len--;
+  return handle;
+}
+
+DRG_MAYBE_UNUSED static inline void drg_actor_wake_matching(int32_t kind, int32_t target,
+                                                            int32_t status) {
+  int32_t handles[DRG_ACTOR_MAX_HANDLES];
+  int32_t count = 0;
+  int32_t i;
+  int32_t j;
+  for (i = 0; i < (int32_t)DRG_ACTOR_MAX_HANDLES; i++) {
+    drg_actor_slot *a = &drg_actor_state_g.actors[i];
+    if (a->used && a->state == DRG_ACT_BLOCKED &&
+        a->wait_kind == kind && a->wait_target == target) {
+      handles[count++] = drg_actor_make_handle(i, a->gen);
+    }
+  }
+  /* Insertion sort into ascending actor handle order (rule T2). */
+  for (i = 1; i < count; i++) {
+    int32_t key = handles[i];
+    j = i - 1;
+    while (j >= 0 && handles[j] > key) {
+      handles[j + 1] = handles[j];
+      j--;
+    }
+    handles[j + 1] = key;
+  }
+  for (i = 0; i < count; i++) {
+    int32_t slot = drg_actor_lookup_slot(handles[i]);
+    if (slot >= 0) {
+      drg_actor_state_g.actors[slot].state = DRG_ACT_READY;
+      drg_actor_state_g.actors[slot].wake_status = status;
+      drg_actor_rq_push(handles[i]);
+      drg_actor_trace_rec_push(DRG_EV_WAKE, handles[i], 0, 0);
+    }
+  }
+}
+
+DRG_MAYBE_UNUSED static inline void drg_chan_release_if_closed(int32_t slot) {
+  drg_chan_slot *c = &drg_actor_state_g.chans[slot];
+  if (c->used && !c->tx_open && !c->rx_open) {
+    memset(&drg_mem[DRG_CHAN_RING_BASE + (uint32_t)slot * DRG_CHAN_MAX_CAP * 4u],
+           0, (size_t)DRG_CHAN_MAX_CAP * 4u);
+    c->used = 0;
+    c->cap = 0;
+    c->head = 0;
+    c->count = 0;
+    c->gen++;
+  }
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_chan_alloc_slot(int32_t cap, int32_t *out_tx,
+                                                           int32_t *out_rx) {
+  int32_t i;
+  if (cap < 1 || cap > (int32_t)DRG_CHAN_MAX_CAP) {
+    return DRG_AC_INVALID_ARG;
+  }
+  for (i = 0; i < (int32_t)DRG_CHAN_MAX_HANDLES; i++) {
+    if (!drg_actor_state_g.chans[i].used) {
+      drg_chan_slot *c = &drg_actor_state_g.chans[i];
+      c->used = 1;
+      c->cap = cap;
+      c->head = 0;
+      c->count = 0;
+      c->tx_open = 1;
+      c->rx_open = 1;
+      c->stride = 4;
+      memset(&drg_mem[DRG_CHAN_RING_BASE + (uint32_t)i * DRG_CHAN_MAX_CAP * 4u],
+             0, (size_t)DRG_CHAN_MAX_CAP * 4u);
+      *out_tx = drg_chan_make_tx(i, c->gen);
+      *out_rx = drg_chan_make_rx(i, c->gen);
+      return DRG_AC_OK;
+    }
+  }
+  return DRG_AC_RESOURCE_LIMIT;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_chan_new(int32_t cap, int32_t tx_ptr, int32_t rx_ptr) {
+  int32_t rc;
+  int32_t tx = 0;
+  int32_t rx = 0;
+  drg_actor_init();
+  rc = drg_actor_check_ptr(tx_ptr, 4u);
+  if (rc != DRG_AC_OK) {
+    return rc;
+  }
+  rc = drg_actor_check_ptr(rx_ptr, 4u);
+  if (rc != DRG_AC_OK) {
+    return rc;
+  }
+  drg_actor_write_i32(tx_ptr, 0);
+  drg_actor_write_i32(rx_ptr, 0);
+  rc = drg_chan_alloc_slot(cap, &tx, &rx);
+  if (rc != DRG_AC_OK) {
+    return rc;
+  }
+  drg_actor_write_i32(tx_ptr, tx);
+  drg_actor_write_i32(rx_ptr, rx);
+  return DRG_AC_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_chan_send_nonblock(int32_t tx, int32_t payload_ptr) {
+  int32_t slot;
+  int32_t rc;
+  drg_chan_slot *c;
+  int32_t val;
+  uint32_t ring_idx;
+  uint32_t addr;
+  drg_actor_init();
+  slot = drg_chan_lookup_tx(tx);
+  if (slot < 0) {
+    return DRG_AC_BAD_HANDLE;
+  }
+  rc = drg_actor_check_ptr(payload_ptr, 4u);
+  if (rc != DRG_AC_OK) {
+    return rc;
+  }
+  c = &drg_actor_state_g.chans[slot];
+  if (!c->tx_open || !c->rx_open) {
+    return DRG_AC_CLOSED;
+  }
+  if (c->count >= c->cap) {
+    return DRG_AC_AGAIN;
+  }
+  val = drg_actor_read_i32(payload_ptr);
+  ring_idx = (uint32_t)((c->head + c->count) % c->cap);
+  addr = DRG_CHAN_RING_BASE + (uint32_t)slot * DRG_CHAN_MAX_CAP * 4u + ring_idx * 4u;
+  memcpy(&drg_mem[addr], &val, 4u);
+  c->count++;
+  drg_actor_trace_rec_push(DRG_EV_SEND, drg_actor_state_g.current_actor, 1, val);
+  drg_actor_wake_matching(DRG_WAIT_RECV, slot, DRG_AC_OK);
+  return DRG_AC_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_chan_send(int32_t tx, int32_t payload_ptr) {
+  int32_t rc = drg_chan_send_nonblock(tx, payload_ptr);
+  if (rc == DRG_AC_AGAIN) {
+    return DRG_AC_DEADLOCK;
+  }
+  return rc;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_chan_try_send(int32_t tx, int32_t payload_ptr,
+                                                         int32_t outcome_ptr) {
+  int32_t rc;
+  drg_actor_init();
+  rc = drg_actor_check_ptr(outcome_ptr, 4u);
+  if (rc != DRG_AC_OK) {
+    return rc;
+  }
+  drg_actor_write_i32(outcome_ptr, 0);
+  rc = drg_chan_send_nonblock(tx, payload_ptr);
+  if (rc == DRG_AC_AGAIN) {
+    return DRG_AC_FULL;
+  }
+  if (rc == DRG_AC_OK) {
+    drg_actor_write_i32(outcome_ptr, 1);
+  }
+  return rc;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_chan_recv_nonblock(int32_t rx, int32_t out_ptr) {
+  int32_t slot;
+  int32_t rc;
+  drg_chan_slot *c;
+  uint32_t addr;
+  int32_t val = 0;
+  drg_actor_init();
+  slot = drg_chan_lookup_rx(rx);
+  if (slot < 0) {
+    return DRG_AC_BAD_HANDLE;
+  }
+  rc = drg_actor_check_ptr(out_ptr, 4u);
+  if (rc != DRG_AC_OK) {
+    return rc;
+  }
+  c = &drg_actor_state_g.chans[slot];
+  if (c->count > 0) {
+    addr = DRG_CHAN_RING_BASE + (uint32_t)slot * DRG_CHAN_MAX_CAP * 4u + (uint32_t)c->head * 4u;
+    memcpy(&val, &drg_mem[addr], 4u);
+    memset(&drg_mem[addr], 0, 4u);
+    c->head = (c->head + 1) % c->cap;
+    c->count--;
+    drg_actor_write_i32(out_ptr, val);
+    drg_actor_trace_rec_push(DRG_EV_RECV, drg_actor_state_g.current_actor, 1, val);
+    drg_actor_wake_matching(DRG_WAIT_SEND, slot, DRG_AC_OK);
+    return DRG_AC_OK;
+  }
+  drg_actor_write_i32(out_ptr, 0);
+  if (!c->tx_open || !c->rx_open) {
+    return DRG_AC_CLOSED;
+  }
+  return DRG_AC_AGAIN;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_chan_recv(int32_t rx, int32_t out_ptr) {
+  int32_t rc = drg_chan_recv_nonblock(rx, out_ptr);
+  if (rc == DRG_AC_AGAIN) {
+    return DRG_AC_DEADLOCK;
+  }
+  return rc;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_chan_try_recv(int32_t rx, int32_t out_ptr,
+                                                         int32_t outcome_ptr) {
+  int32_t rc;
+  drg_actor_init();
+  rc = drg_actor_check_ptr(outcome_ptr, 4u);
+  if (rc != DRG_AC_OK) {
+    return rc;
+  }
+  drg_actor_write_i32(outcome_ptr, 0);
+  rc = drg_chan_recv_nonblock(rx, out_ptr);
+  if (rc == DRG_AC_AGAIN) {
+    return DRG_AC_EMPTY;
+  }
+  if (rc == DRG_AC_OK) {
+    drg_actor_write_i32(outcome_ptr, 1);
+  }
+  return rc;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_chan_close_tx(int32_t tx) {
+  int32_t slot;
+  drg_chan_slot *c;
+  drg_actor_init();
+  slot = drg_chan_lookup_tx(tx);
+  if (slot < 0) {
+    return DRG_AC_BAD_HANDLE;
+  }
+  c = &drg_actor_state_g.chans[slot];
+  if (!c->tx_open) {
+    return DRG_AC_CLOSED;
+  }
+  c->tx_open = 0;
+  drg_actor_trace_rec_push(DRG_EV_CLOSE, drg_actor_state_g.current_actor, 1, tx);
+  drg_actor_wake_matching(DRG_WAIT_RECV, slot, DRG_AC_CLOSED);
+  drg_chan_release_if_closed(slot);
+  return DRG_AC_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_chan_close_rx(int32_t rx) {
+  int32_t slot;
+  drg_chan_slot *c;
+  drg_actor_init();
+  slot = drg_chan_lookup_rx(rx);
+  if (slot < 0) {
+    return DRG_AC_BAD_HANDLE;
+  }
+  c = &drg_actor_state_g.chans[slot];
+  if (!c->rx_open) {
+    return DRG_AC_CLOSED;
+  }
+  c->rx_open = 0;
+  drg_actor_trace_rec_push(DRG_EV_CLOSE, drg_actor_state_g.current_actor, 1, rx);
+  drg_actor_wake_matching(DRG_WAIT_SEND, slot, DRG_AC_CLOSED);
+  drg_chan_release_if_closed(slot);
+  return DRG_AC_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_chan_len(int32_t rx, int32_t res_ptr) {
+  int32_t slot;
+  int32_t rc;
+  drg_actor_init();
+  rc = drg_actor_check_ptr(res_ptr, 4u);
+  if (rc != DRG_AC_OK) {
+    return rc;
+  }
+  drg_actor_write_i32(res_ptr, 0);
+  slot = drg_chan_lookup_rx(rx);
+  if (slot < 0) {
+    return DRG_AC_BAD_HANDLE;
+  }
+  drg_actor_write_i32(res_ptr, drg_actor_state_g.chans[slot].count);
+  return DRG_AC_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_actor_spawn(int32_t entry, int32_t cap,
+                                                       int32_t arg_ptr, int32_t res_ptr) {
+  int32_t rc;
+  int32_t i;
+  int32_t slot = -1;
+  int32_t mbox_tx = 0;
+  int32_t mbox_rx = 0;
+  int32_t arg_val;
+  int32_t handle;
+  uint32_t base;
+  drg_actor_slot *a;
+  drg_actor_init();
+  rc = drg_actor_check_ptr(res_ptr, 4u);
+  if (rc != DRG_AC_OK) {
+    return rc;
+  }
+  drg_actor_write_i32(res_ptr, 0);
+  rc = drg_actor_check_ptr(arg_ptr, 4u);
+  if (rc != DRG_AC_OK) {
+    return rc;
+  }
+  if (entry < 0 || entry >= drg_actor_state_g.entry_count) {
+    return DRG_AC_INVALID_ARG;
+  }
+  if (cap < 1 || cap > (int32_t)DRG_CHAN_MAX_CAP) {
+    return DRG_AC_INVALID_ARG;
+  }
+  for (i = 0; i < (int32_t)DRG_ACTOR_MAX_HANDLES; i++) {
+    if (!drg_actor_state_g.actors[i].used) {
+      slot = i;
+      break;
+    }
+  }
+  if (slot < 0) {
+    return DRG_AC_RESOURCE_LIMIT;
+  }
+  rc = drg_chan_alloc_slot(cap, &mbox_tx, &mbox_rx);
+  if (rc != DRG_AC_OK) {
+    return rc;
+  }
+  arg_val = drg_actor_read_i32(arg_ptr);
+  base = drg_actor_arena_base_of_slot(slot);
+  memset(&drg_mem[base], 0, DRG_ACTOR_ARENA_SIZE);
+  drg_actor_write_i32((int32_t)base, mbox_rx);
+  a = &drg_actor_state_g.actors[slot];
+  a->used = 1;
+  a->state = DRG_ACT_READY;
+  a->entry = entry;
+  a->arg = arg_val;
+  a->result = 0;
+  a->mbox_tx = mbox_tx;
+  a->mbox_rx = mbox_rx;
+  a->stop_req = 0;
+  a->pc = 0;
+  a->wait_kind = DRG_WAIT_NONE;
+  a->wait_target = 0;
+  a->wait_ptr = 0;
+  a->wake_status = DRG_AC_OK;
+  a->heap_ptr = 8;
+  a->quantum_left = drg_actor_state_g.quantum;
+  handle = drg_actor_make_handle(slot, a->gen);
+  drg_actor_rq_push(handle);
+  drg_actor_write_i32(res_ptr, handle);
+  drg_actor_trace_rec_push(DRG_EV_SPAWN, handle, 1, entry);
+  return DRG_AC_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_actor_self(int32_t res_ptr) {
+  int32_t rc;
+  drg_actor_init();
+  rc = drg_actor_check_ptr(res_ptr, 4u);
+  if (rc != DRG_AC_OK) {
+    return rc;
+  }
+  drg_actor_write_i32(res_ptr, drg_actor_state_g.current_actor);
+  return DRG_AC_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_actor_stop(int32_t handle) {
+  int32_t slot;
+  drg_actor_slot *a;
+  drg_actor_init();
+  slot = drg_actor_lookup_slot(handle);
+  if (slot < 0) {
+    return DRG_AC_BAD_HANDLE;
+  }
+  a = &drg_actor_state_g.actors[slot];
+  if (a->state == DRG_ACT_TERMINAL) {
+    return DRG_AC_OK;
+  }
+  a->stop_req = 1;
+  drg_actor_trace_rec_push(DRG_EV_STOP, handle, 0, 0);
+  if (a->state == DRG_ACT_BLOCKED) {
+    a->state = DRG_ACT_READY;
+    a->wake_status = DRG_AC_STOPPED;
+    drg_actor_rq_push(handle);
+    drg_actor_trace_rec_push(DRG_EV_WAKE, handle, 0, 0);
+  }
+  return DRG_AC_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_actor_yield(void) {
+  drg_actor_init();
+  drg_actor_trace_rec_push(DRG_EV_YIELD, drg_actor_state_g.current_actor, 0, 0);
+  return DRG_AC_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_sched_fuel(int32_t res_ptr) {
+  int32_t rc;
+  drg_actor_init();
+  rc = drg_actor_check_ptr(res_ptr, 4u);
+  if (rc != DRG_AC_OK) {
+    return rc;
+  }
+  drg_actor_write_i32(res_ptr, drg_actor_state_g.fuel);
+  return DRG_AC_OK;
+}
+
+DRG_MAYBE_UNUSED static inline void drg_actor_finish(int32_t slot, int32_t handle,
+                                                     int32_t result, int32_t ev) {
+  drg_actor_slot *a = &drg_actor_state_g.actors[slot];
+  uint32_t base = drg_actor_arena_base_of_slot(slot);
+  a->state = DRG_ACT_TERMINAL;
+  a->result = result;
+  a->wait_kind = DRG_WAIT_NONE;
+  if (a->mbox_tx > 0) {
+    (void)drg_chan_close_tx(a->mbox_tx);
+    a->mbox_tx = 0;
+  }
+  if (a->mbox_rx > 0) {
+    (void)drg_chan_close_rx(a->mbox_rx);
+    a->mbox_rx = 0;
+  }
+  memset(&drg_mem[base], 0, DRG_ACTOR_ARENA_SIZE);
+  drg_actor_trace_rec_push(ev, handle, 1, result);
+  drg_actor_wake_matching(DRG_WAIT_JOIN, handle, DRG_AC_OK);
+  drg_actor_state_g.rq_dirty = 1;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_actor_run_scheduler(int32_t target_handle) {
+  int32_t target_slot = drg_actor_lookup_slot(target_handle);
+  if (target_slot < 0) {
+    return DRG_AC_BAD_HANDLE;
+  }
+  while (drg_actor_state_g.actors[target_slot].state != DRG_ACT_TERMINAL) {
+    int32_t h;
+    int32_t slot;
+    drg_actor_slot *a;
+    int32_t rc;
+    if (drg_actor_state_g.rq_len <= 0) {
+      int32_t i;
+      int32_t mask = 0;
+      for (i = 0; i < (int32_t)DRG_ACTOR_MAX_HANDLES; i++) {
+        if (drg_actor_state_g.actors[i].used &&
+            drg_actor_state_g.actors[i].state == DRG_ACT_BLOCKED) {
+          mask |= (1 << i);
+        }
+      }
+      drg_actor_state_g.deadlock_mask = mask;
+      drg_actor_state_g.last_err = DRG_AC_DEADLOCK;
+      drg_actor_trace_rec_push(DRG_EV_QUIET, 0, 1, mask);
+      return DRG_AC_DEADLOCK;
+    }
+    if (drg_actor_state_g.fuel <= 0) {
+      drg_actor_state_g.last_err = DRG_AC_FUEL_EXHAUSTED;
+      return DRG_AC_FUEL_EXHAUSTED;
+    }
+    h = drg_actor_rq_pop();
+    slot = drg_actor_lookup_slot(h);
+    if (slot < 0) {
+      continue;
+    }
+    a = &drg_actor_state_g.actors[slot];
+    if (a->state == DRG_ACT_TERMINAL) {
+      continue;
+    }
+    if (a->stop_req) {
+      drg_actor_state_g.step++;
+      drg_actor_state_g.fuel--;
+      drg_actor_finish(slot, h, DRG_AC_STOPPED, DRG_EV_TERM);
+      continue;
+    }
+    drg_actor_state_g.step++;
+    drg_actor_state_g.fuel--;
+    drg_actor_state_g.current_actor = h;
+    a->state = DRG_ACT_READY;
+    drg_actor_trace_rec_push(DRG_EV_RUN, h, 1, a->entry);
+    rc = (drg_actor_step_fn != NULL) ? drg_actor_step_fn(a) : DRG_STEP_DONE;
+    drg_actor_state_g.current_actor = 0;
+    if (a->stop_req && rc != DRG_STEP_DONE && rc != DRG_STEP_TRAP) {
+      drg_actor_finish(slot, h, DRG_AC_STOPPED, DRG_EV_TERM);
+    } else if (rc == DRG_STEP_DONE) {
+      drg_actor_finish(slot, h, a->result, DRG_EV_TERM);
+    } else if (rc == DRG_STEP_YIELD) {
+      a->state = DRG_ACT_READY;
+      drg_actor_rq_push(h);
+      drg_actor_trace_rec_push(DRG_EV_YIELD, h, 0, 0);
+    } else if (rc == DRG_STEP_BLOCKED) {
+      a->state = DRG_ACT_BLOCKED;
+      drg_actor_state_g.rq_dirty = 1;
+      drg_actor_trace_rec_push(DRG_EV_BLOCK, h, 1, a->wait_target);
+    } else if (rc == DRG_STEP_STOPPED) {
+      drg_actor_finish(slot, h, DRG_AC_STOPPED, DRG_EV_TERM);
+    } else {
+      drg_actor_finish(slot, h, -1, DRG_EV_TRAP);
+    }
+  }
+  return DRG_AC_OK;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_actor_join_nonblock(int32_t handle, int32_t res_ptr) {
+  int32_t rc;
+  int32_t slot;
+  drg_actor_init();
+  rc = drg_actor_check_ptr(res_ptr, 4u);
+  if (rc != DRG_AC_OK) {
+    return rc;
+  }
+  drg_actor_write_i32(res_ptr, 0);
+  slot = drg_actor_lookup_slot(handle);
+  if (slot < 0) {
+    return DRG_AC_BAD_HANDLE;
+  }
+  if (drg_actor_state_g.actors[slot].state == DRG_ACT_TERMINAL) {
+    drg_actor_write_i32(res_ptr, drg_actor_state_g.actors[slot].result);
+    return DRG_AC_OK;
+  }
+  return DRG_AC_AGAIN;
+}
+
+DRG_MAYBE_UNUSED static inline int32_t drg_actor_join(int32_t handle, int32_t res_ptr) {
+  int32_t rc = drg_actor_join_nonblock(handle, res_ptr);
+  if (rc == DRG_AC_OK) {
+    return DRG_AC_OK;
+  }
+  if (rc != DRG_AC_AGAIN) {
+    return rc;
+  }
+  if (drg_actor_state_g.current_actor != 0) {
+    return DRG_AC_DEADLOCK;
+  }
+  rc = drg_actor_run_scheduler(handle);
+  if (rc != DRG_AC_OK) {
+    return rc;
+  }
+  return drg_actor_join_nonblock(handle, res_ptr);
+}
+
 #endif /* DROGEN_RT_H */

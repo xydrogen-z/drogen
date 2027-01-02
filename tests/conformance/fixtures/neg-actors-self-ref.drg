@@ -1,0 +1,18 @@
+;; Negative conformance fixture: actor calls actor-join on its own handle (#187).
+;; The checker must reject the module with DRG-E3034.
+(ir-module example/actors-self-ref
+  (version "0.1")
+  (fns
+    (ir-fn worker
+      (params (mbox i32) (arg i32))
+      (ret i32)
+      (effects alloc conc)
+      (locals (c i32) (me i32) (r i32))
+      (body
+        (let c i32 (alloc-bytes 4i32))
+        (let r i32 (actor-self c))
+        (let me i32 (mem-load-i32 c))
+        (let r i32 (actor-join me c))
+        (return r))))
+  (exports (worker))
+  (actor-entries (worker)))

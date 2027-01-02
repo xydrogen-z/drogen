@@ -518,6 +518,12 @@ about the subsystem.
 | `DRG-E3022` | `unguarded-shared-global` | A thread-reachable function accesses a mutable global without holding its guard, or nests `with-lock` on an already-held mutex. |
 | `DRG-E3023` | `non-shareable-guard` | A guarded global carries a non-shareable or owning payload, or names a guard that is not an `i32` mutex handle global. |
 | `DRG-E3024` | `bad-thread-entry` | The entry operand of `thread-spawn` is not a literal `i32` index inside the module's `(thread-entries ...)` table. |
+| `DRG-E3031` | `non-sendable-payload` | A channel payload or actor spawn argument has a non-sendable type, or an actor entry returns an address into its private arena. |
+| `DRG-E3032` | `endpoint-misuse` | A channel endpoint is reused after close, used with the wrong endpoint kind, or created with a capacity outside `1..64`. |
+| `DRG-E3033` | `endpoint-escape` | A channel endpoint or actor handle escapes its owning scope via return, global storage, or closure capture. |
+| `DRG-E3034` | `self-reference` | An actor calls `actor-stop` or `actor-join` on its own handle. |
+| `DRG-E3035` | `bad-actor-entry` | The entry operand of `actor-spawn` is not a literal `i32` index inside the module's `(actor-entries ...)` table. |
+| `DRG-E3036` | `nondeterministic-source` | An actor-reachable function calls a clock/timer, OS thread primitive, or `addr-of`. |
 
 ### 4.4 Backend (`stage`: `backend-wasm` or `backend-native`)
 
@@ -655,6 +661,12 @@ function of each occurrence. Reserved codes are tracked by issue.
 | `DRG-E3022` | `unguarded-shared-global` | Implemented | `src/checker/ir-checker.lisp`: `ir-check-global-guard`, `ir-check-with-lock` | `tests/threads-tests.lisp`: `threads-test-safety-diagnostics`; fixture `tests/conformance/fixtures/neg-threads-unguarded-global.expected` |
 | `DRG-E3023` | `non-shareable-guard` | Implemented | `src/checker/ir-checker.lisp`: `ir-validate-guarded-globals` | `tests/threads-tests.lisp`: `threads-test-safety-diagnostics`; fixture `tests/conformance/fixtures/neg-threads-non-shareable-guard.expected` |
 | `DRG-E3024` | `bad-thread-entry` | Implemented | `src/checker/ir-checker.lisp`: `ir-check-thread-spawn-safety` | `tests/threads-tests.lisp`: `threads-test-safety-diagnostics`; fixture `tests/conformance/fixtures/neg-threads-bad-entry.expected` |
+| `DRG-E3031` | `non-sendable-payload` | Implemented | `src/checker/ir-checker.lisp`: `ir-check-actor-builtin-safety`, `ir-check-return` | `tests/actors-tests.lisp`: `actors-test-safety-diagnostics`; fixture `tests/conformance/fixtures/neg-actors-non-sendable.expected` |
+| `DRG-E3032` | `endpoint-misuse` | Implemented | `src/checker/ir-checker.lisp`: `ir-check-actor-builtin-safety` | `tests/actors-tests.lisp`: `actors-test-safety-diagnostics`; fixture `tests/conformance/fixtures/neg-actors-endpoint-misuse.expected` |
+| `DRG-E3033` | `endpoint-escape` | Implemented | `src/checker/ir-checker.lisp`: `ir-check-return`, `ir-check-global-set`, `ir-check-closure-make` | `tests/actors-tests.lisp`: `actors-test-safety-diagnostics`; fixture `tests/conformance/fixtures/neg-actors-endpoint-escape.expected` |
+| `DRG-E3034` | `self-reference` | Implemented | `src/checker/ir-checker.lisp`: `ir-check-actor-builtin-safety` | `tests/actors-tests.lisp`: `actors-test-safety-diagnostics`; fixture `tests/conformance/fixtures/neg-actors-self-ref.expected` |
+| `DRG-E3035` | `bad-actor-entry` | Implemented | `src/checker/ir-checker.lisp`: `ir-check-actor-builtin-safety` | `tests/actors-tests.lisp`: `actors-test-safety-diagnostics`; fixture `tests/conformance/fixtures/neg-actors-bad-entry.expected` |
+| `DRG-E3036` | `nondeterministic-source` | Implemented | `src/checker/ir-checker.lisp`: `ir-check-actor-nondet` | `tests/actors-tests.lisp`: `actors-test-safety-diagnostics`; fixture `tests/conformance/fixtures/neg-actors-nondet.expected` |
 | `DRG-E4001` | `unsupported-ir-node` | Implemented | `src/backend/wasm/wasm-emitter.lisp`: `wasm-fail`, `wasm-type-fail`, `wasm-compile-module` and lowering helpers; `src/backend/native/c99-emitter.lisp`: `c99-fail`, `c99-type-fail`, `emit-c99-source` and lowering helpers; `src/lower/lower.lisp`: `lower-diag`; `src/cli.lisp`: `cli-form-count-diagnostic` | `tests/lower-tests.lisp`: `lt-check-unsupported`, `lt-check-recur-outside-loop`; `tests/wasm-backend-tests.lisp`: `test-wasm-rejects-invalid-ir` |
 | `DRG-E4002` | `linear-memory-error` | Reserved | None yet (a linear memory overflow traps at runtime through `drg_trap` or Wasm `unreachable`, it does not raise this code) | None yet |
 | `DRG-E4003` | `determinism-verification-failure` | Reserved | None yet (reproducible builds of #99 are verified by the CI job, which exits non-zero rather than emitting this code) | None yet |
@@ -684,9 +696,9 @@ function of each occurrence. Reserved codes are tracked by issue.
 | `DRG-E8004` | `impl-self-convention` | Implemented | `src/assoc-fn.lisp`: `assoc-check-self-convention` | `tests/assoc-fn-tests.lisp`: `af-check-self-convention` |
 | `DRG-E8005` | `associated-generic-mismatch` | Implemented | `src/assoc-fn.lisp`: `assoc-instance-mismatch`, `assoc-request-instantiation` | `tests/assoc-fn-tests.lisp`: `af-check-generic-mismatch` |
 
-Forty nine codes are registered: one unspecified default, six reader, three expander, eleven
+Fifty five codes are registered: one unspecified default, six reader, three expander, seventeen
 IR and checker, three backend, eight packaging, six multi-module loader, six header
-bindgen, and five associated function. Forty seven are implemented and covered; two
+bindgen, and five associated function. Fifty three are implemented and covered; two
 (`DRG-E4002` and `DRG-E4003`) are
 reserved. The one registered warning code, `DRG-W7001`, is a note of the header bindgen
 stage and never fails a command on its own. The coverage audit is checked in both directions: every code literal that

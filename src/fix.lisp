@@ -163,14 +163,15 @@
 ;;; -------------------------------------------------------------------------------------
 
 (defparameter *fix-effect-tag-order*
-  '("alloc" "io" "ffi" "panic" "fs" "env" "unsafe" "net" "clock" "proc" "threads")
+  '("alloc" "io" "ffi" "panic" "fs" "env" "unsafe" "net" "clock" "proc" "threads" "conc")
   "The non pure effect tags a missing effect repair inserts, in canonical order.
    A repair never inserts pure, because pure may not be combined with another tag. The
    order is the canonical order of *ir-fn-effect-order* without pure, so a repaired effect
    set never reorders or drops the tags it already declared, including the fs and env
    capabilities of docs/CAPABILITIES.md, the unsafe capability of issue #181 at rank 7,
    the net capability of issue #185 at rank 8, the clock and proc capabilities of issue
-   #186 at ranks 9 and 10, and the threads capability of issue #188 at rank 11.")
+   #186 at ranks 9 and 10, the threads capability of issue #188 at rank 11, and the conc
+   capability of issue #187 at rank 12.")
 
 (defun fix-missing-effect-tag (diag)
   "The effect tag DIAG reports as missing and that a repair can insert, or NIL.
