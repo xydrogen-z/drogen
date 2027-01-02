@@ -1,0 +1,24 @@
+;; Positive conformance fixture: a match on an (opt i32) scrutinee (issue #178).
+;;
+;; The tagged union of docs/CORE_IR.md section 4.5.4 has two constructors, none with
+;; discriminant 0 and some with discriminant 1, so the match instruction names both of
+;; them and covers the scrutinee with no wildcard arm. The arms bind the payload of some
+;; and write the unit bind of none, which is the spelling the opt patterns of #178 lower
+;; to. The module must validate cleanly and emit the same well framed WebAssembly module
+;; and the same strict C99 translation unit on every run.
+(ir-module example/pattern-opt
+  (version "0.1")
+  (imports)
+  (globals)
+  (types)
+  (fns
+    (ir-fn score
+      (params (p i32))
+      (ret i32)
+      (effects alloc)
+      (locals (n i32))
+      (body
+        (match p (opt i32)
+          (none _ (return 0i32))
+          (some n (return n))))))
+  (exports (score)))

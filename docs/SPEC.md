@@ -398,7 +398,7 @@ Every expression has exactly one type. The table below is normative.
 | `symbol` | A reference. It MUST resolve to a `let` binding, a parameter, or a module-level constant. Unbound names are an error (`DRG-E3001`). There is no implicit global scope. |
 | `(let [(x T e) ...] body)` | Bindings are sequential: binding `i` may refer to bindings `1 .. i-1`. `e` MUST have type `T`. `x` MUST be distinct within the same `let`. The type is the type of `body`. |
 | `(if c t e)` | Exactly three arms. `c` MUST have type `bool`. `t` and `e` MUST have the same type, which is the type of the form. There is no one-armed `if`. |
-| `(match s [(p b) ...])` | The scrutinee MUST be an `enum`, `opt`, `res`, `bool`, or integer type. Arms are checked in source order, the first match wins, and the set of arms MUST be exhaustive (`DRG-E3005`). Every arm body MUST have the same type. |
+| `(match s Name (p b) ...)` | The scrutinee MUST be a declared `enum`, a `def-struct`, a `def-array`, an `(opt T)`, a `(res T E)`, a `bool`, or an integer type, and the type position names the one it is (`DRG-E3003` otherwise). Arms are checked in source order, the first match wins, and the unguarded arms MUST cover every value of the scrutinee (`DRG-E3005`); a guarded arm covers nothing, because its guard can fail at run time. An unguarded arm that no value can reach is `DRG-E3010`. Every arm body MUST have the same type. A `match` reads the tag of its scrutinee through the same primitive a struct or array read uses, so it requires the `alloc` effect (`DRG-E3004`). |
 | `(loop [(x T init) ...] body)` | Loop bindings MUST be distinct. `init` MUST have type `T`. The type of the form is the type of `body`, and `recur` is legal only in tail position of `body`. Leading `(invariant expr)` clauses (section 4.8) MUST have type `bool`. |
 | `(recur e1 ...)` | Legal only in tail position inside `loop`. Arity MUST equal the number of loop bindings and each argument MUST have the binding's type. The type of `recur` is the type of its enclosing `loop`. |
 | `(do e1 ... en)` | At least one subexpression. `e1 .. e(n-1)` MUST have type `unit`, so that sequencing is always explicit. The type is the type of `en`. The effect set is the union of the effect sets of every subexpression. |
@@ -417,22 +417,43 @@ Additional rules:
 - A `let` binding MUST NOT be self-referential.
 - Shadowing an outer binding with a new `let` MUST use a distinct name; shadowing is an error
   (`DRG-E3001`) in v0.1.
-- Pattern syntax:
+- Pattern syntax. The arm list of a `match` writes round bracket arms as it always has, and
+  the pattern each arm writes is one of the forms below.
 
     pattern   = "_"
               | name
               | literal
-              | "(" "tuple" { pattern } ")"
-              | "(" "struct" { "(" keyword pattern ")" } ")"
-              | "(" symbol { pattern } ")"
-              | "[" { pattern } "]"
               | "(" "opt/some" pattern ")"
               | "(" "opt/none" ")"
               | "(" "res/ok" pattern ")"
               | "(" "res/err" pattern ")"
+              | "(" Variant pattern ")"
+              | "(" "struct" TypeName "(" { "(" field pattern ")" } ")" ")"
+              | "(" "tuple" { pattern } ")"
+
+    arm       = "(" pattern [ sub ] [ "(" "when" expr ")" ] body ... ")"
+
+  An arm is `(pattern body)`, `(pattern sub body)`, `(pattern (when guard) body)`,
+  `(pattern sub (when guard) body)`, and the tuple pattern is written in the pattern
+  position with the brackets of the arm kept, as `((tuple a b) body)`. `sub` is the
+  payload sub-pattern of a variant arm, written between the pattern and the body, and it
+  is one of the four shapes a payload position accepts: the wildcard `_`, a binding name, a
+  literal of the payload type, or nothing at all. A struct pattern and a tuple pattern
+  carry their sub-patterns inside the pattern and take no `sub`. The four `opt` and `res`
+  constructors MAY also be written without their prefix, as `(some p)`, `(none)`, `(ok p)`,
+  and `(err p)`.
 
 - `_` matches anything and binds nothing. A `name` pattern binds a new variable and MUST NOT repeat
   a name already bound earlier in the same pattern.
+- A `(tuple p1 ... pn)` pattern destructures the fixed size aggregate a `def-array`
+  declares, one `array-get` per element in index order, and its arity MUST equal the
+  element count of that aggregate (`DRG-E3002`). v0.1 has no separate tuple type, so the
+  `def-array` aggregate is the positional type a tuple pattern reads.
+- A nested pattern in an aggregate payload position is not implemented in v0.1, because no
+  payload type of an `enum`, an `opt`, a `res`, or a struct field has a scalar layout of
+  its own. Such a program is `DRG-E3003` at stage `lower`. An array pattern `[p1 ... pn]`
+  is not implemented, because the reader has no bracket form outside the binding list of a
+  `let`.
 
 ### 4.5 Typed operators (v0.1)
 

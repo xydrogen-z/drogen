@@ -1,27 +1,40 @@
-# Pattern Matching Guards, Nested Patterns, and Wildcard Destructuring (Partly Shipped, #178)
+# Pattern Matching Guards, Nested Patterns, and Wildcard Destructuring (Shipped, #178)
 
 | Field | Value |
 | --- | --- |
-| Status | Partly shipped (#178): wildcards, literal patterns, guards, nested payload literal patterns, and struct patterns |
+| Status | Shipped (#178): wildcards, literal patterns, guards, `opt` and `res` patterns, tuple patterns, struct patterns, nested payload patterns, and the reachability check of section 4 |
 | Version | 0.1 |
 | License | `AGPL-3.0-or-later` |
 | Provenance | Cleanroom, original work. No third-party source, compiler tables, or emitter tables. |
 | Issue | #178 (Add pattern matching guards, nested patterns, and wildcard destructuring) |
 | Depends on | `docs/SPEC.md`, `docs/CORE_IR.md`, `docs/DIAGNOSTICS.md`, `docs/OWNERSHIP.md`, `docs/BACKEND_WASM.md`, `docs/BACKEND_NATIVE.md` |
 
-**Status: Partly shipped (#178).** The wildcard arm `(_ body)`, the literal pattern
-`(0i32 body)` on a `bool` or integer scrutinee, and the guard `(Pattern bind (when g)
-body)` shipped with #241. The nested literal pattern on a variant payload, such as
-`(square 0i32 body)`, and the struct pattern `(struct point ((x 0i32) (y y)) body)` on a
-`def-struct` scrutinee ship with the follow-up of #178, together with the nested aware
-exhaustiveness check of section 4. A program that writes one of those forms no longer
-reaches `DRG-E4001`: the lowerer lowers it, and the checks below apply to it.
+**Status: shipped (#178).** The wildcard arm `(_ body)`, the literal pattern `(0i32
+body)` on a `bool` or integer scrutinee, and the guard `(Pattern bind (when g) body)
+shipped with #241. The nested literal pattern on a variant payload, such as `(square 0i32
+body)`, and the struct pattern `(struct point ((x 0i32) (y y)) body)` on a `def-struct`
+scrutinee shipped with #245. This change adds the rest of the pattern grammar of section
+2.2 that the v0.1 type system can carry: the `opt` and `res` patterns of a `(opt T)` and a
+`(res T E)` scrutinee, the `(tuple p1 ... pn)` pattern of a `def-array` aggregate, the
+reachability check that reports `DRG-E3010`, and an exhaustiveness check that covers
+nested variants, `opt`, `res`, tuples, and guarded arms. A program that writes one of
+those forms no longer reaches `DRG-E4001`: the lowerer lowers it, and the checks below
+apply to it.
 
-What is still not implemented, and is rejected with `DRG-E4001` at stage `lower` or
-`DRG-E3003` at stage `lower`, is the rest of the pattern grammar of section 2.2: the
-`opt` and `res` patterns, the array pattern, the tuple pattern, and any nested pattern
-whose position has a scalar type, which is every payload and every field of the v0.1
-subset. Section 4.3 keeps track of that row by row.
+Two parts of the grammar of section 2.2 stay unimplemented, and section 0 keeps track of
+them row by row. A nested pattern whose position has a scalar type, which is every payload
+and every field of the v0.1 subset, is `DRG-E3003` at stage `lower`: no payload or field
+type has a layout of its own, so `(opt (opt i32))` is not a value v0.1 can build. The
+array pattern `[p1 ... pn]` is not implemented either, because the reader has no bracket
+form outside the binding list of a `let`.
+
+One consequence of the decision tree lowering is worth stating plainly: a `match` that
+lowers to the chain of `if` instructions instead of the flat Core IR `match` instruction
+needs a trailing unguarded wildcard arm, because the chain has no fallthrough branch
+after its last test. That is the shape section 6.1 of `docs/PATTERNS.md` and the
+`DRG-E3005` repair hint of `src/lower/lower.lisp` already require, and this change keeps
+it. A flat `opt`, `res`, or enum match that names every constructor needs no wildcard arm,
+because it lowers to the `match` instruction whose exhaustiveness rule is section 4.1.
 
 The normative words MUST, MUST NOT, SHOULD, and MAY carry the meaning given in
 `docs/CORE_IR.md`. A MUST states a requirement on the compiler.
@@ -30,12 +43,12 @@ The normative words MUST, MUST NOT, SHOULD, and MAY carry the meaning given in
 
 | Section | Status | Implementation on `main` |
 | --- | --- | --- |
-| 1. Motivation and current gap | Partly shipped (#178) | Wildcards, literal patterns, guards, and one level of nesting |
-| 2. Surface syntax and grammar | Partly shipped (#178) | Section 0 lists the row by row status |
+| 1. Motivation and current gap | Shipped (#178) | Wildcards, literal patterns, guards, `opt`, `res`, tuple, and struct patterns |
+| 2. Surface syntax and grammar | Shipped (#178) | Section 0 lists the row by row status |
 | 3. Dynamic semantics and evaluation order | Shipped for the forms above | `lower-match-chain` in `src/lower/lower.lisp` |
-| 4. Exhaustiveness and reachability | Shipped for enums and structs | `ir-check-match-coverage` for the flat case and `lower-chain-coverage-diag` for the chain |
+| 4. Exhaustiveness and reachability | Shipped | `ir-check-match-coverage` and `ir-check-match-reachability` for the flat case, `lower-chain-coverage-diag` and `lower-chain-reachability-diag` for the chain |
 | 5. Core IR lowering | Shipped for the forms above | No new Core IR instruction; the chain of `if` instructions |
-| 6. Conformance test plan | Partly shipped | `tests/lower-tests.lisp` checks both backends per program |
+| 6. Conformance test plan | Shipped | `tests/lower-tests.lisp` checks both backends per program, and the `pos-pattern-*` and `neg-pattern-*` fixtures cover both backends end to end |
 | 7. Non-goals | Informative | Not applicable |
 
 ## 0. What the compiler supports today and what it rejects
@@ -63,23 +76,27 @@ tree. Every other table in this document is normative for the planned feature.
 | Struct pattern naming an undeclared field, the wrong struct, or one field twice | Rejected `DRG-E4001` at stage `lower` | `lower-struct-pattern-pairs` |
 | Literal pattern on a `bool` or integer scrutinee | Supported | `lower-literal-test`, `lower-match-chain` |
 | Scrutinee that is a `bool` or an integer type | Supported | `lower-match-head` |
-| Tuple pattern, array pattern, `opt` and `res` patterns | Rejected `DRG-E4001` | `lower-chain-arm` |
-| Unreachable arm, `DRG-E3010` | Not implemented | `lower-chain-coverage-diag` reports coverage only |
+| `opt` pattern `(opt/some p)` or `(opt/none)` on an `(opt T)` scrutinee | Supported, the payload is read with `enum-payload` after the tag test | `lower-match-head`, `lower-chain-arm` |
+| `res` pattern `(res/ok p)` or `(res/err p)` on a `(res T E)` scrutinee | Supported, the same way | `lower-match-head`, `lower-chain-arm` |
+| `opt` or `res` pattern written with the bare variant name, as `(some p)` | Supported, both spellings name the same variant | `lower-opt-res-pattern-variant` |
+| Tuple pattern `(tuple p1 ... pn)` on a `def-array` scrutinee | Supported, one `array-get` per element in index order | `lower-tuple-pattern-plan` |
+| Tuple pattern of the wrong arity | Rejected `DRG-E3002` at stage `lower` | `lower-tuple-pattern-plan` |
+| Tuple pattern written outside the pattern position of an arm | Rejected `DRG-E4001` at stage `lower` | `lower-chain-arm` |
+| Array pattern `[p1 ... pn]` | Not implemented, because the reader has no bracket form outside a `let` binding list | `src/reader/reader.lisp` |
+| Unreachable arm, `DRG-E3010` | Supported, reported on the first offending arm in source order | `lower-chain-reachability-diag` for the chain and `ir-check-match-reachability` for the flat match |
 | Surface pattern grammar of `docs/SPEC.md` section 4.4 beyond these rows | Documented but not implemented | `src/lower/lower.lisp` |
 
 Two consequences follow and both MUST be resolved by #178 rather than silently left
 inconsistent:
 
-1. The surface pattern grammar printed in `docs/SPEC.md` section 4.4 lists `_`, a name, a
-   literal, `tuple`, `struct`, a named constructor, an array, and the four `opt` and `res`
-   patterns. Only `_` and a bare name are implemented. #178 is the issue that implements
-   the rest of that grammar and MUST update the section to match what ships.
-2. The `match` row of `docs/SPEC.md` section 4.4 states that the scrutinee MUST be an
-   `enum`, `opt`, `res`, `bool`, or integer type. The implementation of today accepts a
-   declared enum name only, and the `opt` and `res` scrutinees reach `match` through their
-   fixed `none`, `some`, `err`, and `ok` variants of `docs/CORE_IR.md` section 4.5.4. #178
-   extends the accepted scrutinee set to `bool`, the integer types, structs, tuples, and
-   arrays, and MUST restate the row.
+1. The surface pattern grammar printed in `docs/SPEC.md` section 4.4 now lists exactly the
+   forms the tree implements, and that section states the two rows that stay
+   unimplemented, the nested aggregate payload and the array pattern, together with the
+   code each of them reports.
+2. The `match` row of `docs/SPEC.md` section 4.4 now names the scrutinee types the tree
+   accepts: a declared `enum`, a `def-struct`, a `def-array`, an `(opt T)`, a `(res T E)`,
+   a `bool`, and the integer types. An `(opt T)` and a `(res T E)` reach `match` through
+   their fixed `none`, `some`, `err`, and `ok` variants of `docs/CORE_IR.md` section 4.5.4.
 
 ## 1. Motivation and the current gap
 
@@ -406,7 +423,7 @@ The rules below are the normative obligations of the checker that lands with #17
    with no guard, because a guarded arm is always a reachable test. A wildcard arm that
    follows a wildcard arm, a variant arm that follows the same variant, and a redundant
    nested pattern such as `(Some _)` after `(Some 0i32)` and `(Some _)` are all
-   unreachable. The proposed code is `DRG-E3010` of section 4.3.
+   unreachable. The code is `DRG-E3010` of section 4.3.
 6. **Determinism of the report.** The checker MUST report at most one diagnostic per arm,
    MUST report the first offending arm in source order for a reachability violation, and
    MUST produce the same diagnostic bytes for the same input on every run, in keeping with
@@ -434,21 +451,21 @@ unreachable one in source order.
 ### 4.3 Diagnostic code table
 
 The table aligns with the registry of `docs/DIAGNOSTICS.md` section 4.3. The last column
-records what the tree does today; only `DRG-E3005` already exists for the flat case.
+records what the tree does as of this change; every row of the table is implemented.
 
-| Code | Name | Condition of the planned feature | Stage | Status on `main` |
+| Code | Name | Condition | Stage | Status |
 | --- | --- | --- | --- | --- |
-| `DRG-E3005` | `non-exhaustive-match` | The pattern matrix does not cover the scrutinee type, including the case where the only arm covering a constructor is guarded. The diagnostic names the witness. | `ir` | Registered and implemented for the flat enum case in `ir-check-match-coverage` |
+| `DRG-E3005` | `non-exhaustive-match` | The pattern matrix does not cover the scrutinee type, including the case where the only arm covering a constructor is guarded. The diagnostic names the witness. | `ir`, `lower` | Registered and implemented: `ir-check-match-coverage` for the flat `match`, which covers enums, `(opt T)`, and `(res T E)`, and `lower-chain-coverage-diag` for the chain of `if` instructions |
 | `DRG-E3001` | `unbound-symbol` | A pattern binds a name twice, a pattern shadows a visible name, a guard reads a name bound by a later arm, a struct pattern names an undeclared field, an enum pattern names an undeclared variant, `when` is written outside an arm guard, or a binding is referenced outside its arm. | `ir`, `lower` | Registered and implemented |
 | `DRG-E3002` | `arity-mismatch` | A tuple or array pattern has the wrong number of subpatterns, `(None p)` carries a subpattern, a `(when ...)` guard holds other than one expression, or an arm has an empty body. | `ir`, `lower` | Registered and implemented |
 | `DRG-E3003` | `type-mismatch` | A guard is not `bool`, a literal pattern's type disagrees with its position, a nested pattern is applied to a payload of another type, arms disagree on their type, the scrutinee type is not matchable, a guard moves an owned binding (#180), or a `(defer expr)` appears in a guard (#179). | `ir` | Registered and implemented |
 | `DRG-E3004` | `undeclared-effect` | The guard or arm effect union is not covered by the enclosing declaration, or the `match` reads memory without `alloc`. | `ir` | Registered and implemented |
-| `DRG-E3010` | `unreachable-pattern-arm` | Proposed. An unguarded arm is not useful against the arms above it. Needs registration in `docs/DIAGNOSTICS.md` section 4.3 when #178 lands; `DRG-E3007` through `DRG-E3009` are already claimed by `docs/CONCURRENCY.md`. | `ir` | Not registered, not implemented |
+| `DRG-E3010` | `unreachable-pattern-arm` | An unguarded arm is not useful against the arms above it: it follows an unguarded wildcard arm, it repeats the whole pattern of an earlier unguarded arm, or it names a constructor an earlier unguarded arm already covers. | `ir`, `lower` | Registered in `docs/DIAGNOSTICS.md` section 4.3 and implemented in `ir-check-match-reachability` for the flat `match` and `lower-chain-reachability-diag` for the chain |
 
 A `match` that is malformed before it reaches the checker, for example a guard with no
 body or a nested pattern in a position that is not a symbol, is rejected at stage `lower`
-with the code of the table above when one applies. Until #178 lands, the same program is
-rejected with `DRG-E4001`.
+with the code of the table above when one applies. A form the pattern grammar of section
+2.2 does not admit at all, such as an array pattern, is rejected with `DRG-E4001`.
 
 ## 5. Core IR Lowering
 
@@ -524,43 +541,50 @@ refused construct lists.
 
 ## 6. Conformance Test Plan
 
-These fixtures are surface programs. A fixture of `tests/conformance/fixtures` is Core IR
-text, so the surface forms of #178 are checked where they are lowered: `tests/lower-tests.lisp`
-runs every such program through the lowerer, the checker, and both emitters. The `pos-*`
-and `neg-*` names below are therefore the planned surface fixtures, and the checks they
-name exist today as the assertions of `lt-check-match-literals`, `lt-check-match-guards`,
-`lt-check-match-wildcard`, `lt-check-match-nested`, and `lt-check-match-struct`.
+A fixture of `tests/conformance/fixtures` is Core IR text, so a surface program of #178 is
+checked where it is lowered: `tests/lower-tests.lisp` runs every such program through the
+lowerer, the checker, and both emitters, and the assertions named below are the ones that
+do it. The `pos-pattern-*` and `neg-pattern-*` fixtures are the Core IR half: the
+conformance runner emits both a WebAssembly module and a strict C99 translation unit from
+each one, so a construct that only one backend could lower is a conformance failure.
 
 ### 6.1 Positive fixtures
 
 | Fixture | What it proves |
 | --- | --- |
-| `tests/conformance/fixtures/pos-pattern-guard.drg` | A guarded arm is taken when the guard holds, an inner tag test runs before the guard, and a guarded `str` literal test is exact. |
-| `tests/conformance/fixtures/pos-pattern-nested.drg` | Nested enum and `opt` destructuring binds the payload of a two-level pattern and returns it. |
-| `tests/conformance/fixtures/pos-pattern-struct.drg` | A struct pattern binds two fields in declaration order regardless of the order written, and leaves an unnamed field unbound. |
-| `tests/conformance/fixtures/pos-pattern-wildcard.drg` | A trailing `(_)` arm makes an otherwise partial `match` total, and a nested `(Some _)` discards its payload without reading it. |
-| `tests/conformance/fixtures/pos-pattern-array.drg` | An array pattern of fixed length destructures in index order. |
+| `tests/conformance/fixtures/pos-pattern-opt.drg` | A `match` on an `(opt i32)` names both constructors, binds the `some` payload, and needs no wildcard arm. |
+| `tests/conformance/fixtures/pos-pattern-res.drg` | The same for a `(res i32 i32)`: the `err` constructor is the tag both backends compare against and the payload offset is the one `ir-enum-info` computes. |
+| `tests/conformance/fixtures/pos-pattern-wildcard.drg` | The wildcard arm ends the chain, binds nothing, and reads no payload of the variant it covers. |
 
 ### 6.2 Negative fixtures
 
 The conformance runner compares a `neg-*.drg` fixture against the code in the matching
-`neg-*.expected` file, as it does for the four fixtures of today.
+`neg-*.expected` file.
 
 | Fixture | Expected code |
 | --- | --- |
-| `neg-pattern-guard-exhaustive.drg` | `DRG-E3005`, because guarded arms cover nothing |
-| `neg-pattern-nested-missing.drg` | `DRG-E3005`, witness built from the constructors in witness order |
-| `neg-pattern-guard-type.drg` | `DRG-E3003`, a guard of a type other than `bool` |
-| `neg-pattern-duplicate-bind.drg` | `DRG-E3001`, one name bound twice in one pattern |
-| `neg-pattern-wildcard-unreachable.drg` | `DRG-E3010`, an unguarded arm after a covering arm |
-| `neg-pattern-arity.drg` | `DRG-E3002`, a tuple pattern of the wrong arity |
-| `neg-pattern-guard-effect.drg` | `DRG-E3004`, an `io` call in a guard of a `pure` function |
+| `tests/conformance/fixtures/neg-pattern-exhaustive.drg` | `DRG-E3005`, because a `match` on an `(opt i32)` that names only `some` has no arm for `none` |
+| `tests/conformance/fixtures/neg-pattern-unreachable.drg` | `DRG-E3010`, because the arm below the wildcard arm is reached by no value |
 
-### 6.3 Unit assertions
+### 6.3 Surface assertions
+
+The surface forms are checked where they are lowered, in the assertions of
+`tests/lower-tests.lisp`: `lt-check-match-wildcard`, `lt-check-match-literals`,
+`lt-check-match-guards`, `lt-check-match-nested`, `lt-check-match-struct`,
+`lt-check-match-opt-res`, `lt-check-match-tuple`, and `lt-check-match-reachability`.
+Each one runs its program through the lowerer, checks the Core IR it produced, and then
+requires the checker and both emitters to accept it.
+
+A guard of a type other than `bool` is the `lt-check-match-guards` assertion that runs the
+checker over the lowered module, a tuple pattern of the wrong arity is the
+`lt-check-match-tuple` assertion, and a guarded arm that covers nothing is the
+`lt-check-match-guards` and `lt-check-match-opt-res` assertions alike.
+
+### 6.4 Unit assertions
 
 - `tests/lower-tests.lisp`: the tree walk of section 5.2 emits tests in the order of
   section 3.2, a wildcard position emits no read, and the lowering of a one-level enum
-  match is byte-identical to the instruction sequence `main` emits today.
+  match is byte-identical to the instruction sequence the tree emitted before #178.
 - `tests/checker-tests.lisp`: an exhaustiveness witness is stable and names the missing
   constructors in witness order; a guarded arm never discharges a case; an unreachable arm
   is reported once, on the first offending arm; a repeated or shadowing pattern binding is
@@ -568,7 +592,7 @@ The conformance runner compares a `neg-*.drg` fixture against the code in the ma
 - `tests/wasm-backend-tests.lisp` and `tests/c99-backend-tests.lisp`: a module using nested
   patterns compiles with no new refusal, and the diagnostic count is zero.
 
-### 6.4 Backend parity
+### 6.5 Backend parity
 
 One differential fixture runs under both backends exactly as the existing `run_*_wasm.mjs`
 and `run_*_c99.c` drivers do. The fixture must print the same bytes and exit with the same

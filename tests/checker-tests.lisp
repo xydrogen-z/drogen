@@ -2108,7 +2108,7 @@
           (exports)))
     (expect-rejected "a match arm of an undeclared variant" diagnostics ok "DRG-E3001")
     (expect-diagnostic-fields "a match arm of an undeclared variant" diagnostics))
-  ;; Two arms for the same variant are DRG-E3001.
+  ;; Two arms for the same variant are DRG-E3010, the unreachable arm of issue #178.
   (multiple-value-bind (ok diagnostics)
       (check-module-form
        '(ir-module example/enums-duplicate-arm
@@ -2132,8 +2132,85 @@
                   (square v (let c i32 v)))
                 (return c))))
           (exports)))
-    (expect-rejected "a duplicated match arm" diagnostics ok "DRG-E3001")
+    (expect-rejected "a duplicated match arm" diagnostics ok "DRG-E3010")
     (expect-diagnostic-fields "a duplicated match arm" diagnostics))
+  ;; An arm that follows the wildcard arm of a match is unreachable, so it is DRG-E3010
+  ;; and the diagnostic names the arm that no value reaches (issue #178).
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/enums-unreachable-arm
+          (version "0.1")
+          (imports)
+          (globals)
+          (types
+            (ir-type shape
+              (enum (empty) (square i32))
+              (layout (size 8) (align 4))))
+          (fns
+            (ir-fn bad
+              (params (p i32))
+              (ret i32)
+              (effects alloc)
+              (locals (c i32))
+              (body
+                (match p shape
+                  (_ _ (let c i32 (:int "i32" 0)))
+                  (square v (let c i32 v)))
+                (return c))))
+          (exports)))
+    (expect-rejected "a match arm after the wildcard arm" diagnostics ok "DRG-E3010")
+    (expect-diagnostic-fields "a match arm after the wildcard arm" diagnostics))
+  ;; An (opt T) scrutinee is the two constructor type the opt patterns of #178 name, so a
+  ;; match that misses none is the same DRG-E3005, and the witness names the missing one.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/opt-partial-match
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn bad
+              (params (p i32))
+              (ret i32)
+              (effects alloc)
+              (locals (c i32))
+              (body
+                (match p (opt i32)
+                  (some v (let c i32 v)))
+                (return c))))
+          (exports)))
+    (expect-rejected "a match on an opt that misses none" diagnostics ok "DRG-E3005")
+    (expect-diagnostic-fields "a match on an opt that misses none" diagnostics)
+    (expect-true "a match on an opt names the missing constructor in its witness"
+                 (some (lambda (diag)
+                         (and (string= "DRG-E3005" (drogen:diagnostic-code diag))
+                              (not (null (search "none" (drogen:diagnostic-message diag))))))
+                       diagnostics)))
+  ;; A match on a (res T E) that names both constructors is exhaustive, so it checks
+  ;; cleanly, exactly like an enum that names every variant.
+  (multiple-value-bind (ok diagnostics)
+      (check-module-form
+       '(ir-module example/res-total-match
+          (version "0.1")
+          (imports)
+          (globals)
+          (types)
+          (fns
+            (ir-fn good
+              (params (p i32))
+              (ret i32)
+              (effects alloc)
+              (locals (c i32) (e i32))
+              (body
+                (match p (res i32 i32)
+                  (err e (let c i32 e))
+                  (ok v (let c i32 v)))
+                (return c))))
+          (exports)))
+    (expect-equal "a match on a res that names both constructors is accepted"
+                  0 (length diagnostics))
+    (expect-true "a match on a res that names both constructors yields a module" ok))
   ;; Arms that disagree on their type are DRG-E3003.
   (multiple-value-bind (ok diagnostics)
       (check-module-form

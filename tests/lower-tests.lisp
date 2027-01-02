@@ -1973,6 +1973,287 @@
       (expect-true "lower struct tail: the module lowers to Core IR" (not (null ir)))
       (when ir (lt-expect-backends "lower struct tail" ir)))))
 
+(defun lt-check-match-opt-res ()
+  ;; A match on an (opt i32) names its two constructors and lowers onto the flat Core IR
+  ;; match instruction of issue #63, whose exhaustiveness rule is the one the tagged
+  ;; union of docs/CORE_IR.md section 4.5.4 already follows.
+  (let ((source (lt-source
+                 "(module example/opt-match"
+                 "  (version \"0.1\")"
+                 "  (exports score)"
+                 "  (imports)"
+                 "  (def-fn score ((v (opt i32))) -> i32 ! (alloc)"
+                 "    (match v (opt i32)"
+                 "      (opt/some n n)"
+                 "      (opt/none 0i32))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower opt match: no diagnostics" 0 (length diags))
+      (expect-true "lower opt match: the module lowers to Core IR" (not (null ir)))
+      (when ir
+        (lt-expect-backends "lower opt match" ir)
+        (let ((text (drogen:print-node ir)))
+          (expect-true "lower opt match: the match names the opt scrutinee type"
+                       (not (null (search "(match v (opt i32) " text))))
+          (expect-true "lower opt match: the some arm binds its payload"
+                       (not (null (search "(some n (return n))" text))))
+          (expect-true "lower opt match: the none arm writes the unit bind"
+                       (not (null (search "(none _ (return 0i32))" text))))))))
+  ;; The same match on a (res i32 i32): the two constructors are err and ok.
+  (let ((source (lt-source
+                 "(module example/res-match"
+                 "  (version \"0.1\")"
+                 "  (exports score)"
+                 "  (imports)"
+                 "  (def-fn score ((v (res i32 i32))) -> i32 ! (alloc)"
+                 "    (match v (res i32 i32)"
+                 "      (res/ok q q)"
+                 "      (res/err e e))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower res match: no diagnostics" 0 (length diags))
+      (expect-true "lower res match: the module lowers to Core IR" (not (null ir)))
+      (when ir
+        (lt-expect-backends "lower res match" ir)
+        (let ((text (drogen:print-node ir)))
+          (expect-true "lower res match: the match names the res scrutinee type"
+                       (not (null (search "(match v (res i32 i32) " text))))
+          (expect-true "lower res match: the ok arm binds its payload"
+                       (not (null (search "(ok q (return q))" text))))
+          (expect-true "lower res match: the err arm binds its error"
+                       (not (null (search "(err e (return e))" text))))))))
+  ;; The bare variant spellings some, none, ok, and err name the same constructors.
+  (let ((source (lt-source
+                 "(module example/opt-bare"
+                 "  (version \"0.1\")"
+                 "  (exports score)"
+                 "  (imports)"
+                 "  (def-fn score ((v (opt i32))) -> i32 ! (alloc)"
+                 "    (match v (opt i32)"
+                 "      (some n n)"
+                 "      (none 0i32))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower opt bare spellings: no diagnostics" 0 (length diags))
+      (expect-true "lower opt bare spellings: the module lowers to Core IR" (not (null ir)))
+      (when ir (lt-expect-backends "lower opt bare spellings" ir))))
+  ;; A nested literal on the payload of an opt pattern tests the payload only on the path
+  ;; the tag test admitted, and the chain falls through to the trailing wildcard arm.
+  (let ((source (lt-source
+                 "(module example/opt-literal"
+                 "  (version \"0.1\")"
+                 "  (exports score)"
+                 "  (imports)"
+                 "  (def-fn score ((v (opt i32))) -> i32 ! (alloc)"
+                 "    (match v (opt i32)"
+                 "      (opt/some 0i32 10i32)"
+                 "      (opt/some n n)"
+                 "      (opt/none 0i32)"
+                 "      (_ 0i32))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower opt literal: no diagnostics" 0 (length diags))
+      (expect-true "lower opt literal: the module lowers to Core IR" (not (null ir)))
+      (when ir
+        (lt-expect-backends "lower opt literal" ir)
+        (let ((text (drogen:print-node ir)))
+          (expect-true "lower opt literal: the tag test runs before the payload test"
+                       (let ((tag (search "(enum-is v (opt i32) some)" text))
+                             (payload (search "(enum-payload v (opt i32) some)" text)))
+                         (and tag payload (< tag payload))))
+          (expect-true "lower opt literal: the nested literal becomes one equality test"
+                       (not (null (search "(i32.eq " text))))))))
+  ;; A match on an (opt i32) that names only some misses none, and the exhaustiveness
+  ;; check of the flat match instruction reports DRG-E3005 and names the missing variant.
+  (let ((source (lt-source
+                 "(module example/opt-partial"
+                 "  (version \"0.1\")"
+                 "  (exports score)"
+                 "  (imports)"
+                 "  (def-fn score ((v (opt i32))) -> i32 ! (alloc)"
+                 "    (match v (opt i32)"
+                 "      (opt/some n n))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower opt partial: the module lowers" 0 (length diags))
+      (when ir
+        (multiple-value-bind (ok check-diags) (drogen:check-ir-module ir)
+          (declare (ignore ok))
+          (expect-true "lower opt partial: the checker reports DRG-E3005"
+                       (some (lambda (diag)
+                               (string= "DRG-E3005" (drogen:diagnostic-code diag)))
+                             check-diags))
+          (expect-true "lower opt partial: the witness names the missing constructor"
+                       (some (lambda (diag)
+                               (and (string= "DRG-E3005" (drogen:diagnostic-code diag))
+                                    (not (null (search "none" (drogen:diagnostic-message diag))))))
+                             check-diags))))))
+  ;; A guarded opt arm covers nothing, so the same match with a guard on some is also
+  ;; DRG-E3005 even though every constructor is named.
+  (let ((source (lt-source
+                 "(module example/opt-guard"
+                 "  (version \"0.1\")"
+                 "  (exports score)"
+                 "  (imports)"
+                 "  (def-fn score ((v (opt i32))) -> i32 ! (alloc)"
+                 "    (match v (opt i32)"
+                 "      (opt/some n (when (i32.gt n 0i32)) n)"
+                 "      (opt/none 0i32))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-true "lower opt guard: returns no Core IR" (null ir))
+      (expect-true "lower opt guard: reports DRG-E3005"
+                   (has-code-p diags "DRG-E3005")))))
+
+(defun lt-check-match-tuple ()
+  ;; A (tuple p1 ... pn) pattern destructures the fixed size aggregate a def-array
+  ;; declares, one array-get per element in index order, and binds each named element.
+  (let ((source (lt-source
+                 "(module example/tuple-match"
+                 "  (version \"0.1\")"
+                 "  (exports sum4)"
+                 "  (imports)"
+                 "  (def-array vec4 i32 4i32)"
+                 "  (def-fn sum4 ((p i32)) -> i32 ! (alloc)"
+                 "    (match p vec4"
+                 "      ((tuple a b c d) (i32.add (i32.add a b) (i32.add c d)))"
+                 "      (_ 0i32))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower tuple match: no diagnostics" 0 (length diags))
+      (expect-true "lower tuple match: the module lowers to Core IR" (not (null ir)))
+      (when ir
+        (lt-expect-backends "lower tuple match" ir)
+        (let ((text (drogen:print-node ir)))
+          (expect-true "lower tuple match: the elements are read with array-get"
+                       (not (null (search "(array-get p vec4 0i32)" text))))
+          (expect-true "lower tuple match: the elements are read in index order"
+                       (let ((first-index (search "(array-get p vec4 0i32)" text))
+                             (last-index (search "(array-get p vec4 3i32)" text)))
+                         (and first-index last-index (< first-index last-index))))
+          (expect-true "lower tuple match: the arm chain is an if chain, not a match"
+                       (null (search "(match " text)))))))
+  ;; A tuple pattern that tests a literal reads its element inside the step that tests it
+  ;; and leaves the other elements unread.
+  (let ((source (lt-source
+                 "(module example/tuple-literal"
+                 "  (version \"0.1\")"
+                 "  (exports score)"
+                 "  (imports)"
+                 "  (def-array vec4 i32 4i32)"
+                 "  (def-fn score ((p i32)) -> i32 ! (alloc)"
+                 "    (match p vec4"
+                 "      ((tuple 4i32 _ _ _) 1i32)"
+                 "      (_ 0i32))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower tuple literal: no diagnostics" 0 (length diags))
+      (expect-true "lower tuple literal: the module lowers to Core IR" (not (null ir)))
+      (when ir
+        (lt-expect-backends "lower tuple literal" ir)
+        (let ((text (drogen:print-node ir)))
+          (expect-true "lower tuple literal: the tested element is read with array-get"
+                       (not (null (search "(array-get p vec4 0i32)" text))))
+          (expect-true "lower tuple literal: the literal becomes one equality test"
+                       (not (null (search "(i32.eq " text))))
+          (expect-true "lower tuple literal: a wildcard element is never read"
+                       (null (search "(array-get p vec4 1i32)" text)))))))
+  ;; A tuple pattern of the wrong arity is DRG-E3002.
+  (let ((source (lt-source
+                 "(module example/tuple-arity"
+                 "  (version \"0.1\")"
+                 "  (exports sum4)"
+                 "  (imports)"
+                 "  (def-array vec4 i32 4i32)"
+                 "  (def-fn sum4 ((p i32)) -> i32 ! (alloc)"
+                 "    (match p vec4"
+                 "      ((tuple a b) 1i32)"
+                 "      (_ 0i32))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-true "lower tuple arity: returns no Core IR" (null ir))
+      (expect-true "lower tuple arity: reports DRG-E3002"
+                   (has-code-p diags "DRG-E3002"))))
+  ;; A tuple pattern that is not in the pattern position of an arm, and an arm on an
+  ;; aggregate that names no tuple pattern, are both DRG-E4001 at stage lower.
+  (let ((source (lt-source
+                 "(module example/tuple-flat"
+                 "  (version \"0.1\")"
+                 "  (exports sum4)"
+                 "  (imports)"
+                 "  (def-array vec4 i32 4i32)"
+                 "  (def-fn sum4 ((p i32)) -> i32 ! (alloc)"
+                 "    (match p vec4"
+                 "      (tuple a b c d 1i32)"
+                 "      (_ 0i32))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-true "lower tuple flat: returns no Core IR" (null ir))
+      (expect-true "lower tuple flat: reports DRG-E4001"
+                   (has-code-p diags "DRG-E4001")))))
+
+(defun lt-check-match-reachability ()
+  ;; An arm after an unguarded wildcard arm is unreachable and is DRG-E3010.
+  (let ((source (lt-source
+                 "(module example/unreachable-wildcard"
+                 "  (version \"0.1\")"
+                 "  (exports classify)"
+                 "  (imports)"
+                 "  (def-fn classify ((n i32)) -> i32 ! (pure)"
+                 "    (match n"
+                 "      (_ 0i32)"
+                 "      (0i32 1i32))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-true "lower unreachable wildcard: returns no Core IR" (null ir))
+      (expect-true "lower unreachable wildcard: reports DRG-E3010"
+                   (has-code-p diags "DRG-E3010"))))
+  ;; Two identical literal arms are one pattern, so the second is DRG-E3010.
+  (let ((source (lt-source
+                 "(module example/unreachable-literal"
+                 "  (version \"0.1\")"
+                 "  (exports classify)"
+                 "  (imports)"
+                 "  (def-fn classify ((n i32)) -> i32 ! (pure)"
+                 "    (match n"
+                 "      (0i32 1i32)"
+                 "      (0i32 2i32)"
+                 "      (_ 0i32))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-true "lower unreachable literal: returns no Core IR" (null ir))
+      (expect-true "lower unreachable literal: reports DRG-E3010"
+                   (has-code-p diags "DRG-E3010"))))
+  ;; The same variant named by two unguarded arms of an enum match is DRG-E3010 too, and
+  ;; a flat enum match reports it from the checker that reads the arms of the Core IR.
+  (let ((source (lt-source
+                 "(module example/unreachable-variant"
+                 "  (version \"0.1\")"
+                 "  (exports area)"
+                 "  (imports)"
+                 "  (def-enum shape (empty) (square i32) (rectwide i64))"
+                 "  (def-fn area ((p i32)) -> i32 ! (alloc)"
+                 "    (match p shape"
+                 "      (square v 1i32)"
+                 "      (square w 2i32)"
+                 "      (_ 0i32))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower unreachable variant: the module lowers" 0 (length diags))
+      (when ir
+        (multiple-value-bind (ok check-diags) (drogen:check-ir-module ir)
+          (declare (ignore ok))
+          (expect-true "lower unreachable variant: the checker reports DRG-E3010"
+                       (some (lambda (diag)
+                               (string= "DRG-E3010" (drogen:diagnostic-code diag)))
+                             check-diags))))))
+  ;; A guarded arm is always a reachable test, so a guarded arm that repeats a variant an
+  ;; unguarded arm already covers is not DRG-E3010, and a guarded arm covers nothing.
+  (let ((source (lt-source
+                 "(module example/reachable-guard"
+                 "  (version \"0.1\")"
+                 "  (exports area)"
+                 "  (imports)"
+                 "  (def-enum shape (empty) (square i32) (rectwide i64))"
+                 "  (def-fn area ((p i32)) -> i32 ! (alloc)"
+                 "    (match p shape"
+                 "      (square v 1i32)"
+                 "      (square w (when (i32.gt w 0i32)) 2i32)"
+                 "      (empty 0i32)"
+                 "      (rectwide _ 0i32)"
+                 "      (_ 0i32))))")))
+    (multiple-value-bind (ir diags) (drogen:lower-source source :file "lower-test.drg")
+      (expect-equal "lower reachable guard: no diagnostics" 0 (length diags))
+      (expect-true "lower reachable guard: the module lowers to Core IR" (not (null ir)))
+      (when ir (lt-expect-backends "lower reachable guard" ir)))))
+
 (defun run-lower-tests ()
   "Run every lowering check and return the number of checks that passed."
   (let ((*check-count* 0))
@@ -2009,6 +2290,9 @@
     (lt-check-match-guards)
     (lt-check-match-nested)
     (lt-check-match-struct)
+    (lt-check-match-opt-res)
+    (lt-check-match-tuple)
+    (lt-check-match-reachability)
     (when (zerop *check-count*)
       (error "lowering checks produced no checks"))
     *check-count*))
